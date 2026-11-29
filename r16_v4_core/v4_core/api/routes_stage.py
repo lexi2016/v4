@@ -8,13 +8,25 @@ from fastapi import APIRouter, Query
 
 from v4_core.runner.cache_lanes import STAGE7_ID, read_stage7
 from v4_core.runner.evidence import EvidenceError
+from v4_core.runner.schedule import MAIN_STAGES
 from v4_core.storage.db import V4Store, normalize_compact_date, normalize_symbol
 
-STAGE_META = [
-    {"stage": "09:25", "stage_id": "STAGE_0925", "label": "竞价留档", "role": "PREOPEN_AUCTION"},
-    {"stage": "09:30-09:35", "stage_id": "STAGE_0930_0935", "label": "开盘观察与二筛", "role": "OPENING_RESCREEN"},
-    {"stage": "14:45-15:00", "stage_id": "STAGE_1445_1500", "label": "Stage7 尾盘归集", "role": "A_SHARE_1MIN_STAGE_1445_1500"},
-]
+
+STAGE_IDS = tuple(stage.stage_id for stage in MAIN_STAGES.values())
+
+
+def _stage_definition(stage_id: str) -> dict[str, str]:
+    if stage_id == "STAGE_0925":
+        return {"stage_id": stage_id, "label": "09:20/09:25竞价参考",
+                "window": "09:20-09:25", "start": "09:20:00", "cutoff": "09:25:05"}
+    start, end = stage_id.removeprefix("STAGE_").split("_")
+    start = f"{start[:2]}:{start[2:]}"
+    end = f"{end[:2]}:{end[2:]}"
+    window = f"{start}-{end}"
+    label = f"{window}港股" if stage_id == "STAGE_1545_1555" else window
+    seconds = "05" if end in {"09:35", "09:40", "09:45"} else "00"
+    return {"stage_id": stage_id, "label": label, "window": window,
+            "start": f"{start}:00", "cutoff": f"{end}:{seconds}"}
 
 
 def _page_entry(total_rows: int, offset: int, limit: int, returned_rows: int) -> dict[str, Any]:
@@ -237,7 +249,8 @@ def build_stage_router(store: V4Store) -> APIRouter:
 
     @router.get("/meta/stages")
     def get_meta_stages():
-        return {"stages": STAGE_META, "count": len(STAGE_META), "status": "READY"}
+        return {"stages": list(STAGE_IDS), "definitions": [_stage_definition(stage_id) for stage_id in STAGE_IDS],
+                "count": len(STAGE_IDS), "status": "READY"}
 
     @router.get("/preselection-pools")
     def get_preselection_pools(
@@ -384,7 +397,7 @@ def build_stage_router(store: V4Store) -> APIRouter:
         stages: str | None = Query(default=None),
     ):
         target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else dt_date.today().strftime("%Y%m%d"))
-        stage_list = [s.strip() for s in (stages or "").split(",") if s.strip()] or [m["stage_id"] for m in STAGE_META]
+        stage_list = [s.strip() for s in (stages or "").split(",") if s.strip()] or list(STAGE_IDS)
         results = [
             {"date": target_date, "trade_date": target_date, "stage": st, "payload": _build_stage_payload(store, target_date, st, None, 50)}
             for st in stage_list
