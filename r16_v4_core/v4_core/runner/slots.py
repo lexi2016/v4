@@ -12,6 +12,7 @@ import uuid
 
 from v4_core.config import V4Config
 from v4_core.ingest.hk_daily import ingest_hk_bars
+from v4_core.runner.evidence import symbol as evidence_symbol
 from v4_core.runner.state import WriterLease, writer_lease
 from v4_core.storage.db import V4Store, date_variants, normalize_iso_date
 
@@ -174,8 +175,9 @@ def _same_day_hk_rows(payload: Any, trade_date: str) -> list[dict[str, Any]]:
             raise ValueError("HK_NATIVE_INPUT_DATE_INVALID")
         if source_date != trade_date:
             continue
-        if not isinstance(row["symbol"], str) or not row["symbol"].strip():
-            raise ValueError("HK_NATIVE_INPUT_SYMBOL_INVALID")
+        evidence_symbol(row["symbol"], "HK")
+        # A quarantine receipt may persist the whole raw row, including metadata.
+        json.dumps(row, ensure_ascii=False).encode("utf-8")
         prices = (float(row[key]) for key in ("open", "high", "low", "close", "amount"))
         pre_close = row.get("pre_close")
         if not all(map(isfinite, prices)) or (pre_close is not None and not isfinite(float(pre_close))):
@@ -219,7 +221,7 @@ def run_slot_5_hk_and_evening(
             if phase != "hk_ingest":
                 raise
             input_gap = "HK_NATIVE_INPUT_UNREADABLE"
-        except (KeyError, TypeError, ValueError, OverflowError):
+        except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
             if phase != "hk_ingest":
                 raise
             input_gap = "HK_NATIVE_INPUT_INVALID"

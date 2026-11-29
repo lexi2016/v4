@@ -49,12 +49,33 @@ def test_hk_1720_preserves_same_date_filter_and_existing_overflow_quarantine(tmp
     cfg = V4Config.from_env(tmp_path)
     source = tmp_path / "hk.json"
     source.write_text(json.dumps([_bar(), _bar(symbol="03033.HK", volume=5_645_792_859),
+                                  _bar(symbol="HK.00002", name="真实公司"),
                                   _bar(symbol="00003.HK", trade_date="2026-11-24")]))
     result = run_scheduled_window(cfg, at(17, 20, 10), hk_bars_json=source)
     assert result["schedule_status"] == "PARTIAL"
-    assert result["workload"]["detail"]["hk_ingested_accepted"] == 1
+    assert result["workload"]["detail"]["hk_ingested_accepted"] == 2
     assert result["workload"]["detail"]["hk_ingested_quarantined"] == 1
-    assert [bar["symbol"] for bar in V4Store(cfg.db_path).get_date_bars("HK", DAY)] == ["00001.HK"]
+    assert [bar["symbol"] for bar in V4Store(cfg.db_path).get_date_bars("HK", DAY)] == ["00001.HK", "HK.00002"]
+
+
+@pytest.mark.parametrize("late_row", [
+    _bar(symbol="\ud800"),
+    _bar(symbol="00003.HK", volume=5_645_792_859, metadata={"name": "\ud800"}),
+    _bar(symbol="invalidHKsymbol"),
+])
+def test_hk_1720_late_invalid_record_prevents_earlier_quarantine(tmp_path, late_row):
+    cfg = V4Config.from_env(tmp_path)
+    source = tmp_path / "hk.json"
+    source.write_text(json.dumps([_bar(symbol="03033.HK", volume=5_645_792_859), late_row]))
+
+    result = run_scheduled_window(cfg, at(17, 20, 10), hk_bars_json=source)
+
+    assert result["schedule_status"] == "CANNOT_CONFIRM"
+    assert result["workload"]["detail"]["reason"] == "HK_NATIVE_INPUT_INVALID"
+    store = V4Store(cfg.db_path)
+    assert not store.get_date_bars("HK", DAY)
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) FROM quarantine_events").fetchone()[0] == 0
 
 
 def test_a_1610_selection_read_denial_preserves_only_independent_authority(tmp_path):
