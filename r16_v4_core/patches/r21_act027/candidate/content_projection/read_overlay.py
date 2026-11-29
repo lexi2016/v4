@@ -58,12 +58,34 @@ def exact_research_day(payload, date):
             payload.get("resolved_date") is not None
             or payload.get("status") not in {"NOT_MATERIALIZED", "CANNOT_CONFIRM"}):
         return payload
-    return {
+    result = {
         "contract_id": "v3_5.research_day_product.v1",
         "workflow_name": "V4_DAILY_RESEARCH_AUTHORITY_V1",
         "pass_signal": "V4_DAILY_RESEARCH_AUTHORITY_PASS_V1",
         "date_mode": "EXACT", "timezone": "Asia/Shanghai", **payload,
     }
+    missing = []
+    # The frozen renderer dereferences all four arrays even on a partial or empty day.
+    for key in ("evidence_rows", "mention_pairs", "stock_rollups", "high_priority"):
+        if not isinstance(result.get(key), list):
+            result[key] = []
+            missing.append(key)
+    if not isinstance(result.get("counts"), dict):
+        result["counts"] = {}
+        missing.append("counts")
+    if not isinstance(result.get("high_priority_status"), dict):
+        result["high_priority_status"] = {
+            "status": "CANNOT_CONFIRM", "registry": "UNVERIFIED",
+            "cannot_confirm": "ISOLATED_EXACT_DAY_FIELD_NOT_DELIVERED:high_priority_status",
+        }
+        missing.append("high_priority_status")
+    if missing:
+        reasons = result.get("cannot_confirm") or []
+        if not isinstance(reasons, list):
+            reasons = [reasons]
+        result["cannot_confirm"] = [*reasons, *(f"ISOLATED_EXACT_DAY_FIELD_NOT_DELIVERED:{key}" for key in missing)]
+        result["read_contract_delivery_gaps"] = missing
+    return result
 
 
 def read_archive(root):

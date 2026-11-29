@@ -139,6 +139,18 @@ def test_daily_command_exact_validation_is_structural_and_keeps_origin_unproven(
     assert body["pass_signal"] == "V4_DAILY_RESEARCH_AUTHORITY_PASS_V1"
     assert "execution_origin" not in body
     assert all(body[key] is False for key in module.SAFETY)
+    expected_missing = set()
+    for key in ("evidence_rows", "mention_pairs", "stock_rollups", "high_priority"):
+        assert isinstance(body[key], list) and len(body[key]) >= 0
+        if not original or not isinstance(original.get(key), list):
+            assert body[key] == []
+            expected_missing.add(key)
+    assert isinstance(body["counts"], dict)
+    assert isinstance(body["high_priority_status"], dict)
+    assert "registry" in body["high_priority_status"]
     if original:
-        assert all(body[key] == value for key, value in original.items())
+        assert all(body[key] == value for key, value in original.items() if key != "cannot_confirm")
+        assert set(original.get("cannot_confirm", [])) <= set(body.get("cannot_confirm", []))
+    assert expected_missing <= set(body.get("read_contract_delivery_gaps", []))
+    assert {f"ISOLATED_EXACT_DAY_FIELD_NOT_DELIVERED:{key}" for key in expected_missing} <= set(body.get("cannot_confirm", []))
     assert module.exact_research_day({**body, "resolved_date": "20261120"}, day)["resolved_date"] == "20261120"
