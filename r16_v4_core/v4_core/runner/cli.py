@@ -438,8 +438,11 @@ def run_scheduled_window(
                         raise ValueError("Completion clock falls outside the dispatched Beijing date")
                     def run_a_pipeline(bound_factors: dict[str, dict[str, float]]) -> dict:
                         selected = selections_json or _environment_path("V4_SELECTIONS_JSON")
-                        return run_a_downstream(cfg, date, lease, bound_factors,
-                                                selections=selected.read_bytes() if selected is not None else None,
+                        try:
+                            selection_bytes = selected.read_bytes() if selected is not None else None
+                        except OSError:
+                            return {"status": "CANNOT_CONFIRM", "reason": "A_SELECTION_SOURCE_UNREADABLE"}
+                        return run_a_downstream(cfg, date, lease, bound_factors, selections=selection_bytes,
                                                 sse_notifier=sse_notifier)
 
                     wait_for_observation = None

@@ -31,7 +31,8 @@ class WechatReads:
             try:
                 return getattr(reader, method)(*args, **kwargs)
             except ArchiveError as exc:
-                raise HTTPException(exc.status_code, {"code": exc.code}, headers=READ_HEADERS) from exc
+                status = 400 if exc.status_code == 422 and exc.code == "INVALID_DATE" else exc.status_code
+                raise HTTPException(status, {"code": exc.code}, headers=READ_HEADERS) from exc
 
         @app.get(WECHAT_PREFIX)
         def materials(date: str | None = None, date_basis: str = "article",

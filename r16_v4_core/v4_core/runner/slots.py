@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from datetime import date
 import json
+from math import isfinite
 import os
 from pathlib import Path
 from typing import Any, Callable
@@ -160,6 +162,29 @@ def run_slot_4_a_share_daily(
     )
 
 
+def _same_day_hk_rows(payload: Any, trade_date: str) -> list[dict[str, Any]]:
+    if not isinstance(payload, list):
+        raise ValueError("HK_NATIVE_INPUT_NOT_LIST")
+    rows = []
+    for row in payload:
+        if not isinstance(row, dict):
+            raise ValueError("HK_NATIVE_INPUT_ROW_INVALID")
+        source_date = normalize_iso_date(row.get("trade_date"))
+        if date.fromisoformat(source_date).isoformat() != source_date:
+            raise ValueError("HK_NATIVE_INPUT_DATE_INVALID")
+        if source_date != trade_date:
+            continue
+        if not isinstance(row["symbol"], str) or not row["symbol"].strip():
+            raise ValueError("HK_NATIVE_INPUT_SYMBOL_INVALID")
+        prices = (float(row[key]) for key in ("open", "high", "low", "close", "amount"))
+        pre_close = row.get("pre_close")
+        if not all(map(isfinite, prices)) or (pre_close is not None and not isfinite(float(pre_close))):
+            raise ValueError("HK_NATIVE_INPUT_NONFINITE")
+        int(row.get("volume", 0))
+        rows.append({**row, "trade_date": trade_date})
+    return rows
+
+
 def run_slot_5_hk_and_evening(
     cfg: V4Config,
     trade_date: str,
@@ -177,22 +202,31 @@ def run_slot_5_hk_and_evening(
     hk_accepted = 0
     hk_quarantined = 0
     status = "DONE"
+    input_gap = "HK_SAME_DAY_NATIVE_INPUT_UNAVAILABLE"
     if phase != "evening":
         source = hk_bars_json
         if source is None and phase == "hk_ingest" and os.environ.get("V4_HK_BARS_JSON"):
             source = Path(os.environ["V4_HK_BARS_JSON"])
-        if hk_bars_data is not None or (source is not None and Path(source).is_file()):
-            raw_hk = json.loads(hk_bars_data if hk_bars_data is not None else Path(source).read_bytes())
-            if isinstance(raw_hk, list):
+        raw_hk = None
+        try:
+            if hk_bars_data is not None or (source is not None and Path(source).is_file()):
+                payload = json.loads(hk_bars_data if hk_bars_data is not None else Path(source).read_bytes())
                 if phase == "hk_ingest":
-                    raw_hk = [
-                        {**row, "trade_date": iso_date}
-                        for row in raw_hk
-                        if isinstance(row, dict) and normalize_iso_date(str(row.get("trade_date", ""))) == iso_date
-                    ]
-                res = ingest_hk_bars(db, iso_date, raw_hk, quarantine_uint32_overflow=True)
-                hk_accepted = res.accepted_count
-                hk_quarantined = res.quarantined_count
+                    raw_hk = _same_day_hk_rows(payload, iso_date)
+                else:
+                    raw_hk = payload
+        except OSError:
+            if phase != "hk_ingest":
+                raise
+            input_gap = "HK_NATIVE_INPUT_UNREADABLE"
+        except (KeyError, TypeError, ValueError, OverflowError):
+            if phase != "hk_ingest":
+                raise
+            input_gap = "HK_NATIVE_INPUT_INVALID"
+        if isinstance(raw_hk, list):
+            res = ingest_hk_bars(db, iso_date, raw_hk, quarantine_uint32_overflow=True)
+            hk_accepted = res.accepted_count
+            hk_quarantined = res.quarantined_count
     hk_bars = db.get_date_bars("HK", iso_date, table="daily_bars")
     detail = {
         "hk_ingested_accepted": hk_accepted,
@@ -202,7 +236,7 @@ def run_slot_5_hk_and_evening(
     if phase != "hk_ingest":
         detail["evening_announcements_count"] = len(db.query_announcements(trade_date=iso_date))
     if phase == "hk_ingest" and not hk_accepted:
-        status, detail["reason"] = "CANNOT_CONFIRM", "HK_SAME_DAY_NATIVE_INPUT_UNAVAILABLE"
+        status, detail["reason"] = "CANNOT_CONFIRM", input_gap
     if phase == "hk_ingest" and hk_accepted and hk_quarantined:
         status, detail["reason"] = "PARTIAL", "HK_NATIVE_INPUT_ROWS_QUARANTINED"
     if phase == "evening":

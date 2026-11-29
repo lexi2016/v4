@@ -23,6 +23,7 @@ SCHEMA = "v4.manager_workbench.v1"
 MAX_PLAN = 64 * 1024 * 1024
 MAX_LANE = 128 * 1024 * 1024
 MAX_DETAIL = 256 * 1024 * 1024
+MAX_PAGE_OFFSET = 100_000
 SUMMARY_STOCK_FIELDS = ("symbol", "name", "decision", "reasons", "evidence_ids", "row_id",
                         "recommendation_lane", "display_only")
 RELATION_FIELDS = ("symbol", "us_symbol", "relation_type", "decision", "reason", "reasons",
@@ -42,7 +43,7 @@ def check_date(value):
             return value
     except ValueError:
         pass
-    raise HTTPException(422, "DATE_INVALID")
+    raise HTTPException(400, "DATE_INVALID")
 
 
 class ManagerHistory:
@@ -242,7 +243,7 @@ def create_manager_app(reader):
 
     @app.exception_handler(RequestValidationError)
     async def invalid_parameters(request, error):
-        return JSONResponse(envelope("FAILED", None, ["REQUEST_VALIDATION_FAILED"]), status_code=422)
+        return JSONResponse(envelope("FAILED", None, ["REQUEST_VALIDATION_FAILED"]), status_code=400)
 
     @app.exception_handler(HTTPException)
     async def invalid_lookup(request, error):
@@ -257,17 +258,17 @@ def create_manager_app(reader):
     @app.get(PREFIX + "/mapping-catalog")
     def catalogue(q: str | None = Query(None,max_length=128),
                   research_use: str | None = Query(None,pattern="^(PENDING_REVIEW|CONDITIONAL_OBSERVATION|BACKGROUND_HISTORICAL|EXCLUDED_CURRENT)$"),
-                  offset: int = Query(0,ge=0),limit: int = Query(25,ge=1,le=200)):
+                  offset: int = Query(0,ge=0,le=MAX_PAGE_OFFSET),limit: int = Query(25,ge=1,le=200)):
         return reader.catalogue(q,research_use,offset,limit)
 
     @app.get(PREFIX + "/days/{date}/recommendations/{lane}")
     def recommendations(date: str, lane: Lane, phase: Phase | None = None, run_id: str | None = None,
-                        offset: int = Query(0,ge=0),limit: int = Query(50,ge=1,le=200),
+                        offset: int = Query(0,ge=0,le=MAX_PAGE_OFFSET),limit: int = Query(50,ge=1,le=200),
                         decision: Decision | None = None,q: str | None = Query(None,max_length=128),
                         view: Literal["compact","diagnostics"] | None = None,
                         projection: Literal["focus","catalogue"] = "focus",
                         symbol: str | None = Query(None,pattern=r"^HK\.[0-9]{5}$"),
-                        relationship_offset: int = Query(0,ge=0),
+                        relationship_offset: int = Query(0,ge=0,le=MAX_PAGE_OFFSET),
                         relationship_limit: int = Query(50,ge=1,le=200)):
         check_date(date)
         versions, gaps = reader.versions(date)

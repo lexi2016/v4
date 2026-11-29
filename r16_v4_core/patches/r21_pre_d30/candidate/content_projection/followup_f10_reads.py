@@ -246,7 +246,7 @@ class F10ReferenceReads:
                 asof = params.get("asof", [])
                 selected = iso_date(asof[0]) if set(params) == {"asof"} and len(asof) == 1 else None
                 if selected is None or selected.isoformat() != asof[0]:
-                    response = JSONResponse({"status": "CANNOT_CONFIRM", "reason": "F10_ASOF_DATE_REQUIRED", **SAFETY}, status_code=422)
+                    response = JSONResponse({"status": "CANNOT_CONFIRM", "reason": "F10_ASOF_DATE_REQUIRED", **SAFETY}, status_code=400)
                 else:
                     result = await run_in_threadpool(self.read, match["symbol"], selected)
                     response = JSONResponse(result, headers={"Cache-Control": "no-store"})
