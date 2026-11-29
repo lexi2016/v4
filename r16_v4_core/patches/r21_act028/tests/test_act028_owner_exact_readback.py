@@ -3,10 +3,51 @@ from importlib.util import module_from_spec, spec_from_file_location
 import os
 from pathlib import Path
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 import pytest
 
 CANDIDATE = Path(__file__).resolve().parent.parent / "candidate/content_projection"
 SAFETY = dict.fromkeys(("production_allowed", "buy_gate_updated", "orders_sent"), False)
+
+
+def test_stage_home_uses_navigation_date_and_preserves_explicit_dates(monkeypatch):
+    spec = spec_from_file_location("content_projection.act029d_test_overlay", CANDIDATE / "read_overlay.py")
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    app = FastAPI()
+    navigation_unavailable = False
+
+    @app.get("/api/v1/runs/date-list")
+    def date_list():
+        if navigation_unavailable:
+            raise RuntimeError("navigation catalog unavailable")
+        return {"navigation_date": "20261130", "latest_date": "20261127"}
+
+    class FixedDateTime(module.datetime):
+        @classmethod
+        def now(cls, tz):
+            assert tz.key == "Asia/Shanghai"
+            return cls(2026, 12, 1, tzinfo=tz)
+
+    monkeypatch.setattr(module, "datetime", FixedDateTime)
+    projection = module.ContentProjection.__new__(module.ContentProjection)
+    projection.app = app
+    projection.html = "<html><body>Stage Center</body></html>"
+    with TestClient(projection) as client:
+        for path, target in (("/", "/?date=20261130"), ("/?view=stage", "/?view=stage&date=20261130")):
+            response = client.get(path, follow_redirects=False)
+            assert response.status_code == 307
+            assert response.headers["location"] == target
+        for date, day in (("20261127", "2026-11-27"), ("20261130", "2026-11-30")):
+            response = client.get(f"/?view=stage&date={date}", follow_redirects=False)
+            assert response.status_code == 200
+            assert f"隔离只读快照 · {day} ·" in response.text
+        navigation_unavailable = True
+        fallback = client.get("/?view=stage", follow_redirects=False)
+        assert fallback.status_code == 307
+        assert fallback.headers["location"] == "/?view=stage&date=20261201"
 
 
 @pytest.fixture(scope="module")

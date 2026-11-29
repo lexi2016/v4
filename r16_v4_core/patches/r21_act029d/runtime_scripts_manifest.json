@@ -1,0 +1,17 @@
+{
+  "action_id": "V4-ACT-029D",
+  "files": {
+    "content_projection/formal_admission_reads.py": {
+      "bytes": 25197,
+      "sha256": "27dc01108991aafc00e7872448e5e679c93a267884da010a06f7cbc8214dc453"
+    },
+    "parallel_observation_20261128/p0-3/observe_natural_d30.py": {
+      "bytes": 40562,
+      "sha256": "c01cd83fc2ad1b2073123f5fbe38513a5bb7c3b5d631ebb92de229c01e163464"
+    },
+    "run_readonly_trial.py": {
+      "bytes": 6443,
+      "sha256": "4ec488420383c6e1496cffba3bdc9866707285ec18ae6f648dc0b13ba0159a39"
+    }
+  }
+}

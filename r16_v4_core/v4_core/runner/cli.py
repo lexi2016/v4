@@ -6,6 +6,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta
 import fcntl
 import json
+import logging
 import os
 from pathlib import Path
 import plistlib
@@ -41,6 +42,7 @@ from v4_core.strategies.workbench_score import score_symbol_from_bars
 
 
 BEIJING = ZoneInfo("Asia/Shanghai")
+logger = logging.getLogger(__name__)
 DAILY_WINDOW_GRACE_SECONDS = 120
 NATURAL_SCHEDULER_LABEL = "com.lexi.v4core.r21-d30-native-dispatch"
 DAILY_WINDOWS = dict(sorted({
@@ -332,8 +334,10 @@ def run_scheduled_window(
                     resume_window=earlier.strftime("%H:%M"), v35_owner_root=owner_root,
                     a_calendar=calendar, a_calendar_sha256=calendar_sha,
                 )
-            except (ValueError, OSError) as exc:
-                resumed_attempts.append({"window": earlier.strftime("%H:%M"), "status": "FAILED", "reason": str(exc)})
+            except Exception as exc:
+                window = earlier.strftime("%H:%M")
+                logger.warning("Prior window recovery failed for %s %s: %s", date, window, exc, exc_info=True)
+                resumed_attempts.append({"window": window, "status": "FAILED", "reason": str(exc)})
                 continue
             if resumed.get("attempt_id"):
                 resumed_attempts.append({"window": resumed["window"], "status": resumed["schedule_status"],

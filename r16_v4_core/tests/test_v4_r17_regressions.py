@@ -1,9 +1,11 @@
 """Replay the four production counterexamples through candidate entry points."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import timedelta
 from hashlib import sha256
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from threading import Event
@@ -173,6 +175,52 @@ def test_running_window_recovers_dead_or_expired_lease_and_fences_parallel_write
             f"{journal.name}.{sha256(original).hexdigest()}.original"
         )
         assert recovered.read_bytes() == original
+
+
+def test_locked_prior_window_preserves_failure_and_runs_current_window(tmp_path, monkeypatch, caplog):
+    cfg = V4Config.from_env(tmp_path / "candidate")
+    cfg.ensure_dirs()
+    V4Store(cfg.db_path)
+    windows = cfg.logs_dir / "daily_windows"
+    windows.mkdir()
+    previous = windows / f"{DAY}_0935.jsonl"
+    previous.write_text(json.dumps({
+        "trade_date": DAY, "window": "09:35", "schedule_status": "RUNNING",
+        "pid": os.getpid(), "lease_expires_at": at(9, 39).isoformat(),
+        "attempt_id": "abandoned", "lease_token": "abandoned-token",
+    }) + "\n")
+
+    connect = sqlite3.connect
+    run_slot = cli.run_slot
+
+    def short_connect(database, *, timeout):
+        return connect(database, timeout=0.01)
+
+    def locked_recovery(*args, **kwargs):
+        if kwargs["stage"] != "STAGE_0930_0935":
+            return run_slot(*args, **kwargs)
+        with closing(connect(cfg.db_path)) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            return run_slot(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", short_connect)
+    monkeypatch.setattr(cli, "run_slot", locked_recovery)
+    current = cli.run_scheduled_window(cfg, at(9, 40))
+
+    old_records = [json.loads(row) for row in previous.read_text().splitlines()]
+    assert [row["schedule_status"] for row in old_records] == [
+        "RUNNING", "STALE_RUNNING_RECOVERED", "RUNNING", "FAILED",
+    ]
+    assert old_records[-1]["error"] == "database is locked"
+    assert "09:35" in caplog.text and "database is locked" in caplog.text
+    assert current["resumed_prior_windows"] == [
+        {"window": "09:35", "status": "FAILED", "reason": "database is locked"},
+    ]
+    current_records = [
+        json.loads(row) for row in (windows / f"{DAY}_0940.jsonl").read_text().splitlines()
+    ]
+    assert [row["schedule_status"] for row in current_records] == ["RUNNING", "CANNOT_CONFIRM"]
+    assert current_records[-1] == current
 
 
 def test_evening_partial_can_resume_same_slot_and_finish_once(tmp_path):

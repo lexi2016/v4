@@ -3,6 +3,7 @@ import json
 from datetime import datetime
 from hashlib import sha256
 from urllib.parse import parse_qs, parse_qsl, urlencode
+from zoneinfo import ZoneInfo
 
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -20,7 +21,6 @@ from .stage_observation_reads import StageObservationReads
 from .preopen_source_reads import ARCHIVE_PATH, PreopenSourceReads
 from .owner_exact_readback import ARTICLES_PATH, CLASSIFICATION_PATH, OwnerExactReadback
 
-STAGE_DATE = "20261127"
 LANE = "/api/v4/research/lane"
 DAY = "/api/v4/research/day"
 MACHINE_CARDS = "/api/v4/research/machine-cards"
@@ -42,6 +42,16 @@ def stage_or_research(query):
 
 def date_as_compact(value):
     return value.replace("-", "")
+
+
+def is_stage_date(value):
+    if not isinstance(value, str) or len(value) != 8 or not value.isascii() or not value.isdecimal():
+        return False
+    try:
+        datetime.strptime(value, "%Y%m%d")
+    except ValueError:
+        return False
+    return True
 
 
 def exact_research_day(payload, date):
@@ -238,6 +248,31 @@ class ContentProjection:
     def latest_research_date(self):
         return max(self.research_date_set())
 
+    async def stage_navigation_date(self, scope, receive):
+        status = None
+        body = bytearray()
+
+        async def capture(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif message["type"] == "http.response.body" and status == 200:
+                body.extend(message.get("body", b""))
+
+        nav_scope = {**scope, "method": "GET", "path": RUN_DATES,
+                     "raw_path": RUN_DATES.encode("ascii"), "query_string": b""}
+        try:
+            await self.app(nav_scope, receive, capture)
+            payload = json.loads(body) if status == 200 else None
+        except Exception:
+            payload = None
+        if isinstance(payload, dict):
+            for field in ("navigation_date", "system_date", "latest_date"):
+                date = payload.get(field)
+                if is_stage_date(date):
+                    return date
+        return datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
+
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or scope["method"] not in ("GET", "HEAD"):
             return await self.app(scope, receive, send)
@@ -251,13 +286,13 @@ class ContentProjection:
             research_selected = query.get("view") == ["research"]
             if "date" not in query:
                 fields = parse_qsl(query_string, keep_blank_values=True)
-                date = self.latest_research_date() if research_selected else STAGE_DATE
+                date = self.latest_research_date() if research_selected else await self.stage_navigation_date(scope, receive)
                 response = RedirectResponse("/?" + urlencode([*fields, ("date", date)]), status_code=307,
                                             headers={"Cache-Control": "no-store"})
             elif len(query["date"]) == 1:
                 date = date_as_compact(query["date"][0])
                 if (research_selected and date in self.research_date_set()) or (
-                    not research_selected and date == STAGE_DATE
+                    not research_selected and is_stage_date(date)
                 ):
                     response = HTMLResponse(self.root_html(date, research_selected), headers={"Cache-Control": "no-cache"})
         elif path == ARCHIVE_PATH:
