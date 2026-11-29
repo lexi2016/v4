@@ -483,6 +483,8 @@ def business(clock, api, api_facts, owners, selection, terminal, asof):
             "candidate_commit_sha": terminal.get("candidate_commit_sha"),
             "execution_mode": terminal.get("execution_mode"),
         }
+        if not native_matches:
+            gaps.append("NATIVE_SLOT_RECEIPT_READBACK_UNVERIFIED")
         readback = api.get("preopen_slot", {})
         execution = as_obj(readback.get("execution"))
         counts = as_obj(readback.get("counts"))
@@ -502,7 +504,7 @@ def business(clock, api, api_facts, owners, selection, terminal, asof):
         cutoff = parse_time(execution.get("cutoff_at"))
         market_session = compact(as_obj(source_refs.get("us_market")).get("market_session_date"))
         availability = parse_time(as_obj(source_refs.get("us_market")).get("available_at"))
-        ready = (api_facts.get("preopen_slot", {}).get("status") == "DATE_BOUND_READBACK"
+        ready = (native_matches and api_facts.get("preopen_slot", {}).get("status") == "DATE_BOUND_READBACK"
                  and api_facts.get("preopen_lane", {}).get("status") == "DATE_BOUND_READBACK"
                  and source_status.get("announcements") in ("READY", "COMPLETE_EMPTY")
                  and source_status.get("morning_news") == source_status.get("us_market") == "READY"

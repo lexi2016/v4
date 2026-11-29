@@ -1,13 +1,22 @@
 {
-  "action_id": "V4-ACT-029D",
+  "action_id": "V4-ACT-029F",
   "files": {
     "content_projection/formal_admission_reads.py": {
       "bytes": 25197,
       "sha256": "27dc01108991aafc00e7872448e5e679c93a267884da010a06f7cbc8214dc453"
     },
+    "content_projection/seven_p0_reads.py": {
+      "bytes": 11223,
+      "sha256": "b0a6c417a784ae87376bdd6b97da235443bcfede14188f71e960a685beb8ab0e",
+      "source_path": "r16_v4_core/patches/r21_seven_p0/seven_p0_reads.py"
+    },
+    "content_projection/workbench_parity.py": {
+      "bytes": 13697,
+      "sha256": "a7aff2d2500b029b8d3d7d69a43d3704c4fb0af25949d07b27b1cd19ce8e106c"
+    },
     "parallel_observation_20261128/p0-3/observe_natural_d30.py": {
-      "bytes": 40562,
-      "sha256": "c01cd83fc2ad1b2073123f5fbe38513a5bb7c3b5d631ebb92de229c01e163464"
+      "bytes": 40679,
+      "sha256": "5c1feffc62d1e343d857ec91488ab0b1d58ea0932e012f71640e22050df60439"
     },
     "run_readonly_trial.py": {
       "bytes": 6443,

@@ -162,7 +162,14 @@ class SevenP0Reads:
         }
         expected = TOP200_SOURCES.get(compact)
         if expected is None:
-            return payload if requested == compact else None
+            rows = self.store.get_top200(iso)
+            if not rows:
+                return payload
+            return self._ranked_top200(payload, compact, rows, status="READY", projection={
+                "selected_source_status": "SAME_DAY_DATABASE_MATERIALIZED",
+                "detail_projection": {"source_date": iso, "source": "V4_SQLITE_TOP200_DAILY",
+                                      "historical_PIT": False, "natural_verified": False},
+            })
         path = self.root / "daily_e2e_20261127" / f"R21_D{iso[-2:]}_TOP200_VERIFIED.json"
         try:
             source = json.loads(_read_bound(path, expected, 512 * 1024))
@@ -187,6 +194,14 @@ class SevenP0Reads:
                 raise ValueError("R21_TOP200_IDENTITY_CONFLICT")
         except (OSError, ValueError, KeyError):
             return {**payload, "status": "CANNOT_CONFIRM", "selected_source_status": "CANNOT_CONFIRM"}
+        return self._ranked_top200(payload, compact, rows, status="PARTIAL", projection={
+            "selected_source_status": "SAME_DAY_PARTIAL_DESCRIPTIVE", "latest_available_date": max(TOP200_SOURCES),
+            "detail_projection": {"source_date": iso, "source_sha256": expected, "generation": source.get("generation"),
+                                  "coverage_scope": source.get("coverage_scope"), "accepted": source.get("accepted"),
+                                  "canonical_daily_product": False, "historical_PIT": False, "natural_verified": False},
+        })
+
+    def _ranked_top200(self, payload, compact, rows, *, status, projection):
         pool_summary, pools = _pool_evidence(self.preselection, compact, {row["symbol"] for row in rows})
         stocks = []
         for row in rows:
@@ -197,18 +212,14 @@ class SevenP0Reads:
                 "stage_memberships": [], "stage_coverage_known": False,
             })
         entry = {
-            "date": requested, "status": "PARTIAL", "a_pool": pool_summary,
+            "date": payload["requested_date"], "status": status, "a_pool": pool_summary,
             "seven_stage": {"status": "CANNOT_CONFIRM"},
             "stage_coverage": {"available": 0, "total": len(STAGES), "missing_stages": list(STAGES)},
             "top200": {"top_count": len(rows), "min_change_pct": rows[-1]["pct_chg"]},
-            "stocks": stocks, "detail_status": "PARTIAL",
+            "stocks": stocks, "detail_status": status,
         }
         return {
-            **payload, "status": "PARTIAL", "selected_source_status": "SAME_DAY_PARTIAL_DESCRIPTIVE",
-            "dates": [entry], "latest_available_date": max(TOP200_SOURCES), "top200": rows, "rows": rows,
-            "detail_projection": {"source_date": iso, "source_sha256": expected, "generation": source.get("generation"),
-                                  "coverage_scope": source.get("coverage_scope"), "accepted": source.get("accepted"),
-                                  "canonical_daily_product": False, "historical_PIT": False, "natural_verified": False},
+            **payload, "status": status, "dates": [entry], "top200": rows, "rows": rows, **projection,
         }
 
     def resolve(self, path, query):

@@ -1,47 +1,43 @@
 --- a/content_projection/workbench_parity.py
 +++ b/content_projection/workbench_parity.py
-@@ -2,0 +3 @@
-+from http.client import HTTPConnection, HTTPException
-@@ -9,0 +11 @@
+@@ -9,0 +10 @@
 +from starlette.concurrency import run_in_threadpool
-@@ -26,0 +29,8 @@
+@@ -26,0 +28,9 @@
 +_SCORE_SCHEMA = "v4.workbench.daily_kb_research.v1"
 +_SCORE_MISSING = "SYMBOL_NOT_MATERIALIZED_FOR_DATE"
 +_SCORE_LIMIT = 64 * 1024
++_D27_SCORE_INDEX_SHA256 = "0ab4b25916e398387c4ca57913487c7b787af2e0a6fcb63c4e6aeae2c979bf0f"
 +_SHA = re.compile(r"[0-9a-f]{64}")
 +_SCORE_OWNER = Path.home() / (
 +    "Desktop/学习/因子工厂/research/a_daily_update_path_20261029_r1/"
 +    "dashboard_completion_r1/today_full_r1/daily_products/a_share"
 +)
-@@ -46,0 +57,71 @@
-+def _owner_score(path, revision):
-+    # Use a fixed loopback origin and exact native reader. No redirects or proxy.
-+    connection = HTTPConnection("127.0.0.1", 8873, timeout=1.5)
-+    try:
-+        connection.request("GET", f"{path}?revision={revision}")
-+        response = connection.getresponse()
-+        if response.status != 200:
-+            return None
-+        data = response.read(_SCORE_LIMIT + 1)
-+        return json.loads(data) if len(data) <= _SCORE_LIMIT else None
-+    finally:
-+        connection.close()
+@@ -44,0 +55,64 @@
 +
 +
-+def _legacy_score(item, identity, symbol, path):
-+    """Reuse the owner score under an independently verified same-input binding."""
++def _local_score(item, identity, symbol):
++    """Read the pinned D27 owner index and one exact-symbol score record."""
++    day, generation = identity["source_date"].replace("-", ""), identity["generation"]
++    score_root = _SCORE_OWNER / "score_action"
 +    try:
-+        source = _owner_score(path, identity["revision"])
-+        if not isinstance(source, dict):
++        index, index_sha = _read(score_root / "indexes" / f"{_D27_SCORE_INDEX_SHA256}.json", _SCORE_LIMIT)
++        if (index_sha != _D27_SCORE_INDEX_SHA256 or index["schema"] != "v4.workbench.daily_score_action.v1"
++                or index["data_date"] != day or index["source_generation"] != generation
++                or index["input_sha256"] != identity["input_sha256"]
++                or index["source_selector_sha256"] != identity["source_selector_sha256"]
++                or index["historical_PIT"] is not False or index["RESEARCH_ONLY"] is not True or not _safe(index)):
 +            return None
-+        if (source.get("schema") != _SCORE_SCHEMA or source.get("status") != "MATERIALIZED"
-+                or source.get("symbol") != symbol or source.get("historical_PIT") is not False
-+                or source.get("RESEARCH_ONLY") is not True or not _safe(source)
-+                or any(source.get(key) != identity[key] for key in
-+                       ("source_date", "observation_date", "generation", "input_sha256"))):
++        entry = index["items"].get(symbol)
++        if entry is None:
 +            return None
-+        day, generation = identity["source_date"].replace("-", ""), identity["generation"]
-+        reference = source["numeric_manifest"]
++        row_sha = entry["sha256"]
++        if not _SHA.fullmatch(row_sha):
++            return None
++        row_path = score_root / "records" / f"{row_sha}.json"
++        if row_path != Path(entry["path"]):
++            return None
++        row, actual_sha = _read(row_path, _SCORE_LIMIT)
++        reference = index["numeric_manifest"]
 +        manifest_path = Path(reference["path"])
 +        owner_dir = _SCORE_OWNER / "versions" / day / generation
 +        if manifest_path.name != "manifest.json" or manifest_path.parent.parent != owner_dir:
@@ -52,8 +48,8 @@
 +                or manifest.get("input_sha256") != identity["input_sha256"]
 +                or manifest.get("RESEARCH_ONLY") is not True or not _safe(manifest)):
 +            return None
-+        row = source["row"]
-+        if (not isinstance(row, dict) or row.get("symbol") != symbol or row.get("trade_date") != day
++        if (actual_sha != row_sha or not isinstance(row, dict) or row.get("status") != "MATERIALIZED"
++                or row.get("symbol") != symbol or row.get("trade_date") != day
 +                or row.get("RESEARCH_ONLY") is not True or row.get("historical_PIT") is not False
 +                or not _safe(row) or not isinstance(row.get("hold_score"), dict)
 +                or not isinstance(row.get("action"), dict)):
@@ -61,46 +57,34 @@
 +        cache_identity = row["cache_identity"]
 +        rules = cache_identity["rules"]
 +        price = cache_identity["price_basis"]
++        action_sha = rules["a_share_kb_action_v1.json"]
++        hold_sha = rules["a_share_kb_hold_score_v1.json"]
 +        if (cache_identity.get("symbol") != symbol or cache_identity.get("trade_date") != day
-+                or price != source["price_basis"] or price.get("price_basis") != "QFQ_ASOF"
++                or price != index["price_basis"] or price.get("price_basis") != "QFQ_ASOF"
 +                or price.get("asof_date") != int(day)
-+                or rules != source["rules"] or not _SHA.fullmatch(source["score_index_sha256"])
-+                or rules.get("a_share_kb_action_v1.json") != source["action_contract_sha256"]
-+                or rules.get("a_share_kb_hold_score_v1.json") != source["hold_score_contract_sha256"]
-+                or not _SHA.fullmatch(source["action_contract_sha256"])
-+                or not _SHA.fullmatch(source["hold_score_contract_sha256"])):
-+            return None
-+        encoded = (json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
-+                              allow_nan=False) + "\n").encode("utf-8")
-+        if sha256(encoded).hexdigest() != source["score_row_sha256"]:
++                or rules != index["rules"]
++                or not _SHA.fullmatch(action_sha) or not _SHA.fullmatch(hold_sha)):
 +            return None
 +        return {
-+            **source,
-+            "numeric_manifest": item["numeric_manifest"],
-+            "score_source": {"kind": "OLD_V4_EXACT_DAY_READ_ONLY", "numeric_manifest": reference,
-+                             "source_date": source["source_date"], "generation": generation,
-+                             "input_sha256": source["input_sha256"]},
++            **item, "schema": _SCORE_SCHEMA, "status": "MATERIALIZED", "reason": None, "row": row,
++            "observation_date": identity["observation_date"], "historical_PIT": False, "RESEARCH_ONLY": True,
++            "rules": rules, "price_basis": price, "action_contract_sha256": action_sha,
++            "hold_score_contract_sha256": hold_sha, "score_index_sha256": index_sha, "score_row_sha256": row_sha,
++            "score_source": {"kind": "V4_LOCAL_OWNER_EXACT_DAY_READ_ONLY", "numeric_manifest": reference,
++                             "source_date": identity["source_date"], "generation": generation,
++                             "input_sha256": index["input_sha256"],
++                             "source_selector_sha256": index["source_selector_sha256"]},
 +        }
-+    except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError):
++    except (OSError, ValueError, KeyError, TypeError, AttributeError):
 +        return None
-+
-+
-@@ -52,0 +134,2 @@
-+        # Only successful exact-D27 joins for the frozen candidate roster are kept.
-+        self.legacy_scores = {}
-@@ -128,0 +212,11 @@
+@@ -128,0 +203,6 @@
 +            if (day == "2026-11-27" and kind == "single-research" and item.get("status") == "UNKNOWN"
 +                    and item.get("reason") == _SCORE_MISSING and item.get("row") is None
 +                    and item.get("numeric_manifest") == identity["numeric_manifest"]
 +                    and any(row.get("symbol") == symbol and row.get("eligible_candidate") is True
 +                            for row in native["rows"])):
-+                cached = self.legacy_scores.get(symbol)
-+                if cached is None:
-+                    verified = _legacy_score(item, identity, symbol, path)
-+                    if verified is not None:
-+                        cached = self.legacy_scores.setdefault(symbol, verified)
-+                item = cached or item
-@@ -147 +241 @@
++                item = _local_score(item, identity, symbol) or item
+@@ -147 +227 @@
 -            response=self.resolve(scope["path"],args)
 +            response=await run_in_threadpool(self.resolve,scope["path"],args)
 --- a/content_projection/followup_f10_reads.py
