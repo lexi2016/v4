@@ -2,7 +2,6 @@
 from importlib.util import module_from_spec, spec_from_file_location
 import os
 from pathlib import Path
-import shutil
 
 import pytest
 
@@ -112,7 +111,6 @@ def test_pinned_manifest_tampering_fails_closed(reader, tmp_path):
     module, _ = reader
     snapshot = Path(os.environ["V4_ACT028_SNAPSHOT_ROOT"]).resolve(strict=True)
     manifest = tmp_path / "manifest.json"
-    shutil.copy(snapshot / "manifest.json", manifest)
-    manifest.write_bytes(manifest.read_bytes() + b" ")
+    manifest.write_bytes((snapshot / "manifest.json").read_bytes() + b" ")
     with pytest.raises(ValueError, match="ACT028_SNAPSHOT_MANIFEST_SHA_MISMATCH"):
         module.OwnerExactReadback(tmp_path)
