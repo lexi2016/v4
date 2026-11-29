@@ -1,0 +1,45 @@
+{
+  "action": "ACT-083-02-R1",
+  "repository_base_commit": "b4719b0f36fcaec237f34c88aaab56a6996a0296",
+  "prior_gate_recovery_manifest_sha256": "787943cbecb988ca846fa5c5f7721f229b0af74d21c46c7c784247950cba94d5",
+  "prior_source_sha256": {
+    "contracts.py": "c40fd98f9af93d0717ebcbbdcc6caf6893eb1f1f73ddd56691d37f6fc60952a8",
+    "features.py": "185b1a5c35334bbbbb4e33a6ecc268a663c40cf63fc3375a534ab9aa0663b53d",
+    "statistics83.py": "b0805196e471f73957667a91ff2afe6b5f6bf3abf3787f4f2d62b28c6cfca8b8",
+    "run83.py": "56427561c53f5e2e9ca127ffcbe2a19d827ab44fe7d14a14cf40cc42afe89bc9",
+    "selftest83.py": "644eb2e8e893d2d20be7ffd57f1d1f41a4f2a4eb3cf296222078fc9d6db1a5ff"
+  },
+  "reviewed_R1_manifest_sha256": "bd489b95dd36a159b3284ccc6086eee5312579fcf6d2cd170bd854033f17c057",
+  "R1_source_sha256": {
+    "act83_contracts.py": "e20e03a2efbd9e022b0e62229227a8b0f6d9793847c5023421e165a2f1e29a28",
+    "features.py": "544830aa7369a984a5d10f59854af1cfb15c8d065782c3ea18a68f0bd0c26b45",
+    "statistics83.py": "eabbec8f311b6abf4f6fccd07e8c538baca50144e8f5a02aedc500bb169b074e",
+    "run83.py": "8f139c60ed5b824d20531c25b9244f8e276048129d190fb1606f53b49b8212ce",
+    "selftest83.py": "9c5d9caeafc99ae87c7abb3cd1ae003f9c3b5bbbdeb9931f2b218c96d36b7dc6"
+  },
+  "source_root_in_repository": "ops/pft_act083_02_r1",
+  "runtime_identity": "Exact source copy of the standalone Mac ACT-083 R1 runner. Frozen batch evidence and verified predecessor helpers are local external runtime dependencies.",
+  "focused_synthetic": {
+    "command": "PANEL_PYTHON -B run83.py --synthetic-only",
+    "status": "PASS",
+    "count": 8,
+    "real_spawn_minishard": "PASS",
+    "runtime": {
+      "python": "3.14.6",
+      "numpy": "2.5.2"
+    }
+  },
+  "independent_engineering_review": "A83_R1_REVIEW_PASS",
+  "single_R1_run": {
+    "status": "INCONCLUSIVE_HOLD",
+    "completed_R1_runs": 1,
+    "primary_cells": 40,
+    "B": 1000,
+    "bootstrap_workers": 12,
+    "FIT": 0,
+    "production_allowed": false,
+    "NO_GO": true
+  },
+  "deployment": "NOT_RUN",
+  "api_ui_and_natural_run": "NOT_RUN"
+}
