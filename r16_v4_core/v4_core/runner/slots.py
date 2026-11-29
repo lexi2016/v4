@@ -175,6 +175,8 @@ def _same_day_hk_rows(payload: Any, trade_date: str) -> list[dict[str, Any]]:
             raise ValueError("HK_NATIVE_INPUT_DATE_INVALID")
         if source_date != trade_date:
             continue
+        if row.get("market", "HK") != "HK":
+            raise ValueError("HK_BARS_MARKET_MISMATCH")
         evidence_symbol(row["symbol"], "HK")
         # A quarantine receipt may persist the whole raw row, including metadata.
         json.dumps(row, ensure_ascii=False).encode("utf-8")

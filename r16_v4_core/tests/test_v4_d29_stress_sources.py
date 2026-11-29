@@ -49,7 +49,7 @@ def test_hk_1720_preserves_same_date_filter_and_existing_overflow_quarantine(tmp
     cfg = V4Config.from_env(tmp_path)
     source = tmp_path / "hk.json"
     source.write_text(json.dumps([_bar(), _bar(symbol="03033.HK", volume=5_645_792_859),
-                                  _bar(symbol="HK.00002", name="真实公司"),
+                                  _bar(symbol="HK.00002", market="HK", name="真实公司"),
                                   _bar(symbol="00003.HK", trade_date="2026-11-24")]))
     result = run_scheduled_window(cfg, at(17, 20, 10), hk_bars_json=source)
     assert result["schedule_status"] == "PARTIAL"
@@ -62,6 +62,7 @@ def test_hk_1720_preserves_same_date_filter_and_existing_overflow_quarantine(tmp
     _bar(symbol="\ud800"),
     _bar(symbol="00003.HK", volume=5_645_792_859, metadata={"name": "\ud800"}),
     _bar(symbol="invalidHKsymbol"),
+    pytest.param(_bar(market="A"), id="conflicting-market"),
 ])
 def test_hk_1720_late_invalid_record_prevents_earlier_quarantine(tmp_path, late_row):
     cfg = V4Config.from_env(tmp_path)
