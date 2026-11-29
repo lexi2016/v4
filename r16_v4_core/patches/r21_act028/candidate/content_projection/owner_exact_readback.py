@@ -157,8 +157,11 @@ class OwnerExactReadback:
         root_page = {**_page_entry(archive["row_count"], offset, limit, len(flat)),
                      "has_more": more, "next_offset": offset + limit if more else None,
                      "complete": not more and archive["data_status"] == "READY_WITH_ROWS"}
-        for group, meta in array_pages.items():
-            arrays[f"{group[:-5]}_complete"] = meta["complete"]
+        arrays.update({
+            "unified_rows_complete": array_pages["unified_rows"]["complete"],
+            "a_all_pool_complete": array_pages["a_all_pool_rows"]["complete"],
+            "a_source_only_rows_complete": array_pages["a_source_only_rows"]["complete"],
+        })
         return {**archive, **arrays, "rows": flat, "pools": groups, "requested_date": dates[0], "selected_date": dates[0],
                 "date": dates[0], "status": archive["data_status"],
                 "pagination": {**root_page, "arrays": array_pages, "pools": group_pages},

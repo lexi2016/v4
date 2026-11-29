@@ -48,6 +48,9 @@ def test_old_independent_pools_complete_with_legacy_page_shape(reader, day, raw,
     assert sum(len(page["a_all_pool_rows"]) for page in payloads) == a_total
     for page in payloads:
         assert page["rows"] == [row for pool in page["pools"] for row in pool["rows"]]
+        for source, flag in (("unified_rows", "unified_rows_complete"), ("a_all_pool_rows", "a_all_pool_complete"),
+                             ("a_source_only_rows", "a_source_only_rows_complete")):
+            assert page[flag] == page["pagination"]["arrays"][source]["complete"]
         assert page["natural_verified"] is False and page["execution_verified"] is False
         assert all(row["formal_eligible"] is False and row["tradable"] is False for row in page["rows"])
     assert owner.historical_pools("date=20261130&limit=200&offset=0") is None
