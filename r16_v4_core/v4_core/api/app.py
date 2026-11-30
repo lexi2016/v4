@@ -4,8 +4,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from v4_core.api.routes_research import build_research_router
@@ -29,6 +29,16 @@ DEFAULT_WORKBENCH_HTML = """<!doctype html>
 </body>
 </html>"""
 
+_PANEL_ASSET_SUFFIXES = frozenset({".js", ".mjs", ".css", ".svg", ".png", ".webp", ".ico", ".woff2"})
+_PANEL_HTML_ASSETS = frozenset({"legacy-daily.html"})
+
+
+class _OriginalPanelAssets(StaticFiles):
+    def lookup_path(self, path: str):
+        if Path(path).suffix.lower() not in _PANEL_ASSET_SUFFIXES and path not in _PANEL_HTML_ASSETS:
+            return "", None
+        return super().lookup_path(path)
+
 
 def _read_html_or_default(path: Path | None, fallback: str) -> str:
     if path and path.exists():
@@ -43,8 +53,11 @@ def create_app(
     research_panel_root: Path | None = None,
     publication_index: PublicationIndex | None = None,
     sop_root: Path | None = None,
+    default_ui_compat: bool = False,
 ) -> FastAPI:
     cfg = config or V4Config.from_env()
+    if default_ui_compat and (not cfg.native_workflows or (publication_index and publication_index.reference)):
+        raise ValueError("DEFAULT_UI_COMPAT_REQUIRES_ISOLATED_NATIVE_BACKEND")
     cfg.ensure_dirs()
     store = V4Store(cfg.db_path)
     event_bus = bus or EventBus(store=store)
@@ -73,7 +86,10 @@ def create_app(
     # All legacy V4.5 browser aliases load the canonical workflow app shell.
     @app.get("/research-panel/workbench.html", response_class=HTMLResponse)
     def research_panel_workbench_page(source_date: str | None = None, observation_date: str | None = None):
-        html = _read_html_or_default(panel_dir / "workbench.html" if panel_dir else None, DEFAULT_WORKBENCH_HTML)
+        panel_page = panel_dir / "workbench.html" if panel_dir else None
+        if default_ui_compat and panel_page and panel_page.resolve() != panel_page.absolute():
+            panel_page = None
+        html = _read_html_or_default(panel_page, DEFAULT_WORKBENCH_HTML)
         return HTMLResponse(content=html, headers={"Cache-Control": "no-store"})
 
     @app.get("/", response_class=HTMLResponse)
@@ -87,6 +103,14 @@ def create_app(
     for alias in ALIASES:
         for target in (alias, f"{alias}/", f"{alias}/index.html"):
             app.add_api_route(target, root_page, methods=["GET"], include_in_schema=False)
+
+    if default_ui_compat and dist_dir:
+        @app.get("/v45/entry-nav.js", include_in_schema=False)
+        def default_entry_script():
+            path = dist_dir / "v45" / "entry-nav.js"
+            if path.resolve() != path.absolute() or not path.is_file():
+                raise HTTPException(404, "V4_DEFAULT_ENTRY_ASSET_UNAVAILABLE")
+            return FileResponse(path, media_type="text/javascript")
 
     @app.get("/manager-selection/", response_class=HTMLResponse)
     @app.get("/manager-selection/index.html", response_class=HTMLResponse)
@@ -107,17 +131,18 @@ def create_app(
         return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
 
     # Four consolidated pure-V4 domain routers (92 kept URLs; pure V4 namespace only; 6 pruned routes excluded)
-    app.include_router(build_workbench_router(store, index, native=native))
+    app.include_router(build_workbench_router(store, index, native=native, default_ui_compat=default_ui_compat))
     app.include_router(build_top200_router(store))
     app.include_router(build_sse_router(event_bus, store=store))
-    app.include_router(build_stage_router(store, index, native=native))
-    app.include_router(build_research_router(store, index, native=native))
     docs = sop_root or Path(os.environ.get("V4_SOP_ROOT", Path(__file__).resolve().parents[3] / "docs"))
-    app.include_router(build_review_router(store, index, native=native, sop_root=docs.resolve()))
+    app.include_router(build_stage_router(store, index, native=native, default_ui_compat=default_ui_compat))
+    app.include_router(build_research_router(store, index, native=native))
+    app.include_router(build_review_router(store, index, native=native, sop_root=docs.resolve(), default_ui_compat=default_ui_compat))
     app.include_router(build_workflow_router(index, store))
 
     if panel_dir and panel_dir.is_dir():
-        app.mount("/research-panel", StaticFiles(directory=panel_dir), name="research-panel")
+        panel_assets = _OriginalPanelAssets if default_ui_compat else StaticFiles
+        app.mount("/research-panel", panel_assets(directory=panel_dir), name="research-panel")
 
     if dist_dir and (dist_dir / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=dist_dir / "assets"), name="assets")

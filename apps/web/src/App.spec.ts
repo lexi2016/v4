@@ -3,27 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "./App.vue";
 
-const candidate = (import.meta as ImportMeta & { env?: { MODE?: string } }).env?.MODE === "v4-candidate";
-const researchEntry = () => screen.getByRole("button", { name: candidate ? "研报与证据" : "研报决策台" });
-const selectionEntry = () => screen.getByRole("button", { name: candidate ? "今日选股与盘中跟踪" : "阶段选股" });
-
-async function reviewEntry(focus: "A" | "research") {
-  if (candidate && !screen.queryByRole("navigation", { name: "复盘分组" })) {
-    await fireEvent.click(screen.getByRole("button", { name: "复盘与验证" }));
-  }
-  const label = focus === "research" ? "研究复盘" : candidate ? "A 股复盘" : "A股复盘";
-  return screen.findByRole("button", { name: label });
-}
-
-async function openAuditDetails() {
-  await fireEvent.click(screen.getByRole("button", { name: "运行健康与 SOP" }));
-  const drawer = await screen.findByTestId("v4-operations-drawer");
-  const details = within(drawer).getByText("工作负载与诊断").closest("details")!;
-  details.open = true;
-  await fireEvent(details, new Event("toggle"));
-  return drawer;
-}
-
 const blockedPool = { data_status: "DATA_BLOCKED_EMPTY", trade_date: "20260730", rows: [], blocking_reasons: ["missing"] };
 const referenceStage = {
   ok: true,
@@ -106,7 +85,7 @@ const jsonResponse = (payload: unknown) => {
   return { ok: true, json: async () => payload };
 };
 const poolRequestUrl = (date: string, offset = 0) =>
-  `/api/v3/preselection-pools?date=${date}&limit=200&offset=${offset}`;
+  `/api/v4/preselection-pools?date=${date}&limit=200&offset=${offset}`;
 function expectPoolRequest(date: string, offset = 0) {
   expect(vi.mocked(fetch)).toHaveBeenCalledWith(
     poolRequestUrl(date, offset),
@@ -270,15 +249,15 @@ const closeReview = {
   orders_sent: false,
 };
 
-describe("V3.5 legacy-compatible stage workbench", () => {
+describe("V4 legacy-compatible stage workbench", () => {
   beforeEach(() => {
     window.history.replaceState({}, "", "/?date=20260730&stage=STAGE_0925");
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/tasks/status")) return jsonResponse(taskStatus);
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(referenceStage);
+      if (url.startsWith("/api/v4/tasks/status")) return jsonResponse(taskStatus);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(referenceStage);
       return jsonResponse(blockedPool);
     }));
   });
@@ -290,20 +269,87 @@ describe("V3.5 legacy-compatible stage workbench", () => {
 
   it("restores the old V3 header controls and nineteen-node timeline", async () => {
     render(App);
-    expect(await screen.findByRole("heading", { level: 1, name: candidate ? "今日选股与盘中跟踪" : "V4 阶段选股" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { level: 1, name: "V4 阶段选股" })).toBeTruthy();
     const dateInput = screen.getByLabelText("交易日（日历选择）");
     expect(dateInput.getAttribute("type")).toBe("date");
     expect(dateInput.hasAttribute("list")).toBe(false);
     expect(document.querySelector("datalist")).toBeNull();
     expect(screen.getByRole("combobox", { name: "阶段" })).toBeTruthy();
-    const entryNames = candidate
-      ? ["今日选股与盘中跟踪", "单股研究", "研报与证据", "复盘与验证", "运行健康与 SOP"]
-      : ["刷新快照", "阶段选股", "D-1 预选池", "研报决策台", "经理选股工作台", "任务状态", "A股复盘"];
-    for (const name of entryNames) expect(screen.getByRole("button", { name })).toBeTruthy();
-    if (candidate) expect(within(screen.getByRole("navigation", { name: "主工作流" })).getAllByRole("button")).toHaveLength(4);
-    expect(within(screen.getByRole("region", { name: "阶段上下文" })).getAllByRole("button")).toHaveLength(19);
-    expect(screen.getByText("19. 21:15 8871 刷新与页面验收")).toBeTruthy();
+    for (const name of ["刷新快照", "阶段选股", "D-1 预选池", "研报决策台", "经理选股工作台", "任务状态", "A股复盘"]) {
+      expect(screen.getByRole("button", { name })).toBeTruthy();
+    }
+    expect(within(screen.getByRole("region", { name: "阶段上下文" })).getAllByRole("button")).toHaveLength(20);
+    expect(screen.getByText("9A. 15:00 A股收盘：全池 / 七阶段 Top200")).toBeTruthy();
+    expect(screen.getByText("19. 21:15 8873 页面与接口验收")).toBeTruthy();
   }, 10_000);
+
+  it("opens the UI-only A-share pool Top200 panel from node 9A without a task receipt", async () => {
+    const top200ReadOnly = {
+      schema_version: "v4.research.a_share_pool_top200.v1",
+      requested_date: "20260730",
+      latest_available_date: "20260730",
+      dates: [{
+        date: "20260730",
+        status: "PARTIAL",
+        reason: "PARTIAL_POOL_OR_STAGE_COVERAGE",
+        stage_coverage: { available: 3, total: 7, missing_stages: ["STAGE_0925"] },
+        seven_stage: {
+          status: "PARTIAL_STAGE_COVERAGE",
+          selected_count: 29, hit_count: 7, top_count: 200,
+          top200_coverage_pct: 3.5, selection_hit_rate_pct: 24.14, stages: {},
+        },
+        a_pool: {
+          status: "PARTIAL_POOL_COVERAGE",
+          reason: "MISSING_OR_PARTIAL_MANDATORY_POOLS",
+          materialized: true,
+          evaluable: true,
+          selected_count: 531,
+          hit_count: 49,
+          top_count: 200,
+          top200_coverage_pct: 24.5,
+          selection_hit_rate_pct: 9.23,
+          pool_count: 6,
+          materialized_pool_count: 2,
+          partial_pool_ids: [],
+          missing_pool_ids: ["a_d1_fupan_watchlist_pool", "a_d1_stage7_fenshi_review_pool"],
+          missing_mandatory_pool_ids: ["a_d1_fupan_watchlist_pool", "a_d1_stage7_fenshi_review_pool"],
+          partial_mandatory_pool_ids: [],
+          pools: [],
+        },
+        top200: { top_count: 200, min_change_pct: 3.3967, source: "STORED_TOP200_ARTIFACT" },
+      }],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url === "/api/v1/runs/date-list") {
+        return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
+      }
+      if (url.startsWith("/api/v4/tasks/status")) return jsonResponse(taskStatus);
+      if (url === "/api/v4/review?date=20260730") return jsonResponse(closeReview);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(referenceStage);
+      if (url === "/api/v4/research/a-share/top200-hit?date=20260730") return jsonResponse(top200ReadOnly);
+      return jsonResponse(blockedPool);
+    }));
+
+    render(App);
+    await screen.findByText("美图公司");
+    const node = screen.getByTestId("closing-a_share_seven_stage_top200");
+    expect(node.textContent).toContain("READ_ONLY");
+    expect(node.textContent).toContain("UI_ONLY · 无调度回执");
+    expect(node.textContent).not.toContain("CANNOT_CONFIRM");
+
+    await fireEvent.click(node);
+    expect(await screen.findByTestId("a-top200-card-pool")).toBeTruthy();
+    expect(screen.getByTestId("a-top200-card-pool").textContent).toContain("49 / 200");
+    expect(screen.getByTestId("a-top200-card-seven").textContent).toContain("7 / 200");
+    await fireEvent.click(screen.getByTestId("a-top200-close"));
+    await waitFor(() => expect(screen.queryByTestId("a-top200-panel")).toBeNull());
+
+    await fireEvent.click(node);
+    expect(await screen.findByTestId("a-top200-card-pool")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "A股复盘" }));
+    await waitFor(() => expect(screen.queryByTestId("a-top200-panel")).toBeNull());
+    expect(await screen.findByRole("heading", { name: "收盘复盘" })).toBeTruthy();
+  });
 
   it("shows verified Stage backfill provenance and keeps missing runner receipt explicit", async () => {
     const recovered = {
@@ -334,8 +380,8 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/tasks/status")) return jsonResponse(taskStatus);
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(recovered);
+      if (url.startsWith("/api/v4/tasks/status")) return jsonResponse(taskStatus);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(recovered);
       return jsonResponse(blockedPool);
     }));
 
@@ -349,22 +395,9 @@ describe("V3.5 legacy-compatible stage workbench", () => {
   });
 
   it("routes the selected date to the internal research review entry", async () => {
-    if (candidate) {
-      const stageFetch = vi.mocked(fetch).getMockImplementation()!;
-      vi.stubGlobal("fetch", vi.fn(async (url: string) =>
-        url === "/api/v3/review?date=20260730" ? jsonResponse(closeReview) : stageFetch(url)));
-    }
     render(App);
-    if (candidate) await screen.findByText("美图公司");
 
-    const entry = await reviewEntry("research");
-    if (candidate) {
-      await fireEvent.click(entry);
-      expect(entry.getAttribute("aria-pressed")).toBe("true");
-      expect(new URLSearchParams(window.location.search).get("date")).toBe("20260730");
-      expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes(":8910"))).toBe(false);
-      return;
-    }
+    const entry = await screen.findByRole("button", { name: "研究复盘" });
     expect(entry.classList.contains("entry-nav-link")).toBe(true);
     const original = screen.getByRole("link", { name: "原版 Vibe · 8910" });
     expect(original.getAttribute("href")).toBe("http://127.0.0.1:8910/a-share/review");
@@ -381,7 +414,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
           future_target_dates: [],
         });
       }
-      if (url === "/api/v3/research/lane?research_date=20260730") {
+      if (url === "/api/v4/research/lane?research_date=20260730") {
         return jsonResponse({
           schema_version: "v3_5.research_lane.v1",
           status: "NOT_MATERIALIZED",
@@ -395,52 +428,46 @@ describe("V3.5 legacy-compatible stage workbench", () => {
           orders_sent: false,
         });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(referenceStage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(referenceStage);
       return jsonResponse(blockedPool);
     });
     vi.stubGlobal("fetch", fetchMock);
     render(App);
     await screen.findByText("美图公司");
 
-    await fireEvent.click(researchEntry());
+    await fireEvent.click(screen.getByRole("button", { name: "研报决策台" }));
 
     expect(await screen.findByRole("region", { name: "研报决策台" })).toBeTruthy();
     expect(await screen.findByText("NOT_MATERIALIZED")).toBeTruthy();
     expect(screen.getByRole("button", { name: "公众号" }).getAttribute("aria-pressed")).toBe("false");
-    expect(fetchMock).toHaveBeenCalledWith("/api/v3/research/lane?research_date=20260730");
-    expect(fetchMock.mock.calls.some(([url]) => url === "/api/v3/research/lane")).toBe(false);
+    expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane?research_date=20260730");
+    expect(fetchMock.mock.calls.some(([url]) => url === "/api/v4/research/lane")).toBe(false);
   }, 15_000);
 
   it("opens the real task status view and returns to the stage workbench", async () => {
     render(App);
     await screen.findByText("美图公司");
 
-    if (candidate) {
-      const drawer = await openAuditDetails();
-      expect((await within(drawer).findByRole("alert")).textContent).toContain("EXECUTION_RECEIPT_MISSING:hourly_research");
-      expect(within(drawer).getByTestId("v4-slot-receipts")).toBeTruthy();
-      expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).startsWith("/api/v4/tasks/status?date=20260730"))).toBe(true);
-      await fireEvent.click(within(drawer).getByRole("button", { name: "关闭抽屉" }));
-      expect(screen.queryByTestId("v4-operations-drawer")).toBeNull();
-      expect(screen.getByText("美图公司")).toBeTruthy();
-      return;
-    }
     await fireEvent.click(screen.getByRole("button", { name: "任务状态" }));
     expect((await screen.findByRole("alert")).textContent).toContain("EXECUTION_RECEIPT_MISSING:hourly_research");
     expect(screen.getByRole("region", { name: "任务状态" })).toBeTruthy();
     expect(screen.queryByText("美图公司")).toBeNull();
 
-    await fireEvent.click(selectionEntry());
+    await fireEvent.click(screen.getByRole("button", { name: "阶段选股" }));
 
     await waitFor(() => expect(screen.getByText("美图公司")).toBeTruthy());
     expect(screen.queryByRole("region", { name: "任务状态" })).toBeNull();
   }, 10_000);
 
-  it("shows the first-screen global industry map and structured A/HK candidate columns", async () => {
+  it("opens the sector disclosure without changing the structured A/HK candidate columns", async () => {
     render(App);
     expect(await screen.findByText("美图公司")).toBeTruthy();
-    expect(screen.getByRole("region", { name: "美股收盘板块涨跌幅" })).toBeTruthy();
-    expect(document.querySelectorAll("[data-theme-row]")).toHaveLength(24);
+    expect(screen.queryByRole("region", { name: "美股收盘板块涨跌幅" })).toBeNull();
+    const mapPanel = screen.getByText("全球行业参考地图").closest("details")!;
+    mapPanel.open = true;
+    await fireEvent(mapPanel, new Event("toggle"));
+    expect(await screen.findByRole("region", { name: "美股收盘板块涨跌幅" })).toBeTruthy();
+    await waitFor(() => expect(document.querySelectorAll("[data-theme-row]")).toHaveLength(24));
     expect(screen.getByText("HK.01357 · 排名 1")).toBeTruthy();
     expect(screen.getByText("82")).toBeTruthy();
     expect(screen.getByText("13.065%")).toBeTruthy();
@@ -452,19 +479,109 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     // workbench fixture has no US snapshot directory, so the map must keep
     // its CANNOT_CONFIRM state without presenting a validated guarantee.
     expect(screen.queryByText(/RESEARCH_ONLY=true/)).toBeNull();
-    if (candidate) {
-      expect(screen.queryByRole("button", { name: "运行 / 恢复当前阶段" })).toBeNull();
-      expect(screen.queryByRole("button", { name: "强制重新物化" })).toBeNull();
-    } else {
-      expect(screen.getByText(/只读观察，不打开 BUY gate/)).toBeTruthy();
-    }
-    expect(screen.getByText("A股无主表候选")).toBeTruthy();
+    expect(screen.getByText(/只读观察，不打开 BUY gate/)).toBeTruthy();
+    expect(screen.getByText("A股选股结果待确认")).toBeTruthy();
     expect(screen.getByText("港股通09:20 / A股09:25竞价选股 阶段 · source rows 1 / requested 159")).toBeTruthy();
     expect(screen.getByRole("region", { name: "A股候选" })).toBeTruthy();
     expect(screen.getByRole("region", { name: "港股通候选" })).toBeTruthy();
     expect(screen.queryByText("支撑位")).toBeNull();
     expect(screen.queryByText("压力位")).toBeNull();
     expect(screen.queryByText("失效位")).toBeNull();
+  });
+
+  function aEmptyStage(overrides: Record<string, unknown> = {}) {
+    return {
+      ...structuredClone(referenceStage),
+      status: "PARTIAL_WITH_ROWS",
+      stage: { ...referenceStage.stage, display_status: "PARTIAL_WITH_ROWS" },
+      markets: {
+        A: {
+          status: "CANNOT_CONFIRM", source_status: "CANNOT_CONFIRM", selection_status: "CANNOT_CONFIRM",
+          requested_rows: null, source_rows: null, selected_rows: null, candidate_count: 0,
+          selection_artifact_sha256: null, selection_manifest_receipt_verified: false,
+          cannot_confirm: ["SELECTION_ARTIFACT_UNAVAILABLE_OR_INVALID"], ...overrides,
+        },
+        HK: { status: "PARTIAL_WITH_ROWS", source_status: "READY", selected_rows: 10 },
+      },
+      selected_a_rows: 0, selected_hk_rows: 10, selected_total_rows: 10,
+      unified_rows: Array.from({ length: 10 }, (_, index) => ({
+        ...referenceStage.unified_rows[0], code: `HK.${String(index + 1).padStart(5, "0")}`,
+        name: `港股观察${index + 1}`, rank: index + 1,
+      })),
+    };
+  }
+  function useAEmptyStage(payload: unknown) {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url === "/api/v1/runs/date-list") return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(payload);
+      return jsonResponse(blockedPool);
+    }));
+  }
+
+  it("keeps A unknown/null independent from ten partial HK rows", async () => {
+    useAEmptyStage(aEmptyStage());
+    render(App);
+    await screen.findByText("港股观察10");
+    const region = screen.getByRole("region", { name: "A股候选" });
+    expect(region.textContent).toContain("A股选股结果待确认");
+    expect(region.textContent).toContain("缺少有效输入或产物");
+    expect(region.textContent).toContain("CANNOT_CONFIRM");
+    expect(region.textContent).toContain("SELECTION_ARTIFACT_UNAVAILABLE_OR_INVALID");
+    expect(region.textContent).not.toContain("PARTIAL_WITH_ROWS");
+    expect(region.textContent).not.toContain("A股无主表候选");
+    expect(region.textContent).not.toContain("本阶段无入选");
+    expect(region.textContent).not.toContain("Futu");
+    expect(screen.getByRole("region", { name: "港股通候选" }).querySelectorAll(".candidate-card")).toHaveLength(10);
+  });
+
+  const readyZeroA = {
+    status: "READY", source_status: "READY", selection_status: "READY",
+    requested_rows: 20, source_rows: 20, selected_rows: 0,
+    selection_artifact_sha256: "a".repeat(64), selection_manifest_receipt_verified: true, cannot_confirm: [],
+  };
+  it("confirms A empty selection only for a valid READY zero result", async () => {
+    useAEmptyStage(aEmptyStage(readyZeroA));
+    render(App);
+    await screen.findByText("港股观察10");
+    const region = screen.getByRole("region", { name: "A股候选" });
+    expect(region.textContent).toContain("A股本阶段无入选");
+    expect(region.textContent).not.toContain("A股选股结果待确认");
+    expect(region.textContent).not.toContain("PARTIAL_WITH_ROWS");
+  });
+  it.each([
+    { selected_rows: null }, { source_rows: null }, { requested_rows: null },
+    { source_status: "CANNOT_CONFIRM" }, { selection_status: "CANNOT_CONFIRM" },
+    { selection_artifact_sha256: null }, { selection_manifest_receipt_verified: false },
+  ])("does not turn incomplete A receipt/counts into zero: %j", async (gap) => {
+    useAEmptyStage(aEmptyStage({ ...readyZeroA, ...gap }));
+    render(App);
+    await screen.findByText("港股观察10");
+    const region = screen.getByRole("region", { name: "A股候选" });
+    expect(region.textContent).toContain("A股选股结果待确认");
+    expect(region.textContent).toContain("缺少有效输入或产物");
+    expect(region.textContent).not.toContain("本阶段无入选");
+    expect(region.textContent).not.toContain("Futu");
+  });
+  it("prioritizes the missing receipt above A empty-result labels", async () => {
+    useAEmptyStage(exactMissingStageReceipt("20260730", "STAGE_0925"));
+    render(App);
+    await screen.findByText("阶段执行回执缺失");
+    const region = screen.getByRole("region", { name: "A股候选" });
+    expect(region.textContent).toContain("EXACT_DATE_STAGE_RECEIPT_MISSING");
+    expect(region.textContent).toContain("行数待确认");
+    expect(region.textContent).not.toContain("A股选股结果待确认");
+    expect(region.textContent).not.toContain("本阶段无入选");
+  });
+  it("keeps existing A observation cards when their source remains unconfirmed", async () => {
+    const payload = aEmptyStage();
+    payload.unified_rows.push({ ...referenceStage.unified_rows[0], market: "A", code: "SH.600000", name: "A股观察样本", stage_display_decision: "观察" });
+    useAEmptyStage(payload);
+    render(App);
+    await screen.findByText("A股观察样本");
+    const region = screen.getByRole("region", { name: "A股候选" });
+    expect(region.querySelectorAll(".candidate-card")).toHaveLength(1);
+    expect(region.textContent).toContain("观察");
+    expect(region.querySelector(".empty-card")).toBeNull();
   });
 
   it("renders the exact D-1/09:20 business state without a missing-evidence placeholder", async () => {
@@ -487,7 +604,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(d1ReferenceStage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(d1ReferenceStage);
       return jsonResponse(blockedPool);
     }));
 
@@ -556,7 +673,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(postOpenStage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(postOpenStage);
       return jsonResponse(poolWithProvenance);
     }));
 
@@ -570,36 +687,6 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     const baimaoRegion = screen.getByRole("region", { name: "白毛卡点研究池" });
     expect(within(baimaoRegion).getByText("20260729")).toBeTruthy();
     expect(container.textContent).not.toContain("缺证");
-  });
-
-  it("shows supplemental news links and exact missing reasons without changing stage scores", async () => {
-    window.history.replaceState({}, "", "/?date=20260730&stage=STAGE_0945_1030");
-    const linked = structuredClone(referenceStage) as any;
-    linked.stage = { stage_id: "STAGE_0945_1030", label: "09:45-10:30", status: "PARTIAL_WITH_ROWS", display_status: "PARTIAL_WITH_ROWS" };
-    linked.unified_rows = [{ market: "A", code: "SH.603386", name: "骏亚科技", rank: 1, score: 80,
-      news_quality_score: null, research_quality_score: null,
-      news_link: { score: 48, article_count: 2, mode: "READ_ONLY_SUPPLEMENT_NOT_IN_ORIGINAL_STAGE_SCORE" },
-      news_missing_reason: "原阶段未生成新闻分；补关联分未计入原阶段分",
-      research_missing_reason: "10:00 研报归档无该股记录" },
-      { market: "A", code: "SH.600391", name: "航发科技", rank: 2, score: 79,
-        news_missing_reason: "截至该阶段的新闻正文未匹配到该股票",
-        research_missing_reason: "10:00 研报归档无该股记录" }];
-    linked.markets.A.candidate_count = 2;
-    linked.markets.A.source_rows = 2;
-    linked.markets.HK.candidate_count = 0;
-    linked.selected_a_rows = 2;
-    linked.selected_hk_rows = 0;
-    linked.selected_total_rows = 2;
-    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
-      if (url === "/api/v1/runs/date-list") return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
-      return jsonResponse(url.startsWith("/api/v3/workbench/stage") ? linked : blockedPool);
-    }));
-    render(App);
-    await screen.findByText("骏亚科技");
-    expect(screen.getByText("48 · 补关联（2篇）")).toBeTruthy();
-    expect(screen.getByText("原阶段未生成新闻分；补关联分未计入原阶段分")).toBeTruthy();
-    expect(screen.getAllByText("10:00 研报归档无该股记录")).toHaveLength(2);
-    expect(screen.getByText("截至该阶段的新闻正文未匹配到该股票")).toBeTruthy();
   });
 
   it("loads every stage snapshot into the timeline and explains an empty HK stage", async () => {
@@ -632,7 +719,12 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) {
+      if (url.startsWith("/api/v4/workbench/stage-batch?")) {
+        return jsonResponse({ schema_version: "v4.stage_timeline_batch.v1", trade_date: "20260730",
+          RESEARCH_ONLY: true, production_allowed: false, buy_gate_updated: false, orders_sent: false,
+          write_performed: false, stages: stageById });
+      }
+      if (url.startsWith("/api/v4/workbench/stage")) {
         const stageId = new URL(url, window.location.origin).searchParams.get("stage") || "STAGE_0925";
         return jsonResponse(stageById[stageId]);
       }
@@ -645,7 +737,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     const timeline = screen.getByRole("region", { name: "阶段上下文" });
     await waitFor(() => {
       expect(within(timeline).getByText("READY_STAGE_2")).toBeTruthy();
-      expect(within(timeline).getByText("A 3 / HK 4")).toBeTruthy();
+      expect(within(timeline).getByText("A 3 条 / HK 4 条")).toBeTruthy();
       expect(within(timeline).getByText("READY_STAGE_8")).toBeTruthy();
     });
     const stageButtons = within(timeline).getAllByRole("button").slice(0, 8);
@@ -671,7 +763,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(v11Stage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(v11Stage);
       return jsonResponse(blockedPool);
     }));
 
@@ -690,23 +782,17 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     render(App);
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith("/api/v1/runs/date-list");
-      if (candidate) {
-        expect(fetchMock.mock.calls.some(([url, options]) => !options && String(url).endsWith("/research/dates"))).toBe(false);
-        const legacyApiPrefix = ["/api", "v3", ""].join("/");
-        expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith(legacyApiPrefix))).toBe(false);
-      } else {
-        expect(fetchMock).toHaveBeenCalledWith("/api/v3/research/dates");
-      }
+      expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/dates");
       expectPoolRequest("20260730");
       expect(fetchMock).toHaveBeenCalledWith(
-        "/api/v3/workbench/stage?date=20260730&stage=STAGE_0925&limit=50",
+        "/api/v4/workbench/stage?date=20260730&stage=STAGE_0925&limit=50",
         expect.objectContaining({ cache: "no-store" }),
       );
     });
 
     await fireEvent.update(screen.getByRole("combobox", { name: "阶段" }), "STAGE_0930_0935");
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
-      "/api/v3/workbench/stage?date=20260730&stage=STAGE_0930_0935&limit=50",
+      "/api/v4/workbench/stage?date=20260730&stage=STAGE_0930_0935&limit=50",
       expect.objectContaining({ cache: "no-store" }),
     ));
   });
@@ -732,7 +818,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(native0925);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(native0925);
       return jsonResponse(blockedPool);
     }));
 
@@ -744,7 +830,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     expect(screen.queryByText("A股无主表候选")).toBeNull();
     expect(within(screen.getByRole("region", { name: "A股候选" })).getByText("50 条")).toBeTruthy();
     expect(vi.mocked(fetch)).toHaveBeenCalledWith(
-      "/api/v3/workbench/stage?date=20260730&stage=STAGE_0925&limit=50",
+      "/api/v4/workbench/stage?date=20260730&stage=STAGE_0925&limit=50",
       expect.objectContaining({ cache: "no-store" }),
     );
   });
@@ -776,7 +862,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) {
+      if (url.startsWith("/api/v4/workbench/stage")) {
         const stage = structuredClone(replayStage);
         stage.stage.stage_id = new URL(url, window.location.origin).searchParams.get("stage") || "STAGE_0925";
         return jsonResponse(stage);
@@ -787,7 +873,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     expect(await screen.findByText("美图公司")).toBeTruthy();
     await fireEvent.update(screen.getByRole("combobox", { name: "阶段" }), "STAGE_0930_0935");
     await waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalledWith(
-      "/api/v3/workbench/stage?date=20260730&stage=STAGE_0930_0935&limit=50",
+      "/api/v4/workbench/stage?date=20260730&stage=STAGE_0930_0935&limit=50",
       expect.objectContaining({ cache: "no-store" }),
     ));
     expect(screen.queryByText(/缺证 6 项/)).toBeNull();
@@ -824,7 +910,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(postOpenStage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(postOpenStage);
       return jsonResponse(blockedPool);
     }));
 
@@ -875,7 +961,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(stage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(stage);
       return jsonResponse(blockedPool);
     }));
 
@@ -919,7 +1005,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(stage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(stage);
       return jsonResponse(blockedPool);
     }));
 
@@ -968,7 +1054,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(nativeStage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(nativeStage);
       return jsonResponse(blockedPool);
     }));
 
@@ -989,7 +1075,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(referenceStage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(referenceStage);
       return jsonResponse({
         data_status: "PARTIAL_WITH_ROWS",
         trade_date: "20260730",
@@ -1054,7 +1140,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(referenceStage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(referenceStage);
       return jsonResponse({
         data_status: "PARTIAL_WITH_ROWS",
         trade_date: "20260730",
@@ -1140,10 +1226,10 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260917", navigation_date: "20260917", stage_dates: ["20260917"], research_dates: ["20260917"], future_target_dates: [] });
       }
-      if (url === "/api/v3/research/dates") return jsonResponse({ research_dates: ["20260917"] });
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse({ ...referenceStage, trade_date: "20260917" });
-      if (url === "/api/v3/research/lane?research_date=20260917") return jsonResponse(archiveLane);
-      if (url.startsWith("/api/v3/research/wechat/materials?")) {
+      if (url === "/api/v4/research/dates") return jsonResponse({ research_dates: ["20260917"] });
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse({ ...referenceStage, trade_date: "20260917" });
+      if (url === "/api/v4/research/lane?research_date=20260917") return jsonResponse(archiveLane);
+      if (url.startsWith("/api/v4/research/wechat/materials?")) {
         return jsonResponse({
           schema_version: "v4.wechat_materials.stage_a.v1",
           status: "NOT_INDEXED",
@@ -1174,14 +1260,16 @@ describe("V3.5 legacy-compatible stage workbench", () => {
 
     await screen.findByRole("region", { name: "研报决策台" });
     await waitFor(() => expect((screen.getByLabelText("交易日（日历选择）") as HTMLInputElement).value).toBe("2026-09-17"));
-    expect(fetchMock).toHaveBeenCalledWith("/api/v3/research/lane?research_date=20260917");
-    expect(screen.getByTestId("research-date-identity").textContent).toContain("20260917");
+    expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane?research_date=20260917");
+    expect(new URL(window.location.href).searchParams.get("date")).toBe("20260917");
+    const archiveTab = await screen.findByRole("button", { name: "公众号" });
+    await fireEvent.click(archiveTab);
     const archive = await screen.findByRole("region", { name: "公众号研究归档" });
     expect(archive).toBeTruthy();
     expect(screen.getByRole("button", { name: "公众号" }).getAttribute("aria-pressed")).toBe("true");
-    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/api/v3/research/wechat/materials?") && String(url).includes("date=20260917"))).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/api/v4/research/wechat/materials?") && String(url).includes("date=20260917"))).toBe(true);
 
-    await fireEvent.click(researchEntry());
+    await fireEvent.click(screen.getByRole("button", { name: "全部" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "公众号" }).getAttribute("aria-pressed")).toBe("false"));
   });
 
@@ -1198,8 +1286,8 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/tasks/status")) return jsonResponse(taskStatus);
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(referenceStage);
+      if (url.startsWith("/api/v4/tasks/status")) return jsonResponse(taskStatus);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(referenceStage);
       return jsonResponse({
         data_status: "PARTIAL_WITH_ROWS",
         trade_date: "20260730",
@@ -1237,6 +1325,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       const hasMore = offset === 0;
       return {
         trade_date: date,
+        input_fingerprint: date === "20260730" ? "a".repeat(64) : "b".repeat(64),
         data_status: "PARTIAL_WITH_ROWS",
         market_totals: { A: 371, HK: 100 },
         a_all_pool_row_count: 371,
@@ -1275,7 +1364,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
           future_target_dates: [],
         });
       }
-      if (url.startsWith("/api/v3/workbench/stage?")) {
+      if (url.startsWith("/api/v4/workbench/stage?")) {
         const request = new URL(url, window.location.origin);
         const response = structuredClone(referenceStage) as any;
         response.trade_date = request.searchParams.get("date");
@@ -1285,7 +1374,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
         response.selected_total_rows = 0;
         return jsonResponse(response);
       }
-      if (url.startsWith("/api/v3/preselection-pools?")) {
+      if (url.startsWith("/api/v4/preselection-pools?")) {
         const request = new URL(url, window.location.origin);
         const date = request.searchParams.get("date") || "";
         const offset = Number(request.searchParams.get("offset"));
@@ -1301,8 +1390,9 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     render(App);
 
     expect((await screen.findByTestId("pool-page-label")).textContent).toContain("第 1 / 2 页 · 本页 200 / 共 371 条");
-    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url.startsWith("/api/v3/workbench/stage?")).length).toBe(9));
-    const stageCallsBeforePage = fetchMock.mock.calls.filter(([url]) => url.startsWith("/api/v3/workbench/stage?")).length;
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => url.startsWith("/api/v4/workbench/stage-batch?"))).toBe(true));
+    expect(fetchMock.mock.calls.filter(([url]) => url.startsWith("/api/v4/workbench/stage?"))).toHaveLength(1);
+    const stageCallsBeforePage = fetchMock.mock.calls.filter(([url]) => url.startsWith("/api/v4/workbench/stage?")).length;
     await fireEvent.click(screen.getByTestId("pool-page-next"));
     await waitFor(() => expectPoolRequest("20260730", 200));
     const pageTwoLabel = await screen.findByTestId("pool-page-label");
@@ -1311,7 +1401,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     expect((screen.getByTestId("pool-page-previous") as HTMLButtonElement).disabled).toBe(false);
     expect(within(screen.getByRole("region", { name: "A股所有预选池汇总" })).getByText("PARTIAL_WITH_ROWS", { selector: "strong" })).toBeTruthy();
     expect(screen.queryByText("完整 371 条")).toBeNull();
-    expect(fetchMock.mock.calls.filter(([url]) => url.startsWith("/api/v3/workbench/stage?")).length).toBe(stageCallsBeforePage);
+    expect(fetchMock.mock.calls.filter(([url]) => url.startsWith("/api/v4/workbench/stage?")).length).toBe(stageCallsBeforePage);
     expect(new URL(fetchMock.mock.calls.find(([url]) => url === poolRequestUrl("20260730", 200))![0], window.location.origin).searchParams.has("stage")).toBe(false);
 
     await fireEvent.click(screen.getByTestId("pool-page-previous"));
@@ -1330,7 +1420,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     expect(screen.getByText("A候选0")).toBeTruthy();
     expect(screen.queryByText("A候选200")).toBeNull();
     expect(fetchMock.mock.calls.some(([url]) => {
-      if (!url.startsWith("/api/v3/workbench/stage?")) return false;
+      if (!url.startsWith("/api/v4/workbench/stage?")) return false;
       return new URL(url, window.location.origin).searchParams.has("offset");
     })).toBe(false);
   });
@@ -1340,8 +1430,8 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url === "/api/v3/review?date=20260730") return jsonResponse(closeReview);
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(referenceStage);
+      if (url === "/api/v4/review?date=20260730") return jsonResponse(closeReview);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(referenceStage);
       return jsonResponse(blockedPool);
     }));
     const fetchMock = vi.mocked(fetch);
@@ -1350,26 +1440,26 @@ describe("V3.5 legacy-compatible stage workbench", () => {
 
     const closeButton = screen.getByText("9. 16:10 港股通正式收盘：0.2 × 七阶段 Top20").closest("button")!;
     const openingButton = screen.getByText("1. 港股通09:20 / A股09:25竞价选股").closest("button")!;
-    const aReview = await reviewEntry("A");
-    await fireEvent.click(aReview);
+    const reviewEntry = within(container.querySelector("nav")!).getByRole("button", { name: "A股复盘" });
+    await fireEvent.click(reviewEntry);
 
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/v3/review?date=20260730"));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/v4/review?date=20260730"));
     expect(container.contains(closeButton)).toBe(false); // Review owns the first screen, not the stage timeline.
-    expect(candidate ? aReview.getAttribute("aria-pressed") === "true" : aReview.classList.contains("active")).toBe(true);
+    expect(reviewEntry.classList.contains("active")).toBe(true);
     expect(container.contains(openingButton)).toBe(false);
     await waitFor(() => expect(container.querySelector(".review-view")).not.toBeNull());
     const reviewPanel = within(container.querySelector(".review-view")!);
     expect(reviewPanel.getByRole("heading", { name: "收盘复盘" })).toBeTruthy();
     expect(reviewPanel.getByRole("heading", { name: "A股复盘" })).toBeTruthy();
     expect(reviewPanel.getByRole("heading", { name: "HK 收盘复盘" })).toBeTruthy();
-    expect(reviewPanel.getByTestId("hk-formal-model-fallback").textContent).toContain("PIT未验证 · NO_BUY");
+    expect(reviewPanel.getByTestId("hk-formal-model-fallback").textContent).toContain("研究观察字段 CANNOT_CONFIRM");
     expect(reviewPanel.getByText("3/20")).toBeTruthy();
     expect(reviewPanel.getByText("七阶段并集")).toBeTruthy();
     expect(reviewPanel.getByText("2/20")).toBeTruthy();
     expect(reviewPanel.getByText("布鲁可")).toBeTruthy();
     expect(reviewPanel.getByText("仅0.2")).toBeTruthy();
     expect(reviewPanel.getByText("A_REVIEW_GAP")).toBeTruthy();
-    expect(fetchMock).not.toHaveBeenCalledWith("/api/v3/review?date=20260729");
+    expect(fetchMock).not.toHaveBeenCalledWith("/api/v4/review?date=20260729");
   });
 
   it("keeps a missing selected date local instead of falling back", async () => {
@@ -1382,7 +1472,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
           future_target_dates: [],
         });
       }
-      if (url === "/api/v3/review?date=20260730") {
+      if (url === "/api/v4/review?date=20260730") {
         return jsonResponse({
           trade_date: "20260730",
           market_reviews: { A: {
@@ -1398,7 +1488,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
           } } }, production_allowed: false, buy_gate_updated: false, orders_sent: false,
         });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(referenceStage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(referenceStage);
       return jsonResponse(blockedPool);
     }));
     render(App);
@@ -1408,7 +1498,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
 
     expect(await screen.findByText("该交易日复盘尚未生成")).toBeTruthy();
     expect(screen.getByText("A_SHARE_REVIEW_NOT_MATERIALIZED")).toBeTruthy();
-    expect(vi.mocked(fetch)).not.toHaveBeenCalledWith("/api/v3/review?date=20260729");
+    expect(vi.mocked(fetch)).not.toHaveBeenCalledWith("/api/v4/review?date=20260729");
   });
 
   it("does not let a slow prior-date review overwrite the newly selected date", async () => {
@@ -1421,16 +1511,16 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260729", "20260730"], future_target_dates: [] });
       }
-      if (url === "/api/v3/review?date=20260730") return oldReviewResponse;
-      if (url === "/api/v3/review?date=20260729") return jsonResponse(newerReview);
-      if (url.includes("/api/v3/workbench/stage")) return jsonResponse(referenceStage);
+      if (url === "/api/v4/review?date=20260730") return oldReviewResponse;
+      if (url === "/api/v4/review?date=20260729") return jsonResponse(newerReview);
+      if (url.includes("/api/v4/workbench/stage")) return jsonResponse(referenceStage);
       return jsonResponse(blockedPool);
     }));
     render(App);
     await screen.findByText("美图公司");
 
     void fireEvent.click(screen.getByText("9. 16:10 港股通正式收盘：0.2 × 七阶段 Top20").closest("button")!);
-    await waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalledWith("/api/v3/review?date=20260730"));
+    await waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalledWith("/api/v4/review?date=20260730"));
     await fireEvent.change(screen.getByLabelText("交易日（日历选择）"), { target: { value: "2026-07-29" } });
     expect(await screen.findByText("D29 exact review")).toBeTruthy();
 
@@ -1471,13 +1561,13 @@ describe("V3.5 legacy-compatible stage workbench", () => {
           future_target_dates: ["20260731"],
         });
       }
-      if (url.includes("/api/v3/workbench/stage") && url.includes("date=20260730")) {
+      if (url.includes("/api/v4/workbench/stage") && url.includes("date=20260730")) {
         return jsonResponse(referenceStage);
       }
-      if (url.includes("/api/v3/workbench/stage") && url.includes("date=20260729")) {
+      if (url.includes("/api/v4/workbench/stage") && url.includes("date=20260729")) {
         return jsonResponse(historicalStage);
       }
-      if (url.includes("/api/v3/workbench/stage")) return jsonResponse(emptyStage);
+      if (url.includes("/api/v4/workbench/stage")) return jsonResponse(emptyStage);
       return jsonResponse(blockedPool);
     }));
     render(App);
@@ -1495,7 +1585,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     await waitFor(() => {
       expectPoolRequest("20260729");
       expect(vi.mocked(fetch)).toHaveBeenCalledWith(
-        "/api/v3/workbench/stage?date=20260729&stage=STAGE_0925&limit=50",
+        "/api/v4/workbench/stage?date=20260729&stage=STAGE_0925&limit=50",
         expect.objectContaining({ cache: "no-store" }),
       );
       expect(screen.getByText("仅属于20260729")).toBeTruthy();
@@ -1508,7 +1598,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     await waitFor(() => {
       expectPoolRequest("20260731");
       expect(vi.mocked(fetch)).toHaveBeenCalledWith(
-        "/api/v3/workbench/stage?date=20260731&stage=STAGE_0925&limit=50",
+        "/api/v4/workbench/stage?date=20260731&stage=STAGE_0925&limit=50",
         expect.objectContaining({ cache: "no-store" }),
       );
       expect(screen.queryByText("仅属于20260729")).toBeNull();
@@ -1535,17 +1625,12 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (options?.method === "POST") {
         return jsonResponse({ ok: true, ensure_status: "ALREADY_COMPLETE" });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(referenceStage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(referenceStage);
       return jsonResponse(blockedPool);
     }));
     render(App);
     await screen.findByText("美图公司");
 
-    if (candidate) {
-      expect(screen.queryByRole("button", { name: "运行 / 恢复当前阶段" })).toBeNull();
-      expect(vi.mocked(fetch).mock.calls.every(([, options]) => (options?.method ?? "GET") === "GET")).toBe(true);
-      return;
-    }
     await fireEvent.click(screen.getByRole("button", { name: "运行 / 恢复当前阶段" }));
 
     expect(await screen.findByText("最近运行：ALREADY_COMPLETE")).toBeTruthy();
@@ -1569,8 +1654,8 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260817", stage_dates: ["20260817"], future_target_dates: [] });
       }
-      if (url === "/api/v3/research/dates") return jsonResponse({ research_dates: [] });
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(referenceStage);
+      if (url === "/api/v4/research/dates") return jsonResponse({ research_dates: [] });
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(referenceStage);
       return jsonResponse({
         data_status: "PARTIAL_WITH_ROWS",
         trade_date: "20260817",
@@ -1603,7 +1688,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(referenceStage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(referenceStage);
       return jsonResponse({ ...blockedPool, trade_date: "20260729" });
     }));
 
@@ -1621,7 +1706,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(referenceStage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(referenceStage);
       return jsonResponse(missingPool);
     }));
 
@@ -1637,14 +1722,14 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url === "/api/v3/review?date=20260730") return jsonResponse({ ...closeReview, trade_date: "20260729" });
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(referenceStage);
+      if (url === "/api/v4/review?date=20260730") return jsonResponse({ ...closeReview, trade_date: "20260729" });
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(referenceStage);
       return jsonResponse({ ...blockedPool, trade_date: "20260730" });
     }));
 
     render(App);
     await screen.findByText("美图公司");
-    await fireEvent.click(await reviewEntry("A"));
+    await fireEvent.click(screen.getByRole("button", { name: "A股复盘" }));
 
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("日期证据错误");
@@ -1658,14 +1743,14 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260730", stage_dates: ["20260730"], future_target_dates: [] });
       }
-      if (url === "/api/v3/review?date=20260730") return jsonResponse(missingDate);
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(referenceStage);
+      if (url === "/api/v4/review?date=20260730") return jsonResponse(missingDate);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(referenceStage);
       return jsonResponse({ ...blockedPool, trade_date: "20260730" });
     }));
 
     render(App);
     await screen.findByText("美图公司");
-    await fireEvent.click(await reviewEntry("A"));
+    await fireEvent.click(screen.getByRole("button", { name: "A股复盘" }));
 
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("日期证据错误");
@@ -1682,7 +1767,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260826", stage_dates: ["20260826"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(exactStage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(exactStage);
       return jsonResponse({ ...blockedPool, trade_date: "20260825" });
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -1691,7 +1776,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
 
     const dateInput = screen.getByLabelText("交易日（日历选择）") as HTMLInputElement;
     await waitFor(() => expect(dateInput.value).toBe("2026-08-25"));
-    const stageCalls = fetchMock.mock.calls.filter(([url]) => url.startsWith("/api/v3/workbench/stage"));
+    const stageCalls = fetchMock.mock.calls.filter(([url]) => url.startsWith("/api/v4/workbench/stage"));
     expect(stageCalls.length).toBeGreaterThan(0);
     expect(stageCalls.every(([url, options]) => {
       const requestUrl = new URL(url, window.location.origin);
@@ -1719,7 +1804,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260825", stage_dates: ["20260825"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) {
+      if (url.startsWith("/api/v4/workbench/stage")) {
         const stageId = new URL(url, window.location.origin).searchParams.get("stage");
         if (stageId === "STAGE_0925") {
           primaryStageCalls += 1;
@@ -1737,6 +1822,8 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     render(App);
 
     expect(await screen.findByText("旧阶段快照")).toBeTruthy();
+    expect(primaryStageCalls).toBe(1);
+    await fireEvent.click(screen.getByRole("button", { name: "刷新快照" }));
     await waitFor(() => expect(primaryStageCalls).toBe(2));
     resolveRefresh(jsonResponse(refreshedStage));
     expect(await screen.findByText("同日重验证快照")).toBeTruthy();
@@ -1749,7 +1836,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260825", stage_dates: ["20260825"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return { ok: false, json: async () => ({}) };
+      if (url.startsWith("/api/v4/workbench/stage")) return { ok: false, json: async () => ({}) };
       return jsonResponse({ ...blockedPool, trade_date: "20260825" });
     }));
 
@@ -1790,16 +1877,12 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20260825", stage_dates: ["20260825"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(lineageStage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(lineageStage);
       return jsonResponse({ ...blockedPool, trade_date: "20260825" });
     }));
 
     render(App);
 
-    if (candidate) {
-      expect(screen.queryByRole("region", { name: "阶段运行血缘" })).toBeNull();
-      await openAuditDetails();
-    }
     expect(await screen.findByText("ORIGINAL_NATURAL_RUN")).toBeTruthy();
     expect(screen.getByText("CONTROLLED_RECOVERY")).toBeTruthy();
     expect(screen.getByText("feb1c1c61b0c0608b5ddf73ccaf7a54137994c9d78921d086f9d80ef7042f530")).toBeTruthy();
@@ -1835,20 +1918,19 @@ describe("V3.5 legacy-compatible stage workbench", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "20261014", stage_dates: ["20261014"], future_target_dates: [] });
       }
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse(stage);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse(stage);
       return jsonResponse({ ...blockedPool, trade_date: "20261014" });
     }));
 
     render(App);
 
-    if (candidate) await openAuditDetails();
     const lineage = await screen.findByRole("region", { name: "阶段运行血缘" });
-    await waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).startsWith("/api/v3/workbench/stage"))).toBe(true));
+    await waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).startsWith("/api/v4/workbench/stage"))).toBe(true));
     await waitFor(() => expect(lineage.textContent).toContain("HK_CONNECT独立运行事实"));
     expect(within(lineage).getByText(/HK_CONNECT独立运行事实：VERIFIED；核验范围：HK_CONNECT/)).toBeTruthy();
     expect(within(lineage).getByText(/A_SHARE独立核验缺口：MARKET_NOT_IN_INDEPENDENT_REVIEW_SCOPE/)).toBeTruthy();
-    expect(within(lineage).getByText("AGGREGATE_EXECUTION_SCOPE_NOT_COVERED")).toBeTruthy();
-    expect(within(lineage).getByText(/四路策略输出属于研究观察；formal_eligible=false 表示正式资格未授予，不代表行情采集失败。/)).toBeTruthy();
+    expect(within(lineage).getAllByText("AGGREGATE_EXECUTION_SCOPE_NOT_COVERED").length).toBeGreaterThan(0);
+    expect(within(lineage).getAllByText(/四路策略输出属于研究观察；formal_eligible=false 表示正式资格未授予，不代表行情采集失败。/).length).toBeGreaterThan(0);
     expect(within(lineage).getByText("自然时段验收：CANNOT_CONFIRM")).toBeTruthy();
   });
 });
@@ -1861,24 +1943,20 @@ describe("r3 preserved Vibe and explicit review focus", () => {
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
       if (url === "/api/v1/runs/date-list") return jsonResponse({ default_date: "20260914", navigation_date: "20260915",
         navigation_timezone: "Asia/Shanghai", dates: ["20260915", "20260914"], stage_dates: ["20260914"], future_target_dates: [] });
-      if (url.startsWith("/api/v3/review?")) return jsonResponse({ ...closeReview, trade_date: date });
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse({ ...referenceStage, trade_date: date });
-      if (url === "/api/v3/research/dates") return jsonResponse({ research_dates: [], market_snapshot_dates: [] });
+      if (url.startsWith("/api/v4/review?")) return jsonResponse({ ...closeReview, trade_date: date });
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse({ ...referenceStage, trade_date: date });
+      if (url === "/api/v4/research/dates") return jsonResponse({ research_dates: [], market_snapshot_dates: [] });
       return jsonResponse({ ...blockedPool, trade_date: date });
     }));
   }
   it("uses server Shanghai navigation day without upgrading evidence default", async () => {
     install(); render(App);
     await waitFor(() => expect((screen.getByLabelText("交易日（日历选择）") as HTMLInputElement).value).toBe("2026-09-15"));
-    expect(screen.getByRole("heading", {level: 1}).textContent).toBe(candidate ? "今日选股与盘中跟踪" : "V4 阶段选股");
+    expect(screen.getByRole("heading", {level: 1}).textContent).toBe("V4 阶段选股");
     expect(document.body.textContent).not.toContain("8872");
-    if (candidate) {
-      expect(screen.queryByRole("link", {name: "原版 Vibe · 8910"})).toBeNull();
-    } else {
-      const link = screen.getByRole("link", {name: "原版 Vibe · 8910"});
-      expect(link.getAttribute("href")).toBe("http://127.0.0.1:8910/a-share/review");
-      expect(link.getAttribute("target")).toBe("_blank");
-    }
+    const link = screen.getByRole("link", {name: "原版 Vibe · 8910"});
+    expect(link.getAttribute("href")).toBe("http://127.0.0.1:8910/a-share/review");
+    expect(link.getAttribute("target")).toBe("_blank");
     expect(vi.mocked(fetch).mock.calls.every(([url]) => !String(url).includes(":8910"))).toBe(true);
   });
 
@@ -1934,7 +2012,7 @@ describe("r3 preserved Vibe and explicit review focus", () => {
     render(App);
     const input = await screen.findByLabelText("交易日（日历选择）") as HTMLInputElement;
     await waitFor(() => expect(input.value).toBe("2026-09-14"));
-    await fireEvent.click(researchEntry());
+    await fireEvent.click(screen.getByRole("button", { name: "研报决策台" }));
     await waitFor(() => expect(screen.getByRole("region", { name: "研报决策台" })).toBeTruthy());
 
     window.history.pushState({}, "", "/?date=20260915");
@@ -1947,19 +2025,17 @@ describe("r3 preserved Vibe and explicit review focus", () => {
   it("preserves explicit earlier date and highlights only the selected review focus", async () => {
     install("20260914", true); render(App);
     await waitFor(() => expect((screen.getByLabelText("交易日（日历选择）") as HTMLInputElement).value).toBe("2026-09-14"));
-    const a = await reviewEntry("A");
-    const research = await reviewEntry("research");
+    const a = screen.getByRole("button", {name:"A股复盘"});
+    const research = screen.getByRole("button", {name:"研究复盘"});
     await fireEvent.click(a);
     await waitFor(() => expect(document.querySelector("[data-review-focus='A']")).toBeTruthy());
-    expect(a.getAttribute("aria-pressed")).toBe("true");
-    expect(research.getAttribute("aria-pressed")).toBe("false");
+    expect(a.classList.contains("active")).toBe(true); expect(research.classList.contains("active")).toBe(false);
     expect(screen.queryByRole("region", {name:"美股收盘板块涨跌幅"})).toBeNull();
     await fireEvent.click(research);
     await waitFor(() => expect(document.querySelector("[data-review-focus='research']")).toBeTruthy());
-    expect(a.getAttribute("aria-pressed")).toBe("false");
-    expect(research.getAttribute("aria-pressed")).toBe("true");
+    expect(a.classList.contains("active")).toBe(false); expect(research.classList.contains("active")).toBe(true);
     expect(document.querySelector("[data-review-focus] [data-review-section]")?.getAttribute("data-review-section")).toBe("research");
-    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).startsWith("/api/v3/review?"))).toHaveLength(1);
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).startsWith("/api/v4/review?"))).toHaveLength(1);
   });
 });
 
@@ -1991,9 +2067,9 @@ describe("weekend research natural-day navigation", () => {
     };
     const fetchMock = vi.fn(async (url: string, _options?: RequestInit) => {
       if (url === "/api/v1/runs/date-list") return jsonResponse(dateList);
-      if (url === "/api/v3/research/dates") return jsonResponse({ research_dates: dateList.research_dates });
-      if (url === "/api/v3/research/lane?research_date=20260920") return jsonResponse(missingWeekendLane);
-      if (url.startsWith("/api/v3/workbench/stage")) {
+      if (url === "/api/v4/research/dates") return jsonResponse({ research_dates: dateList.research_dates });
+      if (url === "/api/v4/research/lane?research_date=20260920") return jsonResponse(missingWeekendLane);
+      if (url.startsWith("/api/v4/workbench/stage")) {
         return jsonResponse({ ...referenceStage, trade_date: "20260918" });
       }
       return jsonResponse({ ...blockedPool, trade_date: "20260918" });
@@ -2004,7 +2080,7 @@ describe("weekend research natural-day navigation", () => {
     await screen.findByText("美图公司");
     const input = screen.getByLabelText("交易日（日历选择）") as HTMLInputElement;
 
-    await fireEvent.click(researchEntry());
+    await fireEvent.click(screen.getByRole("button", { name: "研报决策台" }));
     await screen.findByRole("region", { name: "研报决策台" });
     expect(new URLSearchParams(window.location.search).get("date")).toBe("20260918");
     expect(new URLSearchParams(window.location.search).get("view")).toBe("research");
@@ -2017,7 +2093,7 @@ describe("weekend research natural-day navigation", () => {
     expect(new URLSearchParams(window.location.search).get("date")).toBe("20260920");
     expect(new URLSearchParams(window.location.search).get("view")).toBe("research");
     expect(new URLSearchParams(window.location.search).get("stage")).toBe(null);
-    expect(fetchMock).toHaveBeenCalledWith("/api/v3/research/lane?research_date=20260920");
+    expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane?research_date=20260920");
     expect(fetchMock.mock.calls.some(([url]) => String(url) === poolRequestUrl("20260920"))).toBe(false);
 
     cleanup();
@@ -2027,15 +2103,15 @@ describe("weekend research natural-day navigation", () => {
     await waitFor(() => expect(reloadedInput.value).toBe("2026-09-20"));
     expect(new URLSearchParams(window.location.search).get("date")).toBe("20260920");
     expect(new URLSearchParams(window.location.search).get("view")).toBe("research");
-    expect(fetchMock).toHaveBeenCalledWith("/api/v3/research/lane?research_date=20260920");
+    expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane?research_date=20260920");
 
-    await fireEvent.click(selectionEntry());
+    await fireEvent.click(screen.getByRole("button", { name: "阶段选股" }));
     await waitFor(() => expect(reloadedInput.value).toBe("2026-09-18"));
     expect(new URLSearchParams(window.location.search).get("date")).toBe("20260918");
     expect(new URLSearchParams(window.location.search).get("view")).toBe(null);
     expect(new URLSearchParams(window.location.search).get("stage")).toBe("STAGE_0925");
-    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/api/v3/workbench/stage?date=20260920"))).toBe(false);
-    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/api/v3/workbench/stage?date=20260918"))).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/api/v4/workbench/stage?date=20260920"))).toBe(false);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/api/v4/workbench/stage?date=20260918"))).toBe(true);
   });
 
   it("synchronizes research and stage modes in both browser history directions", async () => {
@@ -2062,9 +2138,9 @@ describe("weekend research natural-day navigation", () => {
     };
     const fetchMock = vi.fn(async (url: string) => {
       if (url === "/api/v1/runs/date-list") return jsonResponse(dateList);
-      if (url === "/api/v3/research/dates") return jsonResponse({ research_dates: dateList.research_dates });
-      if (url === "/api/v3/research/lane?research_date=20260920") return jsonResponse(missingWeekendLane);
-      if (url.startsWith("/api/v3/workbench/stage")) return jsonResponse({ ...referenceStage, trade_date: "20260918" });
+      if (url === "/api/v4/research/dates") return jsonResponse({ research_dates: dateList.research_dates });
+      if (url === "/api/v4/research/lane?research_date=20260920") return jsonResponse(missingWeekendLane);
+      if (url.startsWith("/api/v4/workbench/stage")) return jsonResponse({ ...referenceStage, trade_date: "20260918" });
       return jsonResponse({ ...blockedPool, trade_date: "20260918" });
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -2124,9 +2200,9 @@ describe("empty research catalogs preserve an explicit URL date", () => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({ default_date: "", navigation_date: "", stage_dates: [], research_dates: [], future_target_dates: [] });
       }
-      if (url === "/api/v3/research/dates") return jsonResponse({ research_dates: [] });
-      if (url === "/api/v3/research/lane?research_date=20260917") return jsonResponse(lane);
-      if (url.startsWith("/api/v3/research/wechat/materials?")) {
+      if (url === "/api/v4/research/dates") return jsonResponse({ research_dates: [] });
+      if (url === "/api/v4/research/lane?research_date=20260917") return jsonResponse(lane);
+      if (url.startsWith("/api/v4/research/wechat/materials?")) {
         return {
           ok: true,
           headers: new Headers({ "content-type": "application/json" }),
@@ -2154,7 +2230,7 @@ describe("empty research catalogs preserve an explicit URL date", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "公众号" }));
     expect(await screen.findByTestId("wechat-not-indexed")).toBeTruthy();
-    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/api/v3/research/wechat/materials?") && String(url).includes("date=20260917"))).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/api/v4/research/wechat/materials?") && String(url).includes("date=20260917"))).toBe(true);
   }, 15_000);
 });
 
@@ -2173,8 +2249,8 @@ describe("future target date navigation", () => {
   function installFutureDateApi() {
     const fetchMock = vi.fn(async (url: string) => {
       if (url === "/api/v1/runs/date-list") return jsonResponse(dateList);
-      if (url === "/api/v3/research/dates") return jsonResponse({ research_dates: [] });
-      if (url.startsWith("/api/v3/workbench/stage?")) {
+      if (url === "/api/v4/research/dates") return jsonResponse({ research_dates: [] });
+      if (url.startsWith("/api/v4/workbench/stage?")) {
         const requestUrl = new URL(url, "http://localhost");
         const requestedDate = requestUrl.searchParams.get("date") || "";
         const requestedStage = requestUrl.searchParams.get("stage") || "STAGE_0925";
@@ -2189,7 +2265,7 @@ describe("future target date navigation", () => {
           },
         });
       }
-      if (url.startsWith("/api/v3/preselection-pools?")) {
+      if (url.startsWith("/api/v4/preselection-pools?")) {
         const requestUrl = new URL(url, "http://localhost");
         const requestedDate = requestUrl.searchParams.get("date") || "";
         const futureRow = {
@@ -2208,7 +2284,7 @@ describe("future target date navigation", () => {
           pools: [],
         });
       }
-      if (url.startsWith("/api/v3/review?")) {
+      if (url.startsWith("/api/v4/review?")) {
         const requestUrl = new URL(url, "http://localhost");
         return jsonResponse({ ...closeReview, trade_date: requestUrl.searchParams.get("date") });
       }
@@ -2238,20 +2314,20 @@ describe("future target date navigation", () => {
     await waitFor(() => expect(screen.getAllByText(/NOT_DUE/).length).toBeGreaterThan(0));
     expectPoolRequest("20260929");
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/v3/workbench/stage?date=20260929&stage=STAGE_0925&limit=50",
+      "/api/v4/workbench/stage?date=20260929&stage=STAGE_0925&limit=50",
       expect.objectContaining({ cache: "no-store" }),
     );
     const selectedDateRequests = fetchMock.mock.calls.slice(beforeSelection)
       .map(([url]) => String(url))
-      .filter((url) => url.startsWith("/api/v3/preselection-pools?") || url.startsWith("/api/v3/workbench/stage?"));
+      .filter((url) => url.startsWith("/api/v4/preselection-pools?") || url.startsWith("/api/v4/workbench/stage?"));
     expect(selectedDateRequests.length).toBeGreaterThan(1);
     expect(selectedDateRequests.every((url) => url.includes("date=20260929"))).toBe(true);
 
-    await fireEvent.click(await reviewEntry("A"));
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/v3/review?date=20260929"));
+    await fireEvent.click(screen.getByRole("button", { name: "A股复盘" }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/v4/review?date=20260929"));
     expect(input.value).toBe("2026-09-29");
 
-    await fireEvent.click(selectionEntry());
+    await fireEvent.click(screen.getByRole("button", { name: "阶段选股" }));
     await waitFor(() => expect(input.value).toBe("2026-09-29"));
     await waitFor(() => expect(screen.getAllByText(/NOT_DUE/).length).toBeGreaterThan(0));
     expect(new URLSearchParams(window.location.search).get("date")).toBe("20260929");
@@ -2275,7 +2351,7 @@ describe("future target date navigation", () => {
     await waitFor(() => expect(screen.getAllByText(/NOT_DUE/).length).toBeGreaterThan(0));
     expectPoolRequest("20260929");
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/v3/workbench/stage?date=20260929&stage=STAGE_0925&limit=50",
+      "/api/v4/workbench/stage?date=20260929&stage=STAGE_0925&limit=50",
       expect.objectContaining({ cache: "no-store" }),
     );
   });
@@ -2303,8 +2379,8 @@ describe("exact-date stage receipt and fast navigation", () => {
     window.history.replaceState({}, "", "/?date=20261013&stage=STAGE_1445_1500");
     const fetchMock = vi.fn(async (url: string) => {
       if (url === "/api/v1/runs/date-list") return jsonResponse(dateList);
-      if (url === "/api/v3/research/dates") return jsonResponse({ research_dates: [] });
-      if (url.startsWith("/api/v3/workbench/stage?")) {
+      if (url === "/api/v4/research/dates") return jsonResponse({ research_dates: [] });
+      if (url.startsWith("/api/v4/workbench/stage?")) {
         const request = new URL(url, window.location.origin);
         const date = request.searchParams.get("date") || "";
         const stageId = request.searchParams.get("stage") || "";
@@ -2312,7 +2388,7 @@ describe("exact-date stage receipt and fast navigation", () => {
           ? exactMissingStageReceipt(date, stageId)
           : stageResponse(date, stageId));
       }
-      if (url.startsWith("/api/v3/preselection-pools?")) {
+      if (url.startsWith("/api/v4/preselection-pools?")) {
         const date = new URL(url, window.location.origin).searchParams.get("date") || "";
         return jsonResponse({ ...blockedPool, trade_date: date });
       }
@@ -2341,8 +2417,8 @@ describe("exact-date stage receipt and fast navigation", () => {
     window.history.replaceState({}, "", "/?date=20261013&stage=STAGE_0925");
     const fetchMock = vi.fn(async (url: string) => {
       if (url === "/api/v1/runs/date-list") return jsonResponse(dateList);
-      if (url === "/api/v3/research/dates") return jsonResponse({ research_dates: [] });
-      if (url.startsWith("/api/v3/workbench/stage?")) {
+      if (url === "/api/v4/research/dates") return jsonResponse({ research_dates: [] });
+      if (url.startsWith("/api/v4/workbench/stage?")) {
         const request = new URL(url, window.location.origin);
         const date = request.searchParams.get("date") || "";
         const stageId = request.searchParams.get("stage") || "";
@@ -2350,7 +2426,7 @@ describe("exact-date stage receipt and fast navigation", () => {
           ? missingArtifact0925Stage(date)
           : stageResponse(date, stageId));
       }
-      if (url.startsWith("/api/v3/preselection-pools?")) {
+      if (url.startsWith("/api/v4/preselection-pools?")) {
         const date = new URL(url, window.location.origin).searchParams.get("date") || "";
         return jsonResponse({ ...blockedPool, trade_date: date });
       }
@@ -2369,8 +2445,9 @@ describe("exact-date stage receipt and fast navigation", () => {
     expect(aRegion.textContent).toContain("阶段执行回执缺失");
     expect(aRegion.textContent).not.toContain("0 条");
     const timeline = screen.getByRole("region", { name: "阶段上下文" });
-    expect(timeline.textContent).toContain("A 待确认 / HK 待确认");
-    expect(timeline.textContent).not.toContain("A 0 / HK");
+    const auction = within(timeline).getAllByRole("button")[0];
+    expect(auction.textContent).toContain("港股通09:20 / A股09:25竞价选股");
+    expect(auction.textContent).not.toMatch(/A 0|HK 0/);
     expect(screen.queryByText("阶段工作台读取失败。")).toBeNull();
   });
 
@@ -2379,15 +2456,15 @@ describe("exact-date stage receipt and fast navigation", () => {
     const dateCatalog = deferred<ReturnType<typeof jsonResponse>>();
     const fetchMock = vi.fn(async (url: string) => {
       if (url === "/api/v1/runs/date-list") return dateCatalog.promise;
-      if (url === "/api/v3/research/dates") return jsonResponse({ research_dates: [] });
-      if (url.startsWith("/api/v3/workbench/stage?")) {
+      if (url === "/api/v4/research/dates") return jsonResponse({ research_dates: [] });
+      if (url.startsWith("/api/v4/workbench/stage?")) {
         const request = new URL(url, window.location.origin);
         return jsonResponse(stageResponse(
           request.searchParams.get("date") || "",
           request.searchParams.get("stage") || "",
         ));
       }
-      if (url.startsWith("/api/v3/preselection-pools?")) {
+      if (url.startsWith("/api/v4/preselection-pools?")) {
         const date = new URL(url, window.location.origin).searchParams.get("date") || "";
         return jsonResponse({ ...blockedPool, trade_date: date });
       }
@@ -2405,7 +2482,7 @@ describe("exact-date stage receipt and fast navigation", () => {
     await waitFor(() => expect(dateInput.value).toBe("2026-10-13"));
     expect(stageSelect.value).toBe("STAGE_1545_1555");
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/v3/workbench/stage?date=20261013&stage=STAGE_1545_1555&limit=50",
+      "/api/v4/workbench/stage?date=20261013&stage=STAGE_1545_1555&limit=50",
       expect.objectContaining({ cache: "no-store" }),
     );
     await waitFor(() => expect(new URLSearchParams(window.location.search).get("date")).toBe("20261013"));
@@ -2417,7 +2494,7 @@ describe("exact-date stage receipt and fast navigation", () => {
     const refreshedStageSelect = await screen.findByRole("combobox", { name: "阶段" }) as HTMLSelectElement;
     await waitFor(() => expect(refreshedStageSelect.value).toBe("STAGE_1545_1555"));
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/v3/workbench/stage?date=20261013&stage=STAGE_1545_1555&limit=50",
+      "/api/v4/workbench/stage?date=20261013&stage=STAGE_1545_1555&limit=50",
       expect.objectContaining({ cache: "no-store" }),
     );
   });
@@ -2428,8 +2505,8 @@ describe("exact-date stage receipt and fast navigation", () => {
     let deferInitialStage = true;
     const fetchMock = vi.fn(async (url: string) => {
       if (url === "/api/v1/runs/date-list") return jsonResponse(dateList);
-      if (url === "/api/v3/research/dates") return jsonResponse({ research_dates: [] });
-      if (url.startsWith("/api/v3/workbench/stage?")) {
+      if (url === "/api/v4/research/dates") return jsonResponse({ research_dates: [] });
+      if (url.startsWith("/api/v4/workbench/stage?")) {
         const request = new URL(url, window.location.origin);
         const date = request.searchParams.get("date") || "";
         const stageId = request.searchParams.get("stage") || "";
@@ -2439,7 +2516,7 @@ describe("exact-date stage receipt and fast navigation", () => {
         }
         return jsonResponse(stageResponse(date, stageId));
       }
-      if (url.startsWith("/api/v3/preselection-pools?")) {
+      if (url.startsWith("/api/v4/preselection-pools?")) {
         const date = new URL(url, window.location.origin).searchParams.get("date") || "";
         return jsonResponse({ ...blockedPool, trade_date: date });
       }

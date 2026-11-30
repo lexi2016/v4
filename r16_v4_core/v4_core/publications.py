@@ -6,6 +6,7 @@ import re
 
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workflows import EXECUTION_MODES, NATIVE_OWNER, PRODUCTS, SAFE, SHA256, aware_timestamp, timestamp
+from v4_core.runner.native_d1 import PREPARED_MODE
 from v4_core.runner.state import json_bytes, publish_json, writer_lease
 
 _KEY = re.compile(r"[a-zA-Z0-9_-]{1,80}")
@@ -14,6 +15,19 @@ _LIMIT = 64 * 1024 * 1024
 
 class PublicationUnavailable(ValueError):
     pass
+
+
+def _publication_instant(value, day, kind, slot, mode, payload):
+    if mode == PREPARED_MODE:
+        observed = aware_timestamp(value)
+        if ((kind, slot) != ("pool", "d1") or observed.date().isoformat() >= day
+                or payload.get("target_date") != day
+                or aware_timestamp(payload.get("prepared_evidence_asof")) != observed):
+            raise ValueError("NATIVE_D1_PREPARED_PUBLICATION_SCOPE_INVALID")
+        return observed
+    if mode not in EXECUTION_MODES:
+        raise ValueError("NATIVE_PUBLICATION_PROVENANCE_INVALID")
+    return timestamp(value, day)
 
 
 def read_json_file(root: Path, relative: Path) -> tuple[dict, str]:
@@ -45,9 +59,9 @@ class NativePublications:
                 observed_at: str, mode: str, run_id: str, executed_at: str | None = None) -> dict:
         day = trade_date(day)
         scope = self._scope(day, kind, slot)
-        if not SHA256.fullmatch(input_sha256) or mode not in EXECUTION_MODES or not _KEY.fullmatch(run_id):
+        if not SHA256.fullmatch(input_sha256) or not _KEY.fullmatch(run_id):
             raise ValueError("NATIVE_PUBLICATION_PROVENANCE_INVALID")
-        moment = timestamp(observed_at, day)
+        moment = _publication_instant(observed_at, day, kind, slot, mode, payload)
         base = {
             "schema": "v4.native_publication.v1", "producer": NATIVE_OWNER, "trade_date": day,
             "kind": kind, "slot": slot, "observed_at": moment.isoformat(), "execution_mode": mode,
@@ -68,7 +82,8 @@ class NativePublications:
             if current is None and pointer.exists():
                 raise PublicationUnavailable("ACTIVE_NATIVE_PUBLICATION_BINDING_INVALID")
             if current:
-                old_time = timestamp(current["observed_at"], day)
+                old_time = _publication_instant(current["observed_at"], day, kind, slot,
+                                                current["execution_mode"], current["payload"])
                 if (current["input_sha256"] == input_sha256 and current["payload"] == payload
                         and current["execution_mode"] == mode):
                     return current
@@ -102,12 +117,28 @@ class NativePublications:
                     or record.get("producer") != NATIVE_OWNER
                     or record.get("trade_date") != trade_date(day)
                     or record.get("kind") != kind or record.get("slot") != slot
-                    or record.get("execution_mode") not in EXECUTION_MODES
                     or any(record.get(key) != value for key, value in SAFE.items())):
                 return None
+            _publication_instant(record.get("observed_at"), trade_date(day), kind, slot,
+                                 record.get("execution_mode"), record.get("payload"))
             return record
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, AttributeError):
             return None
+
+    def dates_for(self, kind: str, slot: str) -> list[str]:
+        root = self.root / "publications"
+        if root.resolve() != root or not root.is_dir():
+            return []
+        days = []
+        for partition in root.iterdir():
+            try:
+                day = trade_date(partition.name)
+            except ValueError:
+                continue
+            pointer = self.root / self._scope(day, kind, slot) / "active.json"
+            if partition.name == day and pointer.resolve() == pointer and pointer.is_file():
+                days.append(day)
+        return sorted(days, reverse=True)
 
     def slots(self, day: str, kind: str) -> list[str]:
         path = self.root / self._scope(day, kind, "_").parent

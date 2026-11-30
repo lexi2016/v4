@@ -6,6 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 
+from v4_core.api.default_ui import default_ui_pool_payload
 from v4_core.api.workflows import stock_symbol, workflow_reads
 from v4_core.contracts.workflows import STAGE_CLOCKS
 from v4_core.api.vertical import publication_reads, request_day
@@ -248,7 +249,7 @@ def _build_stage_payload(
     }
 
 
-def build_stage_router(store: V4Store, publication_index=None, *, native=False) -> APIRouter:
+def build_stage_router(store: V4Store, publication_index=None, *, native=False, default_ui_compat=False) -> APIRouter:
     router = APIRouter(prefix="/api/v4", tags=["stage-selection"])
 
     @router.get("/meta/stages")
@@ -273,7 +274,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False) 
             reads = workflow_reads(publication_index, req_date)
             result = reads.pools(limit=limit, offset=offset, page=page)
             if result is not None:
-                return result
+                return default_ui_pool_payload(result) if default_ui_compat else result
         raw_rows = store.get_preselection_pools(req_date)
         grouped: dict[str, list[dict[str, Any]]] = {}
         unified: list[dict[str, Any]] = []

@@ -7,7 +7,6 @@ type Row = Readonly<Record<string, unknown>>;
 
 const props = defineProps<{ review?: DailyResearchReview; intraday?: IntradayResearchReview; date?: string; generating?: boolean; generationMessage?: string }>();
 const emit = defineEmits<{ generate: [] }>();
-const isolatedCandidate = (import.meta as ImportMeta & { env?: { MODE?: string } }).env?.MODE === "v4-candidate";
 
 const currentReview = computed(() => props.review);
 const ready = computed(() => currentReview.value?.status === "READY");
@@ -24,10 +23,6 @@ function records(value: unknown): Row[] {
   return Array.isArray(value)
     ? value.filter((item): item is Row => Boolean(item) && typeof item === "object" && !Array.isArray(item))
     : [];
-}
-
-function rate(value: unknown) {
-  return typeof value === "number" && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : "—";
 }
 
 function value(value: unknown): string {
@@ -107,14 +102,8 @@ function memberKey(row: Row, index: number): string {
       <p>{{ currentReview?.target_date || currentReview?.trade_date || "未确认日期" }} · {{ status }} · 只读</p>
     </div>
 
-    <section v-if="intraday?.publication_id" data-testid="ssot-intraday-evidence" :data-publication-id="intraday.publication_id">
-      <h3>09:35–09:40 阶段证据</h3>
-      <p>{{ date }} · {{ intraday.stage_evidence?.length ?? "未确认" }} 行 · 研报 {{ intraday.research_event_count ?? "未确认" }} 条
-        · 小时点 {{ intraday.hourly_research?.slot_count ?? "未确认" }} · 知识星球 {{ intraday.zsxq_topic_count ?? "未确认" }}</p>
-      <ul><li v-for="row in intraday.stage_evidence" :key="row.symbol">{{ row.market }} {{ row.name || row.symbol }} · {{ row.recommendation_status }}</li></ul>
-    </section>
-    <div v-if="date && !intraday?.publication_id" class="daily-research-review-meta">
-      <button v-if="!isolatedCandidate" type="button" :disabled="generating" @click="emit('generate')">生成所选日期复盘</button>
+    <div v-if="date" class="daily-research-review-meta">
+      <button type="button" :disabled="generating" @click="emit('generate')">生成所选日期复盘</button>
       <span v-if="generating" role="status">所选日期正在生成；请勿重复提交。</span>
       <span v-if="generationMessage" role="status">{{ generationMessage }}</span>
     </div>
@@ -123,14 +112,15 @@ function memberKey(row: Row, index: number): string {
       <h3>竞价与盘中客观路径</h3>
       <p>六时点：09:25、09:35、10:00、11:30、14:00、15:00。缺失时点不以当前行情回填。</p>
       <p v-if="intraday?.missing_slots?.length">缺失：{{ intraday.missing_slots.join("、") }}</p>
+      <details v-if="intraday?.read_diagnostics?.length"><summary>六时点精确读链：失败层与预期路径（非已存在产物）</summary><pre>{{ json(intraday.read_diagnostics) }}</pre></details>
       <p v-if="!intraday?.slots?.length">所选日期盘中快照未确认。</p>
       <div v-else class="daily-research-review-table-wrap">
         <table><thead><tr><th>时点</th><th>前日池 / 已报价</th><th>覆盖率</th><th>均涨幅</th><th>中位涨幅</th><th>高开 / 红盘率</th><th>跌幅≤−5%</th><th>采集时间 / 漂移</th></tr></thead>
           <tbody><tr v-for="snap in intraday.slots" :key="snap.slot">
             <td>{{ snap.slot }}</td><td>{{ snap.expected_sample }} / {{ snap.sample }}</td>
-            <td>{{ rate(snap.coverage_rate) }}</td>
+            <td>{{ snap.coverage_rate === null ? "未确认" : `${(snap.coverage_rate * 100).toFixed(1)}%` }}</td>
             <td>{{ snap.avg }}%</td><td>{{ snap.median }}%</td>
-            <td>{{ snap.slot === "09:25" ? "高开率" : "红盘率" }} {{ rate(snap.up_rate) }}</td>
+            <td>{{ snap.slot === "09:25" ? "高开率" : "红盘率" }} {{ (snap.up_rate * 100).toFixed(1) }}%</td>
             <td>{{ snap.deep_loss_5 }}</td><td>{{ snap.captured_at }} / {{ snap.drift_minutes }}分钟</td>
           </tr></tbody>
         </table>
@@ -151,7 +141,9 @@ function memberKey(row: Row, index: number): string {
       <small>只读取请求日期的 dated JSON；未使用 latest.json，生成仅通过上方按钮显式触发。</small>
     </div>
 
-    <template v-else>
+    <details v-if="!ready && currentReview?.read_diagnostic"><summary>每日文件精确读链与证据缺口</summary><pre>{{ json(currentReview.read_diagnostic) }}</pre></details>
+
+    <template v-if="ready">
       <div class="daily-research-review-meta" data-testid="daily-research-review-meta">
         <span>source_role={{ currentReview?.source_role || "CANNOT_CONFIRM" }}</span>
         <span>data_as_of={{ currentReview?.data_as_of || "CANNOT_CONFIRM" }}</span>

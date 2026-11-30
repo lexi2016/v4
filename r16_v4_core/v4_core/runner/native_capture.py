@@ -14,6 +14,7 @@ import stat
 from v4_core.config import V4Config, assert_disk_space
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workflows import SAFE, SHA256, STAGE_CLOCKS, ZONE, aware_timestamp, safe_record, timestamp
+from v4_core.runner.native_d1 import PREPARED_MODE, SOURCE_SCHEMA, prior_session
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.state import json_bytes, publish_bytes, writer_lease
 
@@ -110,7 +111,17 @@ def validate_capture_member(item: dict, day: str, role: str, observed_before: da
             or item.get("capture_mode") != REAL_CAPTURE or item.get("fixture", False) is not False
             or not safe_record(item)):
         raise ValueError("CAPTURE_MEMBER_BINDING_INVALID")
-    observed = timestamp(item.get("observed_at"), day)
+    if item.get("d1_preparation") is True:
+        observed = aware_timestamp(item.get("observed_at"))
+        inputs = item.get("native_d1_inputs")
+        if (role != "pool/d1" or not isinstance(inputs, dict) or inputs.get("schema") != SOURCE_SCHEMA
+                or not isinstance(inputs.get("calendars"), dict) or not inputs["calendars"]
+                or item.get("pools") or observed.date().isoformat() >= day
+                or observed.date().isoformat() not in
+                    {prior_session(day, cal) for cal in inputs["calendars"].values()}):
+            raise ValueError("D1_PREPARATION_CAPTURE_SCOPE_INVALID")
+    else:
+        observed = timestamp(item.get("observed_at"), day)
     try:
         source = datetime.fromisoformat(item["source_timestamp"])
     except (KeyError, TypeError, ValueError) as exc:
@@ -389,7 +400,7 @@ def futu_close_review(day: str, source: dict) -> dict:
 
 def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=False, futu_history=False, hkex=False,
                           hkex_issuers=(), hkex_max_documents=48, admit=False,
-                          materialize=False, clock=_now, open_quote=_open_futu) -> dict:
+                          materialize=False, prepare_d1=False, clock=_now, open_quote=_open_futu) -> dict:
     from v4_core.runner.workflow_owner import _DROP_CONTRACT, _INGRESS_ROLES, WorkflowOwner
 
     day = trade_date(day)
@@ -400,7 +411,11 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     if not acquire and (not materialize or admit):
         raise ValueError("CAPTURE_SOURCE_REQUIRED")
     before = aware_timestamp(clock().isoformat())
-    asof = replay_asof(day, before)
+    if prepare_d1 and (not staged_pin or futu or hkex or not admit or not materialize or
+                       before.date().isoformat() >= day):
+        raise ValueError("D1_PREPARATION_REQUIRES_PRIOR_SESSION_STAGED_POOL")
+    allowed_roles = frozenset({"pool/d1"}) if prepare_d1 else _INGRESS_ROLES
+    asof = before if prepare_d1 else replay_asof(day, before)
     owner = WorkflowOwner(cfg)
     folder = owner.inputs / day
     if not acquire:
@@ -409,7 +424,7 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     if staged_pin:
         if not SHA256.fullmatch(staged_pin):
             raise ValueError("CAPTURE_STAGING_DIGEST_INVALID")
-        payloads, evidence = _staged(folder / "staged", staged_pin, day, asof, _INGRESS_ROLES)
+        payloads, evidence = _staged(folder / "staged", staged_pin, day, asof, allowed_roles)
     if futu:
         if "review/close" in payloads:
             raise ValueError("CAPTURE_CLOSE_SOURCE_AMBIGUOUS")
@@ -432,7 +447,7 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
         else:
             payloads[ROLE] = raw
             evidence[ROLE] = {**receipt, "sha256": sha256(raw).hexdigest()}
-    needed = _INGRESS_ROLES - {role for role in _INGRESS_ROLES if role.startswith("observation/")}
+    needed = allowed_roles - {role for role in allowed_roles if role.startswith("observation/")}
     result = {"trade_date": day, "status": "PARTIAL" if payloads else "CANNOT_CONFIRM",
               "capture_mode": REAL_CAPTURE, "sources": evidence, "errors": errors,
               "missing_roles": sorted(needed - payloads.keys()), "materialization": "NOT_RUN",
@@ -440,7 +455,11 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     if not payloads:
         return result
     export_time = aware_timestamp(clock().isoformat())
-    replay_asof(day, export_time)
+    if prepare_d1:
+        if export_time.date().isoformat() != before.date().isoformat():
+            raise ValueError("D1_PREPARATION_EXECUTION_DATE_CHANGED")
+    else:
+        replay_asof(day, export_time)
     assert_disk_space(cfg.base_dir, cfg.min_free_gib)
     inbox = folder / "inbox"
     if inbox.resolve() != inbox or (inbox / ".r16-writer.lock").resolve() != inbox / ".r16-writer.lock":
@@ -458,7 +477,7 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
             else:
                 publish_bytes(target, raw)
             refs[role] = {"path": relative, "sha256": digest}
-        if any(timestamp(value["observed_at"], day) > export_time for value in evidence.values()):
+        if any(aware_timestamp(value["observed_at"]) > export_time for value in evidence.values()):
             raise ValueError("CAPTURE_OUTPUT_TIME_IN_FUTURE")
         manifest = json_bytes({"schema": _DROP_CONTRACT, "trade_date": day,
                                "capture_owner": "v4_core.native_capture", "exported_at": export_time.isoformat(),
@@ -474,8 +493,12 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     result["drop_sha256"] = digest
     result["exported_at"] = export_time.isoformat()
     if admit:
-        result["admission"] = owner.admit_input_drop(day, digest, asof=export_time)
-    if materialize:
+        result["admission"] = owner.admit_input_drop(day, digest, asof=export_time, prepare_d1=prepare_d1)
+    if prepare_d1:
+        result["materialization"] = owner.prepare_d1(day, asof=export_time)
+        result["status"] = result["materialization"]["status"]
+        result["execution_mode"] = PREPARED_MODE
+    elif materialize:
         replay = replay_native_inputs(cfg, day, executed_at=clock())
         result["materialization"] = replay["materialization"]
         result["missing_roles"] = replay["missing_roles"]

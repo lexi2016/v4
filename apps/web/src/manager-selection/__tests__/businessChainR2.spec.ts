@@ -24,10 +24,7 @@ describe('business chain R2 zero/unknown/due distinctions',()=>{
     expect(row({lanes:[{lane:'STAGE',state:'FAILED',execution_timing:{execution_state:'FAILED',artifact_status:'CANNOT_CONFIRM'}}]},'Stage').state).toBe('失败');
   });
   it('no announcement attempt is not no announcements',()=>{
-    const x=row({},'HKEX独立公告观察');
-    expect(x.state).toBe('未读取');
-    expect(x.detail).toContain('不能解释为未运行或 0 条公告');
-    expect(x.next).toContain('同一目标日期的 HKEX 官方 owner observation/receipt');
+    const x=row({},'HKEX独立公告观察');expect(x.state).toBe('未读取');expect(x.detail).toContain('不能解释为未运行或 0 条公告');expect(x.next).toContain('缺字段不能推断未运行');
   });
 });
 

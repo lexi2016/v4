@@ -8,6 +8,7 @@ from v4_core.contracts.native_stock_evidence import native_stock_evidence, post_
 from v4_core.contracts.workflows import SAFE, STAGE_CLOCKS, WORKFLOWS, ZONE, timestamp
 from v4_core.read_models.vertical import VerticalReads
 from v4_core.read_models.review_evidence import summarize_hk_review
+from v4_core.runner.native_d1 import POOL_MARKETS
 from v4_core.runner.schedule import MAIN_STAGES
 
 READ_ONLY = {**SAFE, "RESEARCH_ONLY": True, "write_performed": False}
@@ -87,7 +88,10 @@ class WorkflowReads:
             all_rows.extend(items)
             pagination = _page(len(items), start, limit)
             pool_pages[lane] = pagination
-            pools.append({"pool_id": lane, "market": market, "status": "READY" if items else "READY_EMPTY",
+            status = data.get("status") or ("READY" if items else "READY_EMPTY")
+            pools.append({"pool_id": lane, "market": market, "status": status,
+                          "data_origin": data.get("data_origin"), "cannot_confirm": data.get("cannot_confirm", []),
+                          "source_binding": data.get("source_binding"),
                           "pool_size": len(items), "page_offset": start, "page_limit": limit,
                           **pagination, "rows": items[start:start + limit]})
         aggregates = {market: list(rows.values()) for market, rows in market_rows.items()}
@@ -97,6 +101,12 @@ class WorkflowReads:
         root_page = _page(len(all_rows), start, limit)
         rejected = record["payload"].get("rejected_pools", {})
         gaps = record["payload"]["cannot_confirm"]
+        unavailable_pools = {
+            name: {"status": "CANNOT_CONFIRM", "row_count": None, "rows": [],
+                   "cannot_confirm": [rejected.get(name) or "NATIVE_D1_OWNER_SOURCE_UNAVAILABLE"]}
+            for name in POOL_MARKETS.keys() - groups.keys()
+            if name in gaps or name in rejected
+        }
         incomplete = bool(gaps or rejected)
         if all_rows:
             result = "PARTIAL_WITH_ROWS" if incomplete else "READY"
@@ -111,8 +121,11 @@ class WorkflowReads:
             "market_totals": {market: len(rows) for market, rows in aggregates.items()},
             "pagination": {**root_page, "arrays": {"unified_rows": root_page,
                            "a_all_pool_rows": a_page, "a_source_only_rows": a_page}, "pools": pool_pages},
-            "source_mode": "NATIVE_D1_PRESELECTION", "cannot_confirm": gaps,
-            "rejected_pools": rejected,
+            "source_mode": "NATIVE_D1_PRESELECTION", "input_fingerprint": record["publication_id"],
+            "cannot_confirm": gaps,
+            "execution_mode": record["execution_mode"],
+            "prepared_evidence_asof": record["payload"].get("prepared_evidence_asof"),
+            "rejected_pools": rejected, "unavailable_pools": unavailable_pools,
             "page": {"page": page, "limit": limit, "offset": start, "total": len(all_rows)}, "write_policy": "read_only",
         }
 
@@ -167,8 +180,14 @@ class WorkflowReads:
         chosen = next((record for record in reversed(records) if record and
                        (not phase or record["payload"]["phase"] == phase.upper())), None)
         if chosen is None:
-            return {**self.metadata, "date": self.compact, "status": "CANNOT_CONFIRM", "lanes": {},
-                    "versions": [], "cannot_confirm": ["NATIVE_MANAGER_PUBLICATION_UNAVAILABLE"]}
+            reason = "NATIVE_MANAGER_PUBLICATION_UNAVAILABLE"
+            unresolved = {
+                key: {"status": "CANNOT_CONFIRM", "count": None, "rows": [],
+                      "cannot_confirm": [reason, f"NATIVE_MANAGER_{key.upper()}_OWNER_EVIDENCE_UNAVAILABLE"]}
+                for key in ("us_mapping", "oversold") if not lane or key == lane.lower()
+            }
+            return {**self.metadata, "date": self.compact, "status": "CANNOT_CONFIRM", "lanes": unresolved,
+                    "versions": [], "cannot_confirm": [reason]}
         lanes = chosen["payload"]["lanes"]
         lane = lane.lower() if lane else None
         versions = {rec["publication_id"]: rec for rec in (*active, chosen)}

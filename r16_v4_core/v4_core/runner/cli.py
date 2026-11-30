@@ -846,6 +846,7 @@ def main(argv: list[str] | None = None) -> int:
     p_collect.add_argument("--local-drop-sha256", help="Digest of an index under the dated staged intake")
     p_collect.add_argument("--admit", action="store_true", help="Admit the packaged drop to the existing owner")
     p_collect.add_argument("--materialize", action="store_true", help="Run the existing owner at the actual time, replay admitted inputs without acquisition flags")
+    p_collect.add_argument("--prepare-d1", action="store_true", help="Prepare one verified next-session D-1 pool without recording a natural run")
 
     p_native_backfill = sub.add_parser("backfill-native", help="Replay exact-date admitted data without live acquisition")
     p_native_backfill.add_argument("--date", required=True)
@@ -947,7 +948,7 @@ def main(argv: list[str] | None = None) -> int:
                                            futu=args.futu_close, futu_history=args.futu_close_history,
                                            hkex=args.hkex_announcements,
                                            hkex_issuers=tuple(args.hkex_issuer), hkex_max_documents=args.hkex_max_documents,
-                                           admit=args.admit, materialize=args.materialize)
+                                           admit=args.admit, materialize=args.materialize, prepare_d1=args.prepare_d1)
         except (EvidenceError, OSError, ValueError, TypeError, KeyError, WriterBusy) as exc:
             result = {"status": "CANNOT_CONFIRM", "reason": str(exc)}
         print(json.dumps(result, ensure_ascii=False))

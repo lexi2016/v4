@@ -19,6 +19,7 @@ from v4_core.contracts.workflows import (
 )
 from v4_core.publications import NativePublications, read_json_file
 from v4_core.runner.evidence import DatedInputs, EvidenceError, FileEvidence, symbol
+from v4_core.runner.native_d1 import POOL_MARKETS as _POOL_MARKETS, PREPARED_MODE, build_d1
 from v4_core.runner.native_capture import (
     REAL_CAPTURE, futu_close_review, replay_asof, role_cutoff, validate_capture_member,
 )
@@ -33,12 +34,6 @@ from v4_core.strategies.manager_us.mapping import run_us_mapping
 from v4_core.strategies.stage_scoring import rank_a_stage_rows, rank_hk_stage_rows
 
 _REVIEW_CLOCKS = ("09:25", "09:35", "10:00", "11:30", "14:00", "15:00")
-_POOL_MARKETS = {
-    "a_share_main_pool": "A", "a_share_research_recommendation_pool": "A",
-    "a_share_fupan_observation_pool": "A", "a_share_video_pool": "A",
-    "a_share_trend_pool": "A", "a_share_bridge_pool": "A", "a_share_quant_pool": "A",
-    "hk_connect_pool": "HK",
-}
 _MANAGER_LANES = ("us_mapping", "oversold", "announcement", "hk_core", "review")
 _MANAGER_PHASE = {"0925": "PREOPEN", "1630": "NEXT_DAY"}
 _CONTRACT = "v4.native_workflow_inputs.v1"
@@ -165,13 +160,39 @@ def _pools(day: str, source: dict) -> dict:
     return {"pools": output, "cannot_confirm": gaps, "rejected_pools": rejected}
 
 
+def _manager_unavailable(reason: str) -> dict:
+    return {"status": "CANNOT_CONFIRM", "count": None, "rows": [], "cannot_confirm": [reason]}
+
+
+def _compute_manager_lane(day: str, phase: str, cutoff: datetime, lane: str, source: dict) -> dict:
+    raw = _object(source, f"NATIVE_MANAGER_{lane.upper()}_INPUT_INVALID")
+    context = validate_context(raw.get("context"))
+    batch = _object(raw.get("batch"), f"NATIVE_MANAGER_{lane.upper()}_BATCH_INVALID")
+    _array(batch.get("records"), f"NATIVE_MANAGER_{lane.upper()}_RECORDS_INVALID")
+    if (trade_date(context["target_date"]) != day or context["phase"] != phase
+            or timestamp(context["cutoff"], day) > cutoff):
+        raise ValueError(f"NATIVE_MANAGER_{lane.upper()}_CONTEXT_DATE_OR_CUTOFF_MISMATCH")
+    mapping = lane == "us_mapping"
+    computed = run_us_mapping(context, batch) if mapping else run_oversold(context, batch)
+    allowed = {"CONDITIONAL_WATCH", "STRICT_WATCH" if mapping else "SELECTED"}
+    rows = [_selection({**record, "market": "HK", "recommendation_status": "WATCH_ONLY"}, day, "HK")
+            for record in computed["rows"] if record.get("symbol") and record.get("decision") in allowed]
+    state = "READY_EMPTY" if computed["state"] == "READY" and not rows else computed["state"]
+    return {
+        "status": state, "rows": rows, "count": len(rows) if state in {"READY", "READY_EMPTY"} else None,
+        "cannot_confirm": computed["gaps"], "data_origin": f"NATIVE_{lane.upper()}_ENGINE",
+        "coverage": computed["coverage"], "diagnostic_rows": computed["rows"],
+    }
+
+
 def _manager(day: str, slot: str, source: dict, stage: dict | None, asof: datetime) -> dict:
     phase = _MANAGER_PHASE.get(slot, "INTRADAY")
-    if phase == "INTRADAY" and stage is None:
+    computed_sources = {"us_mapping": source.get("us_mapping_inputs"), "oversold": source.get("oversold_inputs")}
+    if phase == "INTRADAY" and stage is None and not any(computed_sources.values()):
         raise ValueError("NATIVE_MANAGER_STAGE_PUBLICATION_REQUIRED")
     source_lanes = _object(source.get("lanes", {}), "NATIVE_MANAGER_LANES_UNAVAILABLE")
     stage_hk = stage["payload"]["markets"].get("HK") if stage else None
-    if not (source_lanes or source.get("us_mapping_inputs") or source.get("oversold_inputs") or stage_hk):
+    if not (source_lanes or any(computed_sources.values()) or stage_hk):
         raise ValueError("NATIVE_MANAGER_LANES_UNAVAILABLE")
     if source_lanes.keys() - set(_MANAGER_LANES):
         raise ValueError("NATIVE_MANAGER_LANE_UNKNOWN")
@@ -179,8 +200,7 @@ def _manager(day: str, slot: str, source: dict, stage: dict | None, asof: dateti
     for lane in _MANAGER_LANES:
         evidence = source_lanes.get(lane)
         if evidence is None:
-            output[lane] = {"status": "CANNOT_CONFIRM", "count": None, "rows": [],
-                            "cannot_confirm": [f"MANAGER_SOURCE_UNAVAILABLE:{lane}"]}
+            output[lane] = _manager_unavailable(f"MANAGER_SOURCE_UNAVAILABLE:{lane}")
             continue
         group = _object(evidence, "NATIVE_MANAGER_EVIDENCE_INVALID")
         raw = _array(group.get("rows"), "NATIVE_MANAGER_ROWS_UNAVAILABLE")
@@ -190,52 +210,16 @@ def _manager(day: str, slot: str, source: dict, stage: dict | None, asof: dateti
         output[lane] = {"status": "READY" if rows else "READY_EMPTY", "count": len(rows), "rows": rows,
                         "cannot_confirm": _array(group.get("cannot_confirm", []), "NATIVE_MANAGER_GAPS_INVALID"),
                         "data_origin": "ATTESTED_PRESELECTED_INPUT"}
-    if source.get("us_mapping_inputs") is not None:
-        raw = _object(source["us_mapping_inputs"], "NATIVE_US_MAPPING_INPUT_INVALID")
-        context = _object(raw.get("context"), "NATIVE_US_MAPPING_CONTEXT_INVALID")
-        batch = _object(raw.get("batch"), "NATIVE_US_MAPPING_BATCH_INVALID")
-        if (trade_date(context.get("target_date")) != day or context.get("phase") != phase
-                or timestamp(context.get("cutoff"), day) > asof or context.get("market") != "HK_CONNECT"):
-            raise ValueError("NATIVE_US_MAPPING_CONTEXT_DATE_OR_CUTOFF_MISMATCH")
-        if "us_mapping" in source_lanes:
-            raise ValueError("NATIVE_US_MAPPING_AMBIGUOUS_SOURCE")
-        computed = run_us_mapping(context, batch)
-        rows = []
-        for record in computed["rows"]:
-            if not record.get("symbol") or record.get("decision") not in {"CONDITIONAL_WATCH", "STRICT_WATCH"}:
-                continue
-            rows.append(_selection({**record, "market": "HK",
-                                    "recommendation_status": "WATCH_ONLY"}, day, "HK"))
-        completeness = computed["state"]
-        gaps = computed.get("coverage", {}).get("gaps", [])
-        output["us_mapping"] = {
-            "status": completeness, "rows": rows, "count": len(rows) if completeness in {"READY", "READY_EMPTY"} else None,
-            "cannot_confirm": gaps, "data_origin": "NATIVE_US_MAPPING_ENGINE",
-            "coverage": computed.get("coverage"), "diagnostic_rows": computed["rows"],
-        }
-    if source.get("oversold_inputs") is not None:
-        if "oversold" in source_lanes:
-            raise ValueError("NATIVE_OVERSOLD_AMBIGUOUS_SOURCE")
-        raw = _object(source["oversold_inputs"], "NATIVE_OVERSOLD_INPUT_INVALID")
-        context = validate_context(raw.get("context"))
-        batch = _object(raw.get("batch"), "NATIVE_OVERSOLD_BATCH_INVALID")
-        _array(batch.get("records"), "NATIVE_OVERSOLD_RECORDS_INVALID")
-        if (trade_date(context["target_date"]) != day or context["phase"] != phase
-                or timestamp(context["cutoff"], day) > asof):
-            raise ValueError("NATIVE_OVERSOLD_CONTEXT_DATE_OR_CUTOFF_MISMATCH")
-        computed = run_oversold(context, batch)
-        rows = [
-            _selection({**record, "market": "HK", "recommendation_status": "WATCH_ONLY"}, day, "HK")
-            for record in computed["rows"]
-            if record.get("symbol") and record.get("decision") in {"SELECTED", "CONDITIONAL_WATCH"}
-        ]
-        state = computed["state"]
-        output["oversold"] = {
-            "status": "READY_EMPTY" if state == "READY" and not rows else state,
-            "count": len(rows) if state in {"READY", "READY_EMPTY"} else None, "rows": rows,
-            "cannot_confirm": computed["gaps"], "data_origin": "NATIVE_OVERSOLD_ENGINE",
-            "coverage": computed["coverage"], "diagnostic_rows": computed["rows"],
-        }
+    for lane, raw in computed_sources.items():
+        if raw is None:
+            continue
+        if lane in source_lanes:
+            output[lane] = _manager_unavailable(f"NATIVE_MANAGER_{lane.upper()}_AMBIGUOUS_SOURCE")
+            continue
+        try:
+            output[lane] = _compute_manager_lane(day, phase, asof, lane, raw)
+        except (EvidenceError, ValueError, TypeError, AttributeError, KeyError) as exc:
+            output[lane] = _manager_unavailable(str(exc))
     if stage_hk is not None and "hk_core" not in source_lanes:
         state = stage_hk["data_completeness"]
         rows = stage_hk["rows"]
@@ -259,14 +243,16 @@ class WorkflowOwner:
             raise ValueError("NATIVE_INPUT_ROOT_MUST_BE_LOCAL")
         self.publications = NativePublications(cfg.data_dir, cfg.logs_dir)
 
-    def admit_input_drop(self, day: str, expected_sha256: str, *, asof: datetime) -> dict:
+    def admit_input_drop(self, day: str, expected_sha256: str, *, asof: datetime, prepare_d1: bool = False) -> dict:
         """Admit a date-bound collector drop identified by an independently supplied digest."""
         if not self.config.enable_native_workflows or self.config.api_host != "127.0.0.1" or self.config.api_port != 18874:
             raise ValueError("NATIVE_WORKFLOW_INGRESS_REQUIRES_ISOLATED_18874")
         day = trade_date(day)
         require_capture_config(self.config, day, roles=_INGRESS_ROLES)
         acquired_asof = aware_timestamp(asof.isoformat())
-        asof = replay_asof(day, acquired_asof)
+        if prepare_d1 and not acquired_asof.date().isoformat() < day:
+            raise ValueError("D1_PREPARATION_TARGET_NOT_FUTURE")
+        asof = acquired_asof if prepare_d1 else replay_asof(day, acquired_asof)
         if not SHA256.fullmatch(expected_sha256):
             raise ValueError("NATIVE_WORKFLOW_DROP_DIGEST_UNPINNED")
         folder = self.inputs / day
@@ -276,12 +262,14 @@ class WorkflowOwner:
         if (actual != expected_sha256 or drop.get("schema") != _DROP_CONTRACT
                 or trade_date(drop.get("trade_date")) != day
                 or not drop.get("capture_owner") or not isinstance(drop["capture_owner"], str)
-                or not date.fromisoformat(day) <= exported.date() or exported > acquired_asof
+                or (not prepare_d1 and exported.date().isoformat() < day) or exported > acquired_asof
                 or not safe_record(drop)):
             raise ValueError("NATIVE_WORKFLOW_DROP_INVALID")
         sources = _object(drop.get("sources"), "NATIVE_WORKFLOW_DROP_SOURCES_INVALID")
         if not sources or not set(sources) <= _INGRESS_ROLES:
             raise ValueError("NATIVE_WORKFLOW_DROP_ROLES_INVALID")
+        if prepare_d1 and set(sources) != {"pool/d1"}:
+            raise ValueError("D1_PREPARATION_REQUIRES_POOL_ONLY")
         for role, ref in sources.items():
             ref = _object(ref, "NATIVE_WORKFLOW_DROP_REFERENCE_INVALID")
             digest = ref.get("sha256")
@@ -289,7 +277,9 @@ class WorkflowOwner:
                     or ref.get("path") != f"inbox/payloads/{digest}.json"):
                 raise ValueError("NATIVE_WORKFLOW_DROP_PAYLOAD_NOT_CONTENT_ADDRESSED")
             data, _ = self._source(day, role, ref, asof)
-            if timestamp(data["observed_at"], day) > exported:
+            if aware_timestamp(data["observed_at"]) > exported or (
+                prepare_d1 and data.get("d1_preparation") is not True
+            ):
                 raise ValueError("NATIVE_WORKFLOW_DROP_CONTAINS_LATER_DATA")
         assert_disk_space(self.config.base_dir, self.config.min_free_gib)
         current_path = folder / "manifest.json"
@@ -323,11 +313,13 @@ class WorkflowOwner:
             raise ValueError("NATIVE_WORKFLOW_INPUT_PATH_INVALID")
         data, digest = read_json_file(self.inputs, Path(day) / path)
         if (binding.get("sha256") != digest or trade_date(data.get("trade_date")) != day
-                or data.get("role") != role or timestamp(data.get("observed_at"), day) > asof
+                or data.get("role") != role or aware_timestamp(data.get("observed_at")) > asof
                 or not safe_record(data)):
             raise ValueError("NATIVE_WORKFLOW_INPUT_BINDING_INVALID")
         if "capture_mode" in data or "source_timestamp" in data or data.get("fixture") is True:
             validate_capture_member(data, day, role, asof)
+        else:
+            timestamp(data.get("observed_at"), day)
         return data, digest
 
     def _project(self, day: str, role: str, binding: dict, asof: datetime) -> tuple[str, str, dict, str]:
@@ -336,14 +328,32 @@ class WorkflowOwner:
         if kind in {"stage", "observation"}:
             payload = _stage(day, slot, source, asof, afterfact=kind == "observation")
         elif kind == "pool" and slot == "d1":
-            payload = _pools(day, source) if source.get("pools") else {"pools": {}, "cannot_confirm": list(_POOL_MARKETS)}
+            if source.get("native_d1_inputs") is not None:
+                if source.get("pools"):
+                    raise ValueError("NATIVE_D1_SOURCE_AMBIGUOUS")
+                pools, rejected = build_d1(day, source["native_d1_inputs"], asof)
+                payload = {
+                    "pools": pools,
+                    "cannot_confirm": sorted(set(_POOL_MARKETS) - pools.keys()) +
+                        [f"{key}:{gap}" for key, data in pools.items() for gap in data["cannot_confirm"]] +
+                        [f"{key}:{value}" for key, value in rejected.items()],
+                    "rejected_pools": rejected,
+                }
+            else:
+                payload = _pools(day, source) if source.get("pools") else {"pools": {}, "cannot_confirm": list(_POOL_MARKETS)}
             if source.get("a_session_binding") is not None:
-                research, inputs = self._research_pool(day, source["a_session_binding"], asof)
+                prepare = asof.date().isoformat() < day
+                research, inputs = self._research_pool(day, source["a_session_binding"], asof, prepare=prepare)
                 key = "a_share_research_recommendation_pool"
                 if inputs:
                     payload["pools"][key] = {"market": "A", "rows": research, "source_publication_ids": inputs,
                                              "data_origin": "NATIVE_HOURLY_RECOMMENDATION_WINDOW"}
                     payload["cannot_confirm"] = [gap for gap in payload["cannot_confirm"] if gap != key]
+                    if prepare:
+                        reason = "D1_RESEARCH_OPENING_WINDOW_NOT_COMPLETE"
+                        payload["pools"][key].update(status="PARTIAL_WITH_ROWS" if research else "PARTIAL",
+                                                      cannot_confirm=[reason])
+                        payload["cannot_confirm"].append(f"{key}:{reason}")
                     digest = sha256(json_bytes({"source": digest, "research": inputs})).hexdigest()
             if not payload["pools"]:
                 raise ValueError("NATIVE_PRESELECTION_POOLS_UNAVAILABLE")
@@ -445,7 +455,7 @@ class WorkflowOwner:
                 "market_articles": _array(source.get("morning_news", []), "NATIVE_MORNING_NEWS_INVALID"),
                 "machine_cards": _array(source.get("machine_cards", []), "NATIVE_MACHINE_CARDS_INVALID")}
 
-    def _research_pool(self, day: str, binding: dict, asof: datetime) -> tuple[list, list]:
+    def _research_pool(self, day: str, binding: dict, asof: datetime, *, prepare: bool = False) -> tuple[list, list]:
         """Preserve the source producer's prior-session-to-opening-window convention."""
         prior_day = trade_date(binding.get("prior_session"))
         first_day, last_day = date.fromisoformat(prior_day), date.fromisoformat(day)
@@ -460,8 +470,9 @@ class WorkflowOwner:
             raise ValueError("NATIVE_D1_CALENDAR_SESSION_COVERAGE_INVALID")
         start = datetime.combine(first_day, time(0) if span > 1 else time(8, 30), ZONE)
         end = datetime.combine(last_day, time(9) if span > 1 else time(8, 30), ZONE)
-        if asof < end:
+        if asof < end and not prepare:
             raise ValueError("NATIVE_D1_RESEARCH_CUTOFF_NOT_REACHED")
+        end = min(end, asof)
         articles, references = {}, []
         for session in sessions:
             archive = session["trade_date"]
@@ -595,6 +606,28 @@ class WorkflowOwner:
             return digest
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return None
+
+    def prepare_d1(self, day: str, *, asof: datetime) -> dict:
+        """Publish only prior-session D-1 evidence ahead of an authorized target."""
+        day = trade_date(day)
+        require_capture_config(self.config, day, roles=frozenset({"pool/d1"}))
+        asof = aware_timestamp(asof.isoformat())
+        if asof.date().isoformat() >= day:
+            raise ValueError("D1_PREPARATION_TARGET_NOT_FUTURE")
+        role = "pool/d1"
+        binding = self._manifest(day)[role]
+        source, _ = self._source(day, role, binding, asof)
+        if source.get("d1_preparation") is not True or not source.get("native_d1_inputs"):
+            raise ValueError("D1_PREPARATION_SOURCE_NOT_ATTESTED")
+        kind, slot, payload, digest = self._project(day, role, binding, asof)
+        payload["target_date"] = day
+        payload["prepared_evidence_asof"] = asof.isoformat()
+        record = self.publications.publish(day, kind, slot, payload, input_sha256=digest,
+            observed_at=asof.isoformat(), mode=PREPARED_MODE, run_id=f"prepared-d1-{digest[:16]}")
+        return {"trade_date": day, "status": self.product_status(record), "execution_mode": record["execution_mode"],
+                "publication_id": record["publication_id"],
+                "counts": {lane: len(value["rows"]) for lane, value in record["payload"]["pools"].items()},
+                "cannot_confirm": record["payload"]["cannot_confirm"], **SAFE}
 
     @staticmethod
     def product_status(record: dict | None) -> str:

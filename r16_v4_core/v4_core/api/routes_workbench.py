@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Query
 from v4_core.api.workflows import stock_symbol, workflow_reads
 from v4_core.api.workbench_formula_groups import FORMULA_LABELS, list_formula_days, read_formula_day
 from v4_core.runner.slots import SIX_SLOT_DEFS
+from v4_core.runner.state import json_bytes
 from v4_core.contracts.publication import trade_date
 from v4_core.storage.db import V4Store, normalize_symbol
 from v4_core.strategies.indicators import compute_zhixing_lines
@@ -163,7 +164,61 @@ def _build_chart_response(
     }
 
 
-def build_workbench_router(store: V4Store, publication_index=None, *, native=False) -> APIRouter:
+def _native_workbench_day(record: dict, executions: list[dict]) -> dict[str, Any]:
+    """Expose verified date evidence while leaving both formula groups unassessed."""
+    source_date = record["trade_date"]
+    revision = record["publication_id"]
+    statuses = {item["slot_id"]: item["status"] for item in executions}
+    return {
+        "schema": "RESEARCH_SYSTEM_DAY_V1",
+        "source_date": source_date,
+        "observation_date": compute_observation_date(source_date),
+        "observation_date_basis": "NEXT_WEEKDAY_PROJECTION",
+        "revision": revision,
+        "generation": revision,
+        "input_sha256": record["input_sha256"],
+        "numeric_manifest": {
+            "path": f"v4_core://publications/{source_date}/pool/d1/{revision}.json",
+            "sha256": hashlib.sha256(json_bytes(record)).hexdigest(),
+        },
+        "count": 0,
+        "scope_count": 0,
+        "rows": [],
+        "formula_review": "PENDING",
+        "chart_review": "UNKNOWN_NOT_REVIEWED",
+        "formula_groups": {
+            "labels": FORMULA_LABELS,
+            "group_counts": dict.fromkeys(FORMULA_LABELS),
+            "status": "CANNOT_CONFIRM_NOT_MATERIALIZED",
+        },
+        "workflow": [
+            {"label": slot["slot_name"], "status": statuses.get(slot["slot_id"], "NOT_MATERIALIZED")}
+            for slot in SIX_SLOT_CONTRACT
+        ],
+        "materials": [],
+        "reference_links": [],
+        "source_close_reference": {"source_date": source_date, "basis": "CANNOT_CONFIRM"},
+        "status": "CANNOT_CONFIRM",
+        "cannot_confirm": ["NATIVE_WORKBENCH_FORMULA_GROUPS_UNAVAILABLE", "NATIVE_WORKBENCH_SOURCE_CLOSE_UNBOUND"],
+        "native_evidence": {
+            "kind": "pool",
+            "slot": "d1",
+            "publication_id": revision,
+            "observed_at": record["observed_at"],
+            "execution_mode": record["execution_mode"],
+            "pools": {
+                name: {"row_count": len(pool["rows"]), "status": pool.get("status", "CANNOT_CONFIRM")}
+                for name, pool in record["payload"]["pools"].items()
+            },
+        },
+        "RESEARCH_ONLY": True,
+        "production_allowed": False,
+        "buy_gate_updated": False,
+        "orders_sent": False,
+    }
+
+
+def build_workbench_router(store: V4Store, publication_index=None, *, native=False, default_ui_compat=False) -> APIRouter:
     router = APIRouter(prefix="/api/v4/research", tags=["research-workbench"])
     formula_root = store.db_path.parent / "workbench_formula_groups"
 
@@ -176,9 +231,17 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             if revision is not None and revision != formula_day["revision"]:
                 raise HTTPException(status_code=404, detail=f"WORKBENCH_REVISION_NOT_MATERIALIZED:{source_date}")
             return formula_day
-        if revision is not None and revision != SQLITE_CURRENT_REVISION:
+        if revision not in (None, SQLITE_CURRENT_REVISION):
+            if default_ui_compat:
+                record = publication_index.native.read(source_date, "pool", "d1", publication_id=revision)
+                if record is not None:
+                    return _native_workbench_day(record, store.get_slot_executions(source_date))
             raise HTTPException(status_code=404, detail=f"WORKBENCH_REVISION_NOT_MATERIALIZED:{source_date}")
         scores = store.get_workbench_scores(source_date)
+        if not scores and default_ui_compat and revision is None:
+            record = publication_index.native.read(source_date, "pool", "d1")
+            if record is not None:
+                return _native_workbench_day(record, store.get_slot_executions(source_date))
         if not scores:
             raise HTTPException(status_code=404, detail=f"WORKBENCH_DATE_NOT_MATERIALIZED:{source_date}")
 
@@ -504,7 +567,14 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
     def get_workbench_history():
         formula_days = list_formula_days(formula_root)
         sqlite_dates = {source_date for source_date in store.list_workbench_dates() if _canonical_source_date(source_date)}
-        dates = sorted(sqlite_dates | formula_days.keys(), reverse=True)
+        native_days = {}
+        if default_ui_compat:
+            for day in publication_index.native.dates_for("pool", "d1"):
+                if day not in formula_days and day not in sqlite_dates:
+                    record = publication_index.native.read(day, "pool", "d1")
+                    if record is not None:
+                        native_days[day] = record["publication_id"]
+        dates = sorted(sqlite_dates | formula_days.keys() | native_days.keys(), reverse=True)
         days = []
         for source_date in dates:
             formula_day = formula_days.get(source_date)
@@ -523,7 +593,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                 "source_date": source_date,
                 "observation_date": observation_date,
                 "observation_date_basis": "NEXT_WEEKDAY_PROJECTION",
-                "revision": SQLITE_CURRENT_REVISION,
+                "revision": native_days.get(source_date, SQLITE_CURRENT_REVISION),
             })
         return {"dates": dates, "rows": [{"source_date": d} for d in dates], "count": len(dates), "days": days}
 

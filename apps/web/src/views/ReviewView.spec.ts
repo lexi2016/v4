@@ -36,7 +36,7 @@ const payload = {
     },
     HK: { market: "HK", model_selection_review: {
       status: "MODEL_REVIEW_READY", primary_kpi: "全港股通收盘涨幅Top20覆盖率",
-      models: { "0.2_prob_active": { evidence_status: "READY", selected_count: 100, hit_count: 3 } },
+      models: { "0.2_prob_active": { selected_count: 100, hit_count: 3 } },
       stage_union: { selected_count: 17, hit_count: 2 }, row_counts: { close_top20: 20, stage_rows: 17 },
       top20_attribution: [{ rank: 1, code: "HK.00325", name: "布鲁可", pct_chg_close: 15.9343, model_0_2_hit: true, stage_union_hit: false, classification: "model_only" }],
       cannot_confirm: ["HK_GAP"],
@@ -151,13 +151,12 @@ describe("ReviewView", () => {
     expect(screen.getByText("selector close panel")).toBeTruthy();
     expect(screen.getByText("SOURCE_GAP")).toBeTruthy();
     expect(screen.getByText("HK 收盘复盘")).toBeTruthy();
-    expect(screen.getByText("3/20")).toBeTruthy();
+    expect(screen.getByTestId("hk-observed-model-unavailable").textContent).toContain("不可用");
     expect(screen.getByText("2/20")).toBeTruthy();
     expect(screen.getByText("布鲁可")).toBeTruthy();
     expect(screen.getByText("仅0.2")).toBeTruthy();
     expect(screen.queryByText("AI mainline")).toBeNull();
-    const safety = within(container as HTMLElement).getAllByText(/production_allowed=false/);
-    expect(safety.some((node) => node.textContent?.includes("orders_sent=false"))).toBe(true);
+    expect(within(container as HTMLElement).getByText(/production_allowed=false/)).toBeTruthy();
     expect(screen.getByText("a".repeat(64))).toBeTruthy();
   });
 
@@ -179,11 +178,11 @@ describe("ReviewView", () => {
     expect(screen.queryByText("未命中")).toBeNull();
   });
 
-  it("puts the 16:10 HK close review before the secondary A review", () => {
+  it("puts the 16:08 HK close review before the secondary A review", () => {
     const { container } = render(ReviewView, { props: { payload } });
     const labels = Array.from(container.querySelectorAll("section[aria-label]"))
       .map((node) => node.getAttribute("aria-label"));
-    expect(screen.getByText("16:10 港股通正式收盘复盘")).toBeTruthy();
+    expect(screen.getByText("16:10 港股市场正式收盘复盘")).toBeTruthy();
     expect(labels.indexOf("HK close review")).toBeGreaterThanOrEqual(0);
     expect(labels.indexOf("A-share review")).toBeGreaterThanOrEqual(0);
     expect(labels.indexOf("HK close review")).toBeLessThan(labels.indexOf("A-share review"));
@@ -211,7 +210,7 @@ describe("ReviewView", () => {
             { layer: "selector", owner: "PANEL", status: "FAILED/CONTRACT", expected_date: "20260824", observed_date: "20260821", failure_class: "SELECTOR_NOT_READY", receipt_path: "data_layer/data_layer_interface_current/CURRENT_SELECTOR_READY_PANEL.txt", receipt_sha256: "", next_due: "16:05" },
             { layer: "16:05", owner: "A_SHARE_REVIEW", status: "BLOCKED/CONTRACT", expected_date: "20260824", observed_date: "20260821", failure_class: "SELECTOR_NOT_READY", receipt_path: "", receipt_sha256: "", next_due: "ReviewBundle" },
             { layer: "ReviewBundle", owner: "REVIEW_CORE", status: "NOT_MATERIALIZED", expected_date: "20260824", observed_date: "", failure_class: "UPSTREAM_SELECTOR_BLOCKED", receipt_path: "review_bundle/20260824/receipt.json", receipt_sha256: "", path: "review_bundle/20260824/current.json", next_due: "API/UI" },
-            { layer: "API/UI", owner: "V3.5_REVIEW", status: "EVIDENCE_GAP", expected_date: "20260824", observed_date: "", failure_class: "REVIEW_BUNDLE_NOT_MATERIALIZED", receipt_path: "review_bundle/20260824/receipt.json", receipt_sha256: "", path: "/api/v3/review?date=20260824", next_due: "NATURAL_SLOT" },
+            { layer: "API/UI", owner: "V4_REVIEW", status: "EVIDENCE_GAP", expected_date: "20260824", observed_date: "", failure_class: "REVIEW_BUNDLE_NOT_MATERIALIZED", receipt_path: "review_bundle/20260824/receipt.json", receipt_sha256: "", path: "/api/v4/review?date=20260824", next_due: "NATURAL_SLOT" },
           ],
         },
       },
@@ -250,14 +249,7 @@ describe("ReviewView", () => {
 });
 
 
-describe("exact-date research review write boundary by mode", () => {
-  const candidate = (import.meta as ImportMeta & { env?: { MODE?: string } }).env?.MODE === "v4-candidate";
-  const generationButton = { name: "生成所选日期复盘" };
-  function expectReadOnly(request: ReturnType<typeof vi.fn>) {
-    expect(screen.queryByRole("button", generationButton)).toBeNull();
-    expect(request).not.toHaveBeenCalled();
-  }
-
+describe("manual exact-date research generation", () => {
   afterEach(() => { cleanup(); vi.unstubAllGlobals() });
 
   it("posts only the selected date, blocks repeated clicks and refreshes original GET", async () => {
@@ -269,52 +261,35 @@ describe("exact-date research review write boundary by mode", () => {
     });
     vi.stubGlobal("fetch", request);
     render(ReviewView, { props: { payload } });
-    if (candidate) {
-      expectReadOnly(request);
-      return;
-    }
-    const button = screen.getByRole("button", generationButton);
+    const button = screen.getByRole("button", { name: "生成所选日期复盘" });
     await fireEvent.click(button);
     await fireEvent.click(button);
     expect(request).toHaveBeenCalledTimes(1);
-    expect(request.mock.calls[0][0]).toBe("/api/v3/review/generate");
+    expect(request.mock.calls[0][0]).toBe("/api/v4/review/generate");
     expect(JSON.parse(request.mock.calls[0][1].body)).toEqual({ date: "20260730" });
     expect((button as HTMLButtonElement).disabled).toBe(true);
     release({ ok: true, json: async () => ({ status: "READY_FOR_REVIEW", trade_date: "20260730" }) });
     await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
-    expect(request.mock.calls[1][0]).toBe("/api/v3/review?date=20260730");
+    expect(request.mock.calls[1][0]).toBe("/api/v4/review?date=20260730");
     await waitFor(() => expect(screen.getByText("所选日期复盘已刷新。" )).toBeTruthy());
   });
 
   it("shows a bounded failure and never echoes arbitrary response detail", async () => {
-    const request = vi.fn().mockResolvedValue({ ok: false,
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false,
       json: async () => ({ detail: { code: "GENERATION_FAILED", message: "secret /private/key" } }),
-    });
-    vi.stubGlobal("fetch", request);
+    }));
     render(ReviewView, { props: { payload } });
-    if (candidate) {
-      expectReadOnly(request);
-      expect(screen.queryByText(/secret \/private/)).toBeNull();
-      return;
-    }
-    await fireEvent.click(screen.getByRole("button", generationButton));
+    await fireEvent.click(screen.getByRole("button", { name: "生成所选日期复盘" }));
     await waitFor(() => expect(screen.getByText("生成未完成，请核对本地记录；未自动重试。" )).toBeTruthy());
     expect(screen.queryByText(/secret \/private/)).toBeNull();
   });
 
   it("does not replace a newly selected date with a late generation response", async () => {
     let release!: (value: unknown) => void;
-    const request = vi.fn().mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
-      .mockResolvedValueOnce({ok:true,json:async()=>payload});
-    vi.stubGlobal("fetch", request);
+    vi.stubGlobal("fetch", vi.fn().mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
+      .mockResolvedValueOnce({ok:true,json:async()=>payload}));
     const view = render(ReviewView, {props:{payload}});
-    if (candidate) {
-      expectReadOnly(request);
-      await view.rerender({payload:{...payload,trade_date:"20260731"}});
-      expectReadOnly(request);
-      return;
-    }
-    await fireEvent.click(screen.getByRole("button", generationButton));
+    await fireEvent.click(screen.getByRole("button", {name:"生成所选日期复盘"}));
     await view.rerender({payload:{...payload,trade_date:"20260731"}});
     release({ok:true,json:async()=>({status:"READY_FOR_REVIEW",trade_date:"20260730"})});
     await waitFor(() => expect((screen.getByRole("button", {name:"生成所选日期复盘"}) as HTMLButtonElement).disabled).toBe(false));

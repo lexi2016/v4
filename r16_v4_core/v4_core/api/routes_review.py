@@ -25,7 +25,7 @@ def _catalog_date(raw: str) -> str:
     return iso.replace("-", "") if parsed.isoformat() == iso else ""
 
 
-def build_review_router(store: V4Store, publication_index=None, *, native=False, sop_root=None) -> APIRouter:
+def build_review_router(store: V4Store, publication_index=None, *, native=False, sop_root=None, default_ui_compat=False) -> APIRouter:
     router = APIRouter(tags=["review-status"])
 
     @router.get("/readyz")
@@ -54,6 +54,19 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             """):
                 if normalized := _catalog_date(raw):
                     days[lane].add(normalized)
+        if default_ui_compat:
+            for day in publication_index.native.dates_for("pool", "d1"):
+                publication = publication_index.resolve(day)
+                if "d1" not in publication.owned["pool"]:
+                    continue
+                compact = _catalog_date(day)
+                days["pool"].add(compact)
+                if publication.owned_stages:
+                    days["stage"].add(compact)
+                if publication.research is not None:
+                    days["research"].add(compact)
+                if publication.owned["review"]:
+                    days["review"].add(compact)
         stage_dates = sorted(day for day in days["stage"] if day <= today)
         trading_days = days["market"] | set(stage_dates) | days["pool"] | days["review"]
         evidence_days = trading_days | days["research"]

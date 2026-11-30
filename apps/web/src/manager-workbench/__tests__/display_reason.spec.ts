@@ -68,7 +68,7 @@ describe("saved daily US mapping uncertainty", () => {
     render(Workbench);
     await screen.findByText(/候选来源记录 60 条/);
     expect(screen.getByText(/全量关系目录 1003 条 \/ 667 只/)).toBeTruthy();
-    expect(screen.getByText(/目录只用于检索，不计入候选、评估计数或合并结论/)).toBeTruthy();
+    expect(screen.getByText(/仍独立于普通美股候选计数与合并结论/)).toBeTruthy();
     expect(screen.getByText(/日常输入合同 VERIFIED · 模式 MANUAL · 港股目标日 20261020 · 美股来源会话 20261016/)).toBeTruthy();
     expect(screen.getByText(/目标日资格 CANNOT_CONFIRM/)).toBeTruthy();
     const cutoffLabel = screen.getByText("研究截止").parentElement?.textContent;

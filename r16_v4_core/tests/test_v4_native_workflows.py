@@ -271,6 +271,7 @@ def test_manager_oversold_raw_production_and_historical_reopen(tmp_path):
               "volume_history5": [{**units, "session": key, "volume": 100} for key in history[-5:]], **units}
     bindings["manager/0940"] = _write_payload(root, "manager-raw.json", {
         "trade_date": day, "role": "manager/0940", "observed_at": f"{day}T09:40:01+08:00", **SAFE,
+        "us_mapping_inputs": {"context": {"market": "A_SHARE"}, "batch": {"records": []}},
         "oversold_inputs": {
             "context": {"target_date": "20261130", "market": "HK_CONNECT", "phase": "INTRADAY",
                         "trigger": "SCHEDULED", "cutoff": seen, "source_sessions": {}, "scope_refs": {},
@@ -289,6 +290,8 @@ def test_manager_oversold_raw_production_and_historical_reopen(tmp_path):
     assert data["lanes"]["oversold"]["count"] == 1
     assert data["lanes"]["oversold"]["rows"][0]["metrics"]["volume_ratio"] == "1.5"
     assert data["lanes"]["oversold"]["rows"][0]["recommendation_status"] == "WATCH_ONLY"
+    assert data["lanes"]["us_mapping"]["cannot_confirm"] == ["MWB_MARKET"]
+    assert data["lanes"]["us_mapping"]["count"] is None
     assert data["lanes"]["hk_core"]["publication_id"] == data["stage_publication_id"]
     assert data["lanes"]["announcement"]["count"] is None
     reopened = client.get("/api/v4/manager-workbench/days/20261130", params={"run_id": data["run_id"]}).json()

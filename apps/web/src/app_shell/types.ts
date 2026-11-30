@@ -12,7 +12,7 @@ export type StageDefinition = { id: string; label: string; timeline: string };
 
 export type DateResponse = {
   default_date: string; stage_dates: string[]; review_dates?: string[]; research_dates?: string[]; future_target_dates: string[];
-  dates?: string[]; navigation_date?: string; navigation_timezone?: string;
+  dates?: string[]; system_date?: string; navigation_date?: string; navigation_timezone?: string;
   hk_observation_only_dates?: string[];
   runtime_identity?: { status: string; release_id: string; process_status: string };
 };
@@ -39,6 +39,7 @@ export type PoolPagination = {
   pools?: Record<string, PoolPageEntry>;
 };
 export type PoolResponse = {
+  input_fingerprint?: string;
   trade_date?: string; requested_date?: string; selected_date?: string;
   data_status: string; rows: PoolRow[]; a_all_pool_rows?: PoolRow[];
   a_all_pool_row_count?: number; a_source_only_row_count?: number; unified_row_count?: number;
@@ -47,9 +48,6 @@ export type PoolResponse = {
   hk_pool_version?: string; hk_pool_role?: string; blocking_reasons: string[];
 };
 export type StageRow = {
-  publication_id?: string; canonical_symbol?: string; source_verified?: boolean;
-  data_completeness?: string; execution_mode?: string | null;
-  data_cutoff?: string | null; news_article_count?: number | null; news_evidence_status?: string;
   market?: string; code?: string; symbol?: string; stock_code?: string; name?: string; stock_name?: string;
   rank?: number | string; stage_rank?: number | string; pool_rank?: number | string;
   score?: number; stage_score?: number; stage_rtdata_score?: number;
@@ -59,10 +57,11 @@ export type StageRow = {
   latest_research_slot?: string; news_quality_score?: number; research_quality_score?: number;
   news_research_reason?: string; source_health?: string;
   news_missing_reason?: string; research_missing_reason?: string;
-  news_link?: {
-    score: number; article_count: number; mode: string; cutoff?: string;
-    articles?: { source_title?: string; source_url?: string; published_at?: string; logic_excerpt?: string }[];
-  };
+  news_link?: { score: number; article_count: number; mode: string; cutoff?: string;
+    articles?: { source_title?: string; source_url?: string; published_at?: string; logic_excerpt?: string }[] };
+  research_link?: { score: number; slot: string; trade_date: string; available_at?: string; mode: string };
+  research_context_check?: { status: string; reason: string; trade_date: string; cutoff: string; slot?: string };
+  structure_missing_reason?: string;
   cannot_confirm?: string[]; data_level?: string; recommendation_status?: string;
   support_primary_price?: number | string; pressure_price?: number | string;
   invalidation_price?: number | string;
@@ -135,7 +134,7 @@ export type StageExecutionEvidence = {
   cannot_confirm?: string[];
 };
 export type StageWorkbench = {
-  ok?: boolean; trade_date?: string; status?: string; publication_id?: string;
+  ok?: boolean; trade_date?: string; status?: string;
   selection_markets?: StageSelectionMarkets;
   execution_evidence?: StageExecutionEvidence;
   cannot_confirm?: string[];
@@ -143,7 +142,7 @@ export type StageWorkbench = {
   stage: { stage_id: string; label?: string; window?: string; status: string; display_status: string; cannot_confirm?: string[] };
   markets?: { A?: MarketSummary; HK?: MarketSummary };
   unified_rows: StageRow[];
-  selected_a_rows: number | null; selected_hk_rows: number | null; selected_total_rows: number | null;
+  selected_a_rows: number; selected_hk_rows: number | null; selected_total_rows: number | null;
   selection_mode: string; response_source?: string; reference_snapshot?: boolean;
   opening_second_filter?: OpeningSecondFilter;
   stage_lineage?: StageLineage;
@@ -166,10 +165,31 @@ export type StageLineage = {
   recovery?: StageLineageBranch;
   cannot_confirm?: string[];
 };
+export type StageTimelinePayload = {
+  schema_version?: string;
+  trade_date?: string;
+  stage_id?: string;
+  status?: string;
+  stage: StageWorkbench["stage"];
+  markets?: { A?: MarketSummary; HK?: MarketSummary };
+  execution_evidence?: StageExecutionEvidence;
+  selected_a_rows: number;
+  selected_hk_rows: number | null;
+  selected_total_rows?: number | null;
+  selection_mode?: string;
+  snapshot_reselection?: {
+    status?: string;
+    markets?: { A_SHARE?: { mode?: string; selected_rows?: number; captured_at?: string } };
+  } | null;
+  snapshot_recovery?: {
+    status?: string;
+    markets?: { A_SHARE?: { mode?: string; observed_rows?: number; captured_at?: string } };
+  } | null;
+};
 export type StageTimelineSnapshot = {
   date: string;
   loading: boolean;
-  payload?: StageWorkbench;
+  payload?: StageTimelinePayload;
   error?: string;
 };
 export type ReviewMetric = ContractReviewMetric;

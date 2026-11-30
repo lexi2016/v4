@@ -19,7 +19,7 @@ function hitTop20(hitCount?: number | null) {
 }
 
 function percent(value?: number) {
-  return typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(3).replace(/\.?0+$/, "")}%` : "—";
+  return typeof value === "number" ? `${value.toFixed(3).replace(/\.?0+$/, "")}%` : "缺证";
 }
 
 function classification(value?: string) {
