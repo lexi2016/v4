@@ -4,6 +4,7 @@ from hashlib import sha256
 from pathlib import Path
 import re
 
+from v4_core.contracts.native_stock_evidence import native_stock_evidence, post_close_quote
 from v4_core.contracts.workflows import SAFE, STAGE_CLOCKS, WORKFLOWS, ZONE, timestamp
 from v4_core.read_models.vertical import VerticalReads
 from v4_core.read_models.review_evidence import summarize_hk_review
@@ -153,23 +154,37 @@ class WorkflowReads:
                 "versions": [{"phase": rec["payload"]["phase"], "run_id": rec["publication_id"],
                               "observed_at": rec["observed_at"]} for rec in versions.values()]}
 
+    def stock_binding(self, symbol: str) -> tuple[dict, dict]:
+        records = self.publication.owned.get("stocks", {})
+        return next(((record, row) for record in reversed(records.values()) for row in record["payload"]["rows"]
+                     if row["symbol"] == symbol), ({}, {}))
+
+    def stock_evidence(self, symbol: str) -> tuple[dict, list, dict | None]:
+        record, row = self.stock_binding(symbol)
+        if not record:
+            return {}, [], None
+        assets, position = native_stock_evidence(row, self.day, symbol, timestamp(record["observed_at"], self.day))
+        provenance = {**self.metadata, "owner_publication_id": record["publication_id"],
+                      "source_sha256": record["input_sha256"], "execution_mode": record["execution_mode"]}
+        return provenance, assets, position
+
     def stock(self, symbol: str, stage=None):
         ordered = sorted(self.publication.owned_stages, key=STAGE_CLOCKS.get, reverse=True)
         stages = [stage] if stage else ordered
         selection = next((item for key in stages if (item := VerticalReads(self.publication, key).stock(symbol))), None)
-        records = self.publication.owned.get("stocks", {})
-        extras = next((row for record in reversed(records.values()) for row in record["payload"]["rows"]
-                       if row["symbol"] == symbol), {})
+        record, extras = self.stock_binding(symbol)
+        quote = post_close_quote(extras, self.day, timestamp(record["observed_at"], self.day)) if record else None
+        auxiliary = any(extras.get(key) is not None for key in ("f10", "score", "bars", "tracking_clues"))
         research = self.research()
         events = [event for event in research["stock_research_timeline"] if event.get("stock_code") == symbol]
         selection = selection or {"stage_selection": None, "research_events": events,
                                   "research_event_count": len(events) if self.publication.research else None}
         return {**selection, **self.metadata, "symbol": symbol,
-                "status": "READY" if extras or selection.get("stage_selection") or events else "CANNOT_CONFIRM",
+                "status": ("READY" if auxiliary or selection.get("stage_selection") or events else "PARTIAL" if quote else "CANNOT_CONFIRM"),
                 "market": "HK" if symbol.endswith(".HK") else "A", "f10": extras.get("f10"),
                 "score": extras.get("score"), "bars": extras.get("bars"), "cutoff_at": extras.get("cutoff_at"),
-                "tracking_clues": extras.get("tracking_clues"),
-                "cannot_confirm": [] if extras else ["NATIVE_STOCK_AUXILIARY_EVIDENCE_UNAVAILABLE"]}
+                "tracking_clues": extras.get("tracking_clues"), "quote_evidence": quote,
+                "cannot_confirm": [] if auxiliary else ["NATIVE_STOCK_AUXILIARY_EVIDENCE_UNAVAILABLE"]}
 
     def review(self, complete=None) -> dict:
         snapshots = self.publication.owned.get("review", {})

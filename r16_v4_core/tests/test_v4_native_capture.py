@@ -1,0 +1,456 @@
+"""Capture and exact stock evidence boundary tests. All sources here are fixtures."""
+import base64
+from datetime import datetime
+from hashlib import sha256
+
+from fastapi.testclient import TestClient
+import pytest
+
+from v4_core.api.app import create_app
+from v4_core.config import V4Config
+from v4_core.contracts.native_stock_evidence import validate_asset, validate_position
+from v4_core.contracts.workflows import SAFE
+from v4_core.runner import native_capture
+from v4_core.runner.state import json_bytes
+from v4_core.runner.workflow_owner import WorkflowOwner
+
+DAY = "2026-11-30"
+OBSERVED = "2026-11-30T20:17:35.486826+08:00"
+SOURCE = "2026-11-30T16:07:55+08:00"
+NOW = datetime.fromisoformat("2026-11-30T21:16:00+08:00")
+SYMBOL = "07688.HK"
+HOME_CONFIG = {"api_port": 18874, "enable_native_workflows": True}
+
+
+@pytest.fixture
+def cfg(capture_home):
+    return V4Config.from_env(capture_home, **HOME_CONFIG)
+
+
+def quote_stock():
+    return {"symbol": SYMBOL, "market": "HK", "name": "Quote fixture",
+            "evidence_scope": "POST_CLOSE_QUOTE_OBSERVATION", "last_price": 12.4,
+            "quote_retrieved_at": OBSERVED, "quote_update_time": "2026-11-30 16:07:55",
+            "source_observed_at": SOURCE, "source": "FUTU_OPEND_GET_MARKET_SNAPSHOT"}
+
+
+def member(rows=None):
+    return {"trade_date": DAY, "role": "stocks/exact", "observed_at": OBSERVED, "source_timestamp": SOURCE,
+            "capture_mode": "REAL_OBSERVATION", "rows": [quote_stock()] if rows is None else rows, **SAFE}
+
+
+def stage(cfg, body=None, *, index_change=None, relative="capture.json", digest=None):
+    staged = cfg.data_dir / "native_inputs" / DAY / "staged"
+    staged.mkdir(parents=True, exist_ok=True)
+    raw = json_bytes(body if body is not None else member())
+    path = staged / relative
+    if path.is_relative_to(staged) and ".." not in path.parts and not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+    index = {"schema": native_capture.STAGING_SCHEMA, "trade_date": DAY, "capture_owner": "test-source-owner",
+             "capture_mode": "REAL_OBSERVATION",
+             "sources": {"stocks/exact": {"path": relative, "sha256": digest or sha256(raw).hexdigest()}}, **SAFE}
+    if index_change:
+        index.update(index_change)
+    encoded = json_bytes(index)
+    pin = sha256(encoded).hexdigest()
+    (staged / f"{pin}.json").write_bytes(encoded)
+    return pin, raw
+
+
+def capture(cfg, pin, **kwargs):
+    return native_capture.collect_native_inputs(cfg, DAY, staged_pin=pin, clock=lambda: NOW, **kwargs)
+
+
+def test_real_capture_shape_retains_member_bytes_and_admission_replays(cfg):
+    pin, raw = stage(cfg)
+    result = capture(cfg, pin, admit=True, materialize=True)
+    assert result["capture_mode"] == "REAL_OBSERVATION" and result["status"] == "PARTIAL"
+    assert result["exported_at"] == NOW.isoformat()
+    assert result["sources"]["stocks/exact"]["observed_at"] == OBSERVED
+    assert result["sources"]["stocks/exact"]["source_timestamp"] == SOURCE
+    inbox = cfg.data_dir / "native_inputs" / DAY / "inbox"
+    assert (inbox / "payloads" / f"{sha256(raw).hexdigest()}.json").read_bytes() == raw
+    owner = WorkflowOwner(cfg)
+    manifest = inbox.parent / "manifest.json"
+    installed = manifest.read_bytes(), manifest.stat().st_mtime_ns
+    assert owner.admit_input_drop(DAY, result["drop_sha256"], asof=NOW)["status"] == "ADMITTED"
+    first = result["materialization"]["publications"]
+    replay = native_capture.collect_native_inputs(cfg, DAY, materialize=True, clock=lambda: NOW)
+    assert replay["admission"] == "EXISTING_VERIFIED" and "drop_sha256" not in replay
+    assert replay["materialization"]["publications"] == first
+    assert (manifest.read_bytes(), manifest.stat().st_mtime_ns) == installed
+    assert "pool/d1" in result["missing_roles"]
+    client = TestClient(create_app(config=cfg))
+    result = client.get(f"/api/v4/workflows/stock/{SYMBOL}", params={"date": DAY}).json()
+    assert result["status"] == "PARTIAL" and result["quote_evidence"]["source_observed_at"] == SOURCE
+    assert result["quote_evidence"]["quote_retrieved_at"] == OBSERVED and result["f10"] is None
+    assert result["stage_selection"] is None and result["bars"] is None
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    ({"role": "stage/STAGE_0925"}, "CAPTURE_MEMBER_BINDING_INVALID"),
+    ({"trade_date": "2026-12-01"}, "CAPTURE_MEMBER_BINDING_INVALID"),
+    ({"capture_mode": "FIXTURE"}, "CAPTURE_MEMBER_BINDING_INVALID"),
+    ({"fixture": True}, "CAPTURE_MEMBER_BINDING_INVALID"),
+    ({"production_allowed": True}, "CAPTURE_MEMBER_BINDING_INVALID"),
+    ({"orders_sent": True}, "CAPTURE_MEMBER_BINDING_INVALID"),
+    ({"recommendation_status": "BUY"}, "CAPTURE_MEMBER_BINDING_INVALID"),
+    ({"source_timestamp": "2026-11-30T20:00:00"}, "CAPTURE_SOURCE_TIME_INVALID"),
+    ({"source_timestamp": "2026-11-30T20:18:00+08:00"}, "CAPTURE_SOURCE_TIME_INVALID"),
+    ({"observed_at": "2026-11-30T21:17:00+08:00"}, "CAPTURE_SOURCE_TIME_INVALID"),
+    ({"observed_at": "2026-11-30T20:18:00"}, "WORKFLOW_TIMESTAMP_DATE_OR_ZONE_MISMATCH"),
+    ({"source_timestamp": None}, "CAPTURE_SOURCE_TIME_INVALID"),
+])
+def test_capture_member_rejects_bad_attribution(cfg, change, error):
+    body = {**member(), **change}
+    pin, _ = stage(cfg, body)
+    with pytest.raises(ValueError, match=error):
+        capture(cfg, pin, admit=True)
+    assert not (cfg.data_dir / "native_inputs" / DAY / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("index_update", [
+    {"schema": "untrusted"},
+    {"capture_mode": "FIXTURE"},
+    {"capture_owner": None},
+    {"sources": {"external/arbitrary": {"path": "payload.json", "sha256": "f" * 64}}},
+])
+def test_capture_index_rejects_wrong_controls(cfg, index_update):
+    pin, _ = stage(cfg, index_change=index_update)
+    with pytest.raises(ValueError, match="CAPTURE_STAGING_CONTRACT_INVALID"):
+        capture(cfg, pin)
+
+
+@pytest.mark.parametrize("location", ["../escape.json", "/tmp/escape.json", "x/../../escape.json"])
+def test_capture_rejects_ancestor_paths(cfg, location):
+    pin, _ = stage(cfg, relative=location)
+    with pytest.raises(ValueError, match="CAPTURE_REFERENCE_INVALID"):
+        capture(cfg, pin)
+
+
+@pytest.mark.parametrize("nested", [True, False])
+def test_capture_rejects_member_and_ancestor_symlinks(cfg, nested):
+    outside = cfg.base_dir / "outside"
+    outside.mkdir()
+    raw = json_bytes(member())
+    (outside / "capture.json").write_bytes(raw)
+    folder = cfg.data_dir / "native_inputs" / DAY / "staged"
+    folder.mkdir(parents=True)
+    if nested:
+        (folder / "link").symlink_to(outside, target_is_directory=True)
+        relative = "link/capture.json"
+    else:
+        (folder / "link.json").symlink_to(outside / "capture.json")
+        relative = "link.json"
+    pin, _ = stage(cfg, relative=relative)
+    with pytest.raises(OSError):
+        capture(cfg, pin)
+
+
+def test_capture_rejects_digest_substitution(cfg):
+    pin, _ = stage(cfg, digest="0" * 64)
+    with pytest.raises(ValueError, match="CAPTURE_MEMBER_DIGEST_MISMATCH"):
+        capture(cfg, pin)
+
+
+def test_capture_rejects_materialization_without_admission(cfg):
+    pin, _ = stage(cfg)
+    with pytest.raises(ValueError, match="CAPTURE_MATERIALIZE_REQUIRES_ADMISSION"):
+        capture(cfg, pin, materialize=True)
+
+
+def test_capture_rejects_production_config_before_collector(cfg):
+    other = V4Config.from_env(cfg.base_dir, api_port=8873, enable_native_workflows=True)
+    with pytest.raises(ValueError, match="CAPTURE_REQUIRES_ISOLATED_18874"):
+        native_capture.collect_native_inputs(other, DAY, futu=True, open_quote=lambda: pytest.fail("network"))
+
+
+class Frame:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def to_dict(self, *, orient):
+        assert orient == "records"
+        return self.rows
+
+
+class FakeFutu:
+    def __init__(self, mode="complete"):
+        self.mode = mode
+        self.closed = False
+        self.codes = [f"HK.{code:05d}" for code in range(1, 601)]
+
+    def get_plate_stock(self, plate):
+        assert plate in native_capture.PLATES
+        return 0, Frame([{"code": code, "stock_name": code} for code in self.codes])
+
+    def get_market_snapshot(self, batch):
+        assert len(batch) <= 200
+        return 0, Frame([
+            {"code": code, "update_time": self.update_time(code),
+             "last_price": index + 19, "prev_close_price": 20, "turnover": 25}
+            for index, code in enumerate(batch)
+        ])
+
+    def update_time(self, code):
+        if self.mode == "morning":
+            return "2026-11-30 11:01:00"
+        if self.mode == "stale" and code == self.codes[0]:
+            return "2026-11-29 16:01:00"
+        if self.mode == "single_close_update":
+            return "2026-11-30 16:07:00" if code == self.codes[0] else "2026-11-30 09:31:00"
+        return "2026-11-30 16:01:00"
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.mark.parametrize(("mode", "older_count"), [
+    ("complete", 0), ("stale", 0), ("morning", 600), ("single_close_update", 599),
+])
+def test_futu_quote_universe_coverage_without_model_claim(cfg, mode, older_count):
+    provider = FakeFutu(mode)
+    result = native_capture.collect_native_inputs(cfg, DAY, futu=True, admit=True, materialize=True,
+                                                  clock=lambda: NOW, open_quote=lambda: provider)
+    actual = result["sources"]["review/close"]
+    assert provider.closed and actual["universe_count"] == 600
+    assert actual["same_date_row_count"] == (599 if mode == "stale" else 600)
+    record = WorkflowOwner(cfg).publications.read(DAY, "review", "close")
+    hk = record["payload"]["market_reviews"]["HK"]["model_selection_review"]
+    assert hk["status"] == "CANNOT_CONFIRM"
+    assert "HK_CLOSE_MODEL_POOL_UNAVAILABLE" in hk["cannot_confirm"]
+    assert actual["same_date_coverage_status"] == ("CANNOT_CONFIRM" if mode == "stale" else "READY")
+    assert actual["pre_closing_session_row_count"] == older_count
+    close = hk["close_quote_evidence"]
+    assert close["same_date_coverage_status"] == actual["same_date_coverage_status"]
+    assert close["pre_closing_session_row_count"] == older_count
+    if mode == "complete":
+        assert len(hk["close_top20"]) == 20
+    else:
+        assert hk["close_top20"] is None and close["status"] == "CANNOT_CONFIRM"
+    if older_count:
+        assert actual["coverage_status"] == "CANNOT_CONFIRM"
+        assert "FUTU_HK_CLOSE_MEMBER_ATTESTATION_INCOMPLETE" in hk["cannot_confirm"]
+
+
+def test_futu_refuses_preclose_and_returns_source_gap(cfg):
+    time = datetime.fromisoformat("2026-11-30T15:00:00+08:00")
+    result = native_capture.collect_native_inputs(cfg, DAY, futu=True, clock=lambda: time,
+                                                  open_quote=lambda: pytest.fail("Must not make a request"))
+    assert result["errors"] == {"futu_close": "FUTU_CLOSE_REQUIRES_CURRENT_DAY_AFTER_1610"}
+    assert result["status"] == "CANNOT_CONFIRM" and "drop_sha256" not in result
+
+
+def _artifact(scope, kind="memo"):
+    raw = "bound research".encode()
+    return {"schema": "v4.native_stock_asset.v1", "scope": scope, "kind": kind, "revision": "rev-1",
+            "trade_date": DAY, "symbol": SYMBOL, "observed_at": OBSERVED, "sha256": sha256(raw).hexdigest(),
+            "source_sha256": "8" * 64, "bytes": len(raw), "media_type": "text/plain",
+            "content_base64": base64.b64encode(raw).decode(),
+            **({"panel_revision": "panel-1"} if scope == "single-research" else {}),
+            **({"model_sha256": "a" * 64} if scope == "v192" else {}), **SAFE}
+
+
+def _position():
+    return {"schema": "v4.zero_to_history_high.v1", "trade_date": DAY, "asof": DAY, "symbol": SYMBOL,
+            "observed_at": OBSERVED, "source_history_sha256": "b" * 64, "coverage": "THROUGH_ASOF_ALL_AVAILABLE",
+            "history_start": "2020-01-01", "close": 10, "historical_high": 20, "position_pct": 50.0, **SAFE}
+
+
+@pytest.fixture
+def workbench(cfg):
+    source = member([{**quote_stock(), "assets": [_artifact(scope) for scope in
+                                                  ("single-research", "skill-r2", "v192")],
+                      "zero_to_history_high": _position()}])
+    pin, _ = stage(cfg, source)
+    capture(cfg, pin, admit=True, materialize=True)
+    return TestClient(create_app(config=cfg))
+
+
+@pytest.mark.parametrize(("scope", "path", "query"), [
+    ("single-research", f"single-research/{SYMBOL}/assets/memo", {"panel_revision": "panel-1"}),
+    ("skill-r2", f"skill-r2/assets/{SYMBOL}/memo", {}),
+    ("v192", f"v192-assets/{SYMBOL}/memo", {"model_sha256": "a" * 64}),
+])
+def test_asset_bytes_require_exact_route_selectors(workbench, scope, path, query):
+    url = f"/api/v4/research/workbench/days/{DAY}/{path}"
+    binding = {"revision": "rev-1", "sha256": _artifact(scope)["sha256"], **query}
+    response = workbench.get(url, params=binding).json()
+    assert response["status"] == "READY" and response["symbol"] == SYMBOL
+    assert base64.b64decode(response["content_base64"]) == b"bound research"
+    assert response["owner_publication_id"] and response["artifact_source_sha256"] == "8" * 64
+    for key in binding:
+        bad = workbench.get(url, params={**binding, key: "b" * 64}).json()
+        assert bad["status"] == "CANNOT_CONFIRM" and "content_base64" not in bad
+    unbound_date = workbench.get(url.replace(DAY, "2026-12-01"), params=binding).json()
+    assert unbound_date["status"] == "CANNOT_CONFIRM"
+
+
+def test_v192_catalog_requires_model_revision_and_shows_metadata_only(workbench):
+    url = f"/api/v4/research/workbench/days/{DAY}/v192-assets/{SYMBOL}"
+    ready = workbench.get(url, params={"revision": "rev-1", "model_sha256": "a" * 64}).json()
+    assert ready["status"] == "READY" and "content_base64" not in ready["assets"][0]
+    assert workbench.get(url, params={"revision": "rev-1"}).json()["status"] == "CANNOT_CONFIRM"
+
+
+def test_position_requires_same_asof_and_symbol(workbench):
+    url = "/api/v4/research/zero-to-history-high-position"
+    result = workbench.get(url, params={"asof": "20261130", "ts_code": "HK.07688"}).json()
+    assert result["status"] == "READY" and result["position_pct"] == 50
+    assert result["symbol"] == SYMBOL and result["date"] == DAY
+    assert workbench.get(url, params={"asof": "2026-12-01", "ts_code": SYMBOL}).json()["status"] == "CANNOT_CONFIRM"
+    assert workbench.get(url, params={"asof": DAY, "ts_code": "HK.00700"}).json()["status"] == "CANNOT_CONFIRM"
+    assert workbench.get(url, params={"asof": DAY, "date": "2026-11-29", "ts_code": SYMBOL}).status_code == 422
+
+
+@pytest.mark.parametrize(("update", "error"), [
+    ({"symbol": "00700.HK"}, "STOCK_EVIDENCE_IDENTITY_INVALID"),
+    ({"sha256": "0" * 64}, "STOCK_ASSET_DIGEST_INVALID"),
+    ({"bytes": 1}, "STOCK_ASSET_DIGEST_INVALID"),
+    ({"scope": "unknown"}, "STOCK_ASSET_SELECTOR_INVALID"),
+    ({"media_type": "text/html"}, "STOCK_ASSET_CONTENT_INVALID"),
+    ({"media_type": "application/pdf"}, "STOCK_ASSET_MEDIA_INVALID"),
+    ({"content_base64": "%%%%"}, "STOCK_ASSET_CONTENT_INVALID"),
+    ({"observed_at": "2026-11-30T22:00:00+08:00"}, "STOCK_EVIDENCE_IDENTITY_INVALID"),
+])
+def test_assets_reject_wrong_identity_media_and_payload(update, error):
+    with pytest.raises(ValueError, match=error):
+        validate_asset({**_artifact("single-research"), **update}, DAY, SYMBOL, NOW)
+
+
+@pytest.mark.parametrize(("update", "error"), [
+    ({"close": 25}, "STOCK_POSITION_ARITHMETIC_INVALID"),
+    ({"coverage": "SAMPLE"}, "STOCK_POSITION_HISTORY_BINDING_INVALID"),
+    ({"history_start": "2026-12-01"}, "STOCK_POSITION_HISTORY_BINDING_INVALID"),
+    ({"asof": "2026-11-29"}, "STOCK_POSITION_HISTORY_BINDING_INVALID"),
+    ({"position_pct": 40}, "STOCK_POSITION_ARITHMETIC_INVALID"),
+])
+def test_position_rejects_wrong_period_or_arithmetic(update, error):
+    with pytest.raises(ValueError, match=error):
+        validate_position({**_position(), **update}, DAY, SYMBOL, NOW)
+
+
+@pytest.mark.parametrize("relative", [
+    "data", "logs", "data/native_inputs", f"data/native_inputs/{DAY}",
+    f"data/native_inputs/{DAY}/inbox", f"data/native_inputs/{DAY}/inbox/payloads",
+    f"data/native_inputs/{DAY}/staged", f"data/publications/{DAY}/stocks/exact",
+])
+def test_capture_fence_rejects_symlink_subdirectories_before_quote(cfg, relative):
+    target = cfg.base_dir.parent / "adjacent-root"
+    target.mkdir()
+    link = cfg.base_dir / relative
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValueError, match="CAPTURE_SCOPE_PATH_ESCAPES"):
+        native_capture.collect_native_inputs(cfg, DAY, futu=True, clock=lambda: NOW,
+                                              open_quote=lambda: pytest.fail("escaped scope opened a network context"))
+    assert not list(target.iterdir())
+
+
+def test_capture_fence_rejects_valid_config_for_canonical_outside_home(cfg):
+    outside = V4Config.from_env(cfg.base_dir.parent, **HOME_CONFIG)
+    with pytest.raises(ValueError, match="CAPTURE_HOME_OUTSIDE_TRUSTED_WORKSPACE"):
+        native_capture.collect_native_inputs(outside, DAY, futu=True, clock=lambda: NOW,
+                                              open_quote=lambda: pytest.fail("wrong home opened a network context"))
+    with pytest.raises(ValueError, match="CAPTURE_HOME_OUTSIDE_TRUSTED_WORKSPACE"):
+        WorkflowOwner(outside).admit_input_drop(DAY, "0" * 64, asof=NOW)
+
+
+def test_capture_fence_rejects_missing_or_permissive_marker(cfg):
+    marker = cfg.base_dir / ".v4-native-capture-scope.json"
+    marker.chmod(0o644)
+    with pytest.raises(ValueError, match="CAPTURE_SCOPE_MARKER_UNTRUSTED"):
+        native_capture.collect_native_inputs(cfg, DAY, materialize=True, clock=lambda: NOW)
+    marker.rename(cfg.base_dir / "disabled-scope.json")
+    with pytest.raises(ValueError, match="CAPTURE_SCOPE_PATH_UNAVAILABLE"):
+        native_capture.collect_native_inputs(cfg, DAY, materialize=True, clock=lambda: NOW)
+
+
+@pytest.mark.parametrize("market,symbol,clock", [
+    ("HK", SYMBOL, "16:09:59"),
+    ("A", "301391.SZ", "14:59:59"),
+])
+def test_post_close_stock_rejects_retrieval_before_its_market_cutoff(cfg, market, symbol, clock):
+    row = {**quote_stock(), "market": market, "symbol": symbol,
+           "quote_retrieved_at": f"{DAY}T{clock}+08:00",
+           "source_observed_at": f"{DAY}T11:10:00+08:00", "quote_update_time": f"{DAY} 11:10:00"}
+    pin, _ = stage(cfg, member([row]))
+    result = capture(cfg, pin, admit=True, materialize=True)
+    assert result["materialization"]["cannot_confirm"]["stocks/exact"] == "STOCK_POST_CLOSE_QUOTE_BINDING_INVALID"
+    assert WorkflowOwner(cfg).publications.read(DAY, "stocks", "exact") is None
+
+
+def _timed_stage(role="stage/STAGE_0935_0940", source="16:10:00", cutoff="09:40:00"):
+    return {**member(), "role": role, "source_timestamp": f"{DAY}T{source}+08:00",
+            "markets": {"A": {"cutoff_at": f"{DAY}T{cutoff}+08:00", "rows": [
+                {"symbol": "301391.SZ", "name": "Stock evidence fixture", "market": "A",
+                 "recommendation_status": "WATCH_ONLY"},
+            ], "status": "READY"}}}
+
+
+@pytest.mark.parametrize("role, source_time, cutoff, error", [
+    ("stage/STAGE_0935_0940", "16:10:00", "09:40:00", "CAPTURE_SOURCE_AFTER_ROLE_CUTOFF"),
+    ("stage/STAGE_0935_0940", "09:39:55", "09:39:50", "CAPTURE_SOURCE_AFTER_MARKET_CUTOFF"),
+    ("pool/d1", "09:25:01", "09:40:00", "CAPTURE_SOURCE_AFTER_ROLE_CUTOFF"),
+    ("preopen/0700", "07:20:00", "09:40:00", "CAPTURE_SOURCE_AFTER_ROLE_CUTOFF"),
+    ("research/0900", "10:00:00", "09:40:00", "CAPTURE_SOURCE_AFTER_ROLE_CUTOFF"),
+    ("review/0925", "16:10:00", "09:40:00", "CAPTURE_SOURCE_AFTER_ROLE_CUTOFF"),
+])
+def test_timed_capture_rejects_sources_later_than_bound_cutoff(cfg, role, source_time, cutoff, error):
+    body = _timed_stage(role, source_time, cutoff)
+    ref = {"path": "capture.json", "sha256": sha256(json_bytes(body)).hexdigest()}
+    pin, raw = stage(cfg, body, index_change={"sources": {role: ref}})
+    with pytest.raises(ValueError, match=error):
+        capture(cfg, pin)
+    folder = cfg.data_dir / "native_inputs" / DAY
+    digest = sha256(raw).hexdigest()
+    path = f"inbox/payloads/{digest}.json"
+    (folder / path).parent.mkdir(parents=True)
+    (folder / path).write_bytes(raw)
+    direct = json_bytes({"schema": "v4.native_workflow_input_drop.v1", "trade_date": DAY,
+                         "capture_owner": "test-owner", "exported_at": NOW.isoformat(),
+                         "sources": {role: {"path": path, "sha256": digest}}, **SAFE})
+    direct_sha = sha256(direct).hexdigest()
+    (folder / "inbox" / f"{direct_sha}.json").write_bytes(direct)
+    with pytest.raises(ValueError, match=error):
+        WorkflowOwner(cfg).admit_input_drop(DAY, direct_sha, asof=NOW)
+    assert not (folder / "manifest.json").exists()
+
+
+def test_review_close_rejects_source_after_2115():
+    body = _timed_stage("review/close", "21:15:01", "21:15:00")
+    asof = datetime.fromisoformat(f"{DAY}T21:20:00+08:00")
+    body["observed_at"] = asof.isoformat()
+    with pytest.raises(ValueError, match="CAPTURE_SOURCE_AFTER_ROLE_CUTOFF"):
+        native_capture.validate_capture_member(body, DAY, "review/close", asof)
+
+
+@pytest.mark.parametrize("mode", [None, "UNTYPED"])
+def test_owner_rejects_timestamp_outside_explicit_real_contract(cfg, mode):
+    role = "stage/STAGE_0935_0940"
+    body = _timed_stage(role, "16:10:00", "09:40:00")
+    if mode is None:
+        body.pop("capture_mode")
+    else:
+        body["capture_mode"] = mode
+    raw = json_bytes(body)
+    path = cfg.data_dir / "native_inputs" / DAY / "untyped.json"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(raw)
+    binding = {"path": path.name, "sha256": sha256(raw).hexdigest()}
+    with pytest.raises(ValueError, match="CAPTURE_MEMBER_BINDING_INVALID"):
+        WorkflowOwner(cfg)._source(DAY, role, binding, NOW)
+
+
+def test_late_retrieval_of_early_stage_source_stays_backfill(cfg):
+    role = "stage/STAGE_0935_0940"
+    body = _timed_stage(role, "09:39:50", "09:40:00")
+    ref = {"path": "capture.json", "sha256": sha256(json_bytes(body)).hexdigest()}
+    pin, _ = stage(cfg, body, index_change={"sources": {role: ref}})
+    reply = capture(cfg, pin, admit=True, materialize=True)
+    owner = WorkflowOwner(cfg)
+    record = owner.publications.read(DAY, "stage", "STAGE_0935_0940")
+    assert record["execution_mode"] == "BACKFILL"
+    assert reply["sources"][role]["observed_at"] == OBSERVED
+    assert reply["sources"][role]["source_timestamp"] == f"{DAY}T09:39:50+08:00"

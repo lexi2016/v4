@@ -834,10 +834,18 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--security-master-json", default=None, help="Optional JSON list of security_master rows")
     p_run.add_argument("--selections-json", default=None, help="Optional JSON list or {192:[...],backtest:[...],names:{...}}")
 
+    p_collect = sub.add_parser("collect-native-inputs", help="Package bounded actual native workflow observations")
+    p_collect.add_argument("--date", required=True)
+    p_collect.add_argument("--home", required=True, help="Explicit existing isolated capture home")
+    p_collect.add_argument("--futu-close", action="store_true", help="Read final-close HK Connect quotes from local OpenD")
+    p_collect.add_argument("--local-drop-sha256", help="Digest of an index under the dated staged intake")
+    p_collect.add_argument("--admit", action="store_true", help="Admit the packaged drop to the existing owner")
+    p_collect.add_argument("--materialize", action="store_true", help="Run the existing owner at the actual time, replay admitted inputs without acquisition flags")
+
     p_native_drop = sub.add_parser("admit-native-inputs", help="Admit a digest-pinned local collector drop")
     p_native_drop.add_argument("--date", required=True)
     p_native_drop.add_argument("--drop-sha256", required=True)
-    p_native_drop.add_argument("--home", default=None)
+    p_native_drop.add_argument("--home", required=True)
     p_native_drop.add_argument("--as-of", help="Optional explicit historical review cut-off in ISO-8601")
 
     p_clean = sub.add_parser("cleanup", help="Prune old summary logs")
@@ -915,11 +923,27 @@ def main(argv: list[str] | None = None) -> int:
             )
         print(json.dumps(res, ensure_ascii=False))
         return 0
-    if args.cmd == "admit-native-inputs":
-        from v4_core.runner.workflow_owner import WorkflowOwner
+    if args.cmd == "collect-native-inputs":
+        from v4_core.runner.native_capture import collect_native_inputs
+        from v4_core.runner.native_capture_scope import require_capture_home
+        from v4_core.runner.workflow_owner import _INGRESS_ROLES
 
-        cfg = V4Config.from_env(args.home)
         try:
+            home = require_capture_home(args.home, args.date, roles=_INGRESS_ROLES)
+            cfg = V4Config.from_env(home, api_port=18874, enable_native_workflows=True)
+            result = collect_native_inputs(cfg, args.date, staged_pin=args.local_drop_sha256,
+                                           futu=args.futu_close, admit=args.admit, materialize=args.materialize)
+        except (EvidenceError, OSError, ValueError, TypeError, KeyError, WriterBusy) as exc:
+            result = {"status": "CANNOT_CONFIRM", "reason": str(exc)}
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("drop_sha256") or result.get("admission") == "EXISTING_VERIFIED" else 2
+    if args.cmd == "admit-native-inputs":
+        from v4_core.runner.native_capture_scope import require_capture_home
+        from v4_core.runner.workflow_owner import _INGRESS_ROLES, WorkflowOwner
+
+        try:
+            home = require_capture_home(args.home, args.date, roles=_INGRESS_ROLES)
+            cfg = V4Config.from_env(home, api_port=18874, enable_native_workflows=True)
             now = datetime.now(BEIJING)
             asof = datetime.fromisoformat(args.as_of) if args.as_of else now
             if asof.tzinfo is None or asof > now:

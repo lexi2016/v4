@@ -352,10 +352,30 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             },
         }
 
-    def asset_unavailable(source_date: str, symbol: str, selectors: dict, kind: str | None = None):
-        return {"source_date": source_date, "symbol": normalize_symbol(symbol) or symbol, "kind": kind,
-                "status": "CANNOT_CONFIRM", "requested": {k: v for k, v in selectors.items() if v is not None},
-                "assets": [], "sha256": None, "url": None, "cannot_confirm": ["BOUND_ASSET_NOT_MATERIALIZED"]}
+    def bound_asset(source_date: str, symbol: str, scope: str, selectors: dict, kind: str | None = None):
+        requested = {key: value for key, value in selectors.items() if value is not None}
+        canon = stock_symbol(symbol) if native else normalize_symbol(symbol) or symbol
+        absent = {"source_date": source_date, "symbol": canon, "kind": kind, "status": "CANNOT_CONFIRM",
+                  "requested": requested, "assets": [], "sha256": None, "url": None,
+                  "cannot_confirm": ["BOUND_ASSET_NOT_MATERIALIZED"]}
+        if not native or any(value is None or value == "" for value in selectors.values()):
+            return absent
+        try:
+            lineage, items, _ = workflow_reads(publication_index, source_date).stock_evidence(canon)
+        except (ValueError, TypeError, KeyError):
+            return absent
+        matches = [
+            item for item in items if item["scope"] == scope and (kind is None or item["kind"] == kind)
+            and all(item.get(key) == value for key, value in selectors.items())
+        ]
+        if not matches or (kind is not None and len(matches) != 1):
+            return absent
+        if kind is None:
+            return {**lineage, "status": "READY", "source_date": source_date, "symbol": canon,
+                    "assets": [{key: value for key, value in item.items() if key != "content_base64"} for item in matches],
+                    "revision": requested["revision"], "model_sha256": requested["model_sha256"]}
+        return {**matches[0], **lineage, "source_date": source_date, "status": "READY", "url": None,
+                "artifact_source_sha256": matches[0]["source_sha256"]}
 
     def current_lineage(source_date: str, scores: list[dict], revision: str | None):
         lineage = compute_workbench_lineage(source_date, scores) if scores else {
@@ -370,13 +390,13 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
     def get_single_research_asset(source_date: str, symbol: str, kind: str,
                                   panel_revision: str | None = Query(None), revision: str | None = Query(None),
                                   sha256: str | None = Query(None)):
-        return asset_unavailable(source_date, symbol, {"panel_revision": panel_revision, "revision": revision,
+        return bound_asset(source_date, symbol, "single-research", {"panel_revision": panel_revision, "revision": revision,
                                                        "sha256": sha256}, kind)
 
     @router.get("/workbench/days/{source_date}/skill-r2/assets/{symbol}/{kind}")
     def get_skill_r2_asset(source_date: str, symbol: str, kind: str,
                            revision: str | None = Query(None), sha256: str | None = Query(None)):
-        return asset_unavailable(source_date, symbol, {"revision": revision, "sha256": sha256}, kind)
+        return bound_asset(source_date, symbol, "skill-r2", {"revision": revision, "sha256": sha256}, kind)
 
     @router.get("/workbench/days/{source_date}/charts")
     def get_workbench_charts(source_date: str, revision: str | None = Query(None)):
@@ -460,13 +480,13 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
     @router.get("/workbench/days/{source_date}/v192-assets/{symbol}")
     def get_workbench_v192_assets(source_date: str, symbol: str, model_sha256: str | None = Query(None),
                                   revision: str | None = Query(None)):
-        return asset_unavailable(source_date, symbol, {"model_sha256": model_sha256, "revision": revision})
+        return bound_asset(source_date, symbol, "v192", {"model_sha256": model_sha256, "revision": revision})
 
     @router.get("/workbench/days/{source_date}/v192-assets/{symbol}/{kind}")
     def get_workbench_v192_asset_kind(source_date: str, symbol: str, kind: str,
                                       model_sha256: str | None = Query(None), revision: str | None = Query(None),
                                       sha256: str | None = Query(None)):
-        return asset_unavailable(source_date, symbol, {"model_sha256": model_sha256, "revision": revision,
+        return bound_asset(source_date, symbol, "v192", {"model_sha256": model_sha256, "revision": revision,
                                                        "sha256": sha256}, kind)
 
     @router.get("/workbench/days/{source_date}/versions")
@@ -645,12 +665,22 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
     @router.get("/zero-to-history-high-position")
     def get_zero_to_history_high_position(date: str | None = Query(default=None),
                                           asof: str | None = Query(None), ts_code: str | None = Query(None)):
-        if asof is not None or ts_code is not None:
+        if native or asof is not None or ts_code is not None:
             try:
                 requested_date = trade_date(asof or date) if (asof or date) else None
+                if asof and date and trade_date(date) != requested_date:
+                    raise ValueError("ASOF_DATE_CONFLICT")
             except ValueError as exc:
                 raise HTTPException(422, "INVALID_ASOF_DATE") from exc
             symbol = stock_symbol(ts_code) if ts_code is not None else None
+            if native and requested_date and symbol:
+                try:
+                    lineage, _, position = workflow_reads(publication_index, requested_date).stock_evidence(symbol)
+                except (ValueError, KeyError, TypeError):
+                    position = None
+                if position:
+                    return {**position, **lineage, "status": "READY", "date": requested_date, "symbol": symbol,
+                            "rows": [position], "count": 1}
             return {"status": "CANNOT_CONFIRM", "date": requested_date, "symbol": symbol,
                     "rows": [], "count": 0, "cannot_confirm": ["BOUND_POSITION_EVIDENCE_NOT_MATERIALIZED"]}
         target_date = date or (store.list_workbench_dates()[0] if store.list_workbench_dates() else "")

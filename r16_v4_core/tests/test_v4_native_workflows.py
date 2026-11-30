@@ -154,9 +154,9 @@ def _write_payload(root, path, value):
     return {"path": path, "sha256": sha256(payload).hexdigest()}
 
 
-def test_dated_collector_ingress_verifies_bytes_and_preserves_missing_preopen_source(tmp_path):
+def test_dated_collector_ingress_verifies_bytes_and_preserves_missing_preopen_source(tmp_path, capture_home):
     day = "2026-11-30"
-    cfg = V4Config.from_env(tmp_path, api_port=18874, enable_native_workflows=True)
+    cfg = V4Config.from_env(capture_home, api_port=18874, enable_native_workflows=True)
     owner = WorkflowOwner(cfg)
     root = owner.inputs / day
     (root / "inbox/payloads").mkdir(parents=True)

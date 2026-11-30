@@ -12,10 +12,13 @@ from pathlib import Path
 
 from v4_core.config import V4Config, assert_disk_space
 from v4_core.contracts.a_share_instruments import a_share_instrument_rejection
+from v4_core.contracts.native_stock_evidence import native_stock_evidence, post_close_quote
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workflows import EXECUTION_MODES, HOURLY_RESEARCH_SLOTS, SAFE, SHA256, STAGE_CLOCKS, ZONE, safe_record, timestamp
 from v4_core.publications import NativePublications, read_json_file
 from v4_core.runner.evidence import DatedInputs, EvidenceError, FileEvidence, symbol
+from v4_core.runner.native_capture import futu_close_review, validate_capture_member
+from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.native_research import build_hk_close, build_hourly_archive
 from v4_core.runner.hourly_transform import build_research_lane_snapshot
 from v4_core.runner.replay_transform import FORMAL_POOL_PROXY_SCOPE, build_daily_replay_payload
@@ -254,6 +257,7 @@ class WorkflowOwner:
         if not self.config.enable_native_workflows or self.config.api_host != "127.0.0.1" or self.config.api_port != 18874:
             raise ValueError("NATIVE_WORKFLOW_INGRESS_REQUIRES_ISOLATED_18874")
         day = trade_date(day)
+        require_capture_config(self.config, day, roles=_INGRESS_ROLES)
         asof = timestamp(asof.isoformat(), day)
         if not SHA256.fullmatch(expected_sha256):
             raise ValueError("NATIVE_WORKFLOW_DROP_DIGEST_UNPINNED")
@@ -313,6 +317,8 @@ class WorkflowOwner:
                 or data.get("role") != role or timestamp(data.get("observed_at"), day) > asof
                 or not safe_record(data)):
             raise ValueError("NATIVE_WORKFLOW_INPUT_BINDING_INVALID")
+        if "capture_mode" in data or "source_timestamp" in data or data.get("fixture") is True:
+            validate_capture_member(data, day, role, asof)
         return data, digest
 
     def _project(self, day: str, role: str, binding: dict, asof: datetime) -> tuple[str, str, dict, str]:
@@ -480,13 +486,20 @@ class WorkflowOwner:
                 f10 = exact.get("f10")
                 if f10 is not None and (not isinstance(f10, dict) or trade_date(f10.get("source_date")) != day):
                     raise ValueError("NATIVE_F10_SOURCE_DATE_MISMATCH")
+                observed = timestamp(source.get("observed_at"), day)
+                native_stock_evidence(exact, day, exact["symbol"], observed)
+                post_close_quote(exact, day, observed)
                 rows.append(exact)
+            if len({row["symbol"] for row in rows}) != len(rows):
+                raise ValueError("NATIVE_STOCK_DUPLICATE_SYMBOL")
             return {"rows": rows}
         if kind == "preopen":
             roles = ("materials", "announcements", "morning_news", "us_market")
             return {key: _array(source[key], f"NATIVE_PREOPEN_{key.upper()}_INVALID") if key in source else None
                     for key in roles}
         if kind == "review" and slot in {clock.replace(":", "") for clock in _REVIEW_CLOCKS} | {"close"}:
+            if slot == "close" and "hk_close_observation" in source:
+                return futu_close_review(day, source)
             if slot == "close" and "replay_rows" in source:
                 rows = _array(source["replay_rows"], "NATIVE_REVIEW_RAW_ROWS_MISSING")
                 if not rows:
