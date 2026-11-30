@@ -18,6 +18,7 @@ _SHANGHAI = ZoneInfo("Asia/Shanghai")
 _STAGE_MARKETS = {"A": "A_SHARE", "HK": "HK_CONNECT"}
 _A_AUCTION_ROLE = "A_SHARE_AUCTION_TRANSACTION_STAGE_0925"
 _HK_AUCTION_ROLE = "HK_CONNECT_AUCTION_REFERENCE_STAGE_0925"
+STAGE_OWNER_WAIT_MINUTES = 12
 
 
 def _read(root: Path, relative: str, expected: str | None = None) -> FileEvidence:
@@ -264,19 +265,24 @@ def _materialize_market(
     }
 
 
-def observe_stage_receipt(root: Path, start: datetime, stage: str, asof: datetime) -> tuple[FileEvidence, dict]:
+def observe_stage_receipt(
+    root: Path, start: datetime, stage: str, asof: datetime, *, repair: bool = False,
+) -> tuple[FileEvidence, dict]:
     root = root.resolve()
     day = start.date().isoformat()
     evidence = _read(root, f"receipts/{start:%Y%m%d}/{stage}/receipt.json")
     owner = mapping(evidence.json(), "STAGE_OWNER_RECEIPT_INVALID")
+    identity = (owner.get("dispatch_mode"), owner.get("due_status"))
     require(owner.get("schema_version") == "stage_center.runner.receipt.v1"
             and iso_date(owner.get("trade_date")) == day and owner.get("stage_id") == stage
-            and owner.get("runner") == "stage_center" and owner.get("dispatch_mode") == "NATURAL"
-            and owner.get("due_status") == "DUE" and owner.get("write_performed") is True,
+            and owner.get("runner") == "stage_center"
+            and (identity == ("NATURAL", "DUE") or (repair and identity == ("RECOVERY", "LATE_CATCHUP_REPLAY")))
+            and owner.get("write_performed") is True,
             "STAGE_OWNER_RECEIPT_NOT_NATURAL_OR_BINDING_MISMATCH")
     _safe(owner, "STAGE_OWNER_RECEIPT_UNSAFE")
     when = aware_time(owner.get("recorded_at"))
-    require(start <= when <= min(asof, start + timedelta(minutes=3)), "STAGE_OWNER_RECEIPT_OUTSIDE_READBACK")
+    deadline = asof if repair else min(asof, start + timedelta(minutes=STAGE_OWNER_WAIT_MINUTES))
+    require(start <= when <= deadline, "STAGE_OWNER_RECEIPT_OUTSIDE_READBACK")
     return evidence, owner
 
 
@@ -306,15 +312,19 @@ def read_hk_selection_pit(root: Path, start: datetime, stage: str, asof: datetim
 
 def materialize_stage_window(
     data_dir: Path, root: Path, start: datetime, stage: str, asof: datetime, *, isolated_a: set[str] | None = None,
+    provenance: dict[str, str] | None = None,
 ) -> dict:
     day = start.date().isoformat()
     root = root.resolve()
     markets = ("HK",) if stage == "STAGE_1545_1555" else ("A", "HK")
     market_results: dict[str, dict] = {}
     owner_identity = {}
+    mode = (provenance or {}).get("execution_mode")
+    owner_mode = None
     try:
-        owner_file, owner = observe_stage_receipt(root, start, stage, asof)
+        owner_file, owner = observe_stage_receipt(root, start, stage, asof, repair=mode in {"RECOVERY", "BACKFILL"})
         owner_identity = owner_file.identity()
+        owner_mode = owner["dispatch_mode"]
     except EvidenceError as exc:
         market_results.update({market: {"status": "CANNOT_CONFIRM", "cannot_confirm": [str(exc)]} for market in markets})
     else:
@@ -327,11 +337,15 @@ def materialize_stage_window(
                 market_results[market] = {"status": "CANNOT_CONFIRM", "cannot_confirm": [str(exc)]}
     statuses = {result["status"] for result in market_results.values()}
     status = "READY" if statuses == {"READY"} else "CANNOT_CONFIRM" if statuses == {"CANNOT_CONFIRM"} else "PARTIAL"
-    path = data_dir / "main_windows" / day / f"{stage}.json"
+    if status == "READY" and owner_mode != "NATURAL":
+        status = "PARTIAL"
+    namespace = {"BACKFILL": "main_windows_backfill", "RECOVERY": "main_windows_recovery"}.get(mode, "main_windows")
+    path = data_dir / namespace / day / f"{stage}.json"
     output = {
         "schema": "v4_core.main_window.v1", "trade_date": day, "stage_id": stage,
         "scheduled_for": start.isoformat(), "observed_through": asof.isoformat(), "status": status,
-        "source_owner_root": str(root), "owner_receipt": owner_identity, "market_results": market_results,
+        "source_owner_root": str(root), "owner_receipt": owner_identity, "owner_dispatch_mode": owner_mode,
+        "market_results": market_results, **(provenance or {}),
         "watch_strategy": "V35_WATCH_ONLY_STAGE_SCORING",
         "watch_strategy_sha256": sha256(Path(stage_scoring.__file__).read_bytes()).hexdigest(), **SAFETY_FLAGS,
     }

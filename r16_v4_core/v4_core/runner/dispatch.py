@@ -11,6 +11,7 @@ from v4_core.runner.a_daily_authority import publish_a_daily
 from v4_core.runner.cache_lanes import publish_stage7, read_hk_cache, read_stage7, write_hk_cache
 from v4_core.runner.evidence import DatedInputs, EvidenceError, SAFETY_FLAGS, aware_time, iso_date, mapping, require, symbol
 from v4_core.runner.main_windows import materialize_stage_window
+from v4_core.runner.live_research_owner import owner_roots, preopen_sources
 from v4_core.runner.review_inputs import compose_review_core, lane_or_gap
 from v4_core.runner.schedule import MAIN_STAGES, folded_readbacks
 from v4_core.runner.state import WriterLease
@@ -61,24 +62,34 @@ def dispatch_window(
     wait_for_observation: Callable[[dict], dict] | None = None,
     stage_owner_root: Path | None = None,
     receipt_provenance: dict[str, str] | None = None,
+    preopen_owner_root: Path | None = None,
 ) -> tuple[str, dict, dict]:
     day = start.date().isoformat()
     main = MAIN_STAGES.get((start.hour, start.minute))
     if main:
         folded = folded_readbacks(inputs, main, observed)
         if stage_owner_root is None:
-            workload = run_slot(cfg, day, slot, phase=phase, stage=main.stage_id, lease=lease)
+            workload = run_slot(cfg, day, slot, phase=phase, stage=main.stage_id, lease=lease,
+                                receipt_provenance=receipt_provenance)
         else:
             store = V4Store(cfg.db_path)
             isolated = set(store.get_a_workbench_quarantines(day))
             stage_result = materialize_stage_window(
                 cfg.data_dir, stage_owner_root, start, main.stage_id, observed, isolated_a=isolated,
+                provenance=receipt_provenance,
             )
+            stage_result = {**stage_result, **(receipt_provenance or {})}
             status = "DONE" if stage_result["status"] == "READY" else stage_result["status"]
-            workload = store.record_slot_execution(
-                day, slot, f"Stage Center {main.stage_id}", start.strftime("%H:%M"), status,
-                lease.owner["token"], stage_result,
-            )
+            clock = start.strftime("%H:%M")
+            prior = next((row for row in store.get_slot_executions(day) if row["slot_id"] == slot), None)
+            if prior and len(prior["schedule_time"]) == 5 and prior["schedule_time"] > clock:
+                workload = {"trade_date": day, "slot_id": slot, "schedule_time": clock, "status": status,
+                            "run_id": lease.owner["token"], "detail": stage_result,
+                            "slot_writeback": "PRESERVED_NEWER_STAGE"}
+            else:
+                workload = store.record_slot_execution(
+                    day, slot, f"Stage Center {main.stage_id}", clock, status, lease.owner["token"], stage_result,
+                )
         details: dict[str, Any] = {"folded_tasks": folded}
         if phase == "main_stage7":
             try:
@@ -116,7 +127,12 @@ def dispatch_window(
         return formal["status"], formal, {}
 
     if phase == "preopen_research":
-        workload = run_slot(cfg, day, slot, phase=phase, lease=lease, receipt_provenance=receipt_provenance)
+        sources = None
+        if preopen_owner_root is not None:
+            _, news = owner_roots()
+            sources = preopen_sources(day, start, roots=(preopen_owner_root / "data", news))
+        workload = run_slot(cfg, day, slot, phase=phase, lease=lease, receipt_provenance=receipt_provenance,
+                            source_summary=sources)
         return workload["status"], workload, {}
 
     if phase == "hk_ingest":

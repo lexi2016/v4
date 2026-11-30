@@ -32,6 +32,7 @@ STAGE_TIMES = {stage.stage_id: window for window, stage in MAIN_STAGES.items() i
 SOURCE_EXECUTION_FILES = (
     "run_readonly_trial.py", "act027_20261129/rollout/staged/v4_core_pure_r21_20261127.zip", "act027_20261129/rollout/staged/runtime_source/v4_core/api/app.py",
     "content_projection/read_overlay.py", "content_projection/seven_p0_reads.py",
+    "content_projection/live_research_owner.py", "content_projection/live_stage_reads.py",
     "content_projection/formal_admission_reads.py", "content_projection/workbench_parity.py",
     "content_projection/read_preselection.py", "content_projection/read_scheduled_lane.py",
     "content_projection/closure_reads.py",

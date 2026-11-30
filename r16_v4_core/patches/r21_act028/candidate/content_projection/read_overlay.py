@@ -9,6 +9,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 from .read_preselection import BoundPreselection, PATH as PRESELECTION
 from .read_scheduled_lane import ScheduledLaneReader
+from .live_research_owner import live_dates, read_live_lane
+from .live_stage_reads import LiveStageReads
 from .workbench_parity import WorkbenchParity
 from .seven_p0_reads import SevenP0Reads
 from .formal_admission_reads import FormalAdmissionReads
@@ -144,7 +146,8 @@ class ContentProjection:
         self.formal_admission = FormalAdmissionReads(data, self.seven_p0_reads)
         self.closure_reads = ClosureReads(data.parent.parent)
         self.stage_observations = StageObservationReads(self.closure_reads, self.preselection.proof)
-        self.slot1_reads = Slot1Reads(data.parent.parent, self.closure_reads)
+        self.slot1_reads = Slot1Reads(data.parent.parent, self.closure_reads, app.state.store)
+        self.live_stage = LiveStageReads(data)
         self.wechat_reads = WechatReads()
         self.preopen_source_reads = PreopenSourceReads(data.parent.parent)
         self.review = json.loads((data / "r21_d27_close_review.json").read_bytes())
@@ -223,6 +226,9 @@ class ContentProjection:
             return {**legacy_lane, "RESEARCH_ONLY": True, "endpoint_mode": mode, "legacy_readonly_detail": {
                 "scope": ARCHIVE_STATE, "research_date": date,
             }}
+        if key == "lane" and is_stage_date(date):
+            if live := read_live_lane(datetime.strptime(date, "%Y%m%d").date().isoformat(), mode):
+                return live
         if key == "day":
             legacy_day = self.closure_reads.legacy(date, "research_day")
             if legacy_day is not None:
@@ -243,7 +249,7 @@ class ContentProjection:
         }
 
     def research_date_set(self):
-        return self.research.keys() | self.scheduled.recent_dates() | self.closure_reads.lanes.keys()
+        return self.research.keys() | self.scheduled.recent_dates() | self.closure_reads.lanes.keys() | live_dates()
 
     def latest_research_date(self):
         return max(self.research_date_set())
@@ -408,7 +414,8 @@ class ContentProjection:
         if path == REVIEW and native:
             return lambda value: self.project_review(native(value), date)
         if path == STAGE_BATCH_ROUTE and set(query) <= {"date", "stages"}:
-            return lambda value: self.owner_exact.stage_batch(self.closure_reads.batch(value, date), date)
+            return lambda value: self.live_stage.batch(
+                self.owner_exact.stage_batch(self.closure_reads.batch(value, date), date), date)
         if path == STAGE_ROUTE and set(query) <= {"date", "stage", "market", "limit", "source_date"}:
             stage = query.get("stage", ["STAGE_0930_0935"])
             market = query.get("market", ["ALL"])
@@ -426,7 +433,8 @@ class ContentProjection:
                     payload = self.stage_observations.prior_stage7(
                         payload, date, source[0] if "source_date" in query else None, stage[0], kind, row_limit)
                     if date_as_compact(date) == date_as_compact(source[0]):
-                        return self.owner_exact.stage(payload, date, stage[0])
+                        historical = self.owner_exact.stage(payload, date, stage[0])
+                        return self.live_stage.stage(historical, date, stage[0], kind, row_limit)
                     return payload
                 return project_stage
         return native

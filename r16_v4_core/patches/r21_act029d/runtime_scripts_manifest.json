@@ -1,14 +1,32 @@
 {
-  "action_id": "V4-ACT-029F",
+  "action_id": "V4-ACT-030A",
   "files": {
     "content_projection/formal_admission_reads.py": {
-      "bytes": 25197,
-      "sha256": "27dc01108991aafc00e7872448e5e679c93a267884da010a06f7cbc8214dc453"
+      "bytes": 25288,
+      "sha256": "72cfb218ce6f48edbea12252f4ad00a772075b87be85ca99b18d49e8bf9776aa"
+    },
+    "content_projection/live_research_owner.py": {
+      "bytes": 13292,
+      "sha256": "323ef5fbae6e4d38b7a72497c5a2641a2c116b3186d424f111f7502bdaefd029",
+      "source_path": "r16_v4_core/v4_core/runner/live_research_owner.py"
+    },
+    "content_projection/live_stage_reads.py": {
+      "bytes": 9066,
+      "sha256": "4877083867ee9d7f89b3ff25e21b5cf1ec1ca4c9d377013b2265552713db26d1"
+    },
+    "content_projection/read_overlay.py": {
+      "bytes": 25104,
+      "sha256": "7acfbf9738b0f225c459e6ec2a63df0da6db17fd4c9799c43c5548bd8e93f2ec",
+      "source_path": "r16_v4_core/patches/r21_act028/candidate/content_projection/read_overlay.py"
     },
     "content_projection/seven_p0_reads.py": {
       "bytes": 11223,
       "sha256": "b0a6c417a784ae87376bdd6b97da235443bcfede14188f71e960a685beb8ab0e",
       "source_path": "r16_v4_core/patches/r21_seven_p0/seven_p0_reads.py"
+    },
+    "content_projection/slot1_reads.py": {
+      "bytes": 7310,
+      "sha256": "04e162583d2ae54831788a13e2a38b39bce325d8f49c85e51f3aa8e2a88285dd"
     },
     "content_projection/workbench_parity.py": {
       "bytes": 13697,

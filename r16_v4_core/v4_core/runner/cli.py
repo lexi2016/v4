@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, ExitStack, nullcontext
 from datetime import datetime, timedelta
 import fcntl
+from hashlib import sha256
 import json
 import logging
 import os
@@ -23,7 +24,7 @@ from v4_core.ingest.daily_ingest import ingest_trade_date
 from v4_core.runner.dispatch import dispatch_window
 from v4_core.runner.evidence import EvidenceError
 from v4_core.runner.owner_inputs import read_owner_inputs
-from v4_core.runner.main_windows import observe_stage_receipt
+from v4_core.runner.main_windows import STAGE_OWNER_WAIT_MINUTES, observe_stage_receipt
 from v4_core.runner.review_inputs import await_linked_observation
 from v4_core.runner.schedule import (
     MAIN_STAGES, at_time, dispatch_evidence_deadline, evening_evidence_fingerprint, read_dispatch_inputs,
@@ -240,6 +241,102 @@ def _scheduled_provenance(launchd_cli: bool, resume_window: str | None) -> dict[
     return provenance
 
 
+@contextmanager
+def _publication_lease(cfg: V4Config, workload: str, *, wait: bool):
+    """Allow concurrent window waits while serializing their short publications."""
+    deadline = time.monotonic() + (5 if wait else 0)
+    while True:
+        with ExitStack() as stack:
+            try:
+                lease = stack.enter_context(writer_lease(cfg.data_dir, cfg.logs_dir, workload))
+            except WriterBusy:
+                if time.monotonic() >= deadline:
+                    raise
+            else:
+                yield lease
+                return
+        time.sleep(0.1)
+
+
+EARLY_BACKFILL_WINDOWS = ("07:00", "09:25", "09:35", "09:40")
+
+
+def run_early_backfill(cfg, day, clock, *, observed, stage_root, owner_root, expected_commit, expected_release):
+    """Publish a bounded isolated early-window receipt without editing the natural journal."""
+    day = normalize_iso_date(day)
+    if (clock not in EARLY_BACKFILL_WINDOWS or cfg.api_host != "127.0.0.1" or cfg.api_port != 18874
+            or cfg.base_dir != _environment_path("V4_CORE_HOME")
+            or cfg.db_path.resolve() != cfg.db_path or cfg.data_dir.resolve() != cfg.data_dir
+            or not re.fullmatch(r"[0-9a-f]{40}", expected_commit or "")
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_release or "")):
+        raise ValueError("ISOLATED_EARLY_BACKFILL_BINDING_REQUIRED")
+    release_path = cfg.base_dir.parent / "content_projection/formal_admission_manifest.json"
+    if release_path.resolve(strict=True) != release_path or not release_path.is_file():
+        raise ValueError("ISOLATED_EARLY_BACKFILL_RELEASE_UNBOUND")
+    with release_path.open("rb") as stream:
+        raw = stream.read(16_385)
+    if len(raw) > 16_384 or sha256(raw).hexdigest() != expected_release:
+        raise ValueError("ISOLATED_EARLY_BACKFILL_RELEASE_SHA_MISMATCH")
+    release = json.loads(raw)
+    if (release.get("track") != "r21_isolated_readonly_18874"
+            or release.get("candidate_commit_sha") != expected_commit):
+        raise ValueError("ISOLATED_EARLY_BACKFILL_CANDIDATE_MISMATCH")
+    start = datetime.fromisoformat(f"{day}T{clock}:00").replace(tzinfo=BEIJING)
+    if observed.utcoffset() is None or observed - start <= timedelta(minutes=12):
+        raise ValueError("EARLY_BACKFILL_REQUIRES_EXPIRED_NATURAL_WINDOW")
+    hour, minute = start.hour, start.minute
+    slot, phase = DAILY_WINDOWS[hour, minute]
+    main = MAIN_STAGES.get((hour, minute))
+    owner_sha = None
+    if main and stage_root is not None:
+        try:
+            owner_file, _ = observe_stage_receipt(stage_root, start, main.stage_id, observed, repair=True)
+            owner_sha = owner_file.sha256
+        except EvidenceError:
+            pass
+    provenance = {"execution_mode": "BACKFILL", "candidate_commit_sha": expected_commit,
+                  "release_manifest_sha256": expected_release}
+    directory = cfg.logs_dir / "daily_windows_backfill"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{day}_{hour:02d}{minute:02d}.jsonl"
+    if path.resolve() != path:
+        raise ValueError("EARLY_BACKFILL_JOURNAL_PATH_ALIAS")
+    with path.open("a+b") as receipt:
+        fcntl.flock(receipt, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        prior, _ = last_window_record(receipt)
+        if (prior and prior.get("schedule_status") in {"DONE", "PARTIAL", "CANNOT_CONFIRM"}
+                and prior.get("owner_receipt_sha256") == owner_sha
+                and all(prior.get(key) == value for key, value in provenance.items())):
+            return {**prior, "result_reused": True}
+
+        def persist(status, **detail):
+            result = {
+                **provenance, "trade_date": day, "window": clock, "slot_id": slot, "phase": phase,
+                "attempt_id": attempt, "run_id": attempt, "schedule_status": status,
+                "scheduled_for": start.isoformat(), "observed_at": observed.isoformat(),
+                "evidence_observed_through": observed.isoformat(), "owner_receipt_sha256": owner_sha,
+                "natural_verified": False, **detail,
+            }
+            receipt.write(json_bytes(result))
+            receipt.flush()
+            os.fsync(receipt.fileno())
+            return result
+
+        with _publication_lease(cfg, f"backfill/{day}/{clock}", wait=True) as lease:
+            attempt = lease.owner["token"]
+            persist("RUNNING")
+            try:
+                status, workload, paired = dispatch_window(
+                    cfg, start, observed, phase, slot, lease, inputs=None, inputs_gap="BACKFILL_NO_DATED_INPUTS",
+                    run_slot=run_slot, hk_bars_json=None, run_a_pipeline=lambda _: {},
+                    stage_owner_root=stage_root, receipt_provenance=provenance, preopen_owner_root=owner_root,
+                )
+            except Exception as exc:
+                persist("FAILED", error=str(exc))
+                raise
+            return persist(status, workload=workload, paired_workloads=paired)
+
+
 def run_scheduled_window(
     cfg: V4Config,
     observed_at: datetime,
@@ -292,8 +389,11 @@ def run_scheduled_window(
             return {**binding, "window": resume_window, "schedule_status": "NO_DUE_WORKLOADS",
                     "reason": "NO_SAME_DATE_ATTEMPT_TO_RESUME"}
         start, slot, phase = requested
+    main = MAIN_STAGES.get((start.hour, start.minute))
     delay = (local - start).total_seconds()
     provenance = _scheduled_provenance(_scheduled_cli, resume_window)
+    if resume_window and main:
+        provenance["execution_mode"] = "RECOVERY"
     binding.update(window=start.strftime("%H:%M"), scheduled_for=start.isoformat(), delay_seconds=delay,
                    timing_status="RESUME" if resume_window else "ON_TIME" if delay < 60 else "LATE_DISPATCH",
                    slot_id=slot, phase=phase, **provenance)
@@ -322,8 +422,12 @@ def run_scheduled_window(
             if earlier_record is None:
                 continue
             earlier_status = earlier_record["schedule_status"]
+            earlier_main = MAIN_STAGES.get((earlier.hour, earlier.minute))
             can_resume = earlier_status in {"RUNNING", "STALE_RUNNING_RECOVERED"} or (
-                earlier_phase == "evening" and earlier_status in {"PARTIAL", "CANNOT_CONFIRM"}
+                (earlier_phase == "evening" or (earlier_main and stage_root))
+                and earlier_status in {"PARTIAL", "CANNOT_CONFIRM"}
+            ) or (
+                earlier_main and earlier_status == "WRITER_BUSY"
             )
             if not can_resume:
                 continue
@@ -368,6 +472,18 @@ def run_scheduled_window(
                     return {**binding, "schedule_status": "ALREADY_RUNNING"}
             elif status == "STALE_RUNNING_RECOVERED":
                 stale_reason = None
+            elif status == "WRITER_BUSY" and main:
+                provenance["execution_mode"] = binding["execution_mode"] = "RECOVERY"
+            elif status in {"PARTIAL", "CANNOT_CONFIRM"} and main and stage_root:
+                old_owner = (previous.get("workload") or {}).get("detail", {}).get("owner_receipt", {})
+                try:
+                    fresh, _ = observe_stage_receipt(stage_root, start, main.stage_id, local, repair=True)
+                except EvidenceError:
+                    fresh = None
+                if fresh is None or fresh.sha256 == old_owner.get("sha256"):
+                    return {**binding, "schedule_status": "ALREADY_ATTEMPTED",
+                            "reason": "STAGE_OWNER_EVIDENCE_UNCHANGED"}
+                provenance["execution_mode"] = binding["execution_mode"] = "RECOVERY"
             elif status in {"PARTIAL", "CANNOT_CONFIRM"} and phase == "evening":
                 retry_inputs, _ = load_current_inputs()
                 fingerprint = evening_evidence_fingerprint(retry_inputs, local)
@@ -387,45 +503,52 @@ def run_scheduled_window(
             os.fsync(receipt.fileno())
             return result
 
+        current = completion_clock or (lambda: local)
+
+        def sleep_with_heartbeat(seconds: float) -> None:
+            publish_json(heartbeat_path, {
+                "attempt_id": binding["attempt_id"], "lease_token": binding["lease_token"],
+                **heartbeat_record(current()),
+            })
+            poll_sleep(seconds)
+
+        def begin(token: str) -> None:
+            attempt_id = uuid.uuid4().hex
+            binding.update(pid=os.getpid(), attempt_id=attempt_id, run_id=attempt_id, lease_token=token)
+            persist("RUNNING", **heartbeat_record(local))
+
+        waiting_main = bool(wait_for_deadlines and main and resume_window is None and stale_reason is None)
         try:
-            with writer_lease(cfg.data_dir, cfg.logs_dir, f"{date}/{start:%H:%M}/{phase}") as lease:
+            if waiting_main:
+                begin(uuid.uuid4().hex)
+                deadline = at_time(start, main.tasks[-1].verify_at)
+                while (remaining := (deadline - current()).total_seconds()) > 0:
+                    sleep_with_heartbeat(min(remaining, 60))
+                if stage_root is not None:
+                    owner_deadline = start + timedelta(minutes=STAGE_OWNER_WAIT_MINUTES)
+                    while current() < owner_deadline:
+                        try:
+                            observe_stage_receipt(stage_root, start, main.stage_id, current())
+                        except EvidenceError:
+                            sleep_with_heartbeat(min(5, max(0, (owner_deadline - current()).total_seconds())))
+                        else:
+                            break
+        except Exception as exc:
+            persist("FAILED", error=str(exc))
+            heartbeat_path.unlink(missing_ok=True)
+            raise
+
+        try:
+            with _publication_lease(cfg, f"{date}/{start:%H:%M}/{phase}", wait=waiting_main) as lease:
                 if stale_reason is not None:
                     archive = (archive_torn_window(receipt, torn_offset, cfg.logs_dir / "daily_window_recovery",
                                                   receipt_path.name, lease) if torn_offset is not None else {})
                     persist("STALE_RUNNING_RECOVERED", stale_reason=stale_reason, stale_pid=previous.get("pid"),
                             stale_attempt_id=previous.get("attempt_id"), stale_lease_token=previous.get("lease_token"),
                             **archive)
-                attempt_id = uuid.uuid4().hex
-                binding.update(pid=lease.owner["pid"], attempt_id=attempt_id, run_id=attempt_id,
-                               lease_token=lease.owner["token"])
-                persist("RUNNING", **heartbeat_record(local))
+                if not waiting_main:
+                    begin(lease.owner["token"])
                 try:
-                    current = completion_clock or (lambda: local)
-
-                    def sleep_with_heartbeat(seconds: float) -> None:
-                        publish_json(heartbeat_path, {
-                            "attempt_id": binding["attempt_id"], "lease_token": binding["lease_token"],
-                            **heartbeat_record(current()),
-                        })
-                        poll_sleep(seconds)
-
-                    if wait_for_deadlines:
-                        main = MAIN_STAGES.get((start.hour, start.minute))
-                        if main:
-                            deadline = at_time(start, main.tasks[-1].verify_at)
-                            remaining = (deadline - current()).total_seconds()
-                            while remaining > 0:
-                                sleep_with_heartbeat(min(remaining, 60))
-                                remaining = (deadline - current()).total_seconds()
-                            if stage_root is not None:
-                                owner_deadline = start + timedelta(minutes=3)
-                                while current() < owner_deadline:
-                                    try:
-                                        observe_stage_receipt(stage_root, start, main.stage_id, current())
-                                    except EvidenceError:
-                                        sleep_with_heartbeat(min(5, max(0, (owner_deadline - current()).total_seconds())))
-                                    else:
-                                        break
                     source_deadline = dispatch_evidence_deadline(start, phase)
                     wait_within_deadline = wait_for_deadlines and (source_deadline is None or local < source_deadline)
                     if wait_within_deadline:
@@ -465,7 +588,7 @@ def run_scheduled_window(
                         cfg, start, completed_at, phase, slot, lease, inputs=inputs, inputs_gap=inputs_gap,
                         run_slot=run_slot, hk_bars_json=hk_bars_json, run_a_pipeline=run_a_pipeline,
                         wait_for_observation=wait_for_observation, stage_owner_root=stage_root,
-                        receipt_provenance=provenance,
+                        receipt_provenance=provenance, preopen_owner_root=owner_root,
                     )
                     retry_state = {}
                     if phase == "evening":
@@ -479,6 +602,9 @@ def run_scheduled_window(
                 finally:
                     heartbeat_path.unlink(missing_ok=True)
         except WriterBusy as exc:
+            if waiting_main:
+                heartbeat_path.unlink(missing_ok=True)
+                return persist("WRITER_BUSY", reason=str(exc))
             return {**binding, "schedule_status": "WRITER_BUSY", "reason": str(exc)}
 
 
@@ -700,6 +826,8 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--slot", choices=["all", *SIX_SLOT_DEFS.keys()])
     mode.add_argument("--scheduled", action="store_true",
                       help="Use the current configured Beijing window from the Daily plist")
+    mode.add_argument("--backfill-early-window", choices=EARLY_BACKFILL_WINDOWS,
+                      help="Run one expired early window on the bound isolated 18874 release")
     p_slot.add_argument("--resume-window", choices=[f"{h:02d}:{m:02d}" for h, m in DAILY_WINDOWS],
                         help="Recover a recorded same-date stale attempt or resume a partial 19:00 attempt")
     p_slot.add_argument("--home", default=None)
@@ -763,6 +891,18 @@ def main(argv: list[str] | None = None) -> int:
         cfg = V4Config.from_env(args.home)
         if args.resume_window and not args.scheduled:
             p_slot.error("--resume-window requires --scheduled")
+        if args.backfill_early_window:
+            if not args.date or args.allow_unit_factors:
+                p_slot.error("--backfill-early-window requires an exact date and bound isolated inputs")
+            result = run_early_backfill(
+                cfg, args.date, args.backfill_early_window, observed=datetime.now(BEIJING),
+                stage_root=args.stage_owner_root or _environment_path("V4_STAGE_OWNER_ROOT"),
+                owner_root=args.v35_owner_root or _environment_path("V4_V35_OWNER_ROOT"),
+                expected_commit=os.environ.get("V4_CANDIDATE_COMMIT_SHA"),
+                expected_release=os.environ.get("V4_RELEASE_MANIFEST_SHA256"),
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
         if args.scheduled:
             if args.date or args.allow_unit_factors:
                 p_slot.error("--scheduled uses the current Beijing date and authoritative factors")

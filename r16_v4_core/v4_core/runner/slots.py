@@ -29,23 +29,26 @@ SIX_SLOT_DEFS: dict[str, tuple[str, str]] = {
 def run_slot_1_preopen_research(
     cfg: V4Config, trade_date: str, *, store: V4Store | None = None, scheduled: bool = False,
     receipt_provenance: dict[str, str] | None = None,
+    source_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Slot 1 (07:00): Summarize preopen research materials, US market digest & announcements."""
     cfg.ensure_dirs()
     db = store or V4Store(cfg.db_path)
     iso_date = normalize_iso_date(trade_date)
     run_id = f"s1-{uuid.uuid4().hex[:8]}"
-    materials = db.query_research_materials(trade_date=iso_date, limit=500)
-    announcements = db.query_announcements(trade_date=iso_date)
-    us_items = db.query_research_materials(source_type="us_market", trade_date=iso_date, limit=50)
-    detail = {
-        "materials_count": len(materials),
-        "announcements_count": len(announcements),
-        "us_market_count": len(us_items),
-        "deferred_user_nodes": ["03:00_chart_review"],
-    }
+    if source_summary is None:
+        detail = {
+            "materials_count": len(db.query_research_materials(trade_date=iso_date, limit=500)),
+            "announcements_count": len(db.query_announcements(trade_date=iso_date)),
+            "us_market_count": len(db.query_research_materials(source_type="us_market", trade_date=iso_date, limit=50)),
+        }
+        ready = all(detail.values())
+    else:
+        detail = {**source_summary}
+        ready = all(detail[count] for count in ("materials_count", "announcements_count", "morning_news_count", "us_market_count"))
+    detail["deferred_user_nodes"] = ["03:00_chart_review"]
     name, sched = SIX_SLOT_DEFS["slot_1_preopen_research"]
-    status = "CANNOT_CONFIRM" if scheduled and not (materials and announcements and us_items) else "DONE"
+    status = "CANNOT_CONFIRM" if scheduled and not ready else "DONE"
     if status == "CANNOT_CONFIRM":
         detail["reason"] = "PREOPEN_SOURCE_EVIDENCE_INCOMPLETE"
     if receipt_provenance:
@@ -55,6 +58,7 @@ def run_slot_1_preopen_research(
 
 def run_slot_2_preopen_pool_freeze(
     cfg: V4Config, trade_date: str, *, store: V4Store | None = None, scheduled: bool = False,
+    receipt_provenance: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Slot 2 (08:50): Freeze same-day security_master & preselection pools snapshot."""
     cfg.ensure_dirs()
@@ -75,6 +79,7 @@ def run_slot_2_preopen_pool_freeze(
         "preselection_rows": len(pools),
         "workbench_selection_count": len(selections),
         "security_master_bound": security_master_bound,
+        **(receipt_provenance or {}),
     }
     name, sched = SIX_SLOT_DEFS["slot_2_preopen_pool_freeze"]
     status = "CANNOT_CONFIRM" if scheduled and not (pools and security_master_bound) else "DONE"
@@ -90,6 +95,7 @@ def run_slot_3_intraday_stage(
     stage: str = "STAGE_0930_0935",
     store: V4Store | None = None,
     scheduled: bool = False,
+    receipt_provenance: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Slot 3 (09:35): Read back the opening stage and its execution binding."""
     cfg.ensure_dirs()
@@ -101,6 +107,7 @@ def run_slot_3_intraday_stage(
         "stage": stage,
         "selected_rows": len(stage_rows),
         "stage7_role": "A_SHARE_1MIN_STAGE_1445_1500",
+        **(receipt_provenance or {}),
     }
     name, sched = SIX_SLOT_DEFS["slot_3_intraday_stage"]
     status = "CANNOT_CONFIRM" if scheduled and not (stage_rows and all(row["execution_ref"] for row in stage_rows)) else "DONE"
@@ -293,16 +300,20 @@ def _run_slot(
     allow_unit_factors: bool = False,
     sse_notifier: Callable[[str, dict], bool] | None = None,
     receipt_provenance: dict[str, str] | None = None,
+    source_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Dispatch any of the 6 core execution slots by slot_id (or 'all')."""
     if slot_id == "slot_1_preopen_research":
         return run_slot_1_preopen_research(
             cfg, trade_date, scheduled=phase is not None, receipt_provenance=receipt_provenance,
+            source_summary=source_summary,
         )
     if slot_id == "slot_2_preopen_pool_freeze":
-        return run_slot_2_preopen_pool_freeze(cfg, trade_date, scheduled=phase is not None)
+        return run_slot_2_preopen_pool_freeze(cfg, trade_date, scheduled=phase is not None,
+                                              receipt_provenance=receipt_provenance)
     if slot_id == "slot_3_intraday_stage":
-        return run_slot_3_intraday_stage(cfg, trade_date, stage=stage, scheduled=phase is not None)
+        return run_slot_3_intraday_stage(cfg, trade_date, stage=stage, scheduled=phase is not None,
+                                         receipt_provenance=receipt_provenance)
     if slot_id == "slot_4_a_share_daily":
         return run_slot_4_a_share_daily(
             cfg,
