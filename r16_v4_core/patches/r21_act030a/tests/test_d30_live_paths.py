@@ -187,18 +187,19 @@ def test_isolated_backfill_keeps_natural_receipt_and_newer_stage_slot(tmp_path, 
     digest = write(tmp_path, "content_projection/formal_admission_manifest.json", {
         "track": "r21_isolated_readonly_18874", "candidate_commit_sha": PROOF["candidate_commit_sha"],
     })
-    natural = cfg.logs_dir / "daily_windows" / f"{DAY}_0945.jsonl"
-    marker = b'{"execution_mode":"NATURAL"}\n'
-    write(natural.parent, natural.name, marker)
     store = V4Store(cfg.db_path)
     slot = "slot_3_intraday_stage"
-    store.record_slot_execution(DAY, slot, "09:45", "09:45", "PARTIAL", "natural", {"execution_mode": "NATURAL"})
+    store.record_slot_execution(DAY, slot, "09:35", "09:35", "PARTIAL", "first", {"stage_id": "STAGE_0930_0935"})
+    original = store.record_slot_execution(DAY, slot, "10:30", "10:30", "CANNOT_CONFIRM", "natural",
+                                           {"stage_id": "STAGE_0945_1030", "execution_mode": "NATURAL"})
+    original_slot = next(x for x in store.get_slot_executions(DAY) if x["slot_id"] == slot)
+    assert original_slot["schedule_time"] == "09:35"  # Legacy UPSERT kept the first clock.
 
     def publish(cfg_dir, _owner, start, stage, observed, **kw):
         return {"status": "PARTIAL", "stage_id": stage, "owner_receipt": {}}
 
     monkeypatch.setattr(dispatch, "materialize_stage_window", publish)
-    for clock in ("09:25", "09:35", "09:40"):
+    for clock in ("09:25", "09:35"):
         result = cli.run_early_backfill(cfg, DAY, clock, observed=at(10, 1), stage_root=tmp_path,
                                         owner_root=None, expected_commit=PROOF["candidate_commit_sha"],
                                         expected_release=digest)
@@ -207,6 +208,18 @@ def test_isolated_backfill_keeps_natural_receipt_and_newer_stage_slot(tmp_path, 
         if clock != "09:25":
             assert result["workload"]["slot_writeback"] == "PRESERVED_NEWER_STAGE"
     slots = {x["slot_id"]: x for x in store.get_slot_executions(DAY)}
-    assert slots[slot]["schedule_time"] == "09:45" and slots[slot]["detail"]["execution_mode"] == "NATURAL"
+    assert slots[slot] == original_slot
     assert slots["slot_2_preopen_pool_freeze"]["detail"]["execution_mode"] == "BACKFILL"
+
+    # Protect the terminal natural record even when a previous buggy write already displaced its SQLite projection.
+    natural = cfg.logs_dir / "daily_windows" / f"{DAY}_1030.jsonl"
+    marker = (json.dumps({"execution_mode": "NATURAL", "trade_date": DAY, "slot_id": slot, "window": "10:30",
+                          "schedule_status": "CANNOT_CONFIRM", "workload": original}) + "\n").encode()
+    write(natural.parent, natural.name, marker)
+    store.record_slot_execution(DAY, slot, "09:35", "09:35", "PARTIAL", "displaced",
+                                {"execution_mode": "BACKFILL", "stage_id": "STAGE_0930_0935"})
+    assert cli.run_early_backfill(cfg, DAY, "09:40", observed=at(11, 0), stage_root=tmp_path,
+                                  owner_root=None, expected_commit=PROOF["candidate_commit_sha"],
+                                  expected_release=digest)["workload"]["slot_writeback"] == "PRESERVED_NEWER_STAGE"
+    assert next(x for x in store.get_slot_executions(DAY) if x["slot_id"] == slot)["run_id"] == "displaced"
     assert natural.read_bytes() == marker

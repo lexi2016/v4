@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
 import math
 from pathlib import Path
 from typing import Any, Callable
@@ -16,6 +17,62 @@ from v4_core.runner.review_inputs import compose_review_core, lane_or_gap
 from v4_core.runner.schedule import MAIN_STAGES, folded_readbacks
 from v4_core.runner.state import WriterLease
 from v4_core.storage.db import V4Store
+
+
+_MAIN_STAGE_CLOCKS = {stage.stage_id: f"{h:02d}:{m:02d}" for (h, m), stage in MAIN_STAGES.items()}
+_INTRADAY_SLOT = "slot_3_intraday_stage"
+
+
+def _stage_writeback_guard(cfg, day, slot, clock, prior, provenance):
+    """Protect the shared slot-3 projection from out-of-order stage publication."""
+    detail = prior["detail"] if prior else {}
+    prior_stage = (detail.get("stage_id") or detail.get("stage")) if isinstance(detail, dict) else None
+    prior_clock = _MAIN_STAGE_CLOCKS.get(prior_stage) if isinstance(prior_stage, str) else None
+    saved_clock = prior["schedule_time"] if prior else None
+    known_clocks = [value for value in (prior_clock, saved_clock) if value in _MAIN_STAGE_CLOCKS.values()]
+    if any(value > clock for value in known_clocks):
+        return "PRESERVED_NEWER_STAGE"
+    if slot != _INTRADAY_SLOT:
+        return None
+    repairing = (provenance or {}).get("execution_mode") in {"BACKFILL", "RECOVERY"}
+    if prior and repairing and prior_clock is None:
+        return "PRESERVED_UNVERIFIED_STAGE_ORDER"
+
+    journal_dir = cfg.logs_dir / "daily_windows"
+    for stage, later in _MAIN_STAGE_CLOCKS.items():
+        if later <= clock:
+            continue
+        path = journal_dir / f"{day}_{later.replace(':', '')}.jsonl"
+        try:
+            if path.resolve() != path:
+                return "PRESERVED_UNVERIFIED_STAGE_ORDER"
+            with path.open("rb") as handle:
+                raw = handle.read(2 * 1024**2 + 1)
+            if len(raw) > 2 * 1024**2:
+                return "PRESERVED_UNVERIFIED_STAGE_ORDER"
+            records = [json.loads(line) for line in raw.splitlines()]
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return "PRESERVED_UNVERIFIED_STAGE_ORDER"
+        for record in records:
+            if not isinstance(record, dict):
+                return "PRESERVED_UNVERIFIED_STAGE_ORDER"
+            if (record.get("execution_mode") != "NATURAL" or record.get("trade_date") != day
+                    or record.get("slot_id") != slot or record.get("window") != later
+                    or record.get("schedule_status") not in {"DONE", "PARTIAL", "CANNOT_CONFIRM"}):
+                continue
+            workload = record.get("workload")
+            if not isinstance(workload, dict):
+                continue
+            bound = workload.get("detail")
+            run = workload.get("run_id")
+            if (isinstance(bound, dict) and bound.get("stage_id") == stage and isinstance(run, str) and run
+                    and workload.get("trade_date") == day and workload.get("schedule_time") == later
+                    and workload.get("slot_id") == slot
+                    and workload.get("execution_ref") == f"v4core://{day}/{slot}/{run}"):
+                return "PRESERVED_NEWER_STAGE"
+    return None
 
 
 def _gap(reason: str) -> dict[str, Any]:
@@ -82,10 +139,11 @@ def dispatch_window(
             status = "DONE" if stage_result["status"] == "READY" else stage_result["status"]
             clock = start.strftime("%H:%M")
             prior = next((row for row in store.get_slot_executions(day) if row["slot_id"] == slot), None)
-            if prior and len(prior["schedule_time"]) == 5 and prior["schedule_time"] > clock:
+            preserved = _stage_writeback_guard(cfg, day, slot, clock, prior, receipt_provenance)
+            if preserved:
                 workload = {"trade_date": day, "slot_id": slot, "schedule_time": clock, "status": status,
                             "run_id": lease.owner["token"], "detail": stage_result,
-                            "slot_writeback": "PRESERVED_NEWER_STAGE"}
+                            "slot_writeback": preserved}
             else:
                 workload = store.record_slot_execution(
                     day, slot, f"Stage Center {main.stage_id}", clock, status, lease.owner["token"], stage_result,
