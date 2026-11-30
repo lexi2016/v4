@@ -1,6 +1,6 @@
 import { renderAnnouncementReview } from './announcementObservation.js';
 import { renderResearchAttention } from './researchAttention.js';
-import { readDailyDateBindings, renderDailyChannels } from './dailyChannels.js';
+import { normalizedWorkspaceDay, readDailyDateBindings, renderDailyChannels } from './dailyChannels.js';
 import type { ResearchAttention, SelectionDiagnostics, UsMappingResearch, UsMarketAttention } from '../api/managerWorkspace.js';
 import { businessStatusRows } from './businessStatus.js';
 /** Stock-keyed panel inside the EXISTING ManagerSelectionView host.
@@ -88,11 +88,8 @@ export function mountCatalystObservations(host: HTMLElement, initialDate: string
   const explicitSourceBindings=initialDateRead.requested;
   const selectionDate=explicitSourceBindings.selection_date;
   const displayedDailyBindings=(planDate:string)=>({...defaultDailyBindings,plan_date:planDate});
-  const requestedPublicationDate=params.get('date');
-  const publicationDate=requestedPublicationDate && /^\d{8}$/.test(requestedPublicationDate)
-    ? requestedPublicationDate : initialDate;
-  const requestedPlanDate=params.get('plan_date');
-  let date=requestedPlanDate && /^\d{8}$/.test(requestedPlanDate) ? requestedPlanDate : initialDate;
+  const publicationDate = normalizedWorkspaceDay(params.get('date')) ?? initialDate;
+  let date = defaultDailyBindings.plan_date;
   let analysisPublicationDate=explicitSourceBindings.announcement_date;
   const requestBindings=()=>({...(selectionDate ? {selection_date:selectionDate} : {}),
     ...(analysisPublicationDate ? {announcement_date:analysisPublicationDate} : {})});
@@ -103,7 +100,7 @@ export function mountCatalystObservations(host: HTMLElement, initialDate: string
   let announcementRefreshTimer:ReturnType<typeof setTimeout>|undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let currentValue: ManagerWorkspace | null = null;
-  let view: 'auto'|'dynamic' = 'auto';
+  let view: 'auto'|'dynamic' = params.get('view') === 'dynamic' ? 'dynamic' : 'auto';
   let loadedView: 'auto'|'dynamic' | null = null;
   let loadedBindingsKey: string | null = null;
   let sourceFilter: 'ALL'|'STAGE'|'MATERIAL'|'CLOSE' = 'ALL';
@@ -128,6 +125,7 @@ export function mountCatalystObservations(host: HTMLElement, initialDate: string
   for(const [key,label] of [['auto','当时历史 / 当日预览'],['dynamic','现在回看（可能含后续消息）']]) {
     const option=el('option',label);option.value=key;viewSelect.append(option);
   }
+  viewSelect.value = view;
   viewLabel.append(viewSelect);
   const cancelButton=el('button','取消本次读取');cancelButton.type='button';cancelButton.hidden=true;
   header.append(dateLabel,readButton,refreshButton,viewLabel,cancelButton);
@@ -709,7 +707,14 @@ export function mountCatalystObservations(host: HTMLElement, initialDate: string
       void load(false);
     }
   };
-  const viewChange=()=>{view=viewSelect.value==='dynamic'?'dynamic':'auto';void load(false);};
+  const viewChange = () => {
+    view = viewSelect.value === 'dynamic' ? 'dynamic' : 'auto';
+    const url = new URL(window.location.href);
+    if (view === 'dynamic') url.searchParams.set('view', view);
+    else url.searchParams.delete('view');
+    window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+    void load(false);
+  };
   const cancelClick=()=>{controller?.abort();};
   planDate.addEventListener('change',dateChange);viewSelect.addEventListener('change',viewChange);cancelButton.addEventListener('click',cancelClick);
   const readClick=()=>{void load(false);};const refreshClick=()=>{void load(true);};

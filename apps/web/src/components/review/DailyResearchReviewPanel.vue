@@ -7,6 +7,7 @@ type Row = Readonly<Record<string, unknown>>;
 
 const props = defineProps<{ review?: DailyResearchReview; intraday?: IntradayResearchReview; date?: string; generating?: boolean; generationMessage?: string }>();
 const emit = defineEmits<{ generate: [] }>();
+const isolatedCandidate = (import.meta as ImportMeta & { env?: { MODE?: string } }).env?.MODE === "v4-candidate";
 
 const currentReview = computed(() => props.review);
 const ready = computed(() => currentReview.value?.status === "READY");
@@ -23,6 +24,10 @@ function records(value: unknown): Row[] {
   return Array.isArray(value)
     ? value.filter((item): item is Row => Boolean(item) && typeof item === "object" && !Array.isArray(item))
     : [];
+}
+
+function rate(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : "—";
 }
 
 function value(value: unknown): string {
@@ -109,7 +114,7 @@ function memberKey(row: Row, index: number): string {
       <ul><li v-for="row in intraday.stage_evidence" :key="row.symbol">{{ row.market }} {{ row.name || row.symbol }} · {{ row.recommendation_status }}</li></ul>
     </section>
     <div v-if="date && !intraday?.publication_id" class="daily-research-review-meta">
-      <button type="button" :disabled="generating" @click="emit('generate')">生成所选日期复盘</button>
+      <button v-if="!isolatedCandidate" type="button" :disabled="generating" @click="emit('generate')">生成所选日期复盘</button>
       <span v-if="generating" role="status">所选日期正在生成；请勿重复提交。</span>
       <span v-if="generationMessage" role="status">{{ generationMessage }}</span>
     </div>
@@ -123,9 +128,9 @@ function memberKey(row: Row, index: number): string {
         <table><thead><tr><th>时点</th><th>前日池 / 已报价</th><th>覆盖率</th><th>均涨幅</th><th>中位涨幅</th><th>高开 / 红盘率</th><th>跌幅≤−5%</th><th>采集时间 / 漂移</th></tr></thead>
           <tbody><tr v-for="snap in intraday.slots" :key="snap.slot">
             <td>{{ snap.slot }}</td><td>{{ snap.expected_sample }} / {{ snap.sample }}</td>
-            <td>{{ snap.coverage_rate === null ? "未确认" : `${(snap.coverage_rate * 100).toFixed(1)}%` }}</td>
+            <td>{{ rate(snap.coverage_rate) }}</td>
             <td>{{ snap.avg }}%</td><td>{{ snap.median }}%</td>
-            <td>{{ snap.slot === "09:25" ? "高开率" : "红盘率" }} {{ (snap.up_rate * 100).toFixed(1) }}%</td>
+            <td>{{ snap.slot === "09:25" ? "高开率" : "红盘率" }} {{ rate(snap.up_rate) }}</td>
             <td>{{ snap.deep_loss_5 }}</td><td>{{ snap.captured_at }} / {{ snap.drift_minutes }}分钟</td>
           </tr></tbody>
         </table>

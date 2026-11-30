@@ -12,6 +12,7 @@ import { conditionLabel, decisionLabel, evidenceLink, firstReason, humanTime, la
 import "./workbench.css";
 
 const vm = reactive(useWorkbench());
+const isolatedCandidate = (import.meta as ImportMeta & { env?: { MODE?: string } }).env?.MODE === "v4-candidate";
 function dateInputValue(value: string): string {
   return /^\d{8}$/.test(value) ? `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}` : "";
 }
@@ -516,7 +517,7 @@ function revisionAssessments(value: unknown): [string, unknown][] {
         </article>
       </div>
       <p v-else class="mwb-empty">尚无已保存的研究进度；未知不代表全部未运行。</p>
-      <div class="mwb-task-form">
+      <div v-if="!isolatedCandidate" class="mwb-task-form">
         <h3>创建研究任务（不会直接提交交易）</h3>
         <label for="mwb-run-phase">任务性质</label>
         <select id="mwb-run-phase" :value="vm.runPhase" @change="changeJobPhase">

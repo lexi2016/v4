@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from v4_core.contracts.workflows import STAGE_CLOCKS, timestamp
 from v4_core.runner.cache_lanes import verify_hk_model_pit
 from v4_core.runner.main_windows import read_hk_selection_pit
 from v4_core.runner.schedule import MAIN_STAGES
@@ -45,7 +46,7 @@ def _row_time(value: Any, fallback: Any) -> str:
 
 def _rows(payload: dict, key: str, date: str) -> list[dict]:
     values = payload.get(key)
-    require(isinstance(values, list) and values, f"NATIVE_{key.upper()}_UNAVAILABLE")
+    require(isinstance(values, list), f"NATIVE_{key.upper()}_UNAVAILABLE")
     require(all(isinstance(row, dict) and iso_date(row.get("trade_date")) == date for row in values),
             f"NATIVE_{key.upper()}_DATE_MISMATCH")
     return values
@@ -79,9 +80,10 @@ def build_hourly_archive(
     payload = mapping(source_file.json(), "HOURLY_NATIVE_SOURCE_INVALID")
     day = inputs.trade_date
     compact = day.replace("-", "")
+    slot = entry.get("slot", "1900")
     manifest = mapping(payload.get("source_manifest"), "HOURLY_NATIVE_SOURCE_MANIFEST_UNAVAILABLE")
     require(iso_date(payload.get("trade_date")) == iso_date(manifest.get("trade_date")) == day
-            and payload.get("slot") == manifest.get("hourly_slot") == "1900"
+            and payload.get("slot") == manifest.get("hourly_slot") == slot
             and payload.get("default_status") == "RESEARCH_ONLY" and payload.get("write_policy") == "read_only"
             and payload.get("buy_gate_effect") == payload.get("live_order_effect") == "none",
             "HOURLY_NATIVE_IDENTITY_OR_SAFETY_MISMATCH")
@@ -232,8 +234,39 @@ def _validate_hk_close_review(
     }, verified_rows
 
 
+def _native_close_stages(day: str, records: dict, truth_codes: set[str], asof: datetime) -> tuple[dict, list]:
+    stages, selected = {}, []
+    for stage_id, clock in STAGE_CLOCKS.items():
+        if stage_id == "STAGE_1545_1555":
+            continue
+        record = records.get(stage_id)
+        group = record["payload"]["markets"].get("HK") if record else None
+        deadline = timestamp(f"{day}T{clock}:00+08:00", day)
+        if (not group or record["trade_date"] != day or record["execution_mode"] != "NATURAL"
+                or not deadline <= timestamp(record["observed_at"], day) <= asof
+                or group["data_completeness"] not in {"READY", "READY_EMPTY"} or group.get("gaps")
+                or group.get("data_origin") != "NATIVE_RAW_RANKED"
+                or timestamp(group["cutoff_at"], day) > deadline):
+            stages[stage_id] = {"status": "CANNOT_CONFIRM", "cannot_confirm": ["NATIVE_NATURAL_HK_STAGE_UNAVAILABLE"]}
+            continue
+        stages[stage_id] = {
+            "status": "READY", "publication_id": record["publication_id"],
+            "input_sha256": record["input_sha256"], "run_id": record["run_id"],
+            "cutoff_at": group["cutoff_at"], "row_count": len(group["rows"]),
+            "source_rows": group.get("source_rows"), "requested_rows": group.get("requested_rows"),
+        }
+        for row in group["rows"]:
+            code = _hk_code(row["symbol"])
+            selected.append({"stage_id": stage_id, "code": code, "trade_date": day, "stage_rank": row["rank"],
+                             "stage_score": row.get("stage_rtdata_score"), "hit_top20": code in truth_codes})
+    complete = all(stage["status"] == "READY" for stage in stages.values())
+    return {"status": "READY" if complete else "CANNOT_CONFIRM", "stages": stages,
+            "reason": None if complete else "NATIVE_HK_CLOSE_STAGE_COVERAGE_INCOMPLETE"}, selected
+
+
 def build_hk_close(
     inputs: DatedInputs, entry: dict, asof: datetime, *, stage_owner_root: Path | None = None,
+    native_stage_publications: dict | None = None,
 ) -> tuple[dict[str, Any], dict[str, list]]:
     close_file = inputs.file(entry.get("close_snapshot"))
     close_receipt_file = inputs.file(entry.get("close_snapshot_receipt"))
@@ -296,13 +329,16 @@ def build_hk_close(
                 "HK_CLOSE_MODEL_PIT_ARTIFACT_OR_RANK_MISMATCH")
     except EvidenceError as exc:
         pit = {"status": "CANNOT_CONFIRM", "reason": str(exc)}
-    try:
-        require(entry.get("close_review") and entry.get("close_review_receipt"), "HK_CLOSE_OWNER_STAGE_REFERENCES_UNAVAILABLE")
-        stage, stage_rows = _validate_hk_close_review(
-            inputs, entry, close_file.sha256, model.get("source_sha256"), truth, models, asof, stage_owner_root,
-        )
-    except EvidenceError as exc:
-        stage, stage_rows = {"status": "CANNOT_CONFIRM", "reason": str(exc)}, []
+    if native_stage_publications is not None:
+        stage, stage_rows = _native_close_stages(day, native_stage_publications, truth_codes, asof)
+    else:
+        try:
+            require(entry.get("close_review") and entry.get("close_review_receipt"), "HK_CLOSE_OWNER_STAGE_REFERENCES_UNAVAILABLE")
+            stage, stage_rows = _validate_hk_close_review(
+                inputs, entry, close_file.sha256, model.get("source_sha256"), truth, models, asof, stage_owner_root,
+            )
+        except EvidenceError as exc:
+            stage, stage_rows = {"status": "CANNOT_CONFIRM", "reason": str(exc)}, []
     ready = pit["status"] == stage["status"] == "READY"
     return {
         "status": "READY" if ready else "PARTIAL",

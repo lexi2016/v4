@@ -20,6 +20,7 @@ import uuid
 from zoneinfo import ZoneInfo
 
 from v4_core.config import V4Config, assert_disk_space
+from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS
 from v4_core.ingest.daily_ingest import ingest_trade_date
 from v4_core.runner.dispatch import dispatch_window
 from v4_core.runner.evidence import EvidenceError
@@ -61,6 +62,15 @@ DAILY_WINDOWS = dict(sorted({
     (18, 0): ("slot_5_hk_and_evening", "hk_cache_read"),
     (19, 0): ("slot_5_hk_and_evening", "evening"),
     (21, 15): ("slot_6_review_and_maint", "review"),
+}.items()))
+
+
+NATIVE_WORKFLOW_WINDOWS = dict(sorted({
+    **DAILY_WINDOWS,
+    **{(int(slot[:2]), int(slot[2:])): ("slot_3_intraday_stage", "native_workflow")
+       for slot in HOURLY_RESEARCH_SLOTS if (int(slot[:2]), int(slot[2:])) not in DAILY_WINDOWS},
+    (11, 30): ("slot_3_intraday_stage", "native_workflow"),
+    (16, 30): ("slot_3_intraday_stage", "native_workflow"),
 }.items()))
 
 
@@ -270,12 +280,15 @@ def run_early_backfill(cfg, day, clock, *, observed, stage_root, owner_root, exp
             or not re.fullmatch(r"[0-9a-f]{40}", expected_commit or "")
             or not re.fullmatch(r"[0-9a-f]{64}", expected_release or "")):
         raise ValueError("ISOLATED_EARLY_BACKFILL_BINDING_REQUIRED")
-    release_path = cfg.base_dir.parent / "content_projection/formal_admission_manifest.json"
+    release_path = (cfg.base_dir.parent / "release_manifest.json" if cfg.native_workflows
+                    else cfg.base_dir.parent / "content_projection/formal_admission_manifest.json")
     if release_path.resolve(strict=True) != release_path or not release_path.is_file():
         raise ValueError("ISOLATED_EARLY_BACKFILL_RELEASE_UNBOUND")
+    if cfg.native_workflows:
+        stage_root = owner_root = None
     with release_path.open("rb") as stream:
-        raw = stream.read(16_385)
-    if len(raw) > 16_384 or sha256(raw).hexdigest() != expected_release:
+        raw = stream.read(128 * 1024 + 1)
+    if len(raw) > 128 * 1024 or sha256(raw).hexdigest() != expected_release:
         raise ValueError("ISOLATED_EARLY_BACKFILL_RELEASE_SHA_MISMATCH")
     release = json.loads(raw)
     if (release.get("track") != "r21_isolated_readonly_18874"
@@ -288,7 +301,12 @@ def run_early_backfill(cfg, day, clock, *, observed, stage_root, owner_root, exp
     slot, phase = DAILY_WINDOWS[hour, minute]
     main = MAIN_STAGES.get((hour, minute))
     owner_sha = None
-    if main and stage_root is not None:
+    if cfg.native_workflows:
+        from v4_core.runner.workflow_owner import WorkflowOwner
+
+        role = f"stage/{main.stage_id}" if main else "preopen/0700"
+        owner_sha = WorkflowOwner(cfg).source_digest(day, role, asof=observed)
+    elif main and stage_root is not None:
         try:
             owner_file, _ = observe_stage_receipt(stage_root, start, main.stage_id, observed, repair=True)
             owner_sha = owner_file.sha256
@@ -368,7 +386,7 @@ def run_scheduled_window(
     receipt_dir = cfg.logs_dir / "daily_windows"
     points = [
         (local.replace(hour=hour, minute=minute, second=0, microsecond=0), slot, phase)
-        for (hour, minute), (slot, phase) in DAILY_WINDOWS.items()
+        for (hour, minute), (slot, phase) in (NATIVE_WORKFLOW_WINDOWS if cfg.native_workflows else DAILY_WINDOWS).items()
     ]
     passed = [(start, slot, phase) for start, slot, phase in points if start <= local]
     earlier_unobserved = [
@@ -400,6 +418,9 @@ def run_scheduled_window(
     root = evidence_dir or _environment_path("V4_R16_INPUT_DIR")
     stage_root = stage_owner_root or _environment_path("V4_STAGE_OWNER_ROOT")
     owner_root = v35_owner_root or _environment_path("V4_V35_OWNER_ROOT")
+    if cfg.native_workflows:
+        root = cfg.data_dir / "dated_inputs"
+        stage_root = owner_root = None
     calendar = a_calendar or _environment_path("V4_A_CALENDAR")
     calendar_sha = a_calendar_sha256 or os.environ.get("V4_A_CALENDAR_SHA256")
 
@@ -424,7 +445,8 @@ def run_scheduled_window(
             earlier_status = earlier_record["schedule_status"]
             earlier_main = MAIN_STAGES.get((earlier.hour, earlier.minute))
             can_resume = earlier_status in {"RUNNING", "STALE_RUNNING_RECOVERED"} or (
-                (earlier_phase == "evening" or (earlier_main and stage_root))
+                (earlier_phase == "evening" or (earlier_main and stage_root)
+                 or (cfg.native_workflows and earlier_phase == "native_workflow"))
                 and earlier_status in {"PARTIAL", "CANNOT_CONFIRM"}
             ) or (
                 earlier_main and earlier_status == "WRITER_BUSY"
@@ -812,6 +834,12 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--security-master-json", default=None, help="Optional JSON list of security_master rows")
     p_run.add_argument("--selections-json", default=None, help="Optional JSON list or {192:[...],backtest:[...],names:{...}}")
 
+    p_native_drop = sub.add_parser("admit-native-inputs", help="Admit a digest-pinned local collector drop")
+    p_native_drop.add_argument("--date", required=True)
+    p_native_drop.add_argument("--drop-sha256", required=True)
+    p_native_drop.add_argument("--home", default=None)
+    p_native_drop.add_argument("--as-of", help="Optional explicit historical review cut-off in ISO-8601")
+
     p_clean = sub.add_parser("cleanup", help="Prune old summary logs")
     p_clean.add_argument("--days", type=int, default=30)
     p_clean.add_argument("--home", default=None)
@@ -828,7 +856,7 @@ def main(argv: list[str] | None = None) -> int:
                       help="Use the current configured Beijing window from the Daily plist")
     mode.add_argument("--backfill-early-window", choices=EARLY_BACKFILL_WINDOWS,
                       help="Run one expired early window on the bound isolated 18874 release")
-    p_slot.add_argument("--resume-window", choices=[f"{h:02d}:{m:02d}" for h, m in DAILY_WINDOWS],
+    p_slot.add_argument("--resume-window", choices=[f"{h:02d}:{m:02d}" for h, m in NATIVE_WORKFLOW_WINDOWS],
                         help="Recover a recorded same-date stale attempt or resume a partial 19:00 attempt")
     p_slot.add_argument("--home", default=None)
     p_slot.add_argument("--evidence-dir", type=Path, default=None)
@@ -886,6 +914,23 @@ def main(argv: list[str] | None = None) -> int:
                 security_master_json=Path(args.security_master_json) if args.security_master_json else None,
             )
         print(json.dumps(res, ensure_ascii=False))
+        return 0
+    if args.cmd == "admit-native-inputs":
+        from v4_core.runner.workflow_owner import WorkflowOwner
+
+        cfg = V4Config.from_env(args.home)
+        try:
+            now = datetime.now(BEIJING)
+            asof = datetime.fromisoformat(args.as_of) if args.as_of else now
+            if asof.tzinfo is None or asof > now:
+                raise ValueError("NATIVE_WORKFLOW_DROP_ASOF_INVALID")
+            receipt = WorkflowOwner(cfg).admit_input_drop(
+                args.date, args.drop_sha256, asof=asof,
+            )
+        except (EvidenceError, OSError, ValueError, WriterBusy) as exc:
+            print(json.dumps({"status": "CANNOT_CONFIRM", "reason": str(exc)}, ensure_ascii=False))
+            return 2
+        print(json.dumps(receipt, ensure_ascii=False))
         return 0
     if args.cmd == "run-slot":
         cfg = V4Config.from_env(args.home)

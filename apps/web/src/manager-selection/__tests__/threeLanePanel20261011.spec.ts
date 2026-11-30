@@ -34,7 +34,7 @@ describe('three-lane source dates and explicit review survive reload',()=>{
     await waitFor(()=>expect(calls.request).toHaveBeenCalledOnce());
     expect(calls.request.mock.calls[0][0]).toBe('20261009');
     expect(calls.request.mock.calls[0][2]).toBe('auto');
-    expect(calls.request.mock.calls[0][3]).toEqual({});
+    expect(calls.request.mock.calls[0]).toHaveLength(3);
   });
   it('normalizes explicit aliases and restores dynamic view from the URL',async()=>{
     calls.request.mockResolvedValue(result());

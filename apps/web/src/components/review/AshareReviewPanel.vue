@@ -102,11 +102,11 @@ function richValue(row: AShareRichRow, ...keys: string[]): string {
 }
 
 function percent(value?: number) {
-  return typeof value === "number" ? `${(value * 100).toFixed(2)}%` : "未确认";
+  return typeof value === "number" && Number.isFinite(value) ? `${(value * 100).toFixed(2)}%` : "—";
 }
 
 function pct(value?: number) {
-  return typeof value === "number" ? `${value.toFixed(2)}%` : "未确认";
+  return typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(2)}%` : "—";
 }
 
 function boardName(row: AShareCloseBoard | AShareRichRow) {
@@ -222,7 +222,7 @@ function stockName(row: AShareCloseRole | AShareRichRow) {
         <section class="review-row-section"><h3>{{ model.shadow_watch_pool?.abstain ? "产品层 · 影子观察池（弱市弃权）" : "产品层 · 影子观察池" }}</h3><p>边界 {{ label(model.shadow_watch_pool?.boundary) }} · 弃权原因 {{ model.shadow_watch_pool?.abstain_reason }}</p><div class="review-table-wrap"><table><thead><tr><th>分层</th><th>股票</th><th>角色</th><th>状态</th></tr></thead><tbody><tr v-for="row in shadowRows" :key="`${row.bucket}:${row.stock_code ?? row.code}`" data-testid="shadow-watch-row"><td>{{ row.bucket }}</td><td>{{ stockName(row) }}</td><td>{{ label(row.primary_role) }}</td><td>{{ label(row.recommendation_status) }}</td></tr><tr v-if="!shadowRows.length"><td colspan="4">弱市弃权；不建立正式核心票。</td></tr></tbody></table></div></section>
       </details>
     </template>
-    <section v-if="!richReady" class="review-row-section"><h3>正式核心票</h3><p v-if="!review.core_stocks.length" class="review-pending">正式核心票未建立</p><p v-for="row in review.core_stocks" :key="String(row.id ?? row.code)">{{ row.name ?? row.code }}</p></section>
+    <section v-if="!richReady" class="review-row-section"><h3>正式核心票</h3><p v-if="!review.core_stocks?.length" class="review-pending">正式核心票未建立</p><p v-for="row in review.core_stocks" :key="String(row.id ?? row.code)">{{ row.name ?? row.code }}</p></section>
   </section>
 </template>
 

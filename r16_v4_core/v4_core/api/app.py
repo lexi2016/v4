@@ -14,7 +14,9 @@ from v4_core.api.routes_sse import EventBus, build_sse_router
 from v4_core.api.routes_stage import build_stage_router
 from v4_core.api.routes_top200 import build_top200_router
 from v4_core.api.routes_workbench import build_workbench_router
+from v4_core.api.workflows import build_workflow_router
 from v4_core.config import V4Config
+from v4_core.contracts.workflows import ALIASES
 from v4_core.storage.db import V4Store
 from v4_core.publication_index import PublicationIndex
 
@@ -40,6 +42,7 @@ def create_app(
     web_dist: Path | None = None,
     research_panel_root: Path | None = None,
     publication_index: PublicationIndex | None = None,
+    sop_root: Path | None = None,
 ) -> FastAPI:
     cfg = config or V4Config.from_env()
     cfg.ensure_dirs()
@@ -61,12 +64,13 @@ def create_app(
     app.state.event_bus = event_bus
     index = publication_index or PublicationIndex(cfg.data_dir, cfg.logs_dir)
     app.state.publication_index = index
+    native = cfg.native_workflows and not index.reference
 
     @app.get("/healthz")
     def healthz():
         return {"status": "ok", "mode": "v4_core_single_root", "version": "4.0.0", "port": cfg.api_port}
 
-    # Three UI entrypoints remain frozen and untouched
+    # All legacy V4.5 browser aliases load the canonical workflow app shell.
     @app.get("/research-panel/workbench.html", response_class=HTMLResponse)
     def research_panel_workbench_page(source_date: str | None = None, observation_date: str | None = None):
         html = _read_html_or_default(panel_dir / "workbench.html" if panel_dir else None, DEFAULT_WORKBENCH_HTML)
@@ -79,6 +83,10 @@ def create_app(
             "<!doctype html><html><head><meta charset='utf-8'><title>V4</title></head><body><h1>V4 Core 8873</h1></body></html>",
         )
         return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
+
+    for alias in ALIASES:
+        for target in (alias, f"{alias}/", f"{alias}/index.html"):
+            app.add_api_route(target, root_page, methods=["GET"], include_in_schema=False)
 
     @app.get("/manager-selection/", response_class=HTMLResponse)
     @app.get("/manager-selection/index.html", response_class=HTMLResponse)
@@ -99,12 +107,14 @@ def create_app(
         return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
 
     # Four consolidated pure-V4 domain routers (92 kept URLs; pure V4 namespace only; 6 pruned routes excluded)
-    app.include_router(build_workbench_router(store))
+    app.include_router(build_workbench_router(store, index, native=native))
     app.include_router(build_top200_router(store))
     app.include_router(build_sse_router(event_bus, store=store))
-    app.include_router(build_stage_router(store, index))
-    app.include_router(build_research_router(store, index))
-    app.include_router(build_review_router(store, index))
+    app.include_router(build_stage_router(store, index, native=native))
+    app.include_router(build_research_router(store, index, native=native))
+    docs = sop_root or Path(os.environ.get("V4_SOP_ROOT", Path(__file__).resolve().parents[3] / "docs"))
+    app.include_router(build_review_router(store, index, native=native, sop_root=docs.resolve()))
+    app.include_router(build_workflow_router(index, store))
 
     if panel_dir and panel_dir.is_dir():
         app.mount("/research-panel", StaticFiles(directory=panel_dir), name="research-panel")

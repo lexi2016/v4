@@ -14,6 +14,8 @@ function stagePayload(stageId: string, displayMode: "CANNOT_CONFIRM" | "OBSERVAT
   const readyEmpty = displayMode === "READY_EMPTY";
   return {
     ok: true,
+    RESEARCH_ONLY: true,
+    write_performed: false,
     trade_date: DATE,
     stage: { stage_id: stageId, label: stageId, window: "09:30-09:35", status: readyEmpty ? "READY_EMPTY" : hasObservation ? "PARTIAL_WITH_ROWS" : "CANNOT_CONFIRM", display_status: "display status" },
     markets: {
@@ -50,7 +52,7 @@ function installStageResponse(mode: "CANNOT_CONFIRM" | "OBSERVATION_UNVERIFIED" 
     if (url === "/api/v1/runs/date-list") {
       return jsonResponse({ default_date: DATE, stage_dates: [DATE], future_target_dates: [] });
     }
-    if (url.startsWith("/api/v3/workbench/stage")) {
+    if (url.startsWith("/api/v3/workbench/stage?")) {
       const parsed = new URL(url, window.location.origin);
       const stage = parsed.searchParams.get("stage") || "STAGE_0930_0935";
       return jsonResponse(stagePayload(stage, mode));

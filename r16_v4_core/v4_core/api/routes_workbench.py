@@ -8,8 +8,10 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 
+from v4_core.api.workflows import stock_symbol, workflow_reads
 from v4_core.api.workbench_formula_groups import FORMULA_LABELS, list_formula_days, read_formula_day
 from v4_core.runner.slots import SIX_SLOT_DEFS
+from v4_core.contracts.publication import trade_date
 from v4_core.storage.db import V4Store, normalize_symbol
 from v4_core.strategies.indicators import compute_zhixing_lines
 
@@ -161,7 +163,7 @@ def _build_chart_response(
     }
 
 
-def build_workbench_router(store: V4Store) -> APIRouter:
+def build_workbench_router(store: V4Store, publication_index=None, *, native=False) -> APIRouter:
     router = APIRouter(prefix="/api/v4/research", tags=["research-workbench"])
     formula_root = store.db_path.parent / "workbench_formula_groups"
 
@@ -298,6 +300,17 @@ def build_workbench_router(store: V4Store) -> APIRouter:
         payload["revision"] = revision
         return payload
 
+    def bound_stock(source_date: str, symbol: str, revision: str | None):
+        canon = stock_symbol(symbol)
+        try:
+            return workflow_reads(publication_index, source_date, revision).stock(canon)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            raise HTTPException(404, detail={"status": "CANNOT_CONFIRM", "source_date": source_date,
+                                            "symbol": canon, "requested_revision": revision,
+                                            "reason": "STOCK_REVISION_NOT_MATERIALIZED"}) from exc
+
     @router.get("/workbench/days/{source_date}/single-research/{symbol}")
     def get_single_research(
         source_date: str,
@@ -305,6 +318,22 @@ def build_workbench_router(store: V4Store) -> APIRouter:
         revision: str | None = Query(default=None),
         market: str = Query(default="A"),
     ):
+        if native:
+            exact = bound_stock(source_date, symbol, revision)
+            identity = exact["publication_id"]
+            item = {"source_date": source_date, "symbol": exact["symbol"], "revision": identity,
+                    "generation": identity, "publication_id": identity, "numeric_manifest": {"publication_id": identity}}
+            if exact["score"] is None:
+                return {**item, "status": "CANNOT_CONFIRM", "row": None,
+                        "cannot_confirm": ["BOUND_STOCK_SCORE_NOT_MATERIALIZED"]}
+            stage = exact.get("stage_selection") or {}
+            score = {"status": "MATERIALIZED", "score": exact["score"], "hold_score": None, "action": None}
+            bars = exact["bars"]
+            return {**item, "status": score["status"], "row": {
+                "symbol": exact["symbol"], "display_name": (exact["f10"] or {}).get("name") or stage.get("name"),
+                "score": score, "hold_score": None, "latest_bar": bars[-1] if bars else None,
+                "bar_count": len(bars) if bars is not None else None,
+            }}
         chart = _build_chart_response(store, symbol, market, source_date, 120)
         return {
             "source_date": source_date,
@@ -323,35 +352,43 @@ def build_workbench_router(store: V4Store) -> APIRouter:
             },
         }
 
+    def asset_unavailable(source_date: str, symbol: str, selectors: dict, kind: str | None = None):
+        return {"source_date": source_date, "symbol": normalize_symbol(symbol) or symbol, "kind": kind,
+                "status": "CANNOT_CONFIRM", "requested": {k: v for k, v in selectors.items() if v is not None},
+                "assets": [], "sha256": None, "url": None, "cannot_confirm": ["BOUND_ASSET_NOT_MATERIALIZED"]}
+
+    def current_lineage(source_date: str, scores: list[dict], revision: str | None):
+        lineage = compute_workbench_lineage(source_date, scores) if scores else {
+            "source_date": source_date, "observation_date": compute_observation_date(source_date), "generation": None,
+        }
+        if revision is not None and revision not in {SQLITE_CURRENT_REVISION, lineage["generation"]}:
+            raise HTTPException(404, detail={"status": "CANNOT_CONFIRM", "source_date": source_date,
+                                            "requested_revision": revision, "reason": "WORKBENCH_REVISION_NOT_MATERIALIZED"})
+        return {**lineage, "revision": revision or SQLITE_CURRENT_REVISION}
+
     @router.get("/workbench/days/{source_date}/single-research/{symbol}/assets/{kind}")
-    def get_single_research_asset(source_date: str, symbol: str, kind: str):
-        canon = normalize_symbol(symbol) or symbol
-        sha = _stable_hash({"source_date": source_date, "symbol": canon, "kind": kind})
-        return {"source_date": source_date, "symbol": canon, "kind": kind, "sha256": sha, "status": "READY", "url": None}
+    def get_single_research_asset(source_date: str, symbol: str, kind: str,
+                                  panel_revision: str | None = Query(None), revision: str | None = Query(None),
+                                  sha256: str | None = Query(None)):
+        return asset_unavailable(source_date, symbol, {"panel_revision": panel_revision, "revision": revision,
+                                                       "sha256": sha256}, kind)
 
     @router.get("/workbench/days/{source_date}/skill-r2/assets/{symbol}/{kind}")
-    def get_skill_r2_asset(source_date: str, symbol: str, kind: str):
-        canon = normalize_symbol(symbol) or symbol
-        sha = _stable_hash({"source_date": source_date, "symbol": canon, "kind": kind, "scope": "skill_r2"})
-        return {"source_date": source_date, "symbol": canon, "kind": kind, "sha256": sha, "status": "READY", "url": None}
+    def get_skill_r2_asset(source_date: str, symbol: str, kind: str,
+                           revision: str | None = Query(None), sha256: str | None = Query(None)):
+        return asset_unavailable(source_date, symbol, {"revision": revision, "sha256": sha256}, kind)
 
     @router.get("/workbench/days/{source_date}/charts")
-    def get_workbench_charts(source_date: str):
+    def get_workbench_charts(source_date: str, revision: str | None = Query(None)):
         scores = store.get_workbench_scores(source_date)
-        lineage = compute_workbench_lineage(source_date, scores) if scores else {"source_date": source_date, "generation": None}
-        return {**lineage, "count": len(scores), "charts": [{"symbol": s["symbol"], "status": s["status"]} for s in scores]}
+        return {**current_lineage(source_date, scores, revision), "count": len(scores),
+                "charts": [{"symbol": score["symbol"], "status": score["status"]} for score in scores]}
 
     @router.get("/workbench/days/{source_date}/context")
-    def get_workbench_context(source_date: str):
+    def get_workbench_context(source_date: str, revision: str | None = Query(None)):
         scores = store.get_workbench_scores(source_date)
-        slots = store.get_slot_executions(source_date)
-        return {
-            "source_date": source_date,
-            "observation_date": compute_observation_date(source_date),
-            "workbench_count": len(scores),
-            "slot_executions": slots,
-            "RESEARCH_ONLY": True,
-        }
+        return {**current_lineage(source_date, scores, revision), "workbench_count": len(scores),
+                "slot_executions": store.get_slot_executions(source_date), "RESEARCH_ONLY": True}
 
     @router.get("/workbench/days/{source_date}/company/{symbol}")
     def get_workbench_company(source_date: str, symbol: str, revision: str | None = Query(default=None)):
@@ -371,6 +408,13 @@ def build_workbench_router(store: V4Store) -> APIRouter:
 
     @router.get("/workbench/days/{source_date}/f10/{symbol}")
     def get_workbench_f10(source_date: str, symbol: str, revision: str | None = Query(default=None)):
+        if native:
+            exact = bound_stock(source_date, symbol, revision)
+            f10 = exact["f10"]
+            identity = exact["publication_id"]
+            return {"status": "READY" if f10 is not None else "CANNOT_CONFIRM", "source_date": source_date,
+                    "symbol": exact["symbol"], "display_name": (f10 or {}).get("name"), "revision": identity,
+                    "source_generation": identity, "publication_id": identity, "f10": f10}
         canon = normalize_symbol(symbol) or symbol
         scores = store.get_workbench_scores(source_date)
         gen = compute_workbench_lineage(source_date, scores)["generation"] if scores else _stable_hash({"date": source_date, "symbol": canon})
@@ -385,14 +429,21 @@ def build_workbench_router(store: V4Store) -> APIRouter:
         }
 
     @router.get("/workbench/days/{source_date}/observations")
-    def get_workbench_observations(source_date: str):
+    def get_workbench_observations(source_date: str, observation_date: str | None = Query(None),
+                                   revision: str | None = Query(None)):
+        scores = store.get_workbench_scores(source_date)
+        lineage = current_lineage(source_date, scores, revision)
+        if observation_date is not None and observation_date.replace("-", "") != lineage["observation_date"].replace("-", ""):
+            return {**lineage, "status": "CANNOT_CONFIRM", "requested_observation_date": observation_date,
+                    "rows": [], "count": 0, "cannot_confirm": ["OBSERVATION_DATE_NOT_MATERIALIZED"]}
         items = store.query_research_materials(source_type="observation", trade_date=source_date, limit=100)
-        return {"source_date": source_date, "status": "READY", "rows": items, "count": len(items)}
+        return {**lineage, "status": "READY", "rows": items, "count": len(items)}
 
     @router.get("/workbench/days/{source_date}/projections")
-    def get_workbench_projections(source_date: str):
+    def get_workbench_projections(source_date: str, revision: str | None = Query(None)):
         scores = store.get_workbench_scores(source_date)
-        return {"source_date": source_date, "status": "READY" if scores else "EMPTY", "rows": scores, "count": len(scores)}
+        return {**current_lineage(source_date, scores, revision), "status": "READY" if scores else "EMPTY",
+                "rows": scores, "count": len(scores)}
 
     @router.get("/workbench/days/{source_date}/v192")
     def get_workbench_v192(source_date: str, revision: str | None = Query(default=None)):
@@ -407,14 +458,16 @@ def build_workbench_router(store: V4Store) -> APIRouter:
         return {**lineage, "revision": revision, "count": len(v192_syms), "symbols": v192_syms, "rows": [{"symbol": s} for s in v192_syms]}
 
     @router.get("/workbench/days/{source_date}/v192-assets/{symbol}")
-    def get_workbench_v192_assets(source_date: str, symbol: str):
-        canon = normalize_symbol(symbol) or symbol
-        return {"source_date": source_date, "symbol": canon, "assets": [], "status": "READY"}
+    def get_workbench_v192_assets(source_date: str, symbol: str, model_sha256: str | None = Query(None),
+                                  revision: str | None = Query(None)):
+        return asset_unavailable(source_date, symbol, {"model_sha256": model_sha256, "revision": revision})
 
     @router.get("/workbench/days/{source_date}/v192-assets/{symbol}/{kind}")
-    def get_workbench_v192_asset_kind(source_date: str, symbol: str, kind: str):
-        canon = normalize_symbol(symbol) or symbol
-        return {"source_date": source_date, "symbol": canon, "kind": kind, "sha256": _stable_hash({source_date: canon, "kind": kind}), "status": "READY"}
+    def get_workbench_v192_asset_kind(source_date: str, symbol: str, kind: str,
+                                      model_sha256: str | None = Query(None), revision: str | None = Query(None),
+                                      sha256: str | None = Query(None)):
+        return asset_unavailable(source_date, symbol, {"model_sha256": model_sha256, "revision": revision,
+                                                       "sha256": sha256}, kind)
 
     @router.get("/workbench/days/{source_date}/versions")
     def get_workbench_versions(source_date: str, revision: str | None = Query(default=None)):
@@ -590,7 +643,16 @@ def build_workbench_router(store: V4Store) -> APIRouter:
         }
 
     @router.get("/zero-to-history-high-position")
-    def get_zero_to_history_high_position(date: str | None = Query(default=None)):
+    def get_zero_to_history_high_position(date: str | None = Query(default=None),
+                                          asof: str | None = Query(None), ts_code: str | None = Query(None)):
+        if asof is not None or ts_code is not None:
+            try:
+                requested_date = trade_date(asof or date) if (asof or date) else None
+            except ValueError as exc:
+                raise HTTPException(422, "INVALID_ASOF_DATE") from exc
+            symbol = stock_symbol(ts_code) if ts_code is not None else None
+            return {"status": "CANNOT_CONFIRM", "date": requested_date, "symbol": symbol,
+                    "rows": [], "count": 0, "cannot_confirm": ["BOUND_POSITION_EVIDENCE_NOT_MATERIALIZED"]}
         target_date = date or (store.list_workbench_dates()[0] if store.list_workbench_dates() else "")
         rows = store.get_workbench_scores(target_date) if target_date else []
         return {"status": "READY" if rows else "EMPTY", "date": target_date, "rows": rows, "count": len(rows)}

@@ -6,14 +6,14 @@ const us={status:'READY',expected_us_session:'20260925',raw_industry_up:[{},{}],
 const row=(v:unknown,label:string)=>businessStatusRows(v as any).find(r=>r.label===label)!;
 describe('business chain R2 zero/unknown/due distinctions',()=>{
   it('does not close zero mappings as a normal result',()=>{
-    const x=row({us_market_attention:us,research_attention:{us_mapping_diagnostics:{status:'COMPUTED_BY_RELATION_LAYER',accepted_hk_mapping_count:0}}},'美股');
+    const x=row({us_market_attention:us,research_attention:{us_mapping_diagnostics:{status:'COMPUTED_BY_RELATION_LAYER',accepted_hk_mapping_count:0}}},'美股评估/完整度');
     expect(x.state).toBe('证据不足');expect(x.detail).toContain('行业上涨 2');expect(x.next).toContain('证据不足时不报告零关系');
   });
   it('keeps uncomputed bridge count distinct from computed zero',()=>{
-    expect(row({us_market_attention:{...us,mapping_diagnostics:{status:'NOT_COMPUTED_BY_BRIDGE',accepted_hk_mapping_count:null}}},'美股').state).toBe('尚未评估');
+    expect(row({us_market_attention:{...us,mapping_diagnostics:{status:'NOT_COMPUTED_BY_BRIDGE',accepted_hk_mapping_count:null}}},'美股评估/完整度').state).toBe('尚未评估');
   });
   it('calls positive relationships research rather than buy',()=>{
-    const x=row({us_market_attention:us,research_attention:{us_mapping_diagnostics:{status:'COMPUTED_BY_RELATION_LAYER',accepted_hk_mapping_count:2}}},'美股');
+    const x=row({us_market_attention:us,research_attention:{us_mapping_diagnostics:{status:'COMPUTED_BY_RELATION_LAYER',accepted_hk_mapping_count:2}}},'美股评估/完整度');
     expect(x.state).toBe('已有合格关系');expect(x.next).toContain('不改变Stage、正式选股或BUY');
   });
   it('shows NOT_DUE without hiding missing artifact evidence',()=>{
@@ -24,7 +24,10 @@ describe('business chain R2 zero/unknown/due distinctions',()=>{
     expect(row({lanes:[{lane:'STAGE',state:'FAILED',execution_timing:{execution_state:'FAILED',artifact_status:'CANNOT_CONFIRM'}}]},'Stage').state).toBe('失败');
   });
   it('no announcement attempt is not no announcements',()=>{
-    const x=row({},'公告');expect(x.detail).toContain('不是0公告');expect(x.next).toContain('受限手动');
+    const x=row({},'HKEX独立公告观察');
+    expect(x.state).toBe('未读取');
+    expect(x.detail).toContain('不能解释为未运行或 0 条公告');
+    expect(x.next).toContain('同一目标日期的 HKEX 官方 owner observation/receipt');
   });
 });
 
@@ -34,7 +37,7 @@ describe('US reason detail regression (Issue #22)',()=>{
       status:'COMPUTED_BY_RELATION_LAYER',assessment_state:'ASSESSED_WITH_RELATIONS',
       accepted_hk_mapping_count:1,material_input:{complete:true},
       assessment_reasons:['VERIFIED_RELATIONS_PASSED_TWO_SOURCE_PIT'],
-    }}},'美股');
+    }}},'美股评估/完整度');
     expect(x.state).toBe('已有合格关系');
     expect(x.detail).toContain('合格关系 1 条');
     expect(x.detail).toContain('已核关系通过双来源与时点核验');
@@ -50,7 +53,7 @@ describe('US reason detail regression (Issue #22)',()=>{
   ])('preserves %s / count=%s / reason=%s',(assessment_state,accepted_hk_mapping_count,reason,state,detail)=>{
     const x=row({us_market_attention:{...us,status:assessment_state==='NOT_EVALUATED'?'CANNOT_CONFIRM':'READY'},research_attention:{us_mapping_diagnostics:{
       assessment_state,accepted_hk_mapping_count,assessment_reasons:[reason],
-    }}},'美股');
+    }}},'美股评估/完整度');
     expect(x.state).toBe(state);expect(x.detail).toContain(detail);
     expect(x.detail).not.toContain('已核关系通过双来源与时点核验');
     if(assessment_state==='INSUFFICIENT')expect(x.detail).toContain('合格关系数量暂不能确认');

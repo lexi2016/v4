@@ -8,6 +8,9 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 
+from v4_core.api.workflows import manager_envelope, workflow_reads
+from v4_core.contracts.workflows import safe_record
+from v4_core.read_models.workflows import read_sop, schedule_registrations
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.api.routes_workbench import SIX_SLOT_CONTRACT
 from v4_core.storage.db import V4Store, normalize_iso_date
@@ -22,7 +25,7 @@ def _catalog_date(raw: str) -> str:
     return iso.replace("-", "") if parsed.isoformat() == iso else ""
 
 
-def build_review_router(store: V4Store, publication_index=None) -> APIRouter:
+def build_review_router(store: V4Store, publication_index=None, *, native=False, sop_root=None) -> APIRouter:
     router = APIRouter(tags=["review-status"])
 
     @router.get("/readyz")
@@ -98,7 +101,9 @@ def build_review_router(store: V4Store, publication_index=None) -> APIRouter:
         }
 
     @router.get("/api/v4/operations/sop")
-    def get_operations_sop():
+    def get_operations_sop(doc: str | None = None):
+        if sop_root is not None and (native or doc):
+            return read_sop(sop_root, doc or "overview")
         return {
             "status": "READY",
             "version": "v4_core_r10",
@@ -113,6 +118,11 @@ def build_review_router(store: V4Store, publication_index=None) -> APIRouter:
         rec = store.get_review_record(target_date)
         slots = store.get_slot_executions(target_date)
         reads = publication_reads(publication_index, target_date, publication_id)
+        if native:
+            complete = rec["payload"] if rec and rec["status"] == "GENERATED" else None
+            return {**workflow_reads(publication_index, target_date, publication_id).review(complete),
+                    "plan_run_id": rec["plan_run_id"] if rec else None, "slot_executions": slots,
+                    "data": rec["payload"] if rec else {}}
         if reads:
             complete = rec["payload"] if rec and rec["status"] == "GENERATED" else None
             return {**reads.review(complete), "plan_run_id": rec["plan_run_id"] if rec else None,
@@ -145,6 +155,37 @@ def build_review_router(store: V4Store, publication_index=None) -> APIRouter:
 
     @router.get("/api/v4/manager-workbench/reviews/{date}")
     def get_manager_workbench_review(date: str, plan_run_id: str | None = Query(default=None)):
+        if native:
+            if plan_run_id is None:
+                report = get_review(date=date)
+                return manager_envelope(
+                    {"target_date": report["trade_date"], "plan_run_id": report["plan_run_id"],
+                     "publication_id": report["publication_id"], "status": report["status"]},
+                    report,
+                )
+            reads = workflow_reads(publication_index, date)
+            plan = reads.manager(run_id=plan_run_id)
+            if not plan.get("run_id"):
+                return manager_envelope(plan, None)
+            rec = store.get_review_record(reads.day, plan_run_id=plan_run_id)
+            if rec is None:
+                rec = store.get_review_record(reads.compact, plan_run_id=plan_run_id)
+            close = reads.publication.owned.get("review", {}).get("close")
+            report = close["payload"] if close and close["payload"].get("plan_run_id") == plan_run_id else None
+            status = report.get("status", "PARTIAL") if report else "CANNOT_CONFIRM"
+            if report is None and rec:
+                report, status = rec["payload"], rec["status"]
+            report_date = report.get("target_date", report.get("trade_date", reads.day)) if isinstance(report, dict) else None
+            if (not isinstance(report, dict) or not safe_record(report)
+                    or report.get("plan_run_id", plan_run_id) != plan_run_id
+                    or not isinstance(report_date, str) or _catalog_date(report_date) != reads.compact):
+                report, status = None, "CANNOT_CONFIRM"
+            data = {**(report or {}), "target_date": reads.compact, "plan_run_id": plan_run_id,
+                    "top20_rows": (report or {}).get("top20_rows")}
+            if report is None:
+                data["gaps"] = [{"code": "MANAGER_BOUND_REVIEW_NOT_MATERIALIZED"}]
+                plan = {**plan, "cannot_confirm": ["MANAGER_BOUND_REVIEW_NOT_MATERIALIZED"]}
+            return manager_envelope(plan, data, status=status)
         rec = store.get_review_record(date, plan_run_id=plan_run_id)
         return {
             "target_date": date,
@@ -221,22 +262,25 @@ def build_review_router(store: V4Store, publication_index=None) -> APIRouter:
                     "receipt_path": exec_ref,
                 }
             )
+        scopes = schedule_registrations(request.app.state.config.logs_dir, iso_date) if native else {}
+        active_registrations = scopes.get("registrations", [])
+        logical_rows.extend(active_registrations)
         recorded = [node for node in timeline_nodes if node["execution_ref"]]
         finished_count = sum(bool(node["finished_at"]) for node in recorded)
         return {
             "business_date": target_date,
             "logical_workload_count": len(logical_rows),
-            "active_owner_count": 0,
+            "active_owner_count": len({row["owner"] for row in active_registrations}),
             "alias_count": 0,
             "retired_owner_count": 0,
-            "task_registration_count": 0,
+            "task_registration_count": len(active_registrations),
             "timeline_nodes": timeline_nodes,
             "groups": {
                 "logical": logical_rows,
-                "active_owners": [],
+                "active_owners": [{"owner_id": "v4_core.workflow_owner", "workload_id": "native_dispatch", "status": "CONFIGURED"}] if active_registrations else [],
                 "aliases": [],
                 "retired": [],
-                "registrations": [],
+                "registrations": active_registrations,
             },
             "slots": timeline_nodes,
             "task_runs": runs,
@@ -247,7 +291,7 @@ def build_review_router(store: V4Store, publication_index=None) -> APIRouter:
             "scheduler_observation": {
                 "status": "CANNOT_CONFIRM",
                 "mode": "v4_core_single_root_6_slots",
-                "receipt_count": len(recorded),
+                "receipt_count": len(scopes.get("timeline", {})) if native else len(recorded),
                 "process_status": "CANNOT_CONFIRM",
                 "logical_row_evidence": "SQLITE_SLOT_EXECUTIONS" if recorded else "NO_SQLITE_SLOT_EXECUTIONS",
                 "message": f"{len(recorded)}/{len(timeline_nodes)} stored slot records for {target_date}; process unverified",

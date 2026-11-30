@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Query
 
+from v4_core.api.workflows import manager_envelope, stock_symbol, workflow_reads
 from v4_core.api.vertical import publication_reads
 from v4_core.storage.db import V4Store, normalize_compact_date, normalize_iso_date, normalize_symbol
 
@@ -30,6 +31,44 @@ def _evidence_date(value: Any) -> str | None:
     except ValueError:
         return None
     return compact
+
+
+_MANAGER_DISPLAY_LANES = {"announcement": "ANNOUNCEMENT", "us_mapping": "US_MAPPING", "oversold": "OVERSOLD",
+                          "hk_core": "STAGE_REFERENCE", "review": "CLOSE_REFERENCE"}
+_MANAGER_DISPLAY_STATES = {"READY", "READY_EMPTY", "PARTIAL", "NOT_RUN", "RUNNING", "FAILED", "NOT_APPLICABLE"}
+_MANAGER_DISPLAY_DECISIONS = {"SELECTED", "CONDITIONAL_WATCH", "UNASSESSED", "NOT_SELECTED", "OBSERVATION_ONLY"}
+
+
+def _manager_display_stock(row: dict, lane: str) -> dict | None:
+    code = row["symbol"]
+    if not code.endswith(".HK"):
+        return None
+    decision = row.get("decision")
+    if decision not in _MANAGER_DISPLAY_DECISIONS:
+        decision = "OBSERVATION_ONLY" if row.get("recommendation_status") == "WATCH_ONLY" else "UNASSESSED"
+    return {**row, "market": "HK_CONNECT", "symbol": "HK." + code.removesuffix(".HK"), "decision": decision,
+            "lane_decisions": {lane: [{**row, "decision": decision}]}, "reasons": [],
+            "conditions": [], "invalidation_conditions": [], "risks": [], "evidence_ids": []}
+
+
+def _manager_display_day(item: dict, rows: list[dict], offset: int, limit: int) -> dict:
+    versions = [{**version, "target_date": item["date"]}
+                for version in item["versions"]]
+    selected = next((version for version in versions if version["run_id"] == item.get("run_id")), None)
+    lanes = [
+        {"lane": _MANAGER_DISPLAY_LANES[key], "state": group["status"] if group["status"] in _MANAGER_DISPLAY_STATES else "INPUT_MISSING",
+         "rows_count": group["count"], "coverage": group.get("coverage"),
+         "gaps": [{"code": code} for code in group.get("cannot_confirm", [])]}
+        for key, group in item["lanes"].items()
+    ]
+    snapshot = None
+    if selected:
+        snapshot = {**_NO_SIDE_EFFECTS, "RESEARCH_ONLY": True, "run_id": selected["run_id"], "lanes": lanes,
+                    "observed_at": selected["observed_at"],
+                    "context": {"market": "HK_CONNECT", "target_date": item["date"],
+                                "phase": selected["phase"], "cutoff": None}}
+    return {"snapshot": snapshot, "versions": versions, "stocks": rows[offset:offset + limit], "counts": None,
+            "pagination": {"total": len(rows), "offset": offset, "limit": limit}}
 
 
 def _projection_date(store: V4Store, requested: str | None) -> str:
@@ -158,7 +197,7 @@ def _clue_observation(row: dict, date: str) -> tuple[str, bool] | None:
     return code, True
 
 
-def build_research_router(store: V4Store, publication_index=None) -> APIRouter:
+def build_research_router(store: V4Store, publication_index=None, *, native=False) -> APIRouter:
     router = APIRouter(prefix="/api/v4", tags=["research-command"])
 
     # --- Baimao observations (2) ---
@@ -223,6 +262,10 @@ def build_research_router(store: V4Store, publication_index=None) -> APIRouter:
         lane: str | None = Query(default=None),
         q: str | None = Query(default=None),
     ):
+        if native:
+            item = workflow_reads(publication_index, date).manager(run_id=run_id, phase=phase, lane=lane)
+            return {**item, "data": item, "stocks": [row for group in item["lanes"].values() for row in group["rows"]],
+                    "snapshot": {"date": item["date"], "phase": item.get("phase"), "run_id": item.get("run_id")}}
         materials = store.query_research_materials(trade_date=date, q=q, limit=limit)
         scores = store.get_workbench_scores(date)
         return {
@@ -248,6 +291,22 @@ def build_research_router(store: V4Store, publication_index=None) -> APIRouter:
         relationship_offset: int = Query(default=0),
         relationship_limit: int = Query(default=50),
     ):
+        if native:
+            if lane.upper() not in {"US_MAPPING", "OVERSOLD"}:
+                raise HTTPException(422, "INVALID_MANAGER_RECOMMENDATION_LANE")
+            item = workflow_reads(publication_index, date).manager(run_id=run_id, phase=phase)
+            group = item["lanes"].get(lane.lower(), {})
+            term = q.strip().casefold() if q else ""
+            rows = [
+                row for raw in group.get("rows", [])
+                if (row := _manager_display_stock(raw, lane.upper()))
+                and (not term or term in row["symbol"].casefold() or term in (row.get("name") or "").casefold())
+                and (not decision or row["decision"] == decision)
+            ]
+            raw_status = group.get("status", "CANNOT_CONFIRM")
+            response = _manager_display_day(item, rows, offset, limit)
+            response["gaps"] = [{"code": code} for code in group.get("cannot_confirm", item.get("cannot_confirm", []))]
+            return {**manager_envelope(item, response, status=raw_status), "lane": lane, "status": raw_status}
         items = store.query_research_materials(trade_date=date, symbol=symbol, q=q, limit=limit)
         return {
             "date": date,
@@ -258,6 +317,14 @@ def build_research_router(store: V4Store, publication_index=None) -> APIRouter:
 
     @router.get("/manager-workbench/history")
     def get_manager_workbench_history(date: str | None = Query(default=None)):
+        if native:
+            item = workflow_reads(publication_index, date).manager()
+            versions = [
+                {**version, "origin": "NEW", "target_date": item["date"], "recorded_at": version["observed_at"]}
+                for version in item["versions"]
+            ]
+            return manager_envelope(item, {"date": item["date"], "versions": versions},
+                                    status="READY" if versions else "CANNOT_CONFIRM")
         dates = store.list_run_dates()
         return {"date": date, "data": {"dates": dates}, "count": len(dates)}
 
@@ -298,6 +365,25 @@ def build_research_router(store: V4Store, publication_index=None) -> APIRouter:
         lane: str | None = Query(default=None),
         row_id: str | None = Query(default=None),
     ):
+        if native:
+            reads = workflow_reads(publication_index, date)
+            item = reads.manager(run_id=run_id, lane=lane)
+            canon = stock_symbol(symbol)
+            matches = [
+                (key, row) for key, group in item["lanes"].items() for row in group["rows"]
+                if row["symbol"] == canon and (not row_id or row.get("row_id") == row_id)
+            ]
+            details = None
+            if len(matches) == 1 and item.get("run_id"):
+                key, row = matches[0]
+                display_lane = _MANAGER_DISPLAY_LANES[key]
+                if stock := _manager_display_stock(row, display_lane):
+                    details = {"plan_run_id": item["run_id"], "stock": stock,
+                               "recommendation_lane": display_lane if display_lane in {"US_MAPPING", "OVERSOLD"} else None,
+                               "lane_details": [{"lane": display_lane, "rows": [row], "evidence_refs": []}]}
+            if details is None:
+                item = {**item, "cannot_confirm": [*item.get("cannot_confirm", []), "MANAGER_STOCK_BINDING_UNAVAILABLE"]}
+            return manager_envelope(item, details, status="READY" if details else "CANNOT_CONFIRM")
         canon = normalize_symbol(symbol) or symbol
         materials = store.query_research_materials(trade_date=date, symbol=canon, limit=50)
         return {
@@ -532,6 +618,8 @@ def build_research_router(store: V4Store, publication_index=None) -> APIRouter:
             today = publication_index.clock().date().isoformat()
             if publication_index.owns(today):
                 raw_date = today
+        if native:
+            return workflow_reads(publication_index, raw_date, publication_id).research(endpoint_mode)
         reads = publication_reads(publication_index, raw_date, publication_id)
         if reads:
             return reads.research(endpoint_mode)
@@ -570,7 +658,9 @@ def build_research_router(store: V4Store, publication_index=None) -> APIRouter:
         }
 
     @router.get("/research/machine-cards")
-    def get_research_machine_cards(research_date: str | None = Query(default=None)):
+    def get_research_machine_cards(research_date: str | None = Query(default=None), publication_id: str | None = None):
+        if native:
+            return workflow_reads(publication_index, research_date, publication_id).research_items("machine-cards", _CARD_LIMIT)
         compact_date = _projection_date(store, research_date)
         rows, capped = _projection_inputs(store, "machine_card", compact_date, _CARD_LIMIT + 1)
         by_document = {}
@@ -670,7 +760,10 @@ def build_research_router(store: V4Store, publication_index=None) -> APIRouter:
         return {"date": date, "stage": stage, "selection_run": selection_run, "market": market, "status": "READY", "items": items}
 
     @router.get("/research/stock-clues")
-    def get_research_stock_clues(research_date: str | None = Query(default=None), limit: int = Query(default=50, ge=1, le=200)):
+    def get_research_stock_clues(research_date: str | None = Query(default=None),
+                                 limit: int = Query(default=50, ge=1, le=200), publication_id: str | None = None):
+        if native:
+            return workflow_reads(publication_index, research_date, publication_id).research_items("stock-clues", limit)
         compact_date = _projection_date(store, research_date)
         rows, capped = _projection_inputs(store, "stock_clue", compact_date, _CLUE_SOURCE_LIMIT)
         confirmed, weak_only = set(), set()

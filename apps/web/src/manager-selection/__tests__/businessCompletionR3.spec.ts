@@ -46,7 +46,7 @@ describe('manager business completion R3',()=>{
       ],
     } as any);
     expect(rows).toEqual(expect.arrayContaining([
-      expect.objectContaining({label:'公告',state:'未运行'}),
+      expect.objectContaining({label:'HKEX独立公告观察',state:'未运行'}),
       expect.objectContaining({label:'计划',state:'未冻结'}),
     ]));
     expect(rows).toEqual(expect.arrayContaining([
@@ -63,7 +63,7 @@ describe('manager business completion R3',()=>{
         status:'NOT_RUN',coverage:{},gaps:['HISTORY_ANNOUNCEMENT_COVERAGE_UNKNOWN'],attempt:null,product_identity:null},
       us_market_attention:{status:'READY',coverage_scope:'FIXED_SCOPE'},research_attention:{status:'READY_WITH_GAPS'},
       read_context:{status:'SOURCE_FAILED'},lanes:[],
-    } as any).find(item=>item.label==='公告')!;
+    } as any).find(item=>item.label==='HKEX独立公告观察')!;
     expect(row.state).toBe('无法确认');
     expect(row.detail).toContain('HISTORY_ANNOUNCEMENT_COVERAGE_UNKNOWN');
     expect(row.detail).not.toContain('没有 owner attempt');
@@ -76,7 +76,7 @@ describe('manager business completion R3',()=>{
     const row=businessStatusRows({target_trade_date:'20260930',plan_product:{status:'SOURCE_FAILED'},
       us_market_attention:{status:'READY',coverage_scope:'FIXED_SCOPE'},
       research_attention:{status:'READY_WITH_GAPS'},read_context:{status:'SOURCE_FAILED'},lanes:[]} as any)
-      .find(item=>item.label==='公告')!;
+      .find(item=>item.label==='HKEX独立公告观察')!;
     expect(row.state).toBe('未读取');
     expect(row.detail).toContain('不能解释为未运行');
     expect(row.detail).not.toContain('没有 owner attempt');
@@ -87,7 +87,7 @@ describe('manager business completion R3',()=>{
       announcement_review:observedNotRunReview('20260930'),announcement_observation:observedNotRun('20260930'),
       us_market_attention:{status:'READY',coverage_scope:'FIXED_SCOPE'},
       research_attention:{status:'READY_WITH_GAPS'},read_context:{status:'SOURCE_FAILED'},lanes:[]} as any)
-      .find(item=>item.label==='公告')!;
+      .find(item=>item.label==='HKEX独立公告观察')!;
     expect(row.state).toBe('无法确认');
     expect(row.detail).not.toContain('没有 owner attempt');
     expect(row.detail).not.toContain('HKEX目录未运行');
@@ -102,7 +102,7 @@ describe('manager business completion R3',()=>{
       us_market_attention:{status:'READY',coverage_scope:'FIXED_SCOPE'},
       research_attention:{status:'READY_WITH_GAPS'},read_context:{status:'VERIFIED_WITH_GAPS'},lanes:[],
     } as any);
-    const row=(status:string)=>makeRows(status).find(item=>item.label==='公告')!;
+    const row=(status:string)=>makeRows(status).find(item=>item.label==='HKEX独立公告观察')!;
     expect(row('SUCCEEDED_EMPTY').state).toContain('空');
     expect(row('SUCCEEDED_EMPTY').state).not.toBe(row('NOT_RUN').state);
     expect(row('SUCCEEDED_EMPTY').state).not.toBe(row('FAILED').state);
@@ -117,7 +117,7 @@ describe('manager business completion R3',()=>{
       research_attention:{status:'READY_WITH_GAPS',us_mapping_diagnostics:{status:'COMPUTED_BY_RELATION_LAYER',
         assessment_state,accepted_hk_mapping_count:count,assessment_reasons:reason?[reason]:[]}},
       lanes:[],
-    } as any).find(row=>row.label==='美股')!;
+    } as any).find(row=>row.label==='美股评估/完整度')!;
     const unevaluated=make('NOT_EVALUATED',null,'US_MARKET_SNAPSHOT_NOT_READY');
     expect(unevaluated.state).toBe('尚未评估');
     expect(unevaluated.detail).toContain('Connect资格核验前候选 80 张、核验后 0 张');
@@ -136,7 +136,7 @@ describe('manager business completion R3',()=>{
     const row=businessStatusRows({target_trade_date:'20261002',plan_product:{status:'NOT_MATERIALIZED'},
       us_market_attention:{status:'READY',raw_industry_up:[],raw_individual_up:[]},
       research_attention:{status:'READY',us_mapping_diagnostics:{status:'COMPUTED_BY_RELATION_LAYER',accepted_hk_mapping_count:0}},
-      lanes:[]} as any).find(item=>item.label==='美股')!;
+      lanes:[]} as any).find(item=>item.label==='美股评估/完整度')!;
     expect(row.state).toBe('证据不足');
     expect(row.detail).toContain('合格关系数量暂不能确认');
     expect(row.detail).not.toContain('合格关系 0 条');
@@ -176,7 +176,7 @@ describe('manager business completion R3',()=>{
       us_market_attention:{status:'READY',coverage_scope:'FIXED_SCOPE'},research_attention:{status:'READY_WITH_GAPS'},
       read_context:{status:'VERIFIED_WITH_GAPS'},lanes:[],
     } as any);
-    const row=rows.find(item=>item.label==='公告')!;
+    const row=rows.find(item=>item.label==='HKEX独立公告观察')!;
     expect(row.state).toBe('部分完成（Eastmoney 港股镜像）');
     expect(row.detail).toContain('HKEX目录未运行');
     expect(row.detail).toContain('已读回 1 条');

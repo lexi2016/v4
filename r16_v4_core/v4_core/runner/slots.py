@@ -45,7 +45,8 @@ def run_slot_1_preopen_research(
         ready = all(detail.values())
     else:
         detail = {**source_summary}
-        ready = all(detail[count] for count in ("materials_count", "announcements_count", "morning_news_count", "us_market_count"))
+        counts = (detail[key] for key in ("materials_count", "announcements_count", "morning_news_count", "us_market_count"))
+        ready = all(count is not None for count in counts) if "publication_id" in detail else all(counts)
     detail["deferred_user_nodes"] = ["03:00_chart_review"]
     name, sched = SIX_SLOT_DEFS["slot_1_preopen_research"]
     status = "CANNOT_CONFIRM" if scheduled and not ready else "DONE"

@@ -1,16 +1,18 @@
 """Content-address current-day stage and research facts under a single publication."""
 from collections import OrderedDict
-from dataclasses import asdict, dataclass
+from collections import Counter
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, time
 import json
-import os
 from pathlib import Path
 from threading import RLock
 
 from v4_core.contracts.publication import PublicationState, SLICE_STAGE, trade_date
+from v4_core.contracts.workflows import STAGE_CLOCKS
+from v4_core.publications import NativePublications
 from v4_core.runner.evidence import EvidenceError
 from v4_core.runner.live_research_owner import (
-    ZONE, canonical, owner_read, owner_roots, read_daily_archive_binding, read_hourly_publication, read_json, read_morning_news, safe,
+    ZONE, canonical, owner_read, read_daily_archive_binding, read_hourly_publication, read_json, read_morning_news, safe,
 )
 from v4_core.runner.main_windows import _read_selection
 
@@ -37,6 +39,8 @@ class Publication:
     names: dict
     state: PublicationState
     gaps: tuple[str, ...]
+    owned_stages: dict = field(default_factory=dict)
+    owned: dict = field(default_factory=dict)
 
     def provenance(self) -> dict:
         return {
@@ -53,9 +57,10 @@ class PublicationIndex:
 
     def __init__(self, data: Path, logs: Path, *, stage_owner: Path | None = None, research_roots=None, clock=None):
         self.data, self.logs = data.resolve(), logs.resolve()
-        self.stage_owner = Path(stage_owner or os.environ.get("V4_STAGE_OWNER_ROOT") or
-                                Path.home() / "Library/Application Support/com.lexi.v4.local/state/stage").resolve()
-        self.research_roots = research_roots or owner_roots()
+        self.native = NativePublications(self.data, self.logs)
+        self.reference = stage_owner is not None and research_roots is not None
+        self.stage_owner = Path(stage_owner or self.data / "stage_owner").resolve()
+        self.research_roots = research_roots
         self.clock = clock or (lambda: datetime.now(ZONE))
         self._seen: OrderedDict[str, Publication] = OrderedDict()
         self._lock = RLock()
@@ -65,6 +70,8 @@ class PublicationIndex:
             day = trade_date(value)
         except ValueError:
             return False
+        if not self.reference:
+            return self._has_owned(day)
         # Isolated exact partitions control admission; a broken claimed
         # publication must fail closed instead of falling into legacy reads.
         return any(self._journal(day, journal).exists() or (self.data / self._window(day, namespace)).exists()
@@ -178,7 +185,13 @@ class PublicationIndex:
                 self._seen.popitem(last=False)
             return latest
 
+    def _has_owned(self, day: str) -> bool:
+        return any(self.native.slots(day, kind) for kind in
+                   ("stage", "research", "pool", "review", "manager", "stocks", "preopen", "observation"))
+
     def _resolve(self, day):
+        if not self.reference:
+            return self._resolve_owned(day)
         markets, entries, mode, stage_gaps = self._stage(day)
         research_root, news_root = self.research_roots
         research = owner_read(read_hourly_publication, research_root, day, self.clock().astimezone(ZONE))
@@ -222,6 +235,93 @@ class PublicationIndex:
                                  "PARTIAL" if entries else "CANNOT_CONFIRM",
                                  bool(markets or research), mode, "WATCH_ONLY" if markets else "RESEARCH_ONLY")
         return Publication(digest, day, entries, markets, research, news, names, state, tuple(gaps))
+
+
+    def _resolve_owned(self, day: str) -> Publication:
+        entries, owned, stages = {}, {}, {}
+        for kind in ("stage", "observation", "research", "pool", "manager", "review", "stocks", "preopen"):
+            partitions = [
+                record for slot in self.native.slots(day, kind)
+                if (record := self.native.read(day, kind, slot))
+            ]
+            owned[kind] = {record["slot"]: record for record in partitions}
+            for record in partitions:
+                slot = record["slot"]
+                binding = {key: record[key] for key in
+                           ("trade_date", "producer", "run_id", "input_sha256", "observed_at", "execution_mode")}
+                binding.update(payload_sha256=record["publication_id"], product_publication_id=record["publication_id"])
+                entries[f"{kind}/{slot}"] = {**binding, "market": "ALL", "lane": kind}
+                if kind != "stage" or slot not in STAGE_CLOCKS:
+                    continue
+                stages[slot] = record["payload"]["markets"]
+                for market, group in stages[slot].items():
+                    entries[f"{market}/{slot}"] = {
+                        **binding, "market": market, "stage": slot, "cutoff_at": group["cutoff_at"],
+                        "source_rows": group.get("source_rows", len(group["rows"])), "data_origin": group.get("data_origin"),
+                        "manifest_sha256": record["input_sha256"],
+                        "artifact_sha256": record["publication_id"], "gap_reasons": group["gaps"],
+                    }
+        research, news = _native_research(owned["research"])
+        if news is None and owned["preopen"]:
+            preopen = next(reversed(owned["preopen"].values()))
+            articles = preopen["payload"].get("morning_news")
+            if articles is not None:
+                news = {"status": "READY" if articles else "READY_EMPTY", "articles": articles,
+                        "source_binding": {"publication_id": preopen["publication_id"]}}
+        name_candidates = {}
+        pool = owned["pool"].get("d1")
+        if pool:
+            for group in pool["payload"]["pools"].values():
+                if group["market"] == "A":
+                    for row in group["rows"]:
+                        if name := row.get("name"):
+                            name_candidates.setdefault(row["symbol"].split(".")[0], set()).add(name)
+        for record in owned["stocks"].values():
+            for row in record["payload"]["rows"]:
+                f10 = row.get("f10") or {}
+                if row["symbol"].endswith((".BJ", ".SH", ".SZ")) and (name := f10.get("name")):
+                    if isinstance(name, str) and name.strip() and name.strip() not in {row["symbol"], row["symbol"].split(".")[0]}:
+                        name_candidates.setdefault(row["symbol"].split(".")[0], set()).add(name.strip())
+        names = {ticker: next(iter(values)) for ticker, values in name_candidates.items() if len(values) == 1}
+        gaps = tuple(gap for lane, gap in (
+            ("stage", "STAGE_PUBLICATION_UNAVAILABLE"), ("research", "RESEARCH_OWNER_PUBLICATION_UNAVAILABLE"),
+            ("pool", "NATIVE_PRESELECTION_UNAVAILABLE"), ("manager", "NATIVE_MANAGER_PUBLICATION_UNAVAILABLE"),
+            ("review", "NATIVE_REVIEW_PUBLICATION_UNAVAILABLE"),
+        ) if not owned[lane])
+        digest = canonical({"schema": "v4.research_publication.v1", "trade_date": day, "index": entries, "gaps": gaps})
+        selection = stages.get(SLICE_STAGE, {})
+        mode = entries.get(f"stage/{SLICE_STAGE}", {}).get("execution_mode")
+        state = PublicationState("PARTIAL" if entries else "CANNOT_CONFIRM", bool(entries), mode,
+                                 "WATCH_ONLY" if stages else "RESEARCH_ONLY")
+        return Publication(digest, day, entries, selection, research, news, names, state, gaps, stages, owned)
+
+
+def _native_research(records: dict) -> tuple[tuple | None, dict | None]:
+    if not records:
+        return None, None
+    articles, stocks, news, cards, gaps, slots = {}, {}, {}, {}, [], []
+    for slot, record in records.items():
+        product = record["payload"]
+        for article in product["articles"]:
+            articles[article["article_id"]] = article
+        stocks.update({row["stock_code"]: row for row in product["stock_pool"]})
+        news.update({item["url"]: item for item in product["market_articles"]
+                     if isinstance(item, dict) and item.get("url")})
+        cards.update({str(item.get("card_id") or item["document_id"]): item for item in product["machine_cards"]
+                      if isinstance(item, dict) and (item.get("card_id") or item.get("document_id"))})
+        gaps.extend(product["cannot_confirm"])
+        slots.append({"slot": slot, "payload_sha256": record["publication_id"],
+                      "receipt_sha256": record["input_sha256"], "observed_at": record["observed_at"]})
+    latest = records[slots[-1]["slot"]]
+    data = {
+        **latest["payload"], "articles": list(articles.values()), "stock_pool": list(stocks.values()),
+        "machine_cards": list(cards.values()), "source_counts": dict(Counter(
+            row.get("source_type", "UNKNOWN") for row in articles.values())),
+        "cannot_confirm": list(dict.fromkeys(str(gap) for gap in gaps)),
+    }
+    binding = {**slots[-1], "execution_mode": latest["execution_mode"]}
+    morning = {"status": "READY", "articles": list(news.values()), "source_binding": binding} if news else None
+    return (data, binding, slots, data["cannot_confirm"]), morning
 
 
 def _stage_cutoff(day, value) -> str | None:

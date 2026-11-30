@@ -1237,7 +1237,7 @@ describe("ManagerSelectionView", () => {
   });
 
   it("brands the static entry as V4", async () => {
-    expect(managerSelectionIndex).toContain("<title>经理选股工作台 · V4</title>");
+    expect(managerSelectionIndex).toContain("<title>经理工作台 · V4</title>");
     window.history.replaceState({}, "", "/manager-selection/?date=20260831");
     stubFetch(product);
 
@@ -1313,7 +1313,7 @@ describe("ManagerSelectionView", () => {
       "/api/v3/research/selection/manager-decision?target_trade_date=20260831",
       expect.objectContaining({ cache: "no-store", signal: expect.any(AbortSignal) }),
     );
-    expect(fetchMock).toHaveBeenCalledTimes(8);
+    expect(fetchMock).toHaveBeenCalledTimes(10);
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/v4/manager/research/workspace?date=20260831&view=auto",
       expect.objectContaining({ cache: "no-store", signal: expect.any(AbortSignal) }),
@@ -1371,6 +1371,10 @@ describe("ManagerSelectionView", () => {
     render(ManagerSelectionView);
     const screenPanel = await screen.findByRole("region", { name: "REBOUND_V3量价筛选" });
     await waitFor(() => expect(within(screenPanel).getByText(/测试严格/)).toBeTruthy());
+    const pending = within(screenPanel).getByText(/待核历史（1）/).closest("details")!;
+    expect(within(screenPanel).queryByText(/测试待核/)).toBeNull();
+    pending.open = true;
+    pending.dispatchEvent(new Event("toggle"));
     expect(within(screenPanel).getByText(/测试待核/)).toBeTruthy();
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/v4/manager/research/workspace?date=20260831&view=auto",

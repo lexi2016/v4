@@ -1,14 +1,10 @@
 """Read-only presentation regressions against the sealed D27 R21 sources."""
-from importlib.util import module_from_spec, spec_from_file_location
 import os
 from pathlib import Path
-import sys
 
 from fastapi.testclient import TestClient
 import pytest
 
-from v4_core.api.app import create_app
-from v4_core.config import V4Config
 from v4_core.decoupled.manager_history import ManagerHistory, create_manager_app, display_stock_name
 
 
@@ -22,30 +18,24 @@ def frozen_root(monkeypatch):
     return root
 
 
-def candidate_module(monkeypatch, name):
-    path = Path(__file__).resolve().parents[1] / "candidate/content_projection" / f"{name}.py"
-    spec = spec_from_file_location(f"content_projection.{name}", path)
-    module = module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, module)
-    spec.loader.exec_module(module)
-    return module
+def test_d27_hk_gap_card_uses_verified_counts_and_preserves_original_diagnostics():
+    from v4_core.read_models.review_evidence import display_stage_gaps, summarize_hk_review
 
-
-def test_d27_hk_gap_card_uses_verified_counts_and_preserves_original_diagnostics(frozen_root, monkeypatch, tmp_path):
-    from content_projection.read_overlay import ContentProjection as FrozenProjection
-
-    app = create_app(config=V4Config.from_env(tmp_path))
-    data, dist = frozen_root / "home/data", frozen_root / "frontend/dist"
-    frozen = FrozenProjection(app, data, dist)
-    stage = candidate_module(monkeypatch, "stage_observation_reads")
-    content = candidate_module(monkeypatch, "read_overlay")
-    revised = content.ContentProjection(app, data, dist)
-    key = "/api/v4/review?date=20261127"
-    previous = TestClient(frozen).get(key)
-    current = TestClient(revised).get(key)
-    assert previous.status_code == current.status_code == 200
-    before = previous.json()["market_reviews"]["HK"]["model_selection_review"]
-    after = current.json()["market_reviews"]["HK"]["model_selection_review"]
+    codes = [f"HK.{n:05d}" for n in range(3500, 3525)]
+    missing = "futu 只返回 75/100 只标的分钟线，缺少：" + ",".join(codes)
+    names = ("STAGE_0930_0935", "STAGE_0935_0940", "STAGE_0940_0945",
+             "STAGE_0945_1030", "STAGE_1300_1315", "STAGE_1445_1500")
+    before = {
+        "close_top20": [{"rank": n} for n in range(1, 21)],
+        "observed_stage_union": {"selected_count": 25, "hit_count": 9, "formal_eligible": False},
+        "cannot_confirm": ["HK_CLOSE_PIT_SOURCE_MISSING"],
+        "stage_input_evidence": {
+            "STAGE_0925": {"status": "READY", "cannot_confirm": []},
+            **{name: {"status": "PARTIAL", "cannot_confirm": [missing, "HK_STAGE_ORDERBOOK_INCOMPLETE"]}
+               for name in names},
+        },
+    }
+    after = summarize_hk_review(before)
     changed = {key for key, value in after.items() if key not in before or value != before[key]}
     assert changed == {"stage_input_evidence", "cannot_confirm"}
     assert len(after["close_top20"]) == 20
@@ -69,7 +59,7 @@ def test_d27_hk_gap_card_uses_verified_counts_and_preserves_original_diagnostics
     assert len(compacted) == 6
     assert before["stage_input_evidence"]["STAGE_0925"] == after["stage_input_evidence"]["STAGE_0925"]
     malformed = {"k": {"cannot_confirm": ["futu 只返回 75/100 只标的分钟线，缺少：HK.03523"]}}
-    assert stage.display_stage_gaps(malformed) == (malformed, [])
+    assert display_stage_gaps(malformed) == (malformed, [])
 
 
 def test_d27_manager_display_name_is_a_string_in_list_diagnostics_and_detail(frozen_root):

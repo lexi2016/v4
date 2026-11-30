@@ -59,7 +59,7 @@ export function poolRowSignalDate(row: PoolRow) {
 }
 
 export function formatPercent(value?: number) {
-  return typeof value === "number" ? `${value.toFixed(3).replace(/\.?0+$/, "")}%` : "阶段行情未生成";
+  return typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(3).replace(/\.?0+$/, "")}%` : "阶段行情未生成";
 }
 
 export function assertExactResponseDate(
@@ -141,10 +141,11 @@ export function rowNextEvidence(row: StageRow) {
 }
 export function rowScore(row: StageRow) {
   const value = row.score ?? row.stage_score ?? row.stage_rtdata_score;
-  return typeof value === "number" ? Number(value.toFixed(3)) : value ?? "阶段分未在当前阶段生成";
+  if (typeof value === "number") return Number.isFinite(value) ? Number(value.toFixed(3)) : "—";
+  return value ?? "阶段分未在当前阶段生成";
 }
 export function qualityScore(value?: number) {
-  return typeof value === "number" ? Number(value.toFixed(3)) : "该时段未提供";
+  return typeof value === "number" && Number.isFinite(value) ? Number(value.toFixed(3)) : "该时段未提供";
 }
 export function stageCountText(value?: number | null) {
   return typeof value === "number" && Number.isFinite(value) ? String(value) : "—";

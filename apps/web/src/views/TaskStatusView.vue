@@ -63,6 +63,9 @@ async function refresh() {
   loading.value = true;
   try {
     const result = await loadTaskStatus(props.date, controller.signal);
+    if (!result.groups || !Array.isArray(result.groups.logical) || !Array.isArray(result.groups.registrations)) {
+      throw new Error("任务状态数据缺少分组");
+    }
     if (version === requestVersion) payload.value = result;
   } catch (caught) {
     if (version === requestVersion && !(caught instanceof DOMException && caught.name === "AbortError")) {

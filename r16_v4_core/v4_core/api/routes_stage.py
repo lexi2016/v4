@@ -6,6 +6,8 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 
+from v4_core.api.workflows import stock_symbol, workflow_reads
+from v4_core.contracts.workflows import STAGE_CLOCKS
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.publication_index import SLICE_STAGE
 from v4_core.runner.cache_lanes import STAGE7_ID, read_stage7
@@ -246,7 +248,7 @@ def _build_stage_payload(
     }
 
 
-def build_stage_router(store: V4Store, publication_index=None) -> APIRouter:
+def build_stage_router(store: V4Store, publication_index=None, *, native=False) -> APIRouter:
     router = APIRouter(prefix="/api/v4", tags=["stage-selection"])
 
     @router.get("/meta/stages")
@@ -257,9 +259,9 @@ def build_stage_router(store: V4Store, publication_index=None) -> APIRouter:
     @router.get("/preselection-pools")
     def get_preselection_pools(
         date: str | None = Query(default=None),
-        limit: int = Query(default=200),
-        offset: int = Query(default=0),
-        page: int = Query(default=1),
+        limit: int = Query(default=200, ge=1),
+        offset: int = Query(default=0, ge=0),
+        page: int = Query(default=1, ge=1),
     ):
         if date:
             req_date = date
@@ -267,6 +269,11 @@ def build_stage_router(store: V4Store, publication_index=None) -> APIRouter:
             dates = store.list_run_dates()
             req_date = normalize_compact_date(dates[0]) if dates else dt_date.today().strftime("%Y%m%d")
 
+        if native:
+            reads = workflow_reads(publication_index, req_date)
+            result = reads.pools(limit=limit, offset=offset, page=page)
+            if result is not None:
+                return result
         raw_rows = store.get_preselection_pools(req_date)
         grouped: dict[str, list[dict[str, Any]]] = {}
         unified: list[dict[str, Any]] = []
@@ -331,7 +338,7 @@ def build_stage_router(store: V4Store, publication_index=None) -> APIRouter:
                 }
             )
 
-        data_status = "READY" if (unified or wechat_items) else "MATERIALIZED_EMPTY"
+        data_status = "READY" if (unified or wechat_items) else "CANNOT_CONFIRM" if native else "MATERIALIZED_EMPTY"
         root_page = _page_entry(len(unified), eff_offset, limit, len(sliced_unified))
         pagination = {
             **root_page,
@@ -382,6 +389,11 @@ def build_stage_router(store: V4Store, publication_index=None) -> APIRouter:
         publication_id: str | None = Query(default=None),
     ):
         target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else dt_date.today().strftime("%Y%m%d"))
+        if native and not backfill_run_id and (source_date is None or request_day(source_date) == request_day(target_date)):
+            if stage is not None and stage not in STAGE_CLOCKS:
+                raise HTTPException(422, "UNKNOWN_STAGE")
+            return workflow_reads(publication_index, target_date, publication_id).stage(
+                stage, market.upper() if market else None, limit)
         if stage == SLICE_STAGE and not backfill_run_id and (
             source_date is None or request_day(source_date) == request_day(target_date)
         ):
@@ -403,7 +415,9 @@ def build_stage_router(store: V4Store, publication_index=None) -> APIRouter:
         return payload
 
     @router.get("/workbench/stage/stock/{symbol}")
-    def get_stage_stock(symbol: str, date: str, publication_id: str | None = None):
+    def get_stage_stock(symbol: str, date: str, publication_id: str | None = None, stage: str | None = None):
+        if native:
+            return workflow_reads(publication_index, date, publication_id).stock(stock_symbol(symbol), stage)
         reads = publication_reads(publication_index, date, publication_id)
         result = reads.stock(normalize_symbol(symbol)) if reads else None
         if result is None:
@@ -418,9 +432,11 @@ def build_stage_router(store: V4Store, publication_index=None) -> APIRouter:
         target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else dt_date.today().strftime("%Y%m%d"))
         stage_list = [s.strip() for s in (stages or "").split(",") if s.strip()] or list(STAGE_IDS)
         reads = publication_reads(publication_index, target_date) if SLICE_STAGE in stage_list else None
+        workflow = workflow_reads(publication_index, target_date) if native else None
         results = [
             {"date": target_date, "trade_date": target_date, "stage": st,
-             "payload": reads.stage(None, 50) if reads and st == SLICE_STAGE
+             "payload": workflow.stage(st) if workflow and st in STAGE_CLOCKS
+             else reads.stage(None, 50) if reads and st == SLICE_STAGE
              else _build_stage_payload(store, target_date, st, None, 50)}
             for st in stage_list
         ]
@@ -492,6 +508,11 @@ def build_stage_router(store: V4Store, publication_index=None) -> APIRouter:
         market: str | None = Query(default=None),
         limit: int = Query(default=50),
     ):
+        if native:
+            return get_workbench_stage(
+                date=date, stage=stage, market=market, limit=limit,
+                backfill_run_id=None, source_date=None, publication_id=None,
+            )
         target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else dt_date.today().strftime("%Y%m%d"))
         return _build_stage_payload(store, target_date, stage, market, limit)
 
@@ -501,6 +522,11 @@ def build_stage_router(store: V4Store, publication_index=None) -> APIRouter:
         stage: str | None = Query(default=None),
         limit: int = Query(default=50),
     ):
+        if native:
+            return get_workbench_stage(
+                date=date, stage=stage, market=None, limit=limit,
+                backfill_run_id=None, source_date=None, publication_id=None,
+            )
         target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else dt_date.today().strftime("%Y%m%d"))
         return _build_stage_payload(store, target_date, stage, None, limit)
 
@@ -539,6 +565,17 @@ def build_stage_router(store: V4Store, publication_index=None) -> APIRouter:
         target_trade_date: str = Query(...),
         market_focus: str | None = Query(default=None),
     ):
+        if native:
+            reads = workflow_reads(publication_index, target_trade_date)
+            stage = reads.stage(None, market_focus.upper() if market_focus else None, 0)
+            rows = [{**row, "display_name": row["name"]} for row in stage["unified_rows"]]
+            return {
+                **reads.metadata, "status": "RESEARCH_ONLY" if rows else "CANNOT_CONFIRM",
+                "requested_date": reads.compact, "market_focus": market_focus, "formal_shortlist": [],
+                "research_candidates": rows, "counts": {"total": 0, "research": len(rows) if rows else None},
+                "lineage": {"engine": "v4_core", "publication_id": stage["publication_id"]},
+                "cannot_confirm": ["NATIVE_FORMAL_SHORTLIST_NOT_AUTHORIZED"],
+            }
         selections = store.get_workbench_selections(target_trade_date)
         status = "MATERIALIZED" if selections else "NOT_MATERIALIZED"
         shortlist = [

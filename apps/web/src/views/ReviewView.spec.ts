@@ -36,7 +36,7 @@ const payload = {
     },
     HK: { market: "HK", model_selection_review: {
       status: "MODEL_REVIEW_READY", primary_kpi: "全港股通收盘涨幅Top20覆盖率",
-      models: { "0.2_prob_active": { selected_count: 100, hit_count: 3 } },
+      models: { "0.2_prob_active": { evidence_status: "READY", selected_count: 100, hit_count: 3 } },
       stage_union: { selected_count: 17, hit_count: 2 }, row_counts: { close_top20: 20, stage_rows: 17 },
       top20_attribution: [{ rank: 1, code: "HK.00325", name: "布鲁可", pct_chg_close: 15.9343, model_0_2_hit: true, stage_union_hit: false, classification: "model_only" }],
       cannot_confirm: ["HK_GAP"],
@@ -156,7 +156,8 @@ describe("ReviewView", () => {
     expect(screen.getByText("布鲁可")).toBeTruthy();
     expect(screen.getByText("仅0.2")).toBeTruthy();
     expect(screen.queryByText("AI mainline")).toBeNull();
-    expect(within(container as HTMLElement).getByText(/production_allowed=false/)).toBeTruthy();
+    const safety = within(container as HTMLElement).getAllByText(/production_allowed=false/);
+    expect(safety.some((node) => node.textContent?.includes("orders_sent=false"))).toBe(true);
     expect(screen.getByText("a".repeat(64))).toBeTruthy();
   });
 
@@ -249,7 +250,14 @@ describe("ReviewView", () => {
 });
 
 
-describe("manual exact-date research generation", () => {
+describe("exact-date research review write boundary by mode", () => {
+  const candidate = (import.meta as ImportMeta & { env?: { MODE?: string } }).env?.MODE === "v4-candidate";
+  const generationButton = { name: "生成所选日期复盘" };
+  function expectReadOnly(request: ReturnType<typeof vi.fn>) {
+    expect(screen.queryByRole("button", generationButton)).toBeNull();
+    expect(request).not.toHaveBeenCalled();
+  }
+
   afterEach(() => { cleanup(); vi.unstubAllGlobals() });
 
   it("posts only the selected date, blocks repeated clicks and refreshes original GET", async () => {
@@ -261,7 +269,11 @@ describe("manual exact-date research generation", () => {
     });
     vi.stubGlobal("fetch", request);
     render(ReviewView, { props: { payload } });
-    const button = screen.getByRole("button", { name: "生成所选日期复盘" });
+    if (candidate) {
+      expectReadOnly(request);
+      return;
+    }
+    const button = screen.getByRole("button", generationButton);
     await fireEvent.click(button);
     await fireEvent.click(button);
     expect(request).toHaveBeenCalledTimes(1);
@@ -275,21 +287,34 @@ describe("manual exact-date research generation", () => {
   });
 
   it("shows a bounded failure and never echoes arbitrary response detail", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false,
+    const request = vi.fn().mockResolvedValue({ ok: false,
       json: async () => ({ detail: { code: "GENERATION_FAILED", message: "secret /private/key" } }),
-    }));
+    });
+    vi.stubGlobal("fetch", request);
     render(ReviewView, { props: { payload } });
-    await fireEvent.click(screen.getByRole("button", { name: "生成所选日期复盘" }));
+    if (candidate) {
+      expectReadOnly(request);
+      expect(screen.queryByText(/secret \/private/)).toBeNull();
+      return;
+    }
+    await fireEvent.click(screen.getByRole("button", generationButton));
     await waitFor(() => expect(screen.getByText("生成未完成，请核对本地记录；未自动重试。" )).toBeTruthy());
     expect(screen.queryByText(/secret \/private/)).toBeNull();
   });
 
   it("does not replace a newly selected date with a late generation response", async () => {
     let release!: (value: unknown) => void;
-    vi.stubGlobal("fetch", vi.fn().mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
-      .mockResolvedValueOnce({ok:true,json:async()=>payload}));
+    const request = vi.fn().mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
+      .mockResolvedValueOnce({ok:true,json:async()=>payload});
+    vi.stubGlobal("fetch", request);
     const view = render(ReviewView, {props:{payload}});
-    await fireEvent.click(screen.getByRole("button", {name:"生成所选日期复盘"}));
+    if (candidate) {
+      expectReadOnly(request);
+      await view.rerender({payload:{...payload,trade_date:"20260731"}});
+      expectReadOnly(request);
+      return;
+    }
+    await fireEvent.click(screen.getByRole("button", generationButton));
     await view.rerender({payload:{...payload,trade_date:"20260731"}});
     release({ok:true,json:async()=>({status:"READY_FOR_REVIEW",trade_date:"20260730"})});
     await waitFor(() => expect((screen.getByRole("button", {name:"生成所选日期复盘"}) as HTMLButtonElement).disabled).toBe(false));

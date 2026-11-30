@@ -1,8 +1,11 @@
 <script setup lang="ts">
 
 
-import { ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import PublicationStockDetail from "./components/PublicationStockDetail.vue";
+import WorkflowOperationsDrawer from "./components/WorkflowOperationsDrawer.vue";
+import WorkflowResearchCompanions from "./components/WorkflowResearchCompanions.vue";
+import { buildLabel, type FrontendBuildIdentity } from "./app_shell/buildIdentity";
 import type { StageRow } from "./app_shell/types";
 import TaskStatusView from "./views/TaskStatusView.vue";
 import ManualCollectionControls from "./components/ManualCollectionControls.vue";
@@ -136,7 +139,52 @@ const {
 } = useAppShell();
 const detailSelection = ref<StageRow>();
 const isolatedCandidate = (import.meta as ImportMeta & { env?: { MODE?: string } }).env?.MODE === "v4-candidate";
-watch(selectedDate, () => { detailSelection.value = undefined; });
+const entry = new URL(window.location.href);
+const stockWorkflow = ref(isolatedCandidate && (entry.pathname.startsWith("/v45/research") || entry.searchParams.get("view") === "stock"));
+const stockCode = ref(entry.searchParams.get("symbol") ?? "");
+const stockPublication = ref(entry.searchParams.get("publication_id") ?? undefined);
+const activeSymbol = ref(stockCode.value.trim().toUpperCase());
+const drawerOpen = ref(isolatedCandidate && entry.searchParams.get("view") === "sop");
+const healthButton = ref<HTMLButtonElement>();
+const build = ref<FrontendBuildIdentity>();
+const researchBinding = ref<{ date: string; id: string }>();
+function visibleNewsReason(reason?: string) {
+  if (!reason) return "新闻评分来源未确认";
+  return isolatedCandidate && /^[A-Z][A-Z0-9_:-]+$/.test(reason) ? "阶段新闻证据待确认" : reason;
+}
+const stockWorkflowTitle = computed(() => stockWorkflow.value ? "单股研究" : researchActive.value ? "研报与证据"
+  : closeReviewActive.value ? "复盘与验证" : "今日选股与盘中跟踪");
+
+function openWorkflow(workflow: "selection" | "stock" | "research" | "review") {
+  stockWorkflow.value = workflow === "stock";
+  if (workflow === "selection") loadStageFromUser();
+  if (workflow === "research") openResearch();
+  if (workflow === "review") void loadCloseReview("research");
+}
+function submitStock() {
+  const symbol = stockCode.value.trim().toUpperCase();
+  if (symbol !== activeSymbol.value) stockPublication.value = undefined;
+  activeSymbol.value = symbol;
+}
+async function closeDrawer() {
+  drawerOpen.value = false;
+  await nextTick();
+  healthButton.value?.focus();
+}
+onMounted(async () => {
+  if (!isolatedCandidate) return;
+  try {
+    const response = await fetch("/api/v4/runtime-graph/frontend-build", { cache: "no-store" });
+    if (!response.ok) throw new Error("身份接口未确认");
+    build.value = await response.json() as FrontendBuildIdentity;
+  } catch {
+    build.value = { status: "CANNOT_CONFIRM" };
+  }
+});
+watch([selectedDate, selectedStage], () => { detailSelection.value = undefined; });
+watch(selectedDate, (date, previous) => {
+  if (previous && date !== previous) stockPublication.value = undefined;
+});
 
 </script>
 
@@ -144,10 +192,14 @@ watch(selectedDate, () => { detailSelection.value = undefined; });
   <main class="dashboard-shell">
     <header class="page-header">
       <div>
-        <h1>V4 阶段选股</h1>
-        <p>阶段选股只读取同一 date + stage 的 A股与港股通阶段工作台；只读观察，不打开 BUY gate，不接交易接口，不生成 live order。</p>
+        <h1>{{ isolatedCandidate ? stockWorkflowTitle : "V4 阶段选股" }}</h1>
+        <p v-if="!isolatedCandidate">阶段选股只读取同一 date + stage 的 A股与港股通阶段工作台；只读观察，不打开 BUY gate，不接交易接口，不生成 live order。</p>
       </div>
-      <span class="runtime-badge">{{ runtimeLabel }}</span>
+      <div class="header-actions">
+        <span class="runtime-badge" data-testid="v4-runtime-badge">{{ isolatedCandidate ? buildLabel(build) : runtimeLabel }}</span>
+        <button v-if="isolatedCandidate" ref="healthButton" class="health-button" type="button"
+          :aria-expanded="drawerOpen" aria-controls="v4-health-drawer" @click="drawerOpen = true">运行健康与 SOP</button>
+      </div>
     </header>
 
     <section class="control-panel" aria-label="页面控制">
@@ -187,7 +239,13 @@ watch(selectedDate, () => { detailSelection.value = undefined; });
       港股开市 · 港股通/南向暂停，仅作研究观察。若使用最近有效且可追溯的既有标的池，会保留其原始目标日、信号日与 SHA；无有效池则 CANNOT_CONFIRM。A 股仍按 A 股日历独立处理，BUY gate 不变。
     </p>
 
-    <nav class="entry-nav" aria-label="功能入口">
+    <nav v-if="isolatedCandidate" class="entry-nav" aria-label="主工作流">
+      <button type="button" :class="{active: stockWorkflowTitle === '今日选股与盘中跟踪'}" @click="openWorkflow('selection')">今日选股与盘中跟踪</button>
+      <button type="button" :class="{active: stockWorkflow}" @click="openWorkflow('stock')">单股研究</button>
+      <button type="button" :class="{active: stockWorkflowTitle === '研报与证据'}" @click="openWorkflow('research')">研报与证据</button>
+      <button type="button" :class="{active: stockWorkflowTitle === '复盘与验证'}" @click="openWorkflow('review')">复盘与验证</button>
+    </nav>
+    <nav v-else class="entry-nav" aria-label="功能入口">
       <button :class="{ active: !taskStatusActive && !researchActive && !closeReviewActive }" type="button" @click="loadStageFromUser()">阶段选股</button>
       <button type="button" @click="scrollToPool()">D-1 预选池</button>
       <button :class="{ active: researchActive }" type="button" @click="openResearch()">研报决策台</button>
@@ -199,20 +257,51 @@ watch(selectedDate, () => { detailSelection.value = undefined; });
       <button class="entry-nav-link" :class="{ active: closeReviewActive && reviewFocus === 'research' }" :aria-pressed="closeReviewActive && reviewFocus === 'research'" type="button" @click="loadCloseReview('research')">研究复盘</button>
       <a class="entry-nav-link" href="http://127.0.0.1:8910/a-share/review" target="_blank" rel="noopener noreferrer">原版 Vibe · 8910</a>
     </nav>
+    <nav v-if="isolatedCandidate && !stockWorkflow && closeReviewActive" class="entry-nav" aria-label="复盘分组">
+      <button type="button" :aria-pressed="reviewFocus === 'A'" @click="loadCloseReview('A')">A 股复盘</button>
+      <button type="button" :aria-pressed="reviewFocus === 'HK'" @click="loadCloseReview('HK')">港股通复盘</button>
+      <button type="button" :aria-pressed="reviewFocus === 'research'" @click="loadCloseReview('research')">研究复盘</button>
+    </nav>
     <p v-if="navigationStatus" class="navigation-status" role="status">{{ navigationStatus }}</p>
 
+    <WorkflowOperationsDrawer v-if="drawerOpen" :date="selectedDate" :build="build"
+      :stage-summary="stageSummary" :current-stage-id="selectedStage" @close="closeDrawer">
+      <template #diagnostics>
+        <div id="v4-stage-diagnostics" />
+        <ul v-if="aRows.some(row => row.news_missing_reason)">
+          <li v-for="row in aRows.filter(row => row.news_missing_reason)" :key="rowCode(row)">{{ rowCode(row) }} · {{ row.news_missing_reason }}</li>
+        </ul>
+      </template>
+    </WorkflowOperationsDrawer>
+    <section v-if="stockWorkflow" class="panel stock-workflow">
+      <form class="entry-nav" role="search" aria-label="单股研究" @submit.prevent="submitStock">
+        <label>证券代码 <input v-model="stockCode" placeholder="301391.SZ" required /></label>
+        <button type="submit">读取单股证据</button>
+      </form>
+      <PublicationStockDetail v-if="activeSymbol && selectedDate" standalone :date="selectedDate" :stage="selectedStage"
+        :symbol="activeSymbol" :publication="stockPublication" @close="activeSymbol = ''" />
+      <p v-else>输入带交易所后缀的证券代码查看同版证据。</p>
+    </section>
     <TaskStatusView
-      v-if="taskStatusActive"
+      v-else-if="taskStatusActive"
       :date="selectedDate"
       :stage-summary="stageSummary"
       :current-stage-id="selectedStage"
     />
-    <ResearchView
-      v-else-if="researchActive"
-      :archive-date="selectedDate" :publication="stageWorkbench?.trade_date === selectedDate ? stageWorkbench?.publication_id : undefined"
-      :initial-feed-filter="researchArchiveEntry ? 'wechat' : 'latest'"
-    />
+    <template v-else-if="researchActive">
+      <ResearchView
+        :archive-date="selectedDate" :publication="stageWorkbench?.trade_date === selectedDate ? stageWorkbench?.publication_id : undefined"
+        :initial-feed-filter="researchArchiveEntry ? 'wechat' : 'latest'" @publication="researchBinding = $event"
+      />
+      <WorkflowResearchCompanions v-if="isolatedCandidate && researchBinding?.date === selectedDate"
+        :date="selectedDate" :publication="researchBinding.id" />
+    </template>
     <template v-else>
+    <nav v-if="isolatedCandidate && !closeReviewActive" class="entry-nav" aria-label="选股工具">
+      <button type="button" @click="scrollToPool()">D-1 预选池</button>
+      <button type="button" @click="openManagerSelection()">经理选股工作台</button>
+      <a class="entry-nav-link" href="/research-panel/workbench.html?mode=current">研究看板</a>
+    </nav>
 
     <GlobalIndustryMap v-if="!closeReviewActive" :target-date="selectedDate" />
 
@@ -243,7 +332,7 @@ watch(selectedDate, () => { detailSelection.value = undefined; });
     </section>
 
     <PublicationStockDetail v-if="detailSelection?.canonical_symbol && detailSelection.publication_id"
-      :date="selectedDate" :symbol="detailSelection.canonical_symbol" :publication="detailSelection.publication_id"
+      :date="selectedDate" :symbol="detailSelection.canonical_symbol" :stage="selectedStage" :publication="detailSelection.publication_id"
       @close="detailSelection = undefined" />
     <section v-if="!closeReviewActive" class="panel stage-panel">
       <div class="section-heading">
@@ -251,12 +340,13 @@ watch(selectedDate, () => { detailSelection.value = undefined; });
         <p v-if="stageWorkbench">{{ stageWorkbench.stage.status }} · {{ stageWorkbench.stage.window || currentStageDefinition.label }}</p>
       </div>
       <div class="stage-actions">
-        <ManualCollectionControls :date="selectedDate" target="HK_STAGE" :stage-id="selectedStage" @completed="selectedDate === $event.trade_date && selectedStage === $event.stage_id && loadStage(selectedStage, true)" />
-        <button type="button" :disabled="stageLoading || !selectedDate" @click="ensureStage(false)">运行 / 恢复当前阶段</button>
-        <button type="button" :disabled="stageLoading || !selectedDate" @click="ensureStage(true)">强制重新物化</button>
+        <ManualCollectionControls v-if="!isolatedCandidate" :date="selectedDate" target="HK_STAGE" :stage-id="selectedStage" @completed="selectedDate === $event.trade_date && selectedStage === $event.stage_id && loadStage(selectedStage, true)" />
+        <button v-if="!isolatedCandidate" type="button" :disabled="stageLoading || !selectedDate" @click="ensureStage(false)">运行 / 恢复当前阶段</button>
+        <button v-if="!isolatedCandidate" type="button" :disabled="stageLoading || !selectedDate" @click="ensureStage(true)">强制重新物化</button>
         <span v-if="referenceMode" class="reference-label">参考快照 · WATCH_ONLY</span>
         <span v-if="stageRunStatus">最近运行：{{ stageRunStatus }}</span>
       </div>
+      <Teleport v-if="!isolatedCandidate || drawerOpen" defer :disabled="!isolatedCandidate" to="#v4-stage-diagnostics">
       <section class="stage-lineage-panel" aria-label="阶段运行血缘">
         <strong>阶段运行血缘</strong>
         <div v-if="stageWorkbench?.stage_lineage" class="stage-lineage-grid">
@@ -321,6 +411,7 @@ watch(selectedDate, () => { detailSelection.value = undefined; });
           {{ stageWorkbench.stage_lineage.cannot_confirm.join("、") }}
         </p>
       </section>
+      </Teleport>
       <div v-if="v11OpeningFilter" class="model-contract" aria-label="竞价二筛模型">
         <strong>v1.1 竞价二筛</strong>
         <span>v1.1 A股适配器，不是港股精确公式</span>
@@ -368,14 +459,14 @@ watch(selectedDate, () => { detailSelection.value = undefined; });
               <div v-if="row.publication_id"><dt>来源验证</dt><dd>{{ row.source_verified ? "已绑定来源" : "CANNOT_CONFIRM" }} · {{ row.execution_mode || "模式待核" }}</dd></div>
               <div><dt>涨幅</dt><dd>{{ formatPercent(aShareChangePct(row)) }}</dd></div>
               <div><dt>阶段分</dt><dd>{{ rowScore(row) }}</dd></div>
-              <div><dt>新闻分</dt><dd>{{ typeof row.news_quality_score === 'number' ? qualityScore(row.news_quality_score) : row.news_link ? `${qualityScore(row.news_link.score)} · 补关联（${row.news_link.article_count}篇）` : row.news_missing_reason || '新闻评分来源未确认' }}</dd></div>
+              <div><dt>新闻分</dt><dd>{{ typeof row.news_quality_score === 'number' ? qualityScore(row.news_quality_score) : row.news_link ? `${qualityScore(row.news_link.score)} · 补关联（${row.news_link.article_count}篇）` : visibleNewsReason(row.news_missing_reason) }}</dd></div>
               <div><dt>研报分</dt><dd>{{ typeof row.research_quality_score === 'number' ? qualityScore(row.research_quality_score) : row.research_missing_reason || '该时段未提供可核验的研报质量分' }}</dd></div>
               <div><dt>支撑位</dt><dd>{{ evidenceValue(rowSupport(row)) }}</dd></div>
               <div><dt>压力位</dt><dd>{{ evidenceValue(rowPressure(row)) }}</dd></div>
               <div><dt>失效位</dt><dd>{{ evidenceValue(rowInvalidation(row)) }}</dd></div>
               <div><dt>{{ row.next_validation_time ? "下次" : "数据截止" }}</dt><dd>{{ rowNextEvidence(row) || "当前阶段未提供验证时间" }}</dd></div>
             </dl>
-            <p v-if="row.news_link" class="evidence-note">{{ row.news_missing_reason }}</p>
+            <p v-if="row.news_link" class="evidence-note">原阶段未生成新闻分；补关联分未计入原阶段分</p>
 
             <button v-if="row.publication_id && row.canonical_symbol" type="button" @click="detailSelection = row">同版单股研究</button>
           </article>
@@ -419,7 +510,7 @@ watch(selectedDate, () => { detailSelection.value = undefined; });
         <div><span class="eyebrow">EXACT_DATE_REVIEW</span><h2>{{ reviewTitle }}</h2></div>
         <p>{{ closeReview.trade_date || closeReviewPayload?.trade_date || selectedDate }} · 只读，不回填 BUY gate</p>
       </div>
-      <ManualCollectionControls v-if="reviewFocus === 'HK'" :date="selectedDate" target="HK_CLOSE" @completed="selectedDate === $event.trade_date && reviewFocus === 'HK' && loadCloseReview('HK', true, false)" />
+      <ManualCollectionControls v-if="!isolatedCandidate && reviewFocus === 'HK'" :date="selectedDate" target="HK_CLOSE" @completed="selectedDate === $event.trade_date && reviewFocus === 'HK' && loadCloseReview('HK', true, false)" />
       <p v-if="closeReviewLoading" class="review-loading" role="status">正在读取 {{ selectedDate }} 的{{ reviewTitle }}。</p>
       <p v-else-if="closeReviewError" class="review-loading error" role="alert">{{ closeReviewError }}</p>
       <ReviewView v-else-if="closeReviewPayload" :payload="closeReviewPayload" :focus="reviewFocus" />
@@ -549,6 +640,10 @@ watch(selectedDate, () => { detailSelection.value = undefined; });
 </template>
 
 <style scoped>
+.header-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-width: 0; }
+.health-button { color: #17334d; background: #eef6fc; border: 1px solid #6aa3cf; border-radius: 7px; padding: 8px 12px; }
+.stock-workflow { min-width: 0; }
+.stock-workflow input { max-width: 100%; }
 .stage-lineage-panel { margin: 16px; padding: 16px; border: 1px solid #d9e1e8; border-radius: 8px; background: #f8fafc; }
 .stage-lineage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 16px; margin-top: 12px; }
 .stage-lineage-card { display: flex; flex-direction: column; gap: 6px; min-width: 0; line-height: 1.6; font-size: 13px; }

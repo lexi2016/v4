@@ -3,6 +3,27 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "./App.vue";
 
+const candidate = (import.meta as ImportMeta & { env?: { MODE?: string } }).env?.MODE === "v4-candidate";
+const researchEntry = () => screen.getByRole("button", { name: candidate ? "研报与证据" : "研报决策台" });
+const selectionEntry = () => screen.getByRole("button", { name: candidate ? "今日选股与盘中跟踪" : "阶段选股" });
+
+async function reviewEntry(focus: "A" | "research") {
+  if (candidate && !screen.queryByRole("navigation", { name: "复盘分组" })) {
+    await fireEvent.click(screen.getByRole("button", { name: "复盘与验证" }));
+  }
+  const label = focus === "research" ? "研究复盘" : candidate ? "A 股复盘" : "A股复盘";
+  return screen.findByRole("button", { name: label });
+}
+
+async function openAuditDetails() {
+  await fireEvent.click(screen.getByRole("button", { name: "运行健康与 SOP" }));
+  const drawer = await screen.findByTestId("v4-operations-drawer");
+  const details = within(drawer).getByText("工作负载与诊断").closest("details")!;
+  details.open = true;
+  await fireEvent(details, new Event("toggle"));
+  return drawer;
+}
+
 const blockedPool = { data_status: "DATA_BLOCKED_EMPTY", trade_date: "20260730", rows: [], blocking_reasons: ["missing"] };
 const referenceStage = {
   ok: true,
@@ -225,7 +246,7 @@ const closeReview = {
         trade_date: "20260730",
         primary_kpi: "全港股通收盘涨幅Top20覆盖率",
         models: {
-          "0.2_prob_active": { selected_count: 100, hit_count: 3, coverage_pct: 15, precision_pct: 3 },
+          "0.2_prob_active": { evidence_status: "READY", selected_count: 100, hit_count: 3, coverage_pct: 15, precision_pct: 3 },
         },
         stage_union: { selected_count: 17, hit_count: 2, coverage_pct: 10, precision_pct: 11.765 },
         row_counts: { close_top20: 20, model_0_2: 100, stage_rows: 17 },
@@ -269,15 +290,17 @@ describe("V3.5 legacy-compatible stage workbench", () => {
 
   it("restores the old V3 header controls and nineteen-node timeline", async () => {
     render(App);
-    expect(await screen.findByRole("heading", { level: 1, name: "V4 阶段选股" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { level: 1, name: candidate ? "今日选股与盘中跟踪" : "V4 阶段选股" })).toBeTruthy();
     const dateInput = screen.getByLabelText("交易日（日历选择）");
     expect(dateInput.getAttribute("type")).toBe("date");
     expect(dateInput.hasAttribute("list")).toBe(false);
     expect(document.querySelector("datalist")).toBeNull();
     expect(screen.getByRole("combobox", { name: "阶段" })).toBeTruthy();
-    for (const name of ["刷新快照", "阶段选股", "D-1 预选池", "研报决策台", "经理选股工作台", "任务状态", "A股复盘"]) {
-      expect(screen.getByRole("button", { name })).toBeTruthy();
-    }
+    const entryNames = candidate
+      ? ["今日选股与盘中跟踪", "单股研究", "研报与证据", "复盘与验证", "运行健康与 SOP"]
+      : ["刷新快照", "阶段选股", "D-1 预选池", "研报决策台", "经理选股工作台", "任务状态", "A股复盘"];
+    for (const name of entryNames) expect(screen.getByRole("button", { name })).toBeTruthy();
+    if (candidate) expect(within(screen.getByRole("navigation", { name: "主工作流" })).getAllByRole("button")).toHaveLength(4);
     expect(within(screen.getByRole("region", { name: "阶段上下文" })).getAllByRole("button")).toHaveLength(19);
     expect(screen.getByText("19. 21:15 8871 刷新与页面验收")).toBeTruthy();
   }, 10_000);
@@ -326,9 +349,22 @@ describe("V3.5 legacy-compatible stage workbench", () => {
   });
 
   it("routes the selected date to the internal research review entry", async () => {
+    if (candidate) {
+      const stageFetch = vi.mocked(fetch).getMockImplementation()!;
+      vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+        url === "/api/v3/review?date=20260730" ? jsonResponse(closeReview) : stageFetch(url)));
+    }
     render(App);
+    if (candidate) await screen.findByText("美图公司");
 
-    const entry = await screen.findByRole("button", { name: "研究复盘" });
+    const entry = await reviewEntry("research");
+    if (candidate) {
+      await fireEvent.click(entry);
+      expect(entry.getAttribute("aria-pressed")).toBe("true");
+      expect(new URLSearchParams(window.location.search).get("date")).toBe("20260730");
+      expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes(":8910"))).toBe(false);
+      return;
+    }
     expect(entry.classList.contains("entry-nav-link")).toBe(true);
     const original = screen.getByRole("link", { name: "原版 Vibe · 8910" });
     expect(original.getAttribute("href")).toBe("http://127.0.0.1:8910/a-share/review");
@@ -366,7 +402,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     render(App);
     await screen.findByText("美图公司");
 
-    await fireEvent.click(screen.getByRole("button", { name: "研报决策台" }));
+    await fireEvent.click(researchEntry());
 
     expect(await screen.findByRole("region", { name: "研报决策台" })).toBeTruthy();
     expect(await screen.findByText("NOT_MATERIALIZED")).toBeTruthy();
@@ -379,12 +415,22 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     render(App);
     await screen.findByText("美图公司");
 
+    if (candidate) {
+      const drawer = await openAuditDetails();
+      expect((await within(drawer).findByRole("alert")).textContent).toContain("EXECUTION_RECEIPT_MISSING:hourly_research");
+      expect(within(drawer).getByTestId("v4-slot-receipts")).toBeTruthy();
+      expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).startsWith("/api/v4/tasks/status?date=20260730"))).toBe(true);
+      await fireEvent.click(within(drawer).getByRole("button", { name: "关闭抽屉" }));
+      expect(screen.queryByTestId("v4-operations-drawer")).toBeNull();
+      expect(screen.getByText("美图公司")).toBeTruthy();
+      return;
+    }
     await fireEvent.click(screen.getByRole("button", { name: "任务状态" }));
     expect((await screen.findByRole("alert")).textContent).toContain("EXECUTION_RECEIPT_MISSING:hourly_research");
     expect(screen.getByRole("region", { name: "任务状态" })).toBeTruthy();
     expect(screen.queryByText("美图公司")).toBeNull();
 
-    await fireEvent.click(screen.getByRole("button", { name: "阶段选股" }));
+    await fireEvent.click(selectionEntry());
 
     await waitFor(() => expect(screen.getByText("美图公司")).toBeTruthy());
     expect(screen.queryByRole("region", { name: "任务状态" })).toBeNull();
@@ -406,7 +452,12 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     // workbench fixture has no US snapshot directory, so the map must keep
     // its CANNOT_CONFIRM state without presenting a validated guarantee.
     expect(screen.queryByText(/RESEARCH_ONLY=true/)).toBeNull();
-    expect(screen.getByText(/只读观察，不打开 BUY gate/)).toBeTruthy();
+    if (candidate) {
+      expect(screen.queryByRole("button", { name: "运行 / 恢复当前阶段" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "强制重新物化" })).toBeNull();
+    } else {
+      expect(screen.getByText(/只读观察，不打开 BUY gate/)).toBeTruthy();
+    }
     expect(screen.getByText("A股无主表候选")).toBeTruthy();
     expect(screen.getByText("港股通09:20 / A股09:25竞价选股 阶段 · source rows 1 / requested 159")).toBeTruthy();
     expect(screen.getByRole("region", { name: "A股候选" })).toBeTruthy();
@@ -1124,7 +1175,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     expect(screen.getByRole("button", { name: "公众号" }).getAttribute("aria-pressed")).toBe("true");
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/api/v3/research/wechat/materials?") && String(url).includes("date=20260917"))).toBe(true);
 
-    await fireEvent.click(screen.getByRole("button", { name: "研报决策台" }));
+    await fireEvent.click(researchEntry());
     await waitFor(() => expect(screen.getByRole("button", { name: "公众号" }).getAttribute("aria-pressed")).toBe("false"));
   });
 
@@ -1293,19 +1344,19 @@ describe("V3.5 legacy-compatible stage workbench", () => {
 
     const closeButton = screen.getByText("9. 16:10 港股通正式收盘：0.2 × 七阶段 Top20").closest("button")!;
     const openingButton = screen.getByText("1. 港股通09:20 / A股09:25竞价选股").closest("button")!;
-    const reviewEntry = within(container.querySelector("nav")!).getByRole("button", { name: "A股复盘" });
-    await fireEvent.click(reviewEntry);
+    const aReview = await reviewEntry("A");
+    await fireEvent.click(aReview);
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/v3/review?date=20260730"));
     expect(container.contains(closeButton)).toBe(false); // Review owns the first screen, not the stage timeline.
-    expect(reviewEntry.classList.contains("active")).toBe(true);
+    expect(candidate ? aReview.getAttribute("aria-pressed") === "true" : aReview.classList.contains("active")).toBe(true);
     expect(container.contains(openingButton)).toBe(false);
     await waitFor(() => expect(container.querySelector(".review-view")).not.toBeNull());
     const reviewPanel = within(container.querySelector(".review-view")!);
     expect(reviewPanel.getByRole("heading", { name: "收盘复盘" })).toBeTruthy();
     expect(reviewPanel.getByRole("heading", { name: "A股复盘" })).toBeTruthy();
     expect(reviewPanel.getByRole("heading", { name: "HK 收盘复盘" })).toBeTruthy();
-    expect(reviewPanel.getByText("0.2 模型")).toBeTruthy();
+    expect(reviewPanel.getByTestId("hk-formal-model-fallback").textContent).toContain("PIT未验证 · NO_BUY");
     expect(reviewPanel.getByText("3/20")).toBeTruthy();
     expect(reviewPanel.getByText("七阶段并集")).toBeTruthy();
     expect(reviewPanel.getByText("2/20")).toBeTruthy();
@@ -1484,6 +1535,11 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     render(App);
     await screen.findByText("美图公司");
 
+    if (candidate) {
+      expect(screen.queryByRole("button", { name: "运行 / 恢复当前阶段" })).toBeNull();
+      expect(vi.mocked(fetch).mock.calls.every(([, options]) => (options?.method ?? "GET") === "GET")).toBe(true);
+      return;
+    }
     await fireEvent.click(screen.getByRole("button", { name: "运行 / 恢复当前阶段" }));
 
     expect(await screen.findByText("最近运行：ALREADY_COMPLETE")).toBeTruthy();
@@ -1582,7 +1638,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
 
     render(App);
     await screen.findByText("美图公司");
-    await fireEvent.click(screen.getByRole("button", { name: "A股复盘" }));
+    await fireEvent.click(await reviewEntry("A"));
 
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("日期证据错误");
@@ -1603,7 +1659,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
 
     render(App);
     await screen.findByText("美图公司");
-    await fireEvent.click(screen.getByRole("button", { name: "A股复盘" }));
+    await fireEvent.click(await reviewEntry("A"));
 
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("日期证据错误");
@@ -1734,6 +1790,10 @@ describe("V3.5 legacy-compatible stage workbench", () => {
 
     render(App);
 
+    if (candidate) {
+      expect(screen.queryByRole("region", { name: "阶段运行血缘" })).toBeNull();
+      await openAuditDetails();
+    }
     expect(await screen.findByText("ORIGINAL_NATURAL_RUN")).toBeTruthy();
     expect(screen.getByText("CONTROLLED_RECOVERY")).toBeTruthy();
     expect(screen.getByText("feb1c1c61b0c0608b5ddf73ccaf7a54137994c9d78921d086f9d80ef7042f530")).toBeTruthy();
@@ -1775,6 +1835,7 @@ describe("V3.5 legacy-compatible stage workbench", () => {
 
     render(App);
 
+    if (candidate) await openAuditDetails();
     const lineage = await screen.findByRole("region", { name: "阶段运行血缘" });
     await waitFor(() => expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).startsWith("/api/v3/workbench/stage"))).toBe(true));
     await waitFor(() => expect(lineage.textContent).toContain("HK_CONNECT独立运行事实"));
@@ -1803,11 +1864,15 @@ describe("r3 preserved Vibe and explicit review focus", () => {
   it("uses server Shanghai navigation day without upgrading evidence default", async () => {
     install(); render(App);
     await waitFor(() => expect((screen.getByLabelText("交易日（日历选择）") as HTMLInputElement).value).toBe("2026-09-15"));
-    expect(screen.getByRole("heading", {level: 1}).textContent).toBe("V4 阶段选股");
+    expect(screen.getByRole("heading", {level: 1}).textContent).toBe(candidate ? "今日选股与盘中跟踪" : "V4 阶段选股");
     expect(document.body.textContent).not.toContain("8872");
-    const link = screen.getByRole("link", {name: "原版 Vibe · 8910"});
-    expect(link.getAttribute("href")).toBe("http://127.0.0.1:8910/a-share/review");
-    expect(link.getAttribute("target")).toBe("_blank");
+    if (candidate) {
+      expect(screen.queryByRole("link", {name: "原版 Vibe · 8910"})).toBeNull();
+    } else {
+      const link = screen.getByRole("link", {name: "原版 Vibe · 8910"});
+      expect(link.getAttribute("href")).toBe("http://127.0.0.1:8910/a-share/review");
+      expect(link.getAttribute("target")).toBe("_blank");
+    }
     expect(vi.mocked(fetch).mock.calls.every(([url]) => !String(url).includes(":8910"))).toBe(true);
   });
 
@@ -1863,7 +1928,7 @@ describe("r3 preserved Vibe and explicit review focus", () => {
     render(App);
     const input = await screen.findByLabelText("交易日（日历选择）") as HTMLInputElement;
     await waitFor(() => expect(input.value).toBe("2026-09-14"));
-    await fireEvent.click(screen.getByRole("button", { name: "研报决策台" }));
+    await fireEvent.click(researchEntry());
     await waitFor(() => expect(screen.getByRole("region", { name: "研报决策台" })).toBeTruthy());
 
     window.history.pushState({}, "", "/?date=20260915");
@@ -1876,15 +1941,17 @@ describe("r3 preserved Vibe and explicit review focus", () => {
   it("preserves explicit earlier date and highlights only the selected review focus", async () => {
     install("20260914", true); render(App);
     await waitFor(() => expect((screen.getByLabelText("交易日（日历选择）") as HTMLInputElement).value).toBe("2026-09-14"));
-    const a = screen.getByRole("button", {name:"A股复盘"});
-    const research = screen.getByRole("button", {name:"研究复盘"});
+    const a = await reviewEntry("A");
+    const research = await reviewEntry("research");
     await fireEvent.click(a);
     await waitFor(() => expect(document.querySelector("[data-review-focus='A']")).toBeTruthy());
-    expect(a.classList.contains("active")).toBe(true); expect(research.classList.contains("active")).toBe(false);
+    expect(a.getAttribute("aria-pressed")).toBe("true");
+    expect(research.getAttribute("aria-pressed")).toBe("false");
     expect(screen.queryByRole("region", {name:"美股收盘板块涨跌幅"})).toBeNull();
     await fireEvent.click(research);
     await waitFor(() => expect(document.querySelector("[data-review-focus='research']")).toBeTruthy());
-    expect(a.classList.contains("active")).toBe(false); expect(research.classList.contains("active")).toBe(true);
+    expect(a.getAttribute("aria-pressed")).toBe("false");
+    expect(research.getAttribute("aria-pressed")).toBe("true");
     expect(document.querySelector("[data-review-focus] [data-review-section]")?.getAttribute("data-review-section")).toBe("research");
     expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).startsWith("/api/v3/review?"))).toHaveLength(1);
   });
@@ -1931,7 +1998,7 @@ describe("weekend research natural-day navigation", () => {
     await screen.findByText("美图公司");
     const input = screen.getByLabelText("交易日（日历选择）") as HTMLInputElement;
 
-    await fireEvent.click(screen.getByRole("button", { name: "研报决策台" }));
+    await fireEvent.click(researchEntry());
     await screen.findByRole("region", { name: "研报决策台" });
     expect(new URLSearchParams(window.location.search).get("date")).toBe("20260918");
     expect(new URLSearchParams(window.location.search).get("view")).toBe("research");
@@ -1956,7 +2023,7 @@ describe("weekend research natural-day navigation", () => {
     expect(new URLSearchParams(window.location.search).get("view")).toBe("research");
     expect(fetchMock).toHaveBeenCalledWith("/api/v3/research/lane?research_date=20260920");
 
-    await fireEvent.click(screen.getByRole("button", { name: "阶段选股" }));
+    await fireEvent.click(selectionEntry());
     await waitFor(() => expect(reloadedInput.value).toBe("2026-09-18"));
     expect(new URLSearchParams(window.location.search).get("date")).toBe("20260918");
     expect(new URLSearchParams(window.location.search).get("view")).toBe(null);
@@ -2174,11 +2241,11 @@ describe("future target date navigation", () => {
     expect(selectedDateRequests.length).toBeGreaterThan(1);
     expect(selectedDateRequests.every((url) => url.includes("date=20260929"))).toBe(true);
 
-    await fireEvent.click(screen.getByRole("button", { name: "A股复盘" }));
+    await fireEvent.click(await reviewEntry("A"));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/v3/review?date=20260929"));
     expect(input.value).toBe("2026-09-29");
 
-    await fireEvent.click(screen.getByRole("button", { name: "阶段选股" }));
+    await fireEvent.click(selectionEntry());
     await waitFor(() => expect(input.value).toBe("2026-09-29"));
     await waitFor(() => expect(screen.getAllByText(/NOT_DUE/).length).toBeGreaterThan(0));
     expect(new URLSearchParams(window.location.search).get("date")).toBe("20260929");

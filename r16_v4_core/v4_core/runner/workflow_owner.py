@@ -1,0 +1,570 @@
+"""Scheduled native V4 owner for the four research workflows.
+
+Collectors provide dated SHA-256-bound inputs under the isolated data root.
+Publications and receipts are produced locally even when no legacy service exists.
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from datetime import date, datetime, time, timedelta
+from hashlib import sha256
+from pathlib import Path
+
+from v4_core.config import V4Config, assert_disk_space
+from v4_core.contracts.a_share_instruments import a_share_instrument_rejection
+from v4_core.contracts.publication import trade_date
+from v4_core.contracts.workflows import EXECUTION_MODES, HOURLY_RESEARCH_SLOTS, SAFE, SHA256, STAGE_CLOCKS, ZONE, safe_record, timestamp
+from v4_core.publications import NativePublications, read_json_file
+from v4_core.runner.evidence import DatedInputs, EvidenceError, FileEvidence, symbol
+from v4_core.runner.native_research import build_hk_close, build_hourly_archive
+from v4_core.runner.hourly_transform import build_research_lane_snapshot
+from v4_core.runner.replay_transform import FORMAL_POOL_PROXY_SCOPE, build_daily_replay_payload
+from v4_core.runner.state import json_bytes, publish_json, writer_lease
+from v4_core.strategies.manager_oversold import run_oversold
+from v4_core.strategies.manager_us.common import validate_context
+from v4_core.strategies.manager_us.mapping import run_us_mapping
+from v4_core.strategies.stage_scoring import rank_a_stage_rows, rank_hk_stage_rows
+
+_REVIEW_CLOCKS = ("09:25", "09:35", "10:00", "11:30", "14:00", "15:00")
+_POOL_MARKETS = {
+    "a_share_main_pool": "A", "a_share_research_recommendation_pool": "A",
+    "a_share_fupan_observation_pool": "A", "a_share_video_pool": "A",
+    "a_share_trend_pool": "A", "a_share_bridge_pool": "A", "a_share_quant_pool": "A",
+    "hk_connect_pool": "HK",
+}
+_MANAGER_LANES = ("us_mapping", "oversold", "announcement", "hk_core", "review")
+_MANAGER_PHASE = {"0925": "PREOPEN", "1630": "NEXT_DAY"}
+_CONTRACT = "v4.native_workflow_inputs.v1"
+_DROP_CONTRACT = "v4.native_workflow_input_drop.v1"
+_INGRESS_ROLES = frozenset({
+    *(f"stage/{key}" for key in STAGE_CLOCKS), *(f"observation/{key}" for key in STAGE_CLOCKS),
+    *(f"research/{slot}" for slot in HOURLY_RESEARCH_SLOTS),
+    *(f"review/{clock.replace(':', '')}" for clock in _REVIEW_CLOCKS),
+    "pool/d1", "preopen/0700", "stocks/exact", "review/close",
+    "manager/0925", "manager/0940", "manager/1630",
+})
+
+
+def _object(value, error: str) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError(error)
+    return value
+
+
+def _array(value, error: str) -> list:
+    if not isinstance(value, list):
+        raise ValueError(error)
+    return value
+
+
+def _selection(row: dict, day: str, market: str) -> dict:
+    if not safe_record(row) or trade_date(row.get("trade_date", day)) != day:
+        raise ValueError("NATIVE_SECURITY_DATE_OR_SAFETY_INVALID")
+    if market not in {"A", "HK"} or row.get("market", market) != market:
+        raise ValueError("NATIVE_SECURITY_MARKET_INVALID")
+    code = symbol(row.get("symbol") or row.get("stock_code"), market)
+    name = row.get("name") or row.get("stock_name")
+    name = name.strip() if isinstance(name, str) else None
+    if name and name.upper() in {code, code.split(".")[0], ".".join(reversed(code.split(".")))}:
+        name = None
+    recommendation = row.get("recommendation_status") or row.get("owner_selection_status") or "CANNOT_CONFIRM"
+    if recommendation not in {"WATCH_ONLY", "CANNOT_CONFIRM", "RESEARCH_ONLY"}:
+        raise ValueError("NATIVE_SECURITY_RECOMMENDATION_INVALID")
+    return {**row, "symbol": code, "market": market, "trade_date": day, "name": name,
+            "recommendation_status": recommendation, **SAFE}
+
+
+def _stage(day: str, stage: str, source: dict, asof: datetime, *, afterfact: bool = False) -> dict:
+    output = {}
+    groups = _object(source.get("markets"), "NATIVE_STAGE_MARKETS_UNAVAILABLE")
+    for market, value in groups.items():
+        group = _object(value, "NATIVE_STAGE_MARKET_INVALID")
+        if not safe_record(group):
+            raise ValueError("NATIVE_STAGE_SAFETY_INVALID")
+        cutoff_value = group.get("cutoff_at")
+        cutoff = timestamp(cutoff_value, day)
+        if cutoff > asof:
+            raise ValueError("NATIVE_STAGE_CUTOFF_AFTER_OBSERVATION")
+        scheduled = datetime.fromisoformat(f"{day}T{STAGE_CLOCKS[stage]}:00+08:00")
+        if not afterfact and cutoff > scheduled:
+            raise ValueError("FORMAL_STAGE_SOURCE_AFTER_SCHEDULED_CUTOFF")
+        if "candidate_rows" in group:
+            if "rows" in group:
+                raise ValueError("NATIVE_STAGE_AMBIGUOUS_RAW_AND_PRESELECTED")
+            candidates = _array(group["candidate_rows"], "NATIVE_STAGE_RAW_CANDIDATES_UNAVAILABLE")
+            validated = []
+            for record in candidates:
+                item = _object(record, "NATIVE_STAGE_RAW_ROW_INVALID")
+                if timestamp(item.get("available_at"), day) > cutoff:
+                    raise ValueError("NATIVE_STAGE_RAW_INCLUDED_AFTER_CUTOFF")
+                validated.append({**_selection(item, day, market), "recommendation_status": "WATCH_ONLY"})
+            if len({row["symbol"] for row in validated}) != len(validated):
+                raise ValueError("NATIVE_STAGE_DUPLICATE_SECURITY")
+            raw = (rank_a_stage_rows(validated, stage, limit=10) if market == "A"
+                   else rank_hk_stage_rows(validated, limit=10))
+            data_origin = "NATIVE_RAW_RANKED"
+        else:
+            raw = _array(group.get("rows"), "NATIVE_STAGE_ROWS_UNAVAILABLE")
+            data_origin = "ATTESTED_PRESELECTED_INPUT"
+        rows = []
+        codes = set()
+        for row in raw:
+            item = _selection(_object(row, "NATIVE_STAGE_ROW_INVALID"), day, market)
+            if item["symbol"] in codes:
+                raise ValueError("NATIVE_STAGE_DUPLICATE_SECURITY")
+            codes.add(item["symbol"])
+            rows.append({**item, "rank": len(rows) + 1, "data_cutoff": cutoff_value,
+                         "owner_selection_status": item["recommendation_status"]})
+        if not rows and group.get("status") != "READY_EMPTY":
+            raise ValueError("NATIVE_STAGE_EMPTY_WITHOUT_PROOF")
+        output[market] = {
+            "rows": rows, "data_completeness": ("READY_EMPTY" if not rows else "READY" if group.get("status") == "READY" else "PARTIAL"),
+            "gaps": _array(group.get("gaps", []), "NATIVE_STAGE_GAPS_INVALID"), "cutoff_at": cutoff_value,
+            "data_origin": data_origin, "source_rows": len(validated) if data_origin == "NATIVE_RAW_RANKED" else len(raw),
+        }
+    if not output or stage not in STAGE_CLOCKS:
+        raise ValueError("NATIVE_STAGE_SCOPE_UNAVAILABLE")
+    return {"stage": stage, "markets": output}
+
+
+def _pools(day: str, source: dict) -> dict:
+    groups = _object(source.get("pools"), "NATIVE_PRESELECTION_POOLS_UNAVAILABLE")
+    if not groups:
+        raise ValueError("NATIVE_PRESELECTION_UNVERIFIED_EMPTY")
+    output, rejected = {}, {}
+    for lane, value in groups.items():
+        market = _POOL_MARKETS.get(lane)
+        if market is None:
+            rejected[lane] = "NATIVE_PRESELECTION_SCOPE_UNKNOWN"
+            continue
+        try:
+            rows = _array(value, "NATIVE_PRESELECTION_ROWS_UNAVAILABLE")
+            unique = {}
+            for row in rows:
+                item = _selection(_object(row, "NATIVE_PRESELECTION_ROW_INVALID"), day, market)
+                previous = unique.get(item["symbol"])
+                if previous is not None and item != previous:
+                    raise ValueError("NATIVE_PRESELECTION_CONFLICTING_DUPLICATE")
+                unique[item["symbol"]] = item
+        except (EvidenceError, TypeError, ValueError) as exc:
+            rejected[lane] = str(exc)
+            continue
+        output[lane] = {"market": market, "rows": list(unique.values())}
+    gaps = sorted(set(_POOL_MARKETS) - groups.keys())
+    gaps.extend(f"{lane}:{rejected[lane]}" for lane in sorted(rejected))
+    return {"pools": output, "cannot_confirm": gaps, "rejected_pools": rejected}
+
+
+def _manager(day: str, slot: str, source: dict, stage: dict | None, asof: datetime) -> dict:
+    phase = _MANAGER_PHASE.get(slot, "INTRADAY")
+    if phase == "INTRADAY" and stage is None:
+        raise ValueError("NATIVE_MANAGER_STAGE_PUBLICATION_REQUIRED")
+    source_lanes = _object(source.get("lanes", {}), "NATIVE_MANAGER_LANES_UNAVAILABLE")
+    stage_hk = stage["payload"]["markets"].get("HK") if stage else None
+    if not (source_lanes or source.get("us_mapping_inputs") or source.get("oversold_inputs") or stage_hk):
+        raise ValueError("NATIVE_MANAGER_LANES_UNAVAILABLE")
+    if source_lanes.keys() - set(_MANAGER_LANES):
+        raise ValueError("NATIVE_MANAGER_LANE_UNKNOWN")
+    output = {}
+    for lane in _MANAGER_LANES:
+        evidence = source_lanes.get(lane)
+        if evidence is None:
+            output[lane] = {"status": "CANNOT_CONFIRM", "count": None, "rows": [],
+                            "cannot_confirm": [f"MANAGER_SOURCE_UNAVAILABLE:{lane}"]}
+            continue
+        group = _object(evidence, "NATIVE_MANAGER_EVIDENCE_INVALID")
+        raw = _array(group.get("rows"), "NATIVE_MANAGER_ROWS_UNAVAILABLE")
+        rows = [_selection(_object(row, "NATIVE_MANAGER_ROW_INVALID"), day, row.get("market", "HK")) for row in raw]
+        if not rows and group.get("status") != "READY_EMPTY":
+            raise ValueError("NATIVE_MANAGER_EMPTY_WITHOUT_PROOF")
+        output[lane] = {"status": "READY" if rows else "READY_EMPTY", "count": len(rows), "rows": rows,
+                        "cannot_confirm": _array(group.get("cannot_confirm", []), "NATIVE_MANAGER_GAPS_INVALID"),
+                        "data_origin": "ATTESTED_PRESELECTED_INPUT"}
+    if source.get("us_mapping_inputs") is not None:
+        raw = _object(source["us_mapping_inputs"], "NATIVE_US_MAPPING_INPUT_INVALID")
+        context = _object(raw.get("context"), "NATIVE_US_MAPPING_CONTEXT_INVALID")
+        batch = _object(raw.get("batch"), "NATIVE_US_MAPPING_BATCH_INVALID")
+        if (trade_date(context.get("target_date")) != day or context.get("phase") != phase
+                or timestamp(context.get("cutoff"), day) > asof or context.get("market") != "HK_CONNECT"):
+            raise ValueError("NATIVE_US_MAPPING_CONTEXT_DATE_OR_CUTOFF_MISMATCH")
+        if "us_mapping" in source_lanes:
+            raise ValueError("NATIVE_US_MAPPING_AMBIGUOUS_SOURCE")
+        computed = run_us_mapping(context, batch)
+        rows = []
+        for record in computed["rows"]:
+            if not record.get("symbol") or record.get("decision") not in {"CONDITIONAL_WATCH", "STRICT_WATCH"}:
+                continue
+            rows.append(_selection({**record, "market": "HK",
+                                    "recommendation_status": "WATCH_ONLY"}, day, "HK"))
+        completeness = computed["state"]
+        gaps = computed.get("coverage", {}).get("gaps", [])
+        output["us_mapping"] = {
+            "status": completeness, "rows": rows, "count": len(rows) if completeness in {"READY", "READY_EMPTY"} else None,
+            "cannot_confirm": gaps, "data_origin": "NATIVE_US_MAPPING_ENGINE",
+            "coverage": computed.get("coverage"), "diagnostic_rows": computed["rows"],
+        }
+    if source.get("oversold_inputs") is not None:
+        if "oversold" in source_lanes:
+            raise ValueError("NATIVE_OVERSOLD_AMBIGUOUS_SOURCE")
+        raw = _object(source["oversold_inputs"], "NATIVE_OVERSOLD_INPUT_INVALID")
+        context = validate_context(raw.get("context"))
+        batch = _object(raw.get("batch"), "NATIVE_OVERSOLD_BATCH_INVALID")
+        _array(batch.get("records"), "NATIVE_OVERSOLD_RECORDS_INVALID")
+        if (trade_date(context["target_date"]) != day or context["phase"] != phase
+                or timestamp(context["cutoff"], day) > asof):
+            raise ValueError("NATIVE_OVERSOLD_CONTEXT_DATE_OR_CUTOFF_MISMATCH")
+        computed = run_oversold(context, batch)
+        rows = [
+            _selection({**record, "market": "HK", "recommendation_status": "WATCH_ONLY"}, day, "HK")
+            for record in computed["rows"]
+            if record.get("symbol") and record.get("decision") in {"SELECTED", "CONDITIONAL_WATCH"}
+        ]
+        state = computed["state"]
+        output["oversold"] = {
+            "status": "READY_EMPTY" if state == "READY" and not rows else state,
+            "count": len(rows) if state in {"READY", "READY_EMPTY"} else None, "rows": rows,
+            "cannot_confirm": computed["gaps"], "data_origin": "NATIVE_OVERSOLD_ENGINE",
+            "coverage": computed["coverage"], "diagnostic_rows": computed["rows"],
+        }
+    if stage_hk is not None and "hk_core" not in source_lanes:
+        state = stage_hk["data_completeness"]
+        rows = stage_hk["rows"]
+        if state in {"READY", "READY_EMPTY"} and (stage_hk.get("gaps") or stage_hk.get("data_origin") != "NATIVE_RAW_RANKED"):
+            state = "PARTIAL"
+        output["hk_core"] = {
+            "status": state, "count": len(rows) if state in {"READY", "READY_EMPTY"} else None, "rows": rows,
+            "cannot_confirm": stage_hk.get("gaps", []), "data_origin": "NATIVE_STAGE_PUBLICATION",
+            "publication_id": stage["publication_id"], "execution_mode": stage["execution_mode"],
+        }
+    return {"phase": phase, "lanes": output, "stage_publication_id": stage["publication_id"] if stage else None}
+
+
+class WorkflowOwner:
+    """Reuse native archived research, stage selection and review evidence in one storage namespace."""
+
+    def __init__(self, cfg: V4Config):
+        self.config = cfg
+        self.inputs = (cfg.data_dir / "native_inputs").resolve()
+        if self.inputs != cfg.data_dir.resolve() / "native_inputs":
+            raise ValueError("NATIVE_INPUT_ROOT_MUST_BE_LOCAL")
+        self.publications = NativePublications(cfg.data_dir, cfg.logs_dir)
+
+    def admit_input_drop(self, day: str, expected_sha256: str, *, asof: datetime) -> dict:
+        """Admit a date-bound collector drop identified by an independently supplied digest."""
+        if not self.config.enable_native_workflows or self.config.api_host != "127.0.0.1" or self.config.api_port != 18874:
+            raise ValueError("NATIVE_WORKFLOW_INGRESS_REQUIRES_ISOLATED_18874")
+        day = trade_date(day)
+        asof = timestamp(asof.isoformat(), day)
+        if not SHA256.fullmatch(expected_sha256):
+            raise ValueError("NATIVE_WORKFLOW_DROP_DIGEST_UNPINNED")
+        folder = self.inputs / day
+        relative = Path("inbox") / f"{expected_sha256}.json"
+        drop, actual = read_json_file(folder, relative)
+        if (actual != expected_sha256 or drop.get("schema") != _DROP_CONTRACT
+                or trade_date(drop.get("trade_date")) != day
+                or not drop.get("capture_owner") or not isinstance(drop["capture_owner"], str)
+                or timestamp(drop.get("exported_at"), day) > asof
+                or not safe_record(drop)):
+            raise ValueError("NATIVE_WORKFLOW_DROP_INVALID")
+        sources = _object(drop.get("sources"), "NATIVE_WORKFLOW_DROP_SOURCES_INVALID")
+        if not sources or not set(sources) <= _INGRESS_ROLES:
+            raise ValueError("NATIVE_WORKFLOW_DROP_ROLES_INVALID")
+        for role, ref in sources.items():
+            ref = _object(ref, "NATIVE_WORKFLOW_DROP_REFERENCE_INVALID")
+            digest = ref.get("sha256")
+            if (not isinstance(digest, str) or not SHA256.fullmatch(digest)
+                    or ref.get("path") != f"inbox/payloads/{digest}.json"):
+                raise ValueError("NATIVE_WORKFLOW_DROP_PAYLOAD_NOT_CONTENT_ADDRESSED")
+            data, _ = self._source(day, role, ref, asof)
+            if timestamp(data["observed_at"], day) > timestamp(drop["exported_at"], day):
+                raise ValueError("NATIVE_WORKFLOW_DROP_CONTAINS_LATER_DATA")
+        assert_disk_space(self.config.base_dir, self.config.min_free_gib)
+        current_path = folder / "manifest.json"
+        lock_path = folder / ".r16-writer.lock"
+        if folder.resolve() != folder or current_path.resolve() != current_path or lock_path.resolve() != lock_path:
+            raise ValueError("NATIVE_WORKFLOW_INPUT_PATH_INVALID")
+        with writer_lease(folder, self.config.logs_dir, f"native-workflow-ingress-{day}"):
+            current, _ = read_json_file(folder, Path("manifest.json")) if current_path.exists() else ({}, "")
+            installed = self._manifest(day) if current else {}
+            if any(role in installed and installed[role] != ref for role, ref in sources.items()):
+                raise ValueError("NATIVE_WORKFLOW_DROP_ROLE_ALREADY_ADMITTED")
+            ledger = _object(current.get("collector_drops", {}), "NATIVE_WORKFLOW_DROP_LEDGER_INVALID")
+            receipt = {"capture_owner": drop["capture_owner"], "exported_at": drop["exported_at"],
+                       "sha256": actual, "roles": sorted(sources)}
+            if actual not in ledger:
+                manifest = {"schema": _CONTRACT, "trade_date": day, "sources": {**installed, **sources},
+                            "collector_drops": {**ledger, actual: receipt}, **SAFE}
+                publish_json(current_path, manifest)
+        return {"status": "ADMITTED", "trade_date": day, **receipt, **SAFE}
+
+    def _manifest(self, day: str) -> dict:
+        data, _ = read_json_file(self.inputs, Path(day) / "manifest.json")
+        if (data.get("schema") != _CONTRACT or trade_date(data.get("trade_date")) != day
+                or not safe_record(data)):
+            raise ValueError("NATIVE_WORKFLOW_INPUT_MANIFEST_INVALID")
+        return _object(data.get("sources"), "NATIVE_WORKFLOW_SOURCE_BINDINGS_UNAVAILABLE")
+
+    def _source(self, day: str, role: str, binding: dict, asof: datetime) -> tuple[dict, str]:
+        path = binding.get("path")
+        if not isinstance(path, str) or not path or Path(path).is_absolute() or ".." in Path(path).parts:
+            raise ValueError("NATIVE_WORKFLOW_INPUT_PATH_INVALID")
+        data, digest = read_json_file(self.inputs, Path(day) / path)
+        if (binding.get("sha256") != digest or trade_date(data.get("trade_date")) != day
+                or data.get("role") != role or timestamp(data.get("observed_at"), day) > asof
+                or not safe_record(data)):
+            raise ValueError("NATIVE_WORKFLOW_INPUT_BINDING_INVALID")
+        return data, digest
+
+    def _project(self, day: str, role: str, binding: dict, asof: datetime) -> tuple[str, str, dict, str]:
+        kind, slot = role.split("/", 1)
+        source, digest = self._source(day, role, binding, asof)
+        if kind in {"stage", "observation"}:
+            payload = _stage(day, slot, source, asof, afterfact=kind == "observation")
+        elif kind == "pool" and slot == "d1":
+            payload = _pools(day, source) if source.get("pools") else {"pools": {}, "cannot_confirm": list(_POOL_MARKETS)}
+            if source.get("a_session_binding") is not None:
+                research, inputs = self._research_pool(day, source["a_session_binding"], asof)
+                key = "a_share_research_recommendation_pool"
+                if inputs:
+                    payload["pools"][key] = {"market": "A", "rows": research, "source_publication_ids": inputs,
+                                             "data_origin": "NATIVE_HOURLY_RECOMMENDATION_WINDOW"}
+                    payload["cannot_confirm"] = [gap for gap in payload["cannot_confirm"] if gap != key]
+                    digest = sha256(json_bytes({"source": digest, "research": inputs})).hexdigest()
+            if not payload["pools"]:
+                raise ValueError("NATIVE_PRESELECTION_POOLS_UNAVAILABLE")
+        elif kind == "research" and slot in HOURLY_RESEARCH_SLOTS:
+            payload = self._research(day, slot, source, binding["path"], digest, asof)
+        elif kind == "manager":
+            best = self.latest_stage(day, asof=asof)
+            payload = _manager(day, slot, source, best, asof)
+            if best:
+                digest = sha256(json_bytes({"source": digest, "stage_publication_id": best["publication_id"]})).hexdigest()
+        elif kind in {"review", "stocks", "preopen"}:
+            payload = self._direct_evidence(day, kind, slot, source)
+            if kind == "review" and slot == "close" and source.get("hk_close_inputs") is not None:
+                entry = _object(source["hk_close_inputs"], "NATIVE_HK_CLOSE_BINDINGS_INVALID")
+                context = DatedInputs(self.inputs / day, day, {}, digest)
+                records = {key: self.publications.read(day, "stage", key) for key in STAGE_CLOCKS}
+                summary, rows = build_hk_close(context, entry, asof, native_stage_publications=records)
+                pit_verified = summary["model_pit_status"] == "READY"
+                stages_verified = summary["stage_evidence_status"] == "READY"
+                compact = day.replace("-", "")
+                model_hits = set(summary["model_hit_codes"])
+                stage_codes = {row["code"] for row in rows["stage_rows"]}
+                stages = summary["stage_evidence"]["stages"]
+                attribution = []
+                for row in rows["close_top20"]:
+                    model_hit = row["code"] in model_hits if pit_verified else None
+                    stage_hit = row["code"] in stage_codes if stages_verified else None
+                    group = ("both" if model_hit and stage_hit else "model_only" if model_hit else
+                             "stage_only" if stage_hit else "neither") if pit_verified and stages_verified else "CANNOT_CONFIRM"
+                    attribution.append({**row, "model_0_2_hit": model_hit, "stage_union_hit": stage_hit,
+                                        "classification": group})
+                model = {
+                        "status": summary["source_status"], "trade_date": compact,
+                    "primary_kpi": "全港股通收盘涨幅Top20覆盖率",
+                    "close_top20": rows["close_top20"], "top20_attribution": attribution,
+                    "stage_rows": rows["stage_rows"], "stage_input_evidence": stages,
+                    "stages": {key: {"evidence_status": evidence["status"]} for key, evidence in stages.items()},
+                    "missing_stages": [key for key, evidence in stages.items() if evidence["status"] != "READY"],
+                    "row_counts": {
+                        "close_top20": summary["close_top20"], "model_0_2": summary["model_rows"],
+                        "stage_rows": summary["stage_row_count"] if stages_verified else None,
+                    },
+                    "models": {"0.2_prob_active": {"evidence_status": "READY" if pit_verified else "CANNOT_CONFIRM",
+                        "selected_count": summary["model_rows"] if pit_verified else None,
+                        "hit_count": summary["model_hit_count"] if pit_verified else None}},
+                    "stage_union": {"evidence_status": "READY" if stages_verified else "CANNOT_CONFIRM",
+                                    "selected_count": len(stage_codes) if stages_verified else None,
+                                    "hit_count": summary["stage_hit_count"] if stages_verified else None},
+                    "cannot_confirm": summary["cannot_confirm"], "source_identity": summary["source_identity"],
+                }
+                payload["market_reviews"] = {**payload.get("market_reviews", {}), "HK": {
+                    "market": "HK", "trade_date": compact, "status": summary["status"],
+                    "model_selection_review": model, **SAFE,
+                }}
+                digest = sha256(json_bytes({"source": digest, "stage_evidence": stages})).hexdigest()
+        else:
+            raise ValueError("NATIVE_WORKFLOW_ROLE_UNKNOWN")
+        return kind, slot, payload, digest
+
+    def _research(self, day: str, slot: str, source: dict, path: str, digest: str, asof: datetime) -> dict:
+        candidate_day = self.inputs / day
+        owner_files = {}
+        if "source_rows" in source:
+            rows = _array(source["source_rows"], "NATIVE_HOURLY_RAW_ROWS_UNAVAILABLE")
+            for row in rows:
+                record = _object(row, "NATIVE_HOURLY_RAW_ROW_INVALID")
+                observed = timestamp(record.get("first_seen_at") or record.get("crawl_time"), day)
+                published = timestamp(record.get("published_at") or record.get("event_time"), day)
+                if max(observed, published) > asof:
+                    raise ValueError("NATIVE_HOURLY_RAW_AFTER_CUTOFF")
+            snapshot = build_research_lane_snapshot(day, rows,
+                _object(source.get("stock_master"), "NATIVE_HOURLY_STOCK_MASTER_UNAVAILABLE"),
+                _array(source.get("pool_rows", []), "NATIVE_HOURLY_POOL_ROWS_INVALID"))
+            snapshot["source_manifest"] = {"trade_date": day, "hourly_slot": slot, "generated_at": source["observed_at"],
+                                           "natural_execution_verified": False}
+            snapshot["slot"] = slot
+            data = json_bytes(snapshot)
+            derived = sha256(data).hexdigest()
+            owner_files[path] = (FileEvidence(path, derived, data), None)
+        else:
+            derived = digest
+        context = DatedInputs(candidate_day, day, {}, derived, owner_files)
+        summary, items = build_hourly_archive(context, {
+            "source": {"path": path, "sha256": derived}, "slot": slot, "observed_at": source["observed_at"],
+            "status": source.get("status"),
+        }, asof)
+        return {**summary, **items, "raw_collector_sha256": digest, "derived_snapshot_sha256": derived,
+                "cannot_confirm": snapshot["cannot_confirm"] if owner_files else source["cannot_confirm"],
+                "market_articles": _array(source.get("morning_news", []), "NATIVE_MORNING_NEWS_INVALID"),
+                "machine_cards": _array(source.get("machine_cards", []), "NATIVE_MACHINE_CARDS_INVALID")}
+
+    def _research_pool(self, day: str, binding: dict, asof: datetime) -> tuple[list, list]:
+        """Preserve the source producer's prior-session-to-opening-window convention."""
+        prior_day = trade_date(binding.get("prior_session"))
+        first_day, last_day = date.fromisoformat(prior_day), date.fromisoformat(day)
+        span = (last_day - first_day).days
+        sessions = binding.get("sessions")
+        if (binding.get("market") != "A" or trade_date(binding.get("target_date")) != day
+                or not 1 <= span <= 10 or not isinstance(sessions, list) or len(sessions) != span + 1):
+            raise ValueError("NATIVE_D1_CALENDAR_BINDING_INVALID")
+        expected = [{"trade_date": (first_day + timedelta(days=n)).isoformat(), "is_session": n in {0, span}}
+                    for n in range(span + 1)]
+        if sessions != expected:
+            raise ValueError("NATIVE_D1_CALENDAR_SESSION_COVERAGE_INVALID")
+        start = datetime.combine(first_day, time(0) if span > 1 else time(8, 30), ZONE)
+        end = datetime.combine(last_day, time(9) if span > 1 else time(8, 30), ZONE)
+        if asof < end:
+            raise ValueError("NATIVE_D1_RESEARCH_CUTOFF_NOT_REACHED")
+        articles, references = {}, []
+        for session in sessions:
+            archive = session["trade_date"]
+            for slot in self.publications.slots(archive, "research"):
+                record = self.publications.read(archive, "research", slot)
+                if not record or timestamp(record["observed_at"], archive) > end:
+                    continue
+                references.append(record["publication_id"])
+                for article in record["payload"]["articles"]:
+                    try:
+                        seen = timestamp(article.get("published_at"), archive)
+                        code = symbol(article.get("stock_code"), "A")
+                    except (EvidenceError, ValueError):
+                        continue
+                    if start <= seen < end and not a_share_instrument_rejection(code, article):
+                        articles.setdefault(article["article_id"], (code, seen, article))
+        grouped = defaultdict(list)
+        for article_id, (code, seen, article) in articles.items():
+            grouped[code].append((seen, article_id, article))
+        result = []
+        for code, matched in grouped.items():
+            matched.sort(key=lambda row: (row[0], row[1]))
+            first, _, article = matched[0]
+            result.append(_selection({
+                "symbol": code, "stock_name": article.get("stock_name"), "market": "A",
+                "recommendation_status": "RESEARCH_ONLY", "pool_score": len(matched), "article_count": len(matched),
+                "signal_date": prior_day, "target_date": day, "first_source_dt": first.isoformat(),
+                "research_title": article.get("source_title"), "source_article_ids": [entry[1] for entry in matched],
+            }, day, "A"))
+        result.sort(key=lambda row: (-row["article_count"], row["first_source_dt"], row["symbol"]))
+        return [{**row, "pool_rank": rank} for rank, row in enumerate(result, 1)], references
+
+    @staticmethod
+    def _direct_evidence(day: str, kind: str, slot: str, source: dict) -> dict:
+        if kind == "stocks":
+            records = _array(source.get("rows"), "NATIVE_STOCK_RECORDS_UNAVAILABLE")
+            rows = []
+            for raw in records:
+                record = _object(raw, "NATIVE_STOCK_RECORD_INVALID")
+                exact = _selection(record, day, record.get("market", "A"))
+                f10 = exact.get("f10")
+                if f10 is not None and (not isinstance(f10, dict) or trade_date(f10.get("source_date")) != day):
+                    raise ValueError("NATIVE_F10_SOURCE_DATE_MISMATCH")
+                rows.append(exact)
+            return {"rows": rows}
+        if kind == "preopen":
+            roles = ("materials", "announcements", "morning_news", "us_market")
+            return {key: _array(source[key], f"NATIVE_PREOPEN_{key.upper()}_INVALID") if key in source else None
+                    for key in roles}
+        if kind == "review" and slot in {clock.replace(":", "") for clock in _REVIEW_CLOCKS} | {"close"}:
+            if slot == "close" and "replay_rows" in source:
+                rows = _array(source["replay_rows"], "NATIVE_REVIEW_RAW_ROWS_MISSING")
+                if not rows:
+                    raise ValueError("NATIVE_REVIEW_RAW_ROWS_MISSING")
+                replay = build_daily_replay_payload(day, rows, universe_scope=FORMAL_POOL_PROXY_SCOPE)
+                compact = day.replace("-", "")
+                return {"trade_date": compact, "status": "PARTIAL", **SAFE,
+                        "market_reviews": {"A": {"trade_date": compact, "status": "PARTIAL_REVIEW",
+                                                 "replay_model": replay, **SAFE}},
+                        "research_review": {"trade_date": compact, "status": "PARTIAL_REVIEW",
+                                            "replay_model": replay, **SAFE}}
+            if slot == "close" and "hk_close_inputs" in source and "review" not in source:
+                return {"trade_date": day, "status": "PARTIAL", **SAFE}
+            payload = _object(source.get("review"), "NATIVE_REVIEW_EVIDENCE_INVALID")
+            if trade_date(payload.get("trade_date")) != day or not safe_record(payload):
+                raise ValueError("NATIVE_REVIEW_EVIDENCE_DATE_OR_SAFETY_INVALID")
+            return {**payload, "trade_date": day, **SAFE}
+        raise ValueError("NATIVE_WORKFLOW_ROLE_UNKNOWN")
+
+    def latest_stage(self, day: str, *, asof: datetime) -> dict | None:
+        for stage in reversed(self.publications.slots(day, "stage")):
+            record = self.publications.read(day, "stage", stage)
+            if record and timestamp(record["observed_at"], day) <= asof:
+                return record
+        return None
+
+    def source_digest(self, day: str, role: str, *, asof: datetime) -> str | None:
+        """Read the current exact input identity for idempotent early backfill."""
+        day = trade_date(day)
+        try:
+            binding = self._manifest(day)[role]
+            _, digest = self._source(day, role, binding, asof)
+            return digest
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return None
+
+    def run_date(self, day: str, *, asof: datetime, mode: str = "BACKFILL", run_id: str | None = None,
+                 scheduled_for: datetime | None = None) -> dict:
+        """Run the same producer used from native dispatch. Entry guard belongs to the scheduler."""
+        day = trade_date(day)
+        asof = timestamp(asof.isoformat(), day)
+        if mode not in EXECUTION_MODES or (mode == "NATURAL" and (not run_id or scheduled_for is None)):
+            raise ValueError("NATIVE_WORKFLOW_EXECUTION_PROVENANCE_REQUIRED")
+        assert_disk_space(self.config.base_dir, self.config.min_free_gib)
+        published, gaps = [], {}
+        try:
+            sources = self._manifest(day)
+        except (OSError, ValueError, TypeError):
+            return {"trade_date": day, "status": "CANNOT_CONFIRM", "publications": [],
+                    "cannot_confirm": {"inputs": "NATIVE_WORKFLOW_INPUT_MANIFEST_UNAVAILABLE"}, **SAFE}
+        bounded_clock = asof.strftime("%H%M")
+        scheduled = timestamp(scheduled_for.isoformat(), day) if scheduled_for else None
+        scheduled_clock = scheduled.strftime("%H%M") if scheduled else None
+        for role in sorted(sources, key=lambda role: (role.startswith(("review/", "manager/")), role)):
+            if not isinstance(role, str) or role.count("/") != 1:
+                gaps[str(role)] = "NATIVE_WORKFLOW_ROLE_UNKNOWN"
+                continue
+            kind, slot = role.split("/")
+            clock = STAGE_CLOCKS.get(slot, "").replace(":", "") if kind in {"stage", "observation"} else slot
+            clock = {"pool/d1": "0925", "preopen/0700": "0700", "review/close": "2115", "stocks/exact": "1540"}.get(role, clock)
+            if scheduled_clock and clock != scheduled_clock:
+                continue
+            if clock.isdecimal() and clock > bounded_clock:
+                continue
+            try:
+                kind, slot, payload, digest = self._project(day, role, sources[role], asof)
+                if kind == "observation" and mode == "NATURAL":
+                    gaps[role] = "AFTERFACT_OBSERVATION_REQUIRES_EXPLICIT_BACKFILL"
+                    continue
+                record = self.publications.publish(day, kind, slot, payload, input_sha256=digest,
+                    observed_at=asof.isoformat(), mode=mode, run_id=run_id or f"backfill-{digest[:16]}")
+                if scheduled and (record["execution_mode"] != mode
+                                  or not scheduled <= timestamp(record["observed_at"], day) <= asof
+                                  or record["input_sha256"] != digest):
+                    gaps[role] = "CURRENT_WINDOW_PUBLICATION_NOT_BOUND"
+                    continue
+                published.append({key: record[key] for key in ("kind", "slot", "run_id", "publication_id", "input_sha256")})
+            except (EvidenceError, OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+                gaps[role] = str(exc)
+        return {"trade_date": day, "status": "PARTIAL" if published and gaps else "READY" if published else "CANNOT_CONFIRM",
+                "publications": published, "cannot_confirm": gaps, **SAFE}

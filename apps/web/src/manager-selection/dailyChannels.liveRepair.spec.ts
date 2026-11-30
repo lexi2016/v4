@@ -69,6 +69,31 @@ function channel(channel: "ANNOUNCEMENT" | "HK_CONNECT" | "OVERSOLD"): Record<st
       source_manifest_sha256: digest,
     }];
     value.other_product_checks = [];
+  } else if (channel === "HK_CONNECT") {
+    const receipt = "d".repeat(64);
+    const artifact = "e".repeat(64);
+    const stage = "STAGE_0935_0940";
+    const laneEvidence = [row.reason];
+    row.generated_at = null;
+    row.lane_evidence = laneEvidence;
+    for (const field of ["rank", "order", "formal_eligible", "action_level", "trade_status", "source_mode"]) {
+      row[field] = null;
+    }
+    row.source_refs = [{
+      owner: "SelectionStore", run_id: runId, manifest_sha256: product,
+      artifact_sha256: artifact, receipt_sha256: receipt, source_sha256: digest,
+    }];
+    Object.assign(value, {
+      status: "PARTIAL", generated_at: null, execution_kind: "EXISTING_STAGE_SELECTION_READBACK",
+      stage_id: stage, selection_receipt_sha256: receipt, selection_artifact_sha256: artifact,
+      authority: { codes: [row.symbol] },
+      source_result: {
+        market: "HK_CONNECT", trade_date: date, stage_id: stage, run_id: runId, selection_run_id: runId,
+        selection_manifest_receipt_verified: true, selection_manifest_sha256: product,
+        raw_artifact_sha256: digest, selection_receipt_sha256: receipt, selection_artifact_sha256: artifact,
+        selected_rows: 1, rows: [{ code: row.symbol, name: row.name, lane_evidence: laneEvidence }],
+      },
+    });
   }
   return value;
 }
@@ -123,6 +148,7 @@ describe("manager live repair daily-channel contract", () => {
     expect(() => validateWorkspaceDateBindings({ ...bindings, plan_date: "20261001" }, date))
       .toThrow("WORKSPACE_DAILY_DATE_BINDING_MISMATCH");
 
+    expect(validateDailyChannels(fixture(), bindings).channels).toHaveLength(3);
     const wrongDate = fixture();
     wrongDate.channels[2].target_trade_date = "20261001";
     expect(() => validateDailyChannels(wrongDate, bindings)).toThrow("WORKSPACE_DAILY_CHANNEL_INVALID");

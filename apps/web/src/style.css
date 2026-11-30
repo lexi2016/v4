@@ -91,7 +91,7 @@ button:disabled { cursor: wait; opacity: .58; }
 .model-contract span { overflow-wrap: anywhere; font-size: 11px; }
 .model-contract small { color: #526f84; font-size: 11px; font-weight: 700; white-space: nowrap; }
 .stage-display-status { margin: 12px 18px; padding: 10px 12px; color: #526a7f; background: #f1f6f9; border-left: 4px solid #5f9ac2; font-size: 12px; line-height: 1.55; }
-.market-columns { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; padding: 15px 18px 20px; }
+.market-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; padding: 15px 18px 20px; }
 .independent-pool-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; padding: 15px 18px 20px; }
 .market-column { min-width: 0; padding: 12px; background: #f4f7fa; border: 1px solid #d2dce5; border-radius: 7px; }
 .market-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
@@ -106,7 +106,7 @@ button:disabled { cursor: wait; opacity: .58; }
 .candidate-card span { margin-top: 3px; color: #78899a; font-size: 11px; }
 .candidate-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .candidate-card b { color: #a46616; font-size: 12px; }
-.candidate-card dl { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; margin: 12px 0 0; }
+.candidate-card dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; margin: 12px 0 0; }
 .candidate-card dl div { padding: 7px; background: #f5f8fa; border: 1px solid #e0e7ed; border-radius: 4px; }
 .candidate-card dt { color: #7b8b99; font-size: 10px; }
 .candidate-card dd { margin: 4px 0 0; color: #294a65; font-size: 12px; font-weight: 800; }
@@ -240,4 +240,10 @@ button:disabled { cursor: wait; opacity: .58; }
   .global-industry-heading { align-items: flex-start; flex-direction: column; }
   .global-leader-grid, .global-industry-groups { grid-template-columns: 1fr; }
   .global-industry-row-grid { grid-template-columns: 1fr; }
+}
+
+.market-column, .candidate-card, .candidate-card dl div { min-width: 0; overflow-wrap: anywhere; }
+.candidate-head > div { min-width: 0; }
+@media (max-width: 640px) {
+  .market-columns { grid-template-columns: minmax(0, 1fr); }
 }
