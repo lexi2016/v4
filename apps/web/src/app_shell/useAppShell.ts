@@ -275,7 +275,7 @@ function abortStageRequests() {
 }
 function hkChangeValue(row: StageRow) {
   if (isPreopenStage.value && is0920D1ReferenceRow(row)) return "D-1参考，待09:20二筛";
-  return formatPercent(row.d1_change_pct ?? row.current_change_pct);
+  return formatPercent(row.publication_id ? row.current_change_pct : row.d1_change_pct ?? row.current_change_pct);
 }
 function hkScoreLabel(row: StageRow) {
   return isPreopenStage.value && is0920D1ReferenceRow(row) ? "D-1参考分" : "二筛分";
@@ -574,7 +574,9 @@ async function loadCloseReview(
   closeReviewActive.value = true;
   // Both views read the same exact envelope, but focus different preserved
   // sections. Switching labels is not a second fetch/generation operation.
-  if (!refresh && closeReviewPayload.value?.trade_date === selectedDate.value) return;
+  const publication = stageWorkbench.value?.trade_date === selectedDate.value ? stageWorkbench.value?.publication_id : undefined;
+  if (!refresh && closeReviewPayload.value?.trade_date === selectedDate.value
+    && (!publication || closeReviewPayload.value.publication_id === publication)) return;
   closeReviewLoading.value = true;
   closeReviewError.value = "";
   closeReviewPayload.value = null;
@@ -583,7 +585,7 @@ async function loadCloseReview(
   const requestedDate = selectedDate.value;
   const requestedLabel = reviewTitle.value;
   try {
-    const payload = await loadReview(requestedDate);
+    const payload = publication ? await loadReview(requestedDate, undefined, publication) : await loadReview(requestedDate);
     assertExactResponseDate(payload, requestedDate, ["trade_date"], requestedLabel);
     if (version === closeReviewRequestVersion && requestedDate === selectedDate.value) {
       closeReviewPayload.value = payload;

@@ -16,6 +16,7 @@ from v4_core.api.routes_top200 import build_top200_router
 from v4_core.api.routes_workbench import build_workbench_router
 from v4_core.config import V4Config
 from v4_core.storage.db import V4Store
+from v4_core.publication_index import PublicationIndex
 
 DEFAULT_WORKBENCH_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -38,6 +39,7 @@ def create_app(
     bus: EventBus | None = None,
     web_dist: Path | None = None,
     research_panel_root: Path | None = None,
+    publication_index: PublicationIndex | None = None,
 ) -> FastAPI:
     cfg = config or V4Config.from_env()
     cfg.ensure_dirs()
@@ -57,6 +59,8 @@ def create_app(
     app.state.config = cfg
     app.state.store = store
     app.state.event_bus = event_bus
+    index = publication_index or PublicationIndex(cfg.data_dir, cfg.logs_dir)
+    app.state.publication_index = index
 
     @app.get("/healthz")
     def healthz():
@@ -98,9 +102,9 @@ def create_app(
     app.include_router(build_workbench_router(store))
     app.include_router(build_top200_router(store))
     app.include_router(build_sse_router(event_bus, store=store))
-    app.include_router(build_stage_router(store))
-    app.include_router(build_research_router(store))
-    app.include_router(build_review_router(store))
+    app.include_router(build_stage_router(store, index))
+    app.include_router(build_research_router(store, index))
+    app.include_router(build_review_router(store, index))
 
     if panel_dir and panel_dir.is_dir():
         app.mount("/research-panel", StaticFiles(directory=panel_dir), name="research-panel")

@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 
+from v4_core.api.vertical import publication_reads, request_day
 from v4_core.api.routes_workbench import SIX_SLOT_CONTRACT
 from v4_core.storage.db import V4Store, normalize_iso_date
 
@@ -21,7 +22,7 @@ def _catalog_date(raw: str) -> str:
     return iso.replace("-", "") if parsed.isoformat() == iso else ""
 
 
-def build_review_router(store: V4Store) -> APIRouter:
+def build_review_router(store: V4Store, publication_index=None) -> APIRouter:
     router = APIRouter(tags=["review-status"])
 
     @router.get("/readyz")
@@ -106,12 +107,18 @@ def build_review_router(store: V4Store) -> APIRouter:
         }
 
     @router.get("/api/v4/review")
-    def get_review(date: str | None = Query(default=None)):
-        target_date = date or (store.list_run_dates()[0] if store.list_run_dates() else dt_date.today().isoformat())
+    def get_review(date: str | None = Query(default=None), publication_id: str | None = None):
+        requested_date = date or (store.list_run_dates()[0] if store.list_run_dates() else dt_date.today().isoformat())
+        target_date = request_day(requested_date)
         rec = store.get_review_record(target_date)
         slots = store.get_slot_executions(target_date)
+        reads = publication_reads(publication_index, target_date, publication_id)
+        if reads:
+            complete = rec["payload"] if rec and rec["status"] == "GENERATED" else None
+            return {**reads.review(complete), "plan_run_id": rec["plan_run_id"] if rec else None,
+                    "data": rec["payload"] if rec else {}, "slot_executions": slots}
         return {
-            "trade_date": target_date,
+            "trade_date": requested_date,
             "status": rec["status"] if rec else "NOT_MATERIALIZED",
             "plan_run_id": rec["plan_run_id"] if rec else None,
             "data": rec["payload"] if rec else {},

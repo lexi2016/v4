@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 
+from v4_core.contracts.publication import SLICE_STAGE
 from v4_core.runner.evidence import EvidenceError
 from v4_core.runner.main_windows import _read_selection
 from v4_core.runner.schedule import MAIN_STAGES
@@ -95,7 +96,7 @@ class LiveStageReads:
     def stage(self, payload, requested, stage, market=None, limit=50):
         try:
             day = date.fromisoformat(requested).isoformat()
-            if stage not in STAGE_CLOCK or (payload.get("rows") or payload.get("unified_rows")):
+            if stage == SLICE_STAGE or stage not in STAGE_CLOCK or (payload.get("rows") or payload.get("unified_rows")):
                 return payload
         except (TypeError, ValueError):
             return payload
@@ -115,7 +116,7 @@ class LiveStageReads:
             return payload
         selected = [
             {**row, "market": key, "stage": stage, "stage_id": stage,
-             "canonical_symbol": row["symbol"], "display_name": row["symbol"], "name": row["symbol"],
+             "canonical_symbol": row["symbol"],
              "trade_date": requested, "source_status": evidence["source_status"], "display_mode": "OBSERVATION_UNVERIFIED",
              "execution_mode": evidence["execution_mode"], "selection_manifest_receipt_verified": True,
              "execution_verified": False, "natural_verified": False, "formal_eligible": False}

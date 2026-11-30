@@ -1,6 +1,9 @@
 <script setup lang="ts">
 
 
+import { ref, watch } from "vue";
+import PublicationStockDetail from "./components/PublicationStockDetail.vue";
+import type { StageRow } from "./app_shell/types";
 import TaskStatusView from "./views/TaskStatusView.vue";
 import ManualCollectionControls from "./components/ManualCollectionControls.vue";
 import ReviewView from "./views/ReviewView.vue";
@@ -131,6 +134,10 @@ const {
   ensureStage,
   onDateInputChange,
 } = useAppShell();
+const detailSelection = ref<StageRow>();
+const isolatedCandidate = (import.meta as ImportMeta & { env?: { MODE?: string } }).env?.MODE === "v4-candidate";
+watch(selectedDate, () => { detailSelection.value = undefined; });
+
 </script>
 
 <template>
@@ -184,7 +191,9 @@ const {
       <button :class="{ active: !taskStatusActive && !researchActive && !closeReviewActive }" type="button" @click="loadStageFromUser()">阶段选股</button>
       <button type="button" @click="scrollToPool()">D-1 预选池</button>
       <button :class="{ active: researchActive }" type="button" @click="openResearch()">研报决策台</button>
+      <a v-if="isolatedCandidate" class="entry-nav-link" href="/research-panel/workbench.html?mode=current">研究看板</a>
       <button type="button" @click="openManagerSelection()">经理选股工作台</button>
+      <a v-if="isolatedCandidate" class="entry-nav-link" href="/?view=sop" target="_blank" rel="noopener noreferrer">SOP</a>
       <button :class="{ active: taskStatusActive }" type="button" @click="openTaskStatus()">任务状态</button>
       <button :class="{ active: closeReviewActive && reviewFocus === 'A' }" :aria-pressed="closeReviewActive && reviewFocus === 'A'" type="button" @click="loadCloseReview('A')">A股复盘</button>
       <button class="entry-nav-link" :class="{ active: closeReviewActive && reviewFocus === 'research' }" :aria-pressed="closeReviewActive && reviewFocus === 'research'" type="button" @click="loadCloseReview('research')">研究复盘</button>
@@ -200,7 +209,7 @@ const {
     />
     <ResearchView
       v-else-if="researchActive"
-      :archive-date="selectedDate"
+      :archive-date="selectedDate" :publication="stageWorkbench?.trade_date === selectedDate ? stageWorkbench?.publication_id : undefined"
       :initial-feed-filter="researchArchiveEntry ? 'wechat' : 'latest'"
     />
     <template v-else>
@@ -233,6 +242,9 @@ const {
       </div>
     </section>
 
+    <PublicationStockDetail v-if="detailSelection?.canonical_symbol && detailSelection.publication_id"
+      :date="selectedDate" :symbol="detailSelection.canonical_symbol" :publication="detailSelection.publication_id"
+      @close="detailSelection = undefined" />
     <section v-if="!closeReviewActive" class="panel stage-panel">
       <div class="section-heading">
         <div><span class="eyebrow">当前阶段</span><h2>{{ currentStageDefinition.label }} 阶段</h2></div>
@@ -349,9 +361,11 @@ const {
             <span v-else>{{ currentStageDefinition.label }} 阶段 · source rows {{ stageCountText(aSummary.source_rows) }} / requested {{ stageCountText(aSummary.requested_rows ?? aSummary.source_rows) }}</span>
             <p>{{ stageWorkbench?.stage.display_status || "该阶段数据尚未进入 V3.5。" }}</p>
           </div>
-          <article v-for="row in aRows" :key="rowCode(row)" class="candidate-card">
-            <div class="candidate-head"><div><strong>{{ rowName(row) }}</strong><span>{{ rowCode(row) }} · 排名 {{ rowRank(row) }}</span></div><b>{{ row.stage_display_decision || "观察" }}</b></div>
+          <article v-for="row in aRows" :key="rowCode(row)" class="candidate-card" :data-stage-symbol="row.publication_id ? row.canonical_symbol : undefined" :data-publication-id="row.publication_id">
+            <div class="candidate-head"><div><strong>{{ rowName(row) }}</strong><span>{{ rowCode(row) }} · 排名 {{ rowRank(row) }}</span></div><b>{{ row.publication_id ? row.recommendation_status : row.stage_display_decision || "观察" }}</b></div>
             <dl>
+              <div v-if="row.publication_id"><dt>当前价</dt><dd>{{ evidenceValue(row.last_price) }}</dd></div>
+              <div v-if="row.publication_id"><dt>来源验证</dt><dd>{{ row.source_verified ? "已绑定来源" : "CANNOT_CONFIRM" }} · {{ row.execution_mode || "模式待核" }}</dd></div>
               <div><dt>涨幅</dt><dd>{{ formatPercent(aShareChangePct(row)) }}</dd></div>
               <div><dt>阶段分</dt><dd>{{ rowScore(row) }}</dd></div>
               <div><dt>新闻分</dt><dd>{{ typeof row.news_quality_score === 'number' ? qualityScore(row.news_quality_score) : row.news_link ? `${qualityScore(row.news_link.score)} · 补关联（${row.news_link.article_count}篇）` : row.news_missing_reason || '新闻评分来源未确认' }}</dd></div>
@@ -362,6 +376,8 @@ const {
               <div><dt>{{ row.next_validation_time ? "下次" : "数据截止" }}</dt><dd>{{ rowNextEvidence(row) || "当前阶段未提供验证时间" }}</dd></div>
             </dl>
             <p v-if="row.news_link" class="evidence-note">{{ row.news_missing_reason }}</p>
+
+            <button v-if="row.publication_id && row.canonical_symbol" type="button" @click="detailSelection = row">同版单股研究</button>
           </article>
         </section>
         <section class="market-column" :aria-label="stageWorkbench?.markets?.HK?.display_mode === 'OBSERVATION_UNVERIFIED' ? '港股通观察行' : '港股通候选'">
@@ -375,9 +391,11 @@ const {
             <strong>{{ stageWorkbench.markets?.HK?.display_mode === "CANNOT_CONFIRM" ? "待确认/缺少正式产物" : stageWorkbench.markets?.HK?.display_mode === "READY_EMPTY" ? "正式结果为空（READY_EMPTY）" : stageWorkbench.markets?.HK?.display_mode === "OBSERVATION_UNVERIFIED" ? "观察数据未验证" : "港股通该阶段无可确认候选" }}</strong><p>{{ stageWorkbench.markets?.HK?.display_mode === "CANNOT_CONFIRM" ? stageWorkbench.markets.HK.display_reasons?.join("、") || stageWorkbench.markets.HK.cannot_confirm?.join("、") || "缺少正式 SelectionStore 产物" : stageWorkbench?.stage.display_status || "该阶段数据尚未进入 V3.5。" }}</p>
           </div>
           <p v-if="isPreopenStage && hkRows.length" class="evidence-note">09:20阶段只做初筛；支撑/压力/失效位从09:30后阶段生成。</p>
-          <article v-for="row in hkRows" :key="rowCode(row)" class="candidate-card">
-            <div class="candidate-head"><div><strong>{{ rowName(row) }}</strong><span>{{ rowCode(row) }} · 排名 {{ rowRank(row) }}</span></div><b>{{ ['CANNOT_CONFIRM', 'OBSERVATION_UNVERIFIED'].includes(stageWorkbench?.markets?.HK?.display_mode || '') ? "观察 · 未验证" : row.stage_display_decision || "观察" }}</b></div>
+          <article v-for="row in hkRows" :key="rowCode(row)" class="candidate-card" :data-stage-symbol="row.publication_id ? row.canonical_symbol : undefined" :data-publication-id="row.publication_id">
+            <div class="candidate-head"><div><strong>{{ rowName(row) }}</strong><span>{{ rowCode(row) }} · 排名 {{ rowRank(row) }}</span></div><b>{{ row.publication_id ? row.recommendation_status : ['CANNOT_CONFIRM', 'OBSERVATION_UNVERIFIED'].includes(stageWorkbench?.markets?.HK?.display_mode || '') ? "观察 · 未验证" : row.stage_display_decision || "观察" }}</b></div>
             <dl>
+              <div v-if="row.publication_id"><dt>当前价</dt><dd>{{ evidenceValue(row.last_price) }}</dd></div>
+              <div v-if="row.publication_id"><dt>来源验证</dt><dd>{{ row.source_verified ? "已绑定来源" : "CANNOT_CONFIRM" }} · {{ row.execution_mode || "模式待核" }}</dd></div>
               <div><dt>{{ hkChangeLabel(row) }}</dt><dd>{{ hkChangeValue(row) }}</dd></div>
               <div><dt>{{ hkScoreLabel(row) }}</dt><dd>{{ rowScore(row) }}</dd></div>
               <div v-if="!isPreopenStage"><dt>选股状态</dt><dd>{{ row.trade_status || row.status || "CANNOT_CONFIRM" }}</dd></div>
@@ -389,6 +407,8 @@ const {
               <div><dt>下次</dt><dd>{{ row.next_validation_time || "当前阶段未提供验证时间" }}</dd></div>
             </dl>
             <p v-if="!isPreopenStage && rowMissingFields(row).length" class="evidence-gap">待补字段：{{ rowMissingFields(row).join("、") }}</p>
+
+            <button v-if="row.publication_id && row.canonical_symbol" type="button" @click="detailSelection = row">同版单股研究</button>
           </article>
         </section>
       </div>

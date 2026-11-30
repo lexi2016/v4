@@ -402,7 +402,8 @@ function validateStageResponse(payload: unknown, requestedDate: string, stageId:
     );
   }
   if (record.selected_a_rows === undefined) invalid("阶段工作台", "缺少 selected_a_rows");
-  count(record.selected_a_rows, "阶段工作台");
+  count(record.selected_a_rows, "阶段工作台",
+    typeof record.publication_id === "string" && record.markets !== undefined);
   for (const key of ["selected_hk_rows", "selected_total_rows"]) count(record[key], "阶段工作台", true);
   if (!Array.isArray(record.unified_rows) || record.unified_rows.some((row) => !isRecord(row))) {
     invalid("阶段工作台", "unified_rows 必须是行对象数组");

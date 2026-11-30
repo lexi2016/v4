@@ -4,8 +4,10 @@ from __future__ import annotations
 from datetime import date as dt_date
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 
+from v4_core.api.vertical import publication_reads, request_day
+from v4_core.publication_index import SLICE_STAGE
 from v4_core.runner.cache_lanes import STAGE7_ID, read_stage7
 from v4_core.runner.evidence import EvidenceError
 from v4_core.runner.schedule import MAIN_STAGES
@@ -244,7 +246,7 @@ def _build_stage_payload(
     }
 
 
-def build_stage_router(store: V4Store) -> APIRouter:
+def build_stage_router(store: V4Store, publication_index=None) -> APIRouter:
     router = APIRouter(prefix="/api/v4", tags=["stage-selection"])
 
     @router.get("/meta/stages")
@@ -377,8 +379,17 @@ def build_stage_router(store: V4Store) -> APIRouter:
         market: str | None = Query(default=None),
         backfill_run_id: str | None = Query(default=None),
         source_date: str | None = Query(default=None),
+        publication_id: str | None = Query(default=None),
     ):
         target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else dt_date.today().strftime("%Y%m%d"))
+        if stage == SLICE_STAGE and not backfill_run_id and (
+            source_date is None or request_day(source_date) == request_day(target_date)
+        ):
+            reads = publication_reads(publication_index, target_date, publication_id)
+            if reads:
+                return reads.stage(market.upper() if market else None, limit)
+        elif publication_id:
+            raise HTTPException(404, "PUBLICATION_STAGE_SCOPE_MISMATCH")
         payload = _build_stage_payload(store, target_date, stage, market, limit)
         payload["backfill_run_id"] = backfill_run_id
         if stage == STAGE7_ID and (market is None or market.upper() in {"A", "A_SHARE"}):
@@ -391,6 +402,14 @@ def build_stage_router(store: V4Store) -> APIRouter:
                 payload["source_pool"] = {"status": "CANNOT_CONFIRM", "reason": str(exc), "rows": []}
         return payload
 
+    @router.get("/workbench/stage/stock/{symbol}")
+    def get_stage_stock(symbol: str, date: str, publication_id: str | None = None):
+        reads = publication_reads(publication_index, date, publication_id)
+        result = reads.stock(normalize_symbol(symbol)) if reads else None
+        if result is None:
+            raise HTTPException(404, "PUBLICATION_STAGE_STOCK_NOT_FOUND")
+        return result
+
     @router.get("/workbench/stage-batch")
     def get_workbench_stage_batch(
         date: str | None = Query(default=None),
@@ -398,8 +417,11 @@ def build_stage_router(store: V4Store) -> APIRouter:
     ):
         target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else dt_date.today().strftime("%Y%m%d"))
         stage_list = [s.strip() for s in (stages or "").split(",") if s.strip()] or list(STAGE_IDS)
+        reads = publication_reads(publication_index, target_date) if SLICE_STAGE in stage_list else None
         results = [
-            {"date": target_date, "trade_date": target_date, "stage": st, "payload": _build_stage_payload(store, target_date, st, None, 50)}
+            {"date": target_date, "trade_date": target_date, "stage": st,
+             "payload": reads.stage(None, 50) if reads and st == SLICE_STAGE
+             else _build_stage_payload(store, target_date, st, None, 50)}
             for st in stage_list
         ]
         summaries = {}
@@ -418,7 +440,7 @@ def build_stage_router(store: V4Store) -> APIRouter:
             }
         states = {summary["status"] for summary in summaries.values()}
         status = "CANNOT_CONFIRM"
-        if "PARTIAL" in states:
+        if "PARTIAL" in states or "PARTIAL_WITH_ROWS" in states:
             status = "PARTIAL"
         elif "OBSERVATION_UNVERIFIED" in states:
             status = "OBSERVATION_UNVERIFIED"

@@ -67,7 +67,7 @@ def safe(value):
     return all(value.get(key) is False for key in SAFETY)
 
 
-def read_hourly(root, day, asof):
+def _hourly_entries(root, day, asof):
     stamp = compact_day(day)
     manifest, index_sha = read_json(root, "manifest.json")
     prefix = f"research/hourly/live/{stamp}/"
@@ -77,9 +77,11 @@ def read_hourly(root, day, asof):
             match = re.fullmatch(r"((?:[01][0-9]|2[0-3])[0-5][0-9])\.json", path[len(prefix):])
             if match and (day < asof.date().isoformat() or match[1] <= asof.strftime("%H%M")):
                 slots.append((match[1], path))
-    if not slots:
-        return None
-    slot, path = max(slots)
+    return manifest, index_sha, sorted(slots)
+
+
+def _read_bound_hourly(root, day, asof, manifest, index_sha, slot, path):
+    stamp = compact_day(day)
     payload, payload_sha = read_json(root, path)
     receipt_path = "receipts/" + path
     receipt, receipt_sha = read_json(root, receipt_path)
@@ -107,6 +109,72 @@ def read_hourly(root, day, asof):
         "artifact": {"path": path, "sha256": payload_sha},
         "receipt": {"path": receipt_path, "sha256": receipt_sha},
         "manifest": {"path": "manifest.json", "sha256": index_sha},
+    }
+
+
+def read_hourly(root, day, asof):
+    manifest, index_sha, slots = _hourly_entries(root, day, asof)
+    if not slots:
+        return None
+    return _read_bound_hourly(root, day, asof, manifest, index_sha, *slots[-1])
+
+
+def read_hourly_publication(root, day, asof):
+    """Bind the newest source and verify every disclosed same-day hour slot."""
+    manifest, index_sha, slots = _hourly_entries(root, day, asof)
+    if not slots:
+        return None
+    payload, source = _read_bound_hourly(root, day, asof, manifest, index_sha, *slots[-1])
+    valid, gaps = [source], []
+    for entry in slots[:-1]:
+        try:
+            _, binding = _read_bound_hourly(root, day, asof, manifest, index_sha, *entry)
+        except (OSError, ValueError, TypeError, KeyError):
+            gaps.append(f"OWNER_HOURLY_SLOT_BINDING_UNVERIFIED:{entry[0]}")
+        else:
+            valid.append(binding)
+    return payload, source, sorted(valid, key=lambda entry: entry["slot"]), gaps
+
+
+def read_daily_archive_binding(root, day):
+    """Recognize an independently published exact-date full-day archive.
+
+    Returning its identity and summaries never elevates hourly rows to daily authority.
+    """
+    stamp = compact_day(day)
+    path = f"research/day/archives/{stamp}.json"
+    index, _ = read_json(root, "manifest.json")
+    if path not in index:
+        return None
+    payload, _ = read_json(root, path, maximum=16 * 1024**2)
+    receipt, receipt_sha = read_json(root, "receipts/" + path)
+    schema = "v3_5.research_day_product.v1"
+    digest = canonical(payload)
+    slots = [f"{hour:02d}00" for hour in range(10, 18)]
+    coverage = payload.get("coverage", {})
+    if (index[path] != digest or payload.get("schema_version") != schema or payload.get("contract_id") != schema
+            or payload.get("workflow_name") != "V4_DAILY_RESEARCH_AUTHORITY_V1"
+            or payload.get("pass_signal") != "V4_DAILY_RESEARCH_AUTHORITY_PASS_V1"
+            or payload.get("date_mode") != "EXACT" or payload.get("timezone") != "Asia/Shanghai"
+            or payload.get("archive_date") != stamp or payload.get("status") != "READY"
+            or payload.get("authoritative") is not True or payload.get("RESEARCH_ONLY") is not True
+            or payload.get("write_policy") != "read_only" or payload.get("recommendation_status") != "RESEARCH_ONLY"
+            or payload.get("expected_slots") != slots or coverage.get("complete") is not True
+            or coverage.get("ready_slots") != len(slots) or coverage.get("missing_slots") != []
+            or not isinstance(payload.get("counts"), dict) or not safe(payload)
+            or receipt != {
+                "schema_version": "v3_5.research_day_product_receipt.v1", "contract_id": schema,
+                "archive_date": stamp, "payload_path": path, "payload_sha256": digest,
+                "source_slots": slots, "counts": payload["counts"], "status": "READY", "authoritative": True,
+                **SAFETY,
+            }):
+        raise ValueError("OWNER_DAILY_ARCHIVE_BINDING_UNVERIFIED")
+    return {
+        "trade_date": day, "market": "ALL", "lane": "RESEARCH_DAILY_ARCHIVE",
+        "producer": payload["workflow_name"], "run_id": receipt_sha, "input_sha256": digest,
+        "cutoff_at": None, "execution_mode": "READ_ONLY_ARCHIVE", "gap_reasons": [],
+        "status": "READY", "authoritative": True, "payload_sha256": digest,
+        "source_path": path, "counts": payload["counts"],
     }
 
 

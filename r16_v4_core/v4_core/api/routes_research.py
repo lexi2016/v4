@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Query
 
+from v4_core.api.vertical import publication_reads
 from v4_core.storage.db import V4Store, normalize_compact_date, normalize_iso_date, normalize_symbol
 
 
@@ -157,7 +158,7 @@ def _clue_observation(row: dict, date: str) -> tuple[str, bool] | None:
     return code, True
 
 
-def build_research_router(store: V4Store) -> APIRouter:
+def build_research_router(store: V4Store, publication_index=None) -> APIRouter:
     router = APIRouter(prefix="/api/v4", tags=["research-command"])
 
     # --- Baimao observations (2) ---
@@ -523,9 +524,17 @@ def build_research_router(store: V4Store) -> APIRouter:
     def get_research_lane(
         research_date: str | None = Query(default=None),
         date: str | None = Query(default=None),
+        publication_id: str | None = Query(default=None),
     ):
         endpoint_mode = "EXACT" if (research_date or date) else "LATEST"
         raw_date = research_date or date or (store.list_run_dates()[0] if store.list_run_dates() else dt_date.today().strftime("%Y%m%d"))
+        if not (research_date or date) and publication_index is not None:
+            today = publication_index.clock().date().isoformat()
+            if publication_index.owns(today):
+                raw_date = today
+        reads = publication_reads(publication_index, raw_date, publication_id)
+        if reads:
+            return reads.research(endpoint_mode)
         compact_date = normalize_compact_date(raw_date)
         iso_date = normalize_iso_date(raw_date)
         items = store.query_research_materials(trade_date=iso_date, limit=100) or store.query_research_materials(trade_date=compact_date, limit=100)

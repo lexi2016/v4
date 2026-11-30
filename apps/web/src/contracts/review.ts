@@ -390,6 +390,7 @@ export type DailyResearchReview = {
 };
 
 export type ReviewEnvelope = {
+  publication_id?: string;
   intraday_research?: IntradayResearchReview;
   hk_prefix_research?: HkPrefixResearch;
   schema_version?: string;
@@ -427,6 +428,13 @@ export type IntradaySnapshot = {
   top_board_level: number; live: Readonly<Record<string, unknown>> | null;
 };
 export type IntradayResearchReview = {
+  publication_id?: string;
+  stage_evidence?: { symbol: string; name?: string; market: string; recommendation_status: string }[];
+  research_event_count?: number | null;
+  report_subject_count?: number | null;
+  zsxq_topic_count?: number | null;
+  hourly_research?: { slot_count?: number | null };
+
   status: "READY" | "CANNOT_CONFIRM"; date?: string; slots: IntradaySnapshot[];
   missing_slots?: string[]; cannot_confirm: string[];
   auction?: Readonly<Record<string, unknown>>; path?: Readonly<Record<string, unknown>>;

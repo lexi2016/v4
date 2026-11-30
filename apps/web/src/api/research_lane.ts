@@ -1,6 +1,8 @@
 // Research decision-desk lane API (aligned to the V3 research lane).
 export interface ResearchLane {
   research_date: string;
+  publication_id?: string;
+  research_event_count?: number | null;
   endpoint_mode: string;
   status?: string;
   reason?: string;
@@ -401,8 +403,10 @@ async function loadLegacy(url: string): Promise<ResearchLane> {
 export function loadResearchLane(
   researchDate: string,
   options?: ResearchLaneRequestOptions,
+  publication?: string,
 ): Promise<ResearchLane> {
-  const url = `/api/v3/research/lane?research_date=${encodeURIComponent(researchDate)}`;
+  const pinned = publication ? `&publication_id=${encodeURIComponent(publication)}` : "";
+  const url = `/api/v3/research/lane?research_date=${encodeURIComponent(researchDate)}${pinned}`;
   return options
     ? load(url, "EXACT", researchDate, options)
     : loadLegacy(url);

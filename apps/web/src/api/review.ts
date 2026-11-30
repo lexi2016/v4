@@ -1,7 +1,8 @@
 import type { ReviewEnvelope, ManualReviewResult } from "../contracts/review";
 
-export async function loadReview(date: string, signal?: AbortSignal): Promise<ReviewEnvelope> {
-  const url = `/api/v3/review?date=${encodeURIComponent(date)}`;
+export async function loadReview(date: string, signal?: AbortSignal, publication?: string): Promise<ReviewEnvelope> {
+  const pinned = publication ? `&publication_id=${encodeURIComponent(publication)}` : "";
+  const url = `/api/v3/review?date=${encodeURIComponent(date)}${pinned}`;
   const response = signal ? await fetch(url, { signal }) : await fetch(url);
   if (!response.ok) throw new Error("review request failed");
   return response.json() as Promise<ReviewEnvelope>;

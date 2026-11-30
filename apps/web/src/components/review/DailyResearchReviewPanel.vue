@@ -102,7 +102,13 @@ function memberKey(row: Row, index: number): string {
       <p>{{ currentReview?.target_date || currentReview?.trade_date || "未确认日期" }} · {{ status }} · 只读</p>
     </div>
 
-    <div v-if="date" class="daily-research-review-meta">
+    <section v-if="intraday?.publication_id" data-testid="ssot-intraday-evidence" :data-publication-id="intraday.publication_id">
+      <h3>09:35–09:40 阶段证据</h3>
+      <p>{{ date }} · {{ intraday.stage_evidence?.length ?? "未确认" }} 行 · 研报 {{ intraday.research_event_count ?? "未确认" }} 条
+        · 小时点 {{ intraday.hourly_research?.slot_count ?? "未确认" }} · 知识星球 {{ intraday.zsxq_topic_count ?? "未确认" }}</p>
+      <ul><li v-for="row in intraday.stage_evidence" :key="row.symbol">{{ row.market }} {{ row.name || row.symbol }} · {{ row.recommendation_status }}</li></ul>
+    </section>
+    <div v-if="date && !intraday?.publication_id" class="daily-research-review-meta">
       <button type="button" :disabled="generating" @click="emit('generate')">生成所选日期复盘</button>
       <span v-if="generating" role="status">所选日期正在生成；请勿重复提交。</span>
       <span v-if="generationMessage" role="status">{{ generationMessage }}</span>

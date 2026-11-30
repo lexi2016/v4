@@ -11,7 +11,7 @@ import ResearchContextPane from "../components/research/ResearchContextPane.vue"
 import ResearchAppendix from "../components/research/ResearchAppendix.vue";
 import "../styles/v3-research-lane.css";
 
-const props = defineProps<{ archiveDate: string; initialFeedFilter?: "latest" | "wechat" }>();
+const props = defineProps<{ archiveDate: string; publication?: string; initialFeedFilter?: "latest" | "wechat" }>();
 
 const payload = ref<ResearchLane | null>(null);
 const loading = ref(false);
@@ -70,7 +70,7 @@ async function run(loader: () => Promise<ResearchLane>, expectedDate?: string) {
 function loadExact() {
   if (!props.archiveDate) return;
   requestedMode.value = "EXACT";
-  void run(() => loadResearchLane(props.archiveDate), props.archiveDate);
+  void run(() => loadResearchLane(props.archiveDate, undefined, props.publication), props.archiveDate);
 }
 
 function loadLatest() {
@@ -88,7 +88,7 @@ function scrollToWechat() {
   locateWechatPane();
 }
 
-watch(() => props.archiveDate, loadExact, { immediate: true });
+watch(() => [props.archiveDate, props.publication], loadExact, { immediate: true });
 watch(() => props.initialFeedFilter, (value) => {
   feedFilter.value = value === "wechat" ? "wechat" : "latest";
   if (value === "wechat") locateWechatPane();
@@ -151,6 +151,10 @@ onMounted(() => {
     </section>
 
     <template v-else-if="payload">
+      <p v-if="payload.publication_id" data-testid="ssot-research-statistics" :data-publication-id="payload.publication_id">
+        同版研报 · 小时点 {{ payload.hourly_research?.slot_count ?? "未确认" }} · 知识星球 {{ payload.zsxq_hourly?.topic_count ?? "未确认" }}
+        · 事件 {{ payload.research_event_count ?? "未确认" }}
+      </p>
       <section class="hourly-desk" id="hourlyInvestmentDesk" aria-label="研报决策台三栏">
         <ResearchStatusStrip
           :payload="payload"

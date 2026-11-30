@@ -48,7 +48,7 @@ async function generateSelectedDate() {
 </script>
 
 <template>
-  <section ref="focusRoot" tabindex="-1" class="review-view panel" aria-label="exact-date review" :data-review-focus="focus || 'HK'">
+  <section ref="focusRoot" tabindex="-1" class="review-view panel" aria-label="exact-date review" :data-review-focus="focus || 'HK'" :data-publication-id="current.publication_id">
     <div class="section-heading"><div><span class="eyebrow">EXACT_DATE_REVIEW</span><h2>收盘复盘</h2></div><p>{{ current.trade_date }} · 研究模式</p></div>
     <p v-if="current.market_reviews.A.status === 'NOT_MATERIALIZED'" class="review-loading">该交易日复盘尚未生成</p>
     <p>各复盘共享精确日期读取接口，入口只改变内容定位；原版 Vibe 完整功能继续由8910提供。</p>

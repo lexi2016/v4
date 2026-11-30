@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from v4_core.contracts.publication import SLICE_STAGE
 from v4_core.runner.evidence import EvidenceError, FileEvidence, SAFETY_FLAGS, aware_time, iso_date, mapping, require, symbol
 from v4_core.runner.state import publish_json
 from v4_core.strategies import stage_scoring
@@ -19,6 +20,13 @@ _STAGE_MARKETS = {"A": "A_SHARE", "HK": "HK_CONNECT"}
 _A_AUCTION_ROLE = "A_SHARE_AUCTION_TRANSACTION_STAGE_0925"
 _HK_AUCTION_ROLE = "HK_CONNECT_AUCTION_REFERENCE_STAGE_0925"
 STAGE_OWNER_WAIT_MINUTES = 12
+_SELECTION_FIELDS = (
+    "name", "stock_name", "last_price", "current_change_pct", "source_last_bar_time",
+    "support", "support_primary_price", "pressure", "pressure_price", "invalidation",
+    "invalidation_price", "next_validation_time", "news_quality_score", "news_article_count",
+    "news_research_reason", "news_missing_reason", "news_link", "research_quality_score",
+    "research_missing_reason", "source_mode", "source_health", "lane_evidence",
+)
 
 
 def _read(root: Path, relative: str, expected: str | None = None) -> FileEvidence:
@@ -121,6 +129,12 @@ def _read_selection(root: Path, day: str, stage: str, market: str, binding: dict
     csv_rows = parts["artifact"].csv()
     require(binding.get("selected_rows") == envelope.get("selected_rows") == manifest.get("row_count") == len(csv_rows),
             "STAGE_SELECTION_ROW_COUNT_MISMATCH")
+    # The CSV proves the selected roster; the source manifest binds its rich,
+    # point-in-time DTO. Do not reconstruct quotes or truncate those facts.
+    rich_rows = envelope.get("rows") if stage == SLICE_STAGE else None
+    if rich_rows is not None:
+        require(isinstance(rich_rows, list) and len(rich_rows) == len(csv_rows),
+                "STAGE_SELECTION_ENVELOPE_ROWS_INVALID")
     rows = []
     for position, row in enumerate(csv_rows, 1):
         ticker = _stage_symbol(row.get("code"), market)
@@ -129,8 +143,17 @@ def _read_selection(root: Path, day: str, stage: str, market: str, binding: dict
         except ValueError as exc:
             raise EvidenceError("STAGE_SELECTION_RANK_OR_SCORE_INVALID") from exc
         require(position == rank and math.isfinite(score), "STAGE_SELECTION_RANK_OR_SCORE_INVALID")
+        facts = {}
+        if rich_rows is not None:
+            rich = mapping(rich_rows[position - 1], "STAGE_SELECTION_ENVELOPE_ROW_INVALID")
+            require(_stage_symbol(rich.get("code"), market) == ticker and rich.get("rank") == rank
+                    and rich.get("score") == score and rich.get("status") == row.get("status")
+                    and ("trade_date" not in rich or iso_date(rich["trade_date"]) == day)
+                    and rich.get("stage_id", stage) == stage
+                    and rich.get("formal_eligible") is not True, "STAGE_SELECTION_ENVELOPE_ROW_MISMATCH")
+            facts = {key: rich[key] for key in _SELECTION_FIELDS if key in rich}
         rows.append({
-            "symbol": ticker, "rank": rank, "stage_score": score, "owner_selection_status": row.get("status"),
+            **facts, "symbol": ticker, "rank": rank, "stage_score": score, "owner_selection_status": row.get("status"),
             "recommendation_status": "WATCH_ONLY", "tradable": False, **SAFETY_FLAGS,
         })
     require(len({row["symbol"] for row in rows}) == len(rows), "STAGE_SELECTION_DUPLICATES")

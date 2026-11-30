@@ -10,6 +10,8 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 from .read_preselection import BoundPreselection, PATH as PRESELECTION
 from .read_scheduled_lane import ScheduledLaneReader
 from .live_research_owner import live_dates, read_live_lane
+from v4_core.publication_index import SLICE_STAGE
+
 from .live_stage_reads import LiveStageReads
 from .workbench_parity import WorkbenchParity
 from .seven_p0_reads import SevenP0Reads
@@ -136,7 +138,10 @@ def read_archive(root):
 
 
 class ContentProjection:
-    def __init__(self, app, data, dist):
+    publication_index = None
+
+    def __init__(self, app, data, dist, *, publication_index=None):
+        self.publication_index = publication_index
         self.app = WorkbenchParity(app, data)
         self.research = read_archive(data / "r21_research_archive")
         self.scheduled = ScheduledLaneReader(data.parent.parent / "research_e2e_20261127/scheduled_jobs")
@@ -288,6 +293,8 @@ class ContentProjection:
         query_string = scope["query_string"].decode("latin-1")
         query = parse_qs(query_string, keep_blank_values=True)
         response = None
+        if self.vertical_route(path, query):
+            return await self.app(scope, receive, send)
         if path == "/" and stage_or_research(query):
             research_selected = query.get("view") == ["research"]
             if "date" not in query:
@@ -372,6 +379,22 @@ class ContentProjection:
             response.body = b""
         return await response(scope, receive, send)
 
+    def vertical_route(self, path, query):
+        if self.publication_index is None:
+            return False
+        days = query.get("date") or query.get("research_date") or []
+        if path == LANE and not days:
+            days = [self.publication_index.clock().date().isoformat()]
+        owned = len(days) == 1 and self.publication_index.owns(days[0])
+        if path in {LANE, REVIEW}:
+            return owned or "publication_id" in query
+        return path == STAGE_ROUTE and query.get("stage") == [SLICE_STAGE] and (
+            "publication_id" in query or (
+                owned and "backfill_run_id" not in query
+                and date_as_compact(query.get("source_date", days)[0]) == date_as_compact(days[0])
+            )
+        )
+
     def project_preselection(self, query_string):
         historic = self.owner_exact.historical_pools(query_string)
         if historic is not None:
@@ -414,8 +437,21 @@ class ContentProjection:
         if path == REVIEW and native:
             return lambda value: self.project_review(native(value), date)
         if path == STAGE_BATCH_ROUTE and set(query) <= {"date", "stages"}:
-            return lambda value: self.live_stage.batch(
-                self.owner_exact.stage_batch(self.closure_reads.batch(value, date), date), date)
+            def project_batch(value):
+                if self.publication_index is None or not self.publication_index.owns(date):
+                    return self.live_stage.batch(self.owner_exact.stage_batch(self.closure_reads.batch(value, date), date), date)
+                vertical = [item for item in value["items"] if item["stage"] == SLICE_STAGE]
+                if not vertical:
+                    return self.live_stage.batch(self.owner_exact.stage_batch(self.closure_reads.batch(value, date), date), date)
+                old = {**value,
+                       "items": [item for item in value["items"] if item["stage"] != SLICE_STAGE],
+                       "stages": {key: row for key, row in value["stages"].items() if key != SLICE_STAGE}}
+                projected = self.live_stage.batch(self.owner_exact.stage_batch(self.closure_reads.batch(old, date), date), date)
+                by_stage = {item["stage"]: item for item in [*projected["items"], *vertical]}
+                return {**projected, "items": [by_stage[item["stage"]] for item in value["items"]],
+                        "stages": {**projected["stages"], SLICE_STAGE: value["stages"][SLICE_STAGE]},
+                        "status": value["status"] if vertical[0]["payload"]["status"] != "CANNOT_CONFIRM" else projected["status"]}
+            return project_batch
         if path == STAGE_ROUTE and set(query) <= {"date", "stage", "market", "limit", "source_date"}:
             stage = query.get("stage", ["STAGE_0930_0935"])
             market = query.get("market", ["ALL"])
