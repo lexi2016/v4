@@ -402,6 +402,9 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         target_trade_date: str | None = Query(default=None),
         scope_id: str | None = Query(default=None),
     ):
+        if native:
+            result = workflow_reads(publication_index, target_trade_date).announcements()
+            return {**result, "target_trade_date": target_trade_date, "scope_id": scope_id}
         rows = store.query_announcements(trade_date=target_trade_date, scope_id=scope_id)
         return {"target_trade_date": target_trade_date, "scope_id": scope_id, "status": "READY" if rows else "EMPTY", "items": rows, "count": len(rows)}
 
@@ -412,6 +415,11 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         product_sha256: str | None = Query(default=None),
         event_id: str | None = Query(default=None),
     ):
+        if native:
+            result = workflow_reads(publication_index, target_trade_date).announcements(
+                event_id=event_id or "", product_sha256=product_sha256)
+            return {**result, "target_trade_date": target_trade_date, "scope_id": scope_id,
+                    "event_id": event_id, "body": result.get("body", "")}
         rec = store.get_announcement(event_id) if event_id else None
         return {
             "target_trade_date": target_trade_date,

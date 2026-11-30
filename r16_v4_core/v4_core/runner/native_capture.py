@@ -13,7 +13,7 @@ import stat
 
 from v4_core.config import V4Config, assert_disk_space
 from v4_core.contracts.publication import trade_date
-from v4_core.contracts.workflows import SAFE, SHA256, STAGE_CLOCKS, ZONE, safe_record, timestamp
+from v4_core.contracts.workflows import SAFE, SHA256, STAGE_CLOCKS, ZONE, aware_timestamp, safe_record, timestamp
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.state import json_bytes, publish_bytes, writer_lease
 
@@ -26,12 +26,34 @@ MEMBER_LIMIT = 8 * 1024 * 1024
 PACKAGE_LIMIT = 64 * 1024 * 1024
 MAX_HK_UNIVERSE = 1800
 MIN_HK_UNIVERSE = 600
+HISTORY_CLOSE_REQUEST_LIMIT = 45
 HK_CODE = re.compile(r"HK\.[0-9]{5}\Z")
 OWNER = re.compile(r"[A-Za-z0-9._-]{1,80}\Z")
 
 
 def _now() -> datetime:
     return datetime.now(ZONE)
+
+
+def replay_asof(day: str, now: datetime) -> datetime:
+    """An exact-date evidence boundary separate from the execution clock."""
+    local = aware_timestamp(now.isoformat())
+    end = datetime.combine(datetime.fromisoformat(day).date(), time.max, ZONE)
+    if local.date() < end.date():
+        raise ValueError("CAPTURE_FUTURE_TRADE_DATE")
+    return min(local, end)
+
+
+def role_cutoff(day: str, role: str) -> datetime | None:
+    kind, slot = role.split("/")
+    clock = STAGE_CLOCKS.get(slot) if kind == "stage" else None
+    if role == "pool/d1":
+        clock = "09:25"
+    elif role == "review/close":
+        clock = "21:15"
+    elif kind in {"preopen", "research", "manager", "review"} and slot.isdecimal():
+        clock = f"{slot[:2]}:{slot[2:]}"
+    return datetime.fromisoformat(f"{day}T{clock}:00+08:00") if clock else None
 
 
 def _reject_constant(value: str):
@@ -96,16 +118,8 @@ def validate_capture_member(item: dict, day: str, role: str, observed_before: da
     if (source.tzinfo is None or source > observed or observed > observed_before
             or source.astimezone(ZONE).date().isoformat() > day):
         raise ValueError("CAPTURE_SOURCE_TIME_INVALID")
-    kind, slot = role.split("/")
-    cutoff_clock = STAGE_CLOCKS.get(slot) if kind == "stage" else None
-    if role == "pool/d1":
-        cutoff_clock = "09:25"
-    elif role == "review/close":
-        cutoff_clock = "21:15"
-    elif kind in {"preopen", "research", "manager", "review"} and slot.isdecimal():
-        cutoff_clock = f"{slot[:2]}:{slot[2:]}"
-    if cutoff_clock:
-        cutoff = datetime.fromisoformat(f"{day}T{cutoff_clock}:00+08:00")
+    kind, _ = role.split("/")
+    if cutoff := role_cutoff(day, role):
         if source > cutoff:
             raise ValueError("CAPTURE_SOURCE_AFTER_ROLE_CUTOFF")
         if kind == "stage":
@@ -170,25 +184,69 @@ def _futu_number(value: object) -> float:
     return number
 
 
-def _quote_coverage(universe_count: int, times: list[datetime]) -> dict:
-    older_updates = sum(point.time() < CLOSING_SESSION_START for point in times)
+def _quote_coverage(universe_count: int, times: list[datetime | None], supplements: int = 0,
+                    supplemented_early: int = 0) -> dict:
+    older_updates = sum(point is not None and point.time() < CLOSING_SESSION_START for point in times)
     full_universe = len(times) == universe_count >= MIN_HK_UNIVERSE
     return {
         "universe_count": universe_count,
         "same_date_row_count": len(times),
         "same_date_coverage_status": "READY" if full_universe else "CANNOT_CONFIRM",
-        "coverage_status": "READY" if full_universe and not older_updates else "CANNOT_CONFIRM",
+        "coverage_status": "READY" if full_universe and older_updates == supplemented_early else "CANNOT_CONFIRM",
         "pre_closing_session_row_count": older_updates,
+        "daily_close_attested_count": supplements,
+        "pre_closing_session_unattested_count": older_updates - supplemented_early,
     }
 
 
-def _futu_close(day: str, *, open_quote=_open_futu, clock=_now) -> tuple[bytes, dict]:
+def _futu_history_close(ctx, day: str, requested: list[str], *, clock) -> tuple[dict, dict]:
+    from futu import AuType, KLType, KL_FIELD
+
+    if not requested:
+        return {}, {"requested": 0, "attested": 0, "cannot_confirm": {}}
+    code, quota = ctx.get_history_kl_quota(get_detail=False)
+    gaps = {}
+    if code != 0 or not isinstance(quota, (tuple, list)) or len(quota) < 2 or type(quota[1]) is not int:
+        return {}, {"requested": 0, "attested": 0, "cannot_confirm": {"FUTU_HISTORY_QUOTA_UNAVAILABLE": len(requested)}}
+    budget = max(0, min(HISTORY_CLOSE_REQUEST_LIMIT, quota[1], len(requested)))
+    if budget < len(requested):
+        gaps["FUTU_HISTORY_QUOTA_OR_RATE_BOUND"] = len(requested) - budget
+    output = {}
+    fields = [KL_FIELD.DATE_TIME, KL_FIELD.CLOSE, KL_FIELD.LAST_CLOSE, KL_FIELD.TRADE_VAL]
+    for ticker in requested[:budget]:
+        code, frame, next_page = ctx.request_history_kline(
+            ticker, start=day, end=day, ktype=KLType.K_DAY, autype=AuType.NONE, fields=fields, max_count=1,
+        )
+        try:
+            if code != 0 or next_page:
+                raise ValueError("FUTU_HISTORY_REQUEST_UNAVAILABLE")
+            records = frame.to_dict(orient="records")
+            if len(records) != 1:
+                raise ValueError("FUTU_HISTORY_DATE_UNAVAILABLE")
+            row = records[0]
+            if row.get("code") != ticker or row.get("time_key") != f"{day} 00:00:00":
+                raise ValueError("FUTU_HISTORY_DATE_OR_SYMBOL_UNVERIFIED")
+            close, prior, amount = (_futu_number(row[key]) for key in ("close", "last_close", "turnover"))
+            if min(close, prior) <= 0 or amount < 0:
+                raise ValueError("FUTU_HISTORY_VALUES_UNVERIFIED")
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            reason = str(exc) if str(exc).startswith("FUTU_") else "FUTU_HISTORY_VALUES_UNVERIFIED"
+            gaps[reason] = gaps.get(reason, 0) + 1
+            continue
+        values = {"code": ticker, "time_key": row["time_key"], "close": close, "pre_close": prior, "amount": amount}
+        output[ticker] = {**values, "retrieved_at": clock().astimezone(ZONE).isoformat(),
+                          "provider": "FUTU_REQUEST_HISTORY_KLINE", "ktype": "K_DAY", "autype": "NONE",
+                          "row_sha256": sha256(json_bytes(values)).hexdigest()}
+    return output, {"requested": budget, "attested": len(output), "cannot_confirm": gaps}
+
+
+def _futu_close(day: str, *, open_quote=_open_futu, clock=_now, history=False) -> tuple[bytes, dict]:
     started = clock().astimezone(ZONE)
     if started.date().isoformat() != day or started.time() < CLOSE_CUTOFF:
         raise ValueError("FUTU_CLOSE_REQUIRES_CURRENT_DAY_AFTER_1610")
     ctx = open_quote()
     try:
-        universe, quotes = {}, {}
+        universe, quotes, valid = {}, {}, {}
         for plate in PLATES:
             code, frame = ctx.get_plate_stock(plate)
             if code != 0:
@@ -211,38 +269,52 @@ def _futu_close(day: str, *, open_quote=_open_futu, clock=_now) -> tuple[bytes, 
                     if ticker in quotes:
                         raise ValueError("FUTU_HK_CONNECT_DUPLICATE_QUOTE")
                     quotes[ticker] = row
+        finished_snapshots = clock().astimezone(ZONE)
+        for ticker, row in quotes.items():
+            try:
+                source_time = _futu_time(row.get("update_time"), day)
+                close, previous, amount = (_futu_number(row.get(key))
+                                           for key in ("last_price", "prev_close_price", "turnover"))
+                if source_time <= finished_snapshots and min(close, previous) > 0 and amount >= 0:
+                    valid[ticker] = (source_time, close, previous, amount)
+            except (TypeError, ValueError, OverflowError):
+                continue
+        stale = [ticker for ticker in codes if ticker not in valid or valid[ticker][0].time() < CLOSING_SESSION_START]
+        supplements, history_receipt = _futu_history_close(ctx, day, stale, clock=clock) if history else ({}, None)
     finally:
         ctx.close()
     finished = clock().astimezone(ZONE)
     timestamp(finished.isoformat(), day)
     if finished < started:
         raise ValueError("FUTU_CAPTURE_CLOCK_REVERSED")
-    rows, times = [], []
-    for ticker, row in sorted(quotes.items()):
-        try:
-            source_time = _futu_time(row.get("update_time"), day)
-            close, previous, amount = (_futu_number(row.get(key)) for key in ("last_price", "prev_close_price", "turnover"))
-            if source_time > finished or min(close, previous) <= 0 or amount < 0:
-                continue
-        except (TypeError, ValueError, OverflowError):
-            continue
+    rows, times, supplemented_early = [], [], 0
+    for ticker in sorted(valid.keys() | supplements.keys()):
+        source_time, close, previous, amount = valid.get(ticker, (None, None, None, None))
+        quote = quotes.get(ticker, {})
+        name = quote.get("name") or universe[ticker]
+        row = {"code": ticker, "name": name.strip() if isinstance(name, str) else None, "trade_date": day,
+               "close": close, "pre_close": previous, "amount": amount,
+               "update_time": quote["update_time"] if source_time else None}
+        if evidence := supplements.get(ticker):
+            row.update({key: evidence[key] for key in ("close", "pre_close", "amount")})
+            row["daily_close_attestation"] = evidence
+            supplemented_early += source_time is not None
+        rows.append(row)
         times.append(source_time)
-        name = row.get("name") or universe[ticker]
-        rows.append({"code": ticker, "name": name.strip() if isinstance(name, str) else None,
-                     "trade_date": day, "close": close, "pre_close": previous, "amount": amount,
-                     "update_time": row["update_time"]})
-    if not times:
+    observed_quote_times = [point for point in times if point is not None]
+    if not observed_quote_times:
         raise ValueError("FUTU_HK_CONNECT_NO_VALID_SAME_DAY_QUOTES")
-    coverage = _quote_coverage(len(universe), times)
-    if coverage["pre_closing_session_row_count"]:
+    coverage = _quote_coverage(len(universe), times, len(supplements), supplemented_early)
+    if coverage["pre_closing_session_unattested_count"]:
         coverage["coverage_gap"] = "FUTU_HK_CLOSE_MEMBER_ATTESTATION_INCOMPLETE"
+    details = {"daily_history_capture": history_receipt} if history else {}
     payload = {"trade_date": day, "role": "review/close", "observed_at": finished.isoformat(),
-               "source_timestamp": max(times).isoformat(), "capture_mode": REAL_CAPTURE,
+               "source_timestamp": max(observed_quote_times).isoformat(), "capture_mode": REAL_CAPTURE,
                "hk_close_observation": {"provider": "FUTU_OPENAPI", "market": "HK", "plates": list(PLATES),
                                         "query_started_at": started.isoformat(), "universe_codes": codes,
-                                        "rows": rows, **coverage}, **SAFE}
+                                        "rows": rows, **coverage, **details}, **SAFE}
     return json_bytes(payload), {**coverage, "provider": "FUTU_OPENAPI", "observed_at": finished.isoformat(),
-                                 "source_timestamp": max(times).isoformat()}
+                                 "source_timestamp": max(observed_quote_times).isoformat(), **details}
 
 
 def futu_close_review(day: str, source: dict) -> dict:
@@ -250,12 +322,13 @@ def futu_close_review(day: str, source: dict) -> dict:
     close = source["hk_close_observation"]
     if not isinstance(close, dict):
         raise ValueError("FUTU_CLOSE_BINDING_INVALID")
-    observed = timestamp(source.get("observed_at"), day)
+    captured = timestamp(source.get("observed_at"), day)
+    observed = timestamp(close.get("quote_observed_at", source.get("observed_at")), day)
     started = timestamp(close.get("query_started_at"), day)
     if (close.get("provider") != "FUTU_OPENAPI"
             or close.get("market") != "HK" or close.get("plates") != list(PLATES)
             or source.get("capture_mode") != REAL_CAPTURE or started.time() < CLOSE_CUTOFF
-            or not started <= observed):
+            or not started <= observed <= captured):
         raise ValueError("FUTU_CLOSE_BINDING_INVALID")
     universe, rows = close.get("universe_codes"), close.get("rows")
     if (not isinstance(universe, list) or len(universe) > MAX_HK_UNIVERSE
@@ -263,21 +336,37 @@ def futu_close_review(day: str, source: dict) -> dict:
             or not isinstance(rows, list) or len(universe) != len(set(universe))):
         raise ValueError("FUTU_CLOSE_UNIVERSE_INVALID")
     known, seen, ranked, times = set(universe), set(), [], []
+    supplements = supplemented_early = 0
     for row in rows:
         code = row["code"]
         last, prior, amount = (_futu_number(row[key]) for key in ("close", "pre_close", "amount"))
-        point = _futu_time(row.get("update_time"), day)
+        point = _futu_time(row["update_time"], day) if row.get("update_time") else None
+        if evidence := row.get("daily_close_attestation"):
+            values = {"code": code, "time_key": f"{day} 00:00:00", "close": last, "pre_close": prior, "amount": amount}
+            if (not isinstance(evidence, dict) or evidence.get("provider") != "FUTU_REQUEST_HISTORY_KLINE"
+                    or evidence.get("ktype") != "K_DAY" or evidence.get("autype") != "NONE"
+                    or any(evidence.get(key) != value for key, value in values.items())
+                    or evidence.get("row_sha256") != sha256(json_bytes(values)).hexdigest()
+                    or not started <= timestamp(evidence.get("retrieved_at"), day) <= observed
+                    or (point is not None and point.time() >= CLOSING_SESSION_START)):
+                raise ValueError("FUTU_HISTORY_CLOSE_ATTESTATION_INVALID")
+            supplements += 1
+            supplemented_early += point is not None
+        if point is None and not evidence:
+            raise ValueError("FUTU_CLOSE_ROW_NO_SOURCE_TIME")
         if (code not in known or code in seen or trade_date(row["trade_date"]) != day
-                or point > observed or min(last, prior) <= 0 or amount < 0):
+                or (point is not None and point > observed) or min(last, prior) <= 0 or amount < 0):
             raise ValueError("FUTU_CLOSE_ROW_BINDING_INVALID")
         seen.add(code)
         times.append(point)
         ranked.append({**row, "trade_date": day.replace("-", ""), "pct_chg_close": (last / prior - 1) * 100})
-    if not times or max(times) != timestamp(source.get("source_timestamp"), day):
+    observed_quote_times = [point for point in times if point is not None]
+    source_time = timestamp(close.get("quote_source_timestamp", source.get("source_timestamp")), day)
+    if not observed_quote_times or max(observed_quote_times) != source_time:
         raise ValueError("FUTU_CLOSE_SOURCE_TIME_BINDING_INVALID")
     if close.get("universe_count") != len(universe) or close.get("same_date_row_count") != len(rows):
         raise ValueError("FUTU_CLOSE_COVERAGE_BINDING_INVALID")
-    coverage = _quote_coverage(len(universe), times)
+    coverage = _quote_coverage(len(universe), times, supplements, supplemented_early)
     top = None
     if coverage["coverage_status"] == "READY":
         ranked.sort(key=lambda row: (-row["pct_chg_close"], -row["amount"], row["code"]))
@@ -285,71 +374,73 @@ def futu_close_review(day: str, source: dict) -> dict:
     gaps = ["HK_CLOSE_MODEL_POOL_UNAVAILABLE", "HK_CLOSE_STAGE_BINDINGS_UNAVAILABLE"]
     if coverage["same_date_coverage_status"] != "READY":
         gaps.append("HK_CLOSE_QUOTE_UNIVERSE_INCOMPLETE")
-    if coverage["pre_closing_session_row_count"]:
+    if coverage["pre_closing_session_unattested_count"]:
         gaps.append("FUTU_HK_CLOSE_MEMBER_ATTESTATION_INCOMPLETE")
     return {"trade_date": day, "status": "PARTIAL", "market_reviews": {
         "HK": {"trade_date": day, "status": "PARTIAL", "model_selection_review": {
             "status": "CANNOT_CONFIRM", "close_top20": top, "cannot_confirm": gaps,
             "close_quote_evidence": {**coverage, "status": coverage["coverage_status"],
-                                     "provider": close["provider"], "observed_at": source["observed_at"],
-                                     "source_timestamp": source["source_timestamp"]},
+                                     "ranking_evidence_scope": "POST_CLOSE_FUTU_SNAPSHOT",
+                                     "provider": close["provider"], "observed_at": observed.isoformat(),
+                                     "source_timestamp": source_time.isoformat()},
         }}
     }, **SAFE}
 
 
-def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=False, admit=False,
+def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=False, futu_history=False, hkex=False,
+                          hkex_issuers=(), hkex_max_documents=48, admit=False,
                           materialize=False, clock=_now, open_quote=_open_futu) -> dict:
     from v4_core.runner.workflow_owner import _DROP_CONTRACT, _INGRESS_ROLES, WorkflowOwner
 
     day = trade_date(day)
     require_capture_config(cfg, day, roles=_INGRESS_ROLES)
-    acquire = staged_pin or futu
+    acquire = staged_pin or futu or hkex
     if acquire and materialize and not admit:
         raise ValueError("CAPTURE_MATERIALIZE_REQUIRES_ADMISSION")
     if not acquire and (not materialize or admit):
         raise ValueError("CAPTURE_SOURCE_REQUIRED")
-    before = clock().astimezone(ZONE)
-    timestamp(before.isoformat(), day)
+    before = aware_timestamp(clock().isoformat())
+    asof = replay_asof(day, before)
     owner = WorkflowOwner(cfg)
     folder = owner.inputs / day
-    needed = {role for role in _INGRESS_ROLES if not role.startswith("observation/")}
     if not acquire:
-        admitted = owner._manifest(day)
-        if not admitted or not set(admitted) <= _INGRESS_ROLES:
-            raise ValueError("CAPTURE_REPLAY_REQUIRES_ADMITTED_INPUTS")
-        evidence = {}
-        for role, ref in admitted.items():
-            source, digest = owner._source(day, role, ref, before)
-            if ref.get("path") != f"inbox/payloads/{digest}.json":
-                raise ValueError("CAPTURE_REPLAY_INPUT_NOT_ADMITTED")
-            evidence[role] = {**_member(json_bytes(source), day, role, before), "sha256": digest}
-        return {"trade_date": day, "status": "PARTIAL", "capture_mode": REAL_CAPTURE,
-                "sources": evidence, "errors": {}, "missing_roles": sorted(needed - evidence.keys()),
-                "admission": "EXISTING_VERIFIED", "materialization": owner.run_date(day, asof=before, mode="BACKFILL"),
-                **SAFE}
+        return replay_native_inputs(cfg, day, executed_at=before)
     payloads, evidence, errors = {}, {}, {}
     if staged_pin:
         if not SHA256.fullmatch(staged_pin):
             raise ValueError("CAPTURE_STAGING_DIGEST_INVALID")
-        payloads, evidence = _staged(folder / "staged", staged_pin, day, before, _INGRESS_ROLES)
+        payloads, evidence = _staged(folder / "staged", staged_pin, day, asof, _INGRESS_ROLES)
     if futu:
         if "review/close" in payloads:
             raise ValueError("CAPTURE_CLOSE_SOURCE_AMBIGUOUS")
         try:
-            raw, receipt = _futu_close(day, open_quote=open_quote, clock=clock)
+            raw, receipt = _futu_close(day, open_quote=open_quote, clock=clock, history=futu_history)
         except (ImportError, OSError, ValueError, RuntimeError) as exc:
             errors["futu_close"] = str(exc) if str(exc).startswith("FUTU_") else type(exc).__name__
         else:
             payloads["review/close"] = raw
             evidence["review/close"] = {**receipt, "sha256": sha256(raw).hexdigest()}
+    if hkex:
+        from v4_core.runner.hkex_capture import ROLE, capture_hkex
+
+        if ROLE in payloads:
+            raise ValueError("CAPTURE_HKEX_SOURCE_AMBIGUOUS")
+        try:
+            raw, receipt = capture_hkex(day, issuers=hkex_issuers, max_documents=hkex_max_documents, clock=clock)
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            errors["hkex_announcements"] = str(exc) if str(exc).startswith("HKEX_") else type(exc).__name__
+        else:
+            payloads[ROLE] = raw
+            evidence[ROLE] = {**receipt, "sha256": sha256(raw).hexdigest()}
+    needed = _INGRESS_ROLES - {role for role in _INGRESS_ROLES if role.startswith("observation/")}
     result = {"trade_date": day, "status": "PARTIAL" if payloads else "CANNOT_CONFIRM",
               "capture_mode": REAL_CAPTURE, "sources": evidence, "errors": errors,
               "missing_roles": sorted(needed - payloads.keys()), "materialization": "NOT_RUN",
               "admission": "NOT_RUN", **SAFE}
     if not payloads:
         return result
-    export_time = clock().astimezone(ZONE)
-    timestamp(export_time.isoformat(), day)
+    export_time = aware_timestamp(clock().isoformat())
+    replay_asof(day, export_time)
     assert_disk_space(cfg.base_dir, cfg.min_free_gib)
     inbox = folder / "inbox"
     if inbox.resolve() != inbox or (inbox / ".r16-writer.lock").resolve() != inbox / ".r16-writer.lock":
@@ -385,5 +476,64 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     if admit:
         result["admission"] = owner.admit_input_drop(day, digest, asof=export_time)
     if materialize:
-        result["materialization"] = owner.run_date(day, asof=clock().astimezone(ZONE), mode="BACKFILL")
+        replay = replay_native_inputs(cfg, day, executed_at=clock())
+        result["materialization"] = replay["materialization"]
+        result["missing_roles"] = replay["missing_roles"]
+        result["role_states"] = replay["role_states"]
+        result["execution_mode"] = replay["execution_mode"]
     return result
+
+
+def replay_native_inputs(cfg: V4Config, day: str, *, executed_at: datetime,
+                         roles: frozenset[str] | None = None) -> dict:
+    """Replay only digest-admitted observations without acquiring live data."""
+    from v4_core.runner.workflow_owner import _INGRESS_ROLES, _STAGE_DERIVED_ROLES, WorkflowOwner
+
+    day = trade_date(day)
+    require_capture_config(cfg, day, roles=_INGRESS_ROLES)
+    asof = replay_asof(day, executed_at)
+    owner = WorkflowOwner(cfg)
+    admitted = owner._manifest(day)
+    if not admitted or not set(admitted) <= _INGRESS_ROLES:
+        raise ValueError("CAPTURE_REPLAY_REQUIRES_ADMITTED_INPUTS")
+    if roles is not None and (not roles or not roles <= _INGRESS_ROLES):
+        raise ValueError("CAPTURE_REPLAY_ROLE_UNKNOWN")
+    expected = roles if roles is not None else frozenset(
+        role for role in _INGRESS_ROLES if not role.startswith("observation/")
+    )
+    selected = expected if roles is not None else expected | admitted.keys()
+    evidence = {}
+    for role in sorted(admitted.keys() & selected):
+        ref = admitted[role]
+        if ref.get("path") != f"inbox/payloads/{ref.get('sha256')}.json":
+            raise ValueError("CAPTURE_REPLAY_INPUT_NOT_ADMITTED")
+        source, digest = owner._source(day, role, ref, asof)
+        evidence[role] = {**validate_capture_member(source, day, role, asof), "sha256": digest}
+    derived = (selected & _STAGE_DERIVED_ROLES) - admitted.keys()
+    materialized = owner.run_date(day, asof=asof, mode="BACKFILL", roles=frozenset(evidence) | derived,
+                                  executed_at=executed_at, derive_missing=True)
+    products = {f"{item['kind']}/{item['slot']}": item for item in materialized["publications"]}
+    states = {}
+    for role in sorted(selected):
+        if role not in evidence and role not in products:
+            states[role] = {"status": "MISSING_NATIVE_INPUT"}
+            if reason := materialized["cannot_confirm"].get(role):
+                states[role]["reason"] = reason
+        elif role not in products:
+            states[role] = {"status": "CANNOT_CONFIRM", "reason": materialized["cannot_confirm"].get(
+                role, "WORKFLOW_SLOT_NOT_DUE")}
+        else:
+            item = products[role]
+            record = owner.publications.read(day, item["kind"], item["slot"], publication_id=item["publication_id"])
+            states[role] = {"status": owner.product_status(record),
+                            "publication_id": item["publication_id"], "execution_mode": record["execution_mode"]}
+            if role in derived and record["payload"].get("data_origin") == "NATIVE_STAGE_PUBLICATION":
+                states[role]["data_origin"] = record["payload"]["data_origin"]
+                states[role]["source_binding"] = record["payload"]["source_binding"]
+    missing = sorted(expected - (evidence.keys() | products.keys()))
+    complete = bool(expected) and all(states[role]["status"] in {"READY", "READY_EMPTY"} for role in expected)
+    return {"trade_date": day, "status": "READY" if complete else "PARTIAL" if products else "CANNOT_CONFIRM",
+            "capture_mode": REAL_CAPTURE, "execution_mode": "BACKFILL",
+            "executed_at": aware_timestamp(executed_at.isoformat()).isoformat(), "evidence_asof": asof.isoformat(),
+            "sources": evidence, "errors": {}, "missing_roles": missing, "role_states": states,
+            "admission": "EXISTING_VERIFIED", "materialization": materialized, **SAFE}

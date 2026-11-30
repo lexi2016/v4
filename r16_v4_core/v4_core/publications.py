@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 from v4_core.contracts.publication import trade_date
-from v4_core.contracts.workflows import EXECUTION_MODES, NATIVE_OWNER, PRODUCTS, SAFE, SHA256, timestamp
+from v4_core.contracts.workflows import EXECUTION_MODES, NATIVE_OWNER, PRODUCTS, SAFE, SHA256, aware_timestamp, timestamp
 from v4_core.runner.state import json_bytes, publish_json, writer_lease
 
 _KEY = re.compile(r"[a-zA-Z0-9_-]{1,80}")
@@ -42,7 +42,7 @@ class NativePublications:
         return Path("publications") / trade_date(day) / kind / slot
 
     def publish(self, day: str, kind: str, slot: str, payload: dict, *, input_sha256: str,
-                observed_at: str, mode: str, run_id: str) -> dict:
+                observed_at: str, mode: str, run_id: str, executed_at: str | None = None) -> dict:
         day = trade_date(day)
         scope = self._scope(day, kind, slot)
         if not SHA256.fullmatch(input_sha256) or mode not in EXECUTION_MODES or not _KEY.fullmatch(run_id):
@@ -53,6 +53,11 @@ class NativePublications:
             "kind": kind, "slot": slot, "observed_at": moment.isoformat(), "execution_mode": mode,
             "input_sha256": input_sha256, "run_id": run_id, "payload": payload, **SAFE,
         }
+        if executed_at is not None:
+            execution = aware_timestamp(executed_at)
+            if mode != "BACKFILL" or execution < moment:
+                raise ValueError("NATIVE_PUBLICATION_BACKFILL_EXECUTION_CLOCK_INVALID")
+            base["executed_at"] = execution.isoformat()
         digest = sha256(json_bytes(base)).hexdigest()
         record = {**base, "publication_id": digest}
         pointer = self.root / scope / "active.json"

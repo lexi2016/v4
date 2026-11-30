@@ -9,7 +9,8 @@ ZONE = ZoneInfo("Asia/Shanghai")
 SHA256 = re.compile(r"[a-f0-9]{64}")
 SAFE = {"production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
 EXECUTION_MODES = frozenset({"NATURAL", "BACKFILL", "RECOVERY"})
-PRODUCTS = frozenset({"stage", "observation", "research", "pool", "manager", "review", "stocks", "preopen"})
+PRODUCTS = frozenset({"stage", "observation", "research", "pool", "manager", "review", "stocks", "preopen",
+                      "announcements"})
 STAGE_CLOCKS = {
     "STAGE_0925": "09:25", "STAGE_0930_0935": "09:35", "STAGE_0935_0940": "09:40",
     "STAGE_0940_0945": "09:45", "STAGE_0945_1030": "10:30", "STAGE_1300_1315": "13:15",
@@ -26,13 +27,20 @@ ALIASES = {"/v45/selection": "selection", "/v45/research": "stock", "/v45/review
 NATIVE_OWNER = "v4_core.workflow_owner"
 
 
-def timestamp(value: object, day: str) -> datetime:
+def aware_timestamp(value: object) -> datetime:
     if not isinstance(value, str):
         raise ValueError("WORKFLOW_TIMESTAMP_REQUIRED")
     instant = datetime.fromisoformat(value)
-    if instant.tzinfo is None or instant.astimezone(ZONE).date().isoformat() != trade_date(day):
+    if instant.utcoffset() is None:
         raise ValueError("WORKFLOW_TIMESTAMP_DATE_OR_ZONE_MISMATCH")
     return instant.astimezone(ZONE)
+
+
+def timestamp(value: object, day: str) -> datetime:
+    instant = aware_timestamp(value)
+    if instant.date().isoformat() != trade_date(day):
+        raise ValueError("WORKFLOW_TIMESTAMP_DATE_OR_ZONE_MISMATCH")
+    return instant
 
 
 def safe_record(record: dict) -> bool:

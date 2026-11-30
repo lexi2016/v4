@@ -9,6 +9,8 @@ import type { DateResponse, ModelSelectionReview, NavigationUrlState, PoolGroup,
 import { poolRows, poolEvidenceReason, poolEvidenceDetails, poolRowCode, poolRowName, poolRowSource, poolRowSourceLane, poolCountLabel, poolRowSignalDate, formatPercent, assertExactResponseDate, formatDateInput, compactDateInput, evidenceValue, rowCode, rowName, rowRank, aShareChangePct, rowSupport, rowPressure, rowInvalidation, rowNextEvidence, rowScore, qualityScore, stageCountText, stageMarketCountText, hasExactMissingStageReceipt, exactMissingStageReceiptMessage, is0920D1ReferenceRow, hkChangeLabel, rowMissingFields, hitTop20, reviewClassification } from "./formatters";
 import { createTimeline } from "./timeline";
 
+const isolatedCandidate = (import.meta as ImportMeta & { env?: { MODE?: string } }).env?.MODE === "v4-candidate";
+
 export function useAppShell() {
   const { stageDefinitions, closingTimeline } = createTimeline();
 
@@ -734,7 +736,7 @@ onMounted(async () => {
   try {
     const [dateList, laneDates] = await Promise.all([
       fetch("/api/v1/runs/date-list").then((r) => (r.ok ? r.json() : Promise.reject(new Error("request failed")))),
-      fetch("/api/v3/research/dates")
+      isolatedCandidate ? Promise.resolve(null) : fetch("/api/v3/research/dates")
         .then((r) => (r.ok ? r.json() : null))
         .catch(() => null),
     ]);

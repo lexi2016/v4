@@ -14,10 +14,14 @@ from v4_core.config import V4Config, assert_disk_space
 from v4_core.contracts.a_share_instruments import a_share_instrument_rejection
 from v4_core.contracts.native_stock_evidence import native_stock_evidence, post_close_quote
 from v4_core.contracts.publication import trade_date
-from v4_core.contracts.workflows import EXECUTION_MODES, HOURLY_RESEARCH_SLOTS, SAFE, SHA256, STAGE_CLOCKS, ZONE, safe_record, timestamp
+from v4_core.contracts.workflows import (
+    EXECUTION_MODES, HOURLY_RESEARCH_SLOTS, SAFE, SHA256, STAGE_CLOCKS, ZONE, aware_timestamp, safe_record, timestamp,
+)
 from v4_core.publications import NativePublications, read_json_file
 from v4_core.runner.evidence import DatedInputs, EvidenceError, FileEvidence, symbol
-from v4_core.runner.native_capture import futu_close_review, validate_capture_member
+from v4_core.runner.native_capture import (
+    REAL_CAPTURE, futu_close_review, replay_asof, role_cutoff, validate_capture_member,
+)
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.native_research import build_hk_close, build_hourly_archive
 from v4_core.runner.hourly_transform import build_research_lane_snapshot
@@ -39,12 +43,15 @@ _MANAGER_LANES = ("us_mapping", "oversold", "announcement", "hk_core", "review")
 _MANAGER_PHASE = {"0925": "PREOPEN", "1630": "NEXT_DAY"}
 _CONTRACT = "v4.native_workflow_inputs.v1"
 _DROP_CONTRACT = "v4.native_workflow_input_drop.v1"
+_STAGE_DERIVED_ROLES = frozenset({
+    *(f"review/{clock.replace(':', '')}" for clock in _REVIEW_CLOCKS),
+    "manager/0925", "manager/0940", "manager/1630",
+})
 _INGRESS_ROLES = frozenset({
     *(f"stage/{key}" for key in STAGE_CLOCKS), *(f"observation/{key}" for key in STAGE_CLOCKS),
     *(f"research/{slot}" for slot in HOURLY_RESEARCH_SLOTS),
-    *(f"review/{clock.replace(':', '')}" for clock in _REVIEW_CLOCKS),
     "pool/d1", "preopen/0700", "stocks/exact", "review/close",
-    "manager/0925", "manager/0940", "manager/1630",
+    *_STAGE_DERIVED_ROLES, "announcements/exact",
 })
 
 
@@ -258,16 +265,18 @@ class WorkflowOwner:
             raise ValueError("NATIVE_WORKFLOW_INGRESS_REQUIRES_ISOLATED_18874")
         day = trade_date(day)
         require_capture_config(self.config, day, roles=_INGRESS_ROLES)
-        asof = timestamp(asof.isoformat(), day)
+        acquired_asof = aware_timestamp(asof.isoformat())
+        asof = replay_asof(day, acquired_asof)
         if not SHA256.fullmatch(expected_sha256):
             raise ValueError("NATIVE_WORKFLOW_DROP_DIGEST_UNPINNED")
         folder = self.inputs / day
         relative = Path("inbox") / f"{expected_sha256}.json"
         drop, actual = read_json_file(folder, relative)
+        exported = aware_timestamp(drop.get("exported_at"))
         if (actual != expected_sha256 or drop.get("schema") != _DROP_CONTRACT
                 or trade_date(drop.get("trade_date")) != day
                 or not drop.get("capture_owner") or not isinstance(drop["capture_owner"], str)
-                or timestamp(drop.get("exported_at"), day) > asof
+                or not date.fromisoformat(day) <= exported.date() or exported > acquired_asof
                 or not safe_record(drop)):
             raise ValueError("NATIVE_WORKFLOW_DROP_INVALID")
         sources = _object(drop.get("sources"), "NATIVE_WORKFLOW_DROP_SOURCES_INVALID")
@@ -280,7 +289,7 @@ class WorkflowOwner:
                     or ref.get("path") != f"inbox/payloads/{digest}.json"):
                 raise ValueError("NATIVE_WORKFLOW_DROP_PAYLOAD_NOT_CONTENT_ADDRESSED")
             data, _ = self._source(day, role, ref, asof)
-            if timestamp(data["observed_at"], day) > timestamp(drop["exported_at"], day):
+            if timestamp(data["observed_at"], day) > exported:
                 raise ValueError("NATIVE_WORKFLOW_DROP_CONTAINS_LATER_DATA")
         assert_disk_space(self.config.base_dir, self.config.min_free_gib)
         current_path = folder / "manifest.json"
@@ -340,9 +349,14 @@ class WorkflowOwner:
                 raise ValueError("NATIVE_PRESELECTION_POOLS_UNAVAILABLE")
         elif kind == "research" and slot in HOURLY_RESEARCH_SLOTS:
             payload = self._research(day, slot, source, binding["path"], digest, asof)
+        elif kind == "announcements" and slot == "exact":
+            from v4_core.runner.hkex_capture import validate_hkex_documents
+
+            payload = validate_hkex_documents(day, source)
         elif kind == "manager":
-            best = self.latest_stage(day, asof=asof)
-            payload = _manager(day, slot, source, best, asof)
+            cutoff = role_cutoff(day, role) if source.get("capture_mode") == REAL_CAPTURE else None
+            best = self.latest_stage(day, asof=asof, cutoff=cutoff)
+            payload = _manager(day, slot, source, best, cutoff or asof)
             if best:
                 digest = sha256(json_bytes({"source": digest, "stage_publication_id": best["publication_id"]})).hexdigest()
         elif kind in {"review", "stocks", "preopen"}:
@@ -399,11 +413,13 @@ class WorkflowOwner:
         owner_files = {}
         if "source_rows" in source:
             rows = _array(source["source_rows"], "NATIVE_HOURLY_RAW_ROWS_UNAVAILABLE")
+            cutoff = (role_cutoff(day, f"research/{slot}") if source.get("capture_mode") == REAL_CAPTURE else None)
+            bound = min(asof, cutoff, aware_timestamp(source["source_timestamp"])) if cutoff else asof
             for row in rows:
                 record = _object(row, "NATIVE_HOURLY_RAW_ROW_INVALID")
-                observed = timestamp(record.get("first_seen_at") or record.get("crawl_time"), day)
-                published = timestamp(record.get("published_at") or record.get("event_time"), day)
-                if max(observed, published) > asof:
+                observed = aware_timestamp(record.get("first_seen_at") or record.get("crawl_time"))
+                published = aware_timestamp(record.get("published_at") or record.get("event_time"))
+                if not published <= observed <= bound:
                     raise ValueError("NATIVE_HOURLY_RAW_AFTER_CUTOFF")
             snapshot = build_research_lane_snapshot(day, rows,
                 _object(source.get("stock_master"), "NATIVE_HOURLY_STOCK_MASTER_UNAVAILABLE"),
@@ -421,7 +437,10 @@ class WorkflowOwner:
             "source": {"path": path, "sha256": derived}, "slot": slot, "observed_at": source["observed_at"],
             "status": source.get("status"),
         }, asof)
-        return {**summary, **items, "raw_collector_sha256": digest, "derived_snapshot_sha256": derived,
+        chronology = ({"source_observed_at": source["observed_at"], "source_timestamp": source["source_timestamp"],
+                       "source_cutoff_at": role_cutoff(day, f"research/{slot}").isoformat()}
+                      if source.get("capture_mode") == REAL_CAPTURE else {})
+        return {**summary, **items, **chronology, "raw_collector_sha256": digest, "derived_snapshot_sha256": derived,
                 "cannot_confirm": snapshot["cannot_confirm"] if owner_files else source["cannot_confirm"],
                 "market_articles": _array(source.get("morning_news", []), "NATIVE_MORNING_NEWS_INVALID"),
                 "machine_cards": _array(source.get("machine_cards", []), "NATIVE_MACHINE_CARDS_INVALID")}
@@ -448,14 +467,22 @@ class WorkflowOwner:
             archive = session["trade_date"]
             for slot in self.publications.slots(archive, "research"):
                 record = self.publications.read(archive, "research", slot)
-                if not record or timestamp(record["observed_at"], archive) > end:
+                if not record:
+                    continue
+                payload = record["payload"]
+                retrospect = record["execution_mode"] == "BACKFILL" and payload.get("source_cutoff_at")
+                available = timestamp(retrospect or record["observed_at"], archive)
+                if available > end:
                     continue
                 references.append(record["publication_id"])
-                for article in record["payload"]["articles"]:
+                for article in payload["articles"]:
                     try:
-                        seen = timestamp(article.get("published_at"), archive)
+                        seen = aware_timestamp(article.get("published_at")) if retrospect else timestamp(
+                            article.get("published_at"), archive)
+                        if retrospect and not seen <= aware_timestamp(article.get("first_seen_at")) <= available:
+                            continue
                         code = symbol(article.get("stock_code"), "A")
-                    except (EvidenceError, ValueError):
+                    except (EvidenceError, TypeError, ValueError):
                         continue
                     if start <= seen < end and not a_share_instrument_rejection(code, article):
                         articles.setdefault(article["article_id"], (code, seen, article))
@@ -498,19 +525,22 @@ class WorkflowOwner:
             return {key: _array(source[key], f"NATIVE_PREOPEN_{key.upper()}_INVALID") if key in source else None
                     for key in roles}
         if kind == "review" and slot in {clock.replace(":", "") for clock in _REVIEW_CLOCKS} | {"close"}:
-            if slot == "close" and "hk_close_observation" in source:
-                return futu_close_review(day, source)
             if slot == "close" and "replay_rows" in source:
                 rows = _array(source["replay_rows"], "NATIVE_REVIEW_RAW_ROWS_MISSING")
                 if not rows:
                     raise ValueError("NATIVE_REVIEW_RAW_ROWS_MISSING")
                 replay = build_daily_replay_payload(day, rows, universe_scope=FORMAL_POOL_PROXY_SCOPE)
                 compact = day.replace("-", "")
-                return {"trade_date": compact, "status": "PARTIAL", **SAFE,
+                payload = {"trade_date": compact, "status": "PARTIAL", **SAFE,
                         "market_reviews": {"A": {"trade_date": compact, "status": "PARTIAL_REVIEW",
                                                  "replay_model": replay, **SAFE}},
                         "research_review": {"trade_date": compact, "status": "PARTIAL_REVIEW",
                                             "replay_model": replay, **SAFE}}
+                if "hk_close_observation" in source:
+                    payload["market_reviews"].update(futu_close_review(day, source)["market_reviews"])
+                return payload
+            if slot == "close" and "hk_close_observation" in source:
+                return futu_close_review(day, source)
             if slot == "close" and "hk_close_inputs" in source and "review" not in source:
                 return {"trade_date": day, "status": "PARTIAL", **SAFE}
             payload = _object(source.get("review"), "NATIVE_REVIEW_EVIDENCE_INVALID")
@@ -519,12 +549,42 @@ class WorkflowOwner:
             return {**payload, "trade_date": day, **SAFE}
         raise ValueError("NATIVE_WORKFLOW_ROLE_UNKNOWN")
 
-    def latest_stage(self, day: str, *, asof: datetime) -> dict | None:
-        for stage in reversed(self.publications.slots(day, "stage")):
+    def latest_stage(self, day: str, *, asof: datetime, cutoff: datetime | None = None) -> dict | None:
+        slots = (stage for stage in self.publications.slots(day, "stage") if stage in STAGE_CLOCKS)
+        for stage in sorted(slots, key=STAGE_CLOCKS.get, reverse=True):
+            if cutoff and STAGE_CLOCKS[stage] > cutoff.strftime("%H:%M"):
+                continue
             record = self.publications.read(day, "stage", stage)
             if record and timestamp(record["observed_at"], day) <= asof:
                 return record
         return None
+
+    def _derive_stage_role(self, day: str, role: str, asof: datetime, mode: str) -> tuple[str, str, dict, str]:
+        kind, slot = role.split("/")
+        cutoff = role_cutoff(day, role)
+        stage = self.latest_stage(day, asof=asof, cutoff=cutoff)
+        markets = stage["payload"]["markets"] if stage else {}
+        raw_markets = {market: record for market, record in markets.items()
+                       if record["data_origin"] == "NATIVE_RAW_RANKED"}
+        if (not raw_markets or (kind == "manager" and "HK" not in raw_markets)
+                or (mode == "NATURAL" and stage["execution_mode"] != "NATURAL")):
+            raise ValueError("NATIVE_STAGE_DEPENDENCY_UNAVAILABLE")
+        dependency = {
+            "kind": "stage", "slot": stage["slot"], "publication_id": stage["publication_id"],
+            "input_sha256": stage["input_sha256"], "execution_mode": stage["execution_mode"],
+        }
+        if kind == "manager":
+            raw_stage = {**stage, "payload": {**stage["payload"], "markets": raw_markets}}
+            payload = _manager(day, slot, {}, raw_stage, cutoff)
+        else:
+            payload = {"trade_date": day, "status": "PARTIAL", "summary": "阶段候选与来源证据",
+                       "market_evidence": {market: {"rows": record["rows"], "row_count": len(record["rows"]),
+                            "data_completeness": record["data_completeness"], "cutoff_at": record["cutoff_at"],
+                            "cannot_confirm": record["gaps"]} for market, record in raw_markets.items()},
+                       "cannot_confirm": ["INTRADAY_OUTCOME_EVIDENCE_UNAVAILABLE"], **SAFE}
+        data = {"role": role, "cutoff_at": cutoff.isoformat(), "source_binding": dependency,
+                "data_origin": "NATIVE_STAGE_PUBLICATION"}
+        return kind, slot, {**payload, **data}, sha256(json_bytes(data)).hexdigest()
 
     def source_digest(self, day: str, role: str, *, asof: datetime) -> str | None:
         """Read the current exact input identity for idempotent early backfill."""
@@ -536,8 +596,42 @@ class WorkflowOwner:
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return None
 
+    @staticmethod
+    def product_status(record: dict | None) -> str:
+        if not record:
+            return "CANNOT_CONFIRM"
+        kind, payload = record["kind"], record["payload"]
+        if kind == "stage":
+            markets = payload["markets"]
+            expected = {"HK"} if record["slot"] == "STAGE_1545_1555" else {"A", "HK"}
+            if expected <= markets.keys() and all(
+                item["data_completeness"] in {"READY", "READY_EMPTY"} and not item["gaps"]
+                and item["data_origin"] == "NATIVE_RAW_RANKED" for item in markets.values()
+            ):
+                return "READY" if any(item["rows"] for item in markets.values()) else "READY_EMPTY"
+            return "PARTIAL"
+        if kind == "observation":
+            return "PARTIAL"
+        if kind == "pool":
+            if payload["cannot_confirm"]:
+                return "PARTIAL" if payload["pools"] else "CANNOT_CONFIRM"
+            return "READY" if any(group["rows"] for group in payload["pools"].values()) else "READY_EMPTY"
+        if kind == "preopen":
+            return "READY" if all(value is not None for value in payload.values()) else "PARTIAL"
+        if kind == "manager":
+            return "READY" if all(
+                lane["status"] in {"READY", "READY_EMPTY"} and not lane["cannot_confirm"]
+                for lane in payload["lanes"].values()
+            ) else "PARTIAL"
+        if kind == "stocks":
+            rows = payload["rows"]
+            return "READY" if rows and all(row.get("f10") and row.get("bars") for row in rows) else "PARTIAL"
+        status = payload.get("status")
+        return status if status in {"READY", "READY_EMPTY", "PARTIAL", "CANNOT_CONFIRM"} else "PARTIAL"
+
     def run_date(self, day: str, *, asof: datetime, mode: str = "BACKFILL", run_id: str | None = None,
-                 scheduled_for: datetime | None = None) -> dict:
+                 scheduled_for: datetime | None = None, roles: frozenset[str] | None = None,
+                 executed_at: datetime | None = None, derive_missing: bool = False) -> dict:
         """Run the same producer used from native dispatch. Entry guard belongs to the scheduler."""
         day = trade_date(day)
         asof = timestamp(asof.isoformat(), day)
@@ -553,24 +647,34 @@ class WorkflowOwner:
         bounded_clock = asof.strftime("%H%M")
         scheduled = timestamp(scheduled_for.isoformat(), day) if scheduled_for else None
         scheduled_clock = scheduled.strftime("%H%M") if scheduled else None
-        for role in sorted(sources, key=lambda role: (role.startswith(("review/", "manager/")), role)):
+        # An opening research recommendation pool can depend on same-day
+        # research publications. Manager and review depend on stage outputs.
+        order = {"preopen": 0, "research": 1, "pool": 2, "stage": 3, "stocks": 4,
+                 "observation": 5, "announcements": 6, "manager": 7, "review": 8}
+        candidates = sources.keys() | _STAGE_DERIVED_ROLES if derive_missing else sources.keys()
+        for role in sorted(candidates, key=lambda role: (order.get(role.partition("/")[0], 9), role)):
+            if roles is not None and role not in roles:
+                continue
             if not isinstance(role, str) or role.count("/") != 1:
                 gaps[str(role)] = "NATIVE_WORKFLOW_ROLE_UNKNOWN"
                 continue
             kind, slot = role.split("/")
             clock = STAGE_CLOCKS.get(slot, "").replace(":", "") if kind in {"stage", "observation"} else slot
-            clock = {"pool/d1": "0925", "preopen/0700": "0700", "review/close": "2115", "stocks/exact": "1540"}.get(role, clock)
+            clock = {"pool/d1": "0925", "preopen/0700": "0700", "review/close": "2115", "stocks/exact": "1540",
+                     "announcements/exact": "2115"}.get(role, clock)
             if scheduled_clock and clock != scheduled_clock:
                 continue
             if clock.isdecimal() and clock > bounded_clock:
                 continue
             try:
-                kind, slot, payload, digest = self._project(day, role, sources[role], asof)
+                kind, slot, payload, digest = (self._project(day, role, sources[role], asof) if role in sources
+                                               else self._derive_stage_role(day, role, asof, mode))
                 if kind == "observation" and mode == "NATURAL":
                     gaps[role] = "AFTERFACT_OBSERVATION_REQUIRES_EXPLICIT_BACKFILL"
                     continue
                 record = self.publications.publish(day, kind, slot, payload, input_sha256=digest,
-                    observed_at=asof.isoformat(), mode=mode, run_id=run_id or f"backfill-{digest[:16]}")
+                    observed_at=asof.isoformat(), mode=mode, run_id=run_id or f"backfill-{digest[:16]}",
+                    executed_at=executed_at.isoformat() if executed_at else None)
                 if scheduled and (record["execution_mode"] != mode
                                   or not scheduled <= timestamp(record["observed_at"], day) <= asof
                                   or record["input_sha256"] != digest):

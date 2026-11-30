@@ -36,6 +36,18 @@ def stock_symbol(raw: str) -> str:
 def build_workflow_router(index, store):
     router = APIRouter(prefix="/api/v4", tags=["workflows"])
 
+    @router.get("/workflows/announcements")
+    def get_official_announcements(date: str | None = None, symbol: str | None = None,
+                                   publication_id: str | None = None, limit: int = Query(100, ge=1, le=200)):
+        return workflow_reads(index, date, publication_id).announcements(
+            symbol=stock_symbol(symbol) if symbol else None, limit=limit)
+
+    @router.get("/workflows/announcements/{event_id}")
+    def get_official_announcement_body(event_id: str, date: str | None = None, symbol: str | None = None,
+                                       publication_id: str | None = None, product_sha256: str | None = None):
+        return workflow_reads(index, date, publication_id).announcements(
+            symbol=stock_symbol(symbol) if symbol else None, event_id=event_id, product_sha256=product_sha256)
+
     @router.get("/workflows/{workflow}")
     def get_workflow(workflow: str, date: str | None = None, stage: str | None = None,
                      symbol: str | None = None, publication_id: str | None = None):

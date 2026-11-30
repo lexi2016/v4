@@ -172,7 +172,8 @@ def _native_window(cfg, start, observed, slot, lease, provenance):
     mode = (provenance or {}).get("execution_mode")
     if mode not in {"NATURAL", "BACKFILL", "RECOVERY"}:
         return None, None
-    outcome = owner.run_date(day, asof=observed, mode=mode, run_id=lease.owner["token"], scheduled_for=start)
+    outcome = owner.run_date(day, asof=observed, mode=mode, run_id=lease.owner["token"], scheduled_for=start,
+                             derive_missing=True)
     if slot == "slot_6_review_and_maint" and (start.hour, start.minute) == (21, 15):
         review = _record_native_close_review(cfg, owner.publications, outcome, start, observed, slot, lease, provenance)
         if review:

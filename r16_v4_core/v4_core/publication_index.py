@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import RLock
 
 from v4_core.contracts.publication import PublicationState, SLICE_STAGE, trade_date
-from v4_core.contracts.workflows import STAGE_CLOCKS
+from v4_core.contracts.workflows import PRODUCTS, STAGE_CLOCKS
 from v4_core.publications import NativePublications
 from v4_core.runner.evidence import EvidenceError
 from v4_core.runner.live_research_owner import (
@@ -186,8 +186,7 @@ class PublicationIndex:
             return latest
 
     def _has_owned(self, day: str) -> bool:
-        return any(self.native.slots(day, kind) for kind in
-                   ("stage", "research", "pool", "review", "manager", "stocks", "preopen", "observation"))
+        return any(self.native.slots(day, kind) for kind in PRODUCTS)
 
     def _resolve(self, day):
         if not self.reference:
@@ -239,7 +238,7 @@ class PublicationIndex:
 
     def _resolve_owned(self, day: str) -> Publication:
         entries, owned, stages = {}, {}, {}
-        for kind in ("stage", "observation", "research", "pool", "manager", "review", "stocks", "preopen"):
+        for kind in sorted(PRODUCTS):
             partitions = [
                 record for slot in self.native.slots(day, kind)
                 if (record := self.native.read(day, kind, slot))

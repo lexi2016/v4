@@ -690,7 +690,13 @@ describe("V3.5 legacy-compatible stage workbench", () => {
     render(App);
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith("/api/v1/runs/date-list");
-      expect(fetchMock).toHaveBeenCalledWith("/api/v3/research/dates");
+      if (candidate) {
+        expect(fetchMock.mock.calls.some(([url, options]) => !options && String(url).endsWith("/research/dates"))).toBe(false);
+        const legacyApiPrefix = ["/api", "v3", ""].join("/");
+        expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith(legacyApiPrefix))).toBe(false);
+      } else {
+        expect(fetchMock).toHaveBeenCalledWith("/api/v3/research/dates");
+      }
       expectPoolRequest("20260730");
       expect(fetchMock).toHaveBeenCalledWith(
         "/api/v3/workbench/stage?date=20260730&stage=STAGE_0925&limit=50",

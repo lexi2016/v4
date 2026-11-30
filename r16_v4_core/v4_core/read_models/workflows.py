@@ -96,9 +96,12 @@ class WorkflowReads:
         a_page = _page(len(aa), start, limit)
         root_page = _page(len(all_rows), start, limit)
         rejected = record["payload"].get("rejected_pools", {})
-        result = "PARTIAL_WITH_ROWS" if all_rows and rejected else "READY" if all_rows else (
-            "CANNOT_CONFIRM" if rejected else "MATERIALIZED_EMPTY"
-        )
+        gaps = record["payload"]["cannot_confirm"]
+        incomplete = bool(gaps or rejected)
+        if all_rows:
+            result = "PARTIAL_WITH_ROWS" if incomplete else "READY"
+        else:
+            result = "CANNOT_CONFIRM" if incomplete else "MATERIALIZED_EMPTY"
         return {
             **self.metadata, "status": result, "data_status": result, "date": self.compact,
             "requested_date": self.compact, "selected_date": self.compact, "pool_count": len(pools), "pools": pools,
@@ -108,13 +111,36 @@ class WorkflowReads:
             "market_totals": {market: len(rows) for market, rows in aggregates.items()},
             "pagination": {**root_page, "arrays": {"unified_rows": root_page,
                            "a_all_pool_rows": a_page, "a_source_only_rows": a_page}, "pools": pool_pages},
-            "source_mode": "NATIVE_D1_PRESELECTION", "cannot_confirm": record["payload"]["cannot_confirm"],
+            "source_mode": "NATIVE_D1_PRESELECTION", "cannot_confirm": gaps,
             "rejected_pools": rejected,
             "page": {"page": page, "limit": limit, "offset": start, "total": len(all_rows)}, "write_policy": "read_only",
         }
 
     def research(self, mode="EXACT"):
-        return VerticalReads(self.publication).research(mode)
+        result = VerticalReads(self.publication).research(mode)
+        if self.publication.owned.get("announcements"):
+            result["official_announcements"] = self.announcements()
+        return result
+
+    def announcements(self, *, symbol=None, event_id=None, product_sha256=None, limit=100):
+        record = self.publication.owned.get("announcements", {}).get("exact")
+        if not record or (product_sha256 and product_sha256 != record["publication_id"]):
+            return {**self.metadata, "status": "CANNOT_CONFIRM", "items": [], "count": None,
+                    "cannot_confirm": ["HKEX_BOUND_BODY_PUBLICATION_UNAVAILABLE"]}
+        payload = record["payload"]
+        binding = {**self.metadata, "provider": payload["provider"],
+                   "execution_mode": record["execution_mode"], "product_sha256": record["publication_id"],
+                   "directory_sha256": payload["directory_sha256"]}
+        rows = [row for row in payload["documents"] if not symbol or symbol in row["stock_symbols"]]
+        if event_id is not None:
+            match = next((row for row in rows if row["event_id"] == event_id), None)
+            return ({**binding, "status": "READY", "event_id": event_id, "body": match["body_text"],
+                     "evidence": {key: value for key, value in match.items() if key != "body_text"}}
+                    if match else {**binding, "status": "CANNOT_CONFIRM", "event_id": event_id,
+                                   "cannot_confirm": ["HKEX_EVENT_NOT_BOUND"]})
+        return {**binding, "status": payload["status"] if rows else "CANNOT_CONFIRM", "count": len(rows),
+                "items": [{key: value for key, value in row.items() if key != "body_text"} for row in rows[:limit]],
+                "cannot_confirm": payload["cannot_confirm"] if rows else ["HKEX_SYMBOL_NOT_BOUND"]}
 
     def research_items(self, kind: str, limit: int):
         lane = self.research()
@@ -179,11 +205,13 @@ class WorkflowReads:
         events = [event for event in research["stock_research_timeline"] if event.get("stock_code") == symbol]
         selection = selection or {"stage_selection": None, "research_events": events,
                                   "research_event_count": len(events) if self.publication.research else None}
+        disclosures = self.announcements(symbol=symbol) if symbol.endswith(".HK") else None
         return {**selection, **self.metadata, "symbol": symbol,
                 "status": ("READY" if auxiliary or selection.get("stage_selection") or events else "PARTIAL" if quote else "CANNOT_CONFIRM"),
                 "market": "HK" if symbol.endswith(".HK") else "A", "f10": extras.get("f10"),
                 "score": extras.get("score"), "bars": extras.get("bars"), "cutoff_at": extras.get("cutoff_at"),
                 "tracking_clues": extras.get("tracking_clues"), "quote_evidence": quote,
+                "official_announcements": disclosures,
                 "cannot_confirm": [] if auxiliary else ["NATIVE_STOCK_AUXILIARY_EVIDENCE_UNAVAILABLE"]}
 
     def review(self, complete=None) -> dict:
@@ -202,7 +230,10 @@ class WorkflowReads:
         current = report["intraday_research"]
         bound_slots = {time: snapshots[time.replace(":", "")]["payload"] for time in _REVIEW_CLOCKS
                        if time.replace(":", "") in snapshots}
-        current.update(evidence={"verified_slots": list(bound_slots)}, expected_slots=list(_REVIEW_CLOCKS),
+        verified = [slot for slot, payload in bound_slots.items() if payload.get("status") in {"READY", "READY_EMPTY"}]
+        current.update(evidence={"verified_slots": verified, "available_slots": list(bound_slots),
+                                 "partial_slots": [slot for slot in bound_slots if slot not in verified]},
+                       expected_slots=list(_REVIEW_CLOCKS),
                        slots=[{"slot": time, **payload} for time, payload in bound_slots.items()],
                        missing_slots=[time for time in _REVIEW_CLOCKS if time not in bound_slots])
         return report
