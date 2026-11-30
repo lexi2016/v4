@@ -1,0 +1,41 @@
+"""Date-bound contracts shared by the native workflow owner and readers."""
+from datetime import datetime
+import re
+from zoneinfo import ZoneInfo
+
+from v4_core.contracts.publication import trade_date
+
+ZONE = ZoneInfo("Asia/Shanghai")
+SHA256 = re.compile(r"[a-f0-9]{64}")
+SAFE = {"production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
+EXECUTION_MODES = frozenset({"NATURAL", "BACKFILL", "RECOVERY"})
+PRODUCTS = frozenset({"stage", "observation", "research", "pool", "manager", "review", "stocks", "preopen"})
+STAGE_CLOCKS = {
+    "STAGE_0925": "09:25", "STAGE_0930_0935": "09:35", "STAGE_0935_0940": "09:40",
+    "STAGE_0940_0945": "09:45", "STAGE_0945_1030": "10:30", "STAGE_1300_1315": "13:15",
+    "STAGE_1445_1500": "15:00", "STAGE_1545_1555": "15:55",
+}
+# The frozen research registry runs on the hour plus the two timed evidence
+# windows within the candidate's 07:00–21:15 schedule.
+HOURLY_RESEARCH_SLOTS = frozenset({*(f"{hour:02}00" for hour in range(7, 22)), "0830", "1530"})
+
+WORKFLOWS = {
+    "selection": "今日选股与盘中跟踪", "stock": "单股研究", "research": "研报与证据", "review": "复盘与验证",
+}
+ALIASES = {"/v45/selection": "selection", "/v45/research": "stock", "/v45/review": "review"}
+NATIVE_OWNER = "v4_core.workflow_owner"
+
+
+def timestamp(value: object, day: str) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("WORKFLOW_TIMESTAMP_REQUIRED")
+    instant = datetime.fromisoformat(value)
+    if instant.tzinfo is None or instant.astimezone(ZONE).date().isoformat() != trade_date(day):
+        raise ValueError("WORKFLOW_TIMESTAMP_DATE_OR_ZONE_MISMATCH")
+    return instant.astimezone(ZONE)
+
+
+def safe_record(record: dict) -> bool:
+    return all(record.get(key, False) is False for key in SAFE) and (
+        record.get("recommendation_status") in {None, "WATCH_ONLY", "CANNOT_CONFIRM", "RESEARCH_ONLY"}
+    )

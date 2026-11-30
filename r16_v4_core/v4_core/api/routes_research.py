@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Query
 
+from v4_core.api.workflows import stock_symbol, workflow_reads
 from v4_core.api.vertical import publication_reads
 from v4_core.storage.db import V4Store, normalize_compact_date, normalize_iso_date, normalize_symbol
 
@@ -158,7 +159,7 @@ def _clue_observation(row: dict, date: str) -> tuple[str, bool] | None:
     return code, True
 
 
-def build_research_router(store: V4Store, publication_index=None) -> APIRouter:
+def build_research_router(store: V4Store, publication_index=None, *, native=False) -> APIRouter:
     router = APIRouter(prefix="/api/v4", tags=["research-command"])
 
     # --- Baimao observations (2) ---
@@ -223,6 +224,10 @@ def build_research_router(store: V4Store, publication_index=None) -> APIRouter:
         lane: str | None = Query(default=None),
         q: str | None = Query(default=None),
     ):
+        if native:
+            item = workflow_reads(publication_index, date).manager(run_id=run_id, phase=phase, lane=lane)
+            return {**item, "data": item, "stocks": [row for group in item["lanes"].values() for row in group["rows"]],
+                    "snapshot": {"date": item["date"], "phase": item.get("phase"), "run_id": item.get("run_id")}}
         materials = store.query_research_materials(trade_date=date, q=q, limit=limit)
         scores = store.get_workbench_scores(date)
         return {
@@ -248,6 +253,17 @@ def build_research_router(store: V4Store, publication_index=None) -> APIRouter:
         relationship_offset: int = Query(default=0),
         relationship_limit: int = Query(default=50),
     ):
+        if native:
+            item = workflow_reads(publication_index, date).manager(run_id=run_id, phase=phase, lane=lane)
+            group = item["lanes"].get(lane, {})
+            rows = group.get("rows", [])
+            if q:
+                term = q.casefold()
+                rows = [r for r in rows if term in r["symbol"].casefold() or term in (r["name"] or "").casefold()]
+            return {**item, "lane": lane, "status": group.get("status", "CANNOT_CONFIRM"),
+                    "data": {**group, "items": rows[offset:offset + limit], "phase": item.get("phase"),
+                             "run_id": item.get("run_id"), "count": len(rows) if group.get("count") is not None else None},
+                    "snapshot": {"date": item["date"], "lane": lane, "count": len(rows)}}
         items = store.query_research_materials(trade_date=date, symbol=symbol, q=q, limit=limit)
         return {
             "date": date,
@@ -298,6 +314,15 @@ def build_research_router(store: V4Store, publication_index=None) -> APIRouter:
         lane: str | None = Query(default=None),
         row_id: str | None = Query(default=None),
     ):
+        if native:
+            reads = workflow_reads(publication_index, date)
+            item = reads.manager(run_id=run_id, lane=lane)
+            canon = stock_symbol(symbol)
+            rows = [r for group in item["lanes"].values() for r in group["rows"] if r["symbol"] == canon]
+            if row_id:
+                rows = [r for r in rows if r.get("row_id") == row_id]
+            return {**item, "symbol": canon, "status": "READY" if rows else "CANNOT_CONFIRM",
+                    "data": {"stock": rows[0] if rows else None, "matches": rows}}
         canon = normalize_symbol(symbol) or symbol
         materials = store.query_research_materials(trade_date=date, symbol=canon, limit=50)
         return {
@@ -532,6 +557,8 @@ def build_research_router(store: V4Store, publication_index=None) -> APIRouter:
             today = publication_index.clock().date().isoformat()
             if publication_index.owns(today):
                 raw_date = today
+        if native:
+            return workflow_reads(publication_index, raw_date, publication_id).research(endpoint_mode)
         reads = publication_reads(publication_index, raw_date, publication_id)
         if reads:
             return reads.research(endpoint_mode)
@@ -570,7 +597,9 @@ def build_research_router(store: V4Store, publication_index=None) -> APIRouter:
         }
 
     @router.get("/research/machine-cards")
-    def get_research_machine_cards(research_date: str | None = Query(default=None)):
+    def get_research_machine_cards(research_date: str | None = Query(default=None), publication_id: str | None = None):
+        if native:
+            return workflow_reads(publication_index, research_date, publication_id).research_items("machine-cards", _CARD_LIMIT)
         compact_date = _projection_date(store, research_date)
         rows, capped = _projection_inputs(store, "machine_card", compact_date, _CARD_LIMIT + 1)
         by_document = {}
@@ -670,7 +699,10 @@ def build_research_router(store: V4Store, publication_index=None) -> APIRouter:
         return {"date": date, "stage": stage, "selection_run": selection_run, "market": market, "status": "READY", "items": items}
 
     @router.get("/research/stock-clues")
-    def get_research_stock_clues(research_date: str | None = Query(default=None), limit: int = Query(default=50, ge=1, le=200)):
+    def get_research_stock_clues(research_date: str | None = Query(default=None),
+                                 limit: int = Query(default=50, ge=1, le=200), publication_id: str | None = None):
+        if native:
+            return workflow_reads(publication_index, research_date, publication_id).research_items("stock-clues", limit)
         compact_date = _projection_date(store, research_date)
         rows, capped = _projection_inputs(store, "stock_clue", compact_date, _CLUE_SOURCE_LIMIT)
         confirmed, weak_only = set(), set()

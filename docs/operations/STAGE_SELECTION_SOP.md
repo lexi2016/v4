@@ -132,3 +132,73 @@
 - 同步必要源码、测试和精简记录到既有 lexi2016/v4 工作分支，核远端 commit 和关键字节；不上传行情原件、运行目录、认证材料、备份或依赖。
 - 未到自然窗口时保留现有同一条跟进，不创建重复 producer 或闹钟；全部约定结果完成后删除该跟进。
 - 金融状态固定：RESEARCH_ONLY=true，production_allowed=false，buy_gate_updated=false，orders_sent=false。
+
+## 8. 2026-11-01 四项修复的诊断、原始留存与补数
+
+本节随候选封存供验收，尚未代表默认服务换版或自然运行成功。SOP API 在有运行身份时读取该 release inventory 中的固定文档，验证 manifest 和文档 SHA；隔离候选不再借 canonical 旧文档作为本批闭环证据。
+
+先用进程/loaded LaunchAgent 的 ProgramArguments、`V4_APP_ROOT`、manifest 路径与 SHA 核准 owner。配置以实际 `--config` 参数为准；不要假定用户 shell 继承 launchd 环境或 plist 必定设置 `STAGE_CENTER_CONFIG`。核准后显式设置 `V4_APP_ROOT`、`STAGE_CENTER_CONFIG="$V4_APP_ROOT/stage_center_tick_config.json"`（实际参数不同则用其精确绝对路径），并设置匹配交接 pin 的 `V4_RELEASE_ID`、`V4_RELEASE_MANIFEST_PATH`、`V4_RELEASE_MANIFEST_SHA256`。主 Stage、A 开盘 pre-capture、HK deadline 当前可能属于不同 release；只换主 Stage 不等于三个 owner 同时换版。下面的命令只在已核准的运行身份、配置和日期上执行；候选写入验收须使用隔离 raw/selection/receipt 根。
+
+```sh
+PANEL_PYTHON='/Users/lexi/Library/Application Support/com.lexi.v4.local/runtime/venvs/v4-mac/bin/python'
+export V4_APP_ROOT='/Users/lexi/Library/Application Support/com.lexi.v4.local/candidates/stage-four-repairs-20261101-r3/stage-four-repairs-20261101-r3-stage/app'
+export STAGE_CENTER_CONFIG="$V4_APP_ROOT/stage_center_tick_config.json"
+export PYTHONDONTWRITEBYTECODE=1
+"$PANEL_PYTHON" -B "$V4_APP_ROOT/ops/stage_data_recovery.py" \
+  --config "$STAGE_CENTER_CONFIG" --trade-date 20261030 --stage-id STAGE_0925
+```
+
+诊断结果同时保留候选原数、有效数、隔离 code、原 candidate SHA 和原 receipt SHA。`A.261029` 由既有 A 股实体规则隔离；300115、301029、ETF 合法代码保留。先校验原始 candidate 的完整 SHA 链再过滤执行输入，原 artifact、已发布 rank 和原数均不重写；HK 绑定独立。
+
+| 症状 | 诊断与下一动作 |
+| --- | --- |
+| `HOURLY_COMPLETION_WITNESS_MISSING` | 核 Stage sealed config 的当前 Main pin 与该 slot 原 producer 的真实完成见证；本批 current=r6，两个历史 pin=name-zoom/sop-closure。保持原 SHA、签名、来源、时钟与 cutoff 校验，不能用相同 materializer 字节代替完成见证。已退休 c6 pin 留在 provenance，不作为 fallback。 |
+| Stage8 `PARTIAL_WITH_ROWS` | 用原 `load_hk_active_snapshot` 以精确 D-1 pool SHA、代码集合、日期、阶段读取。原快照100行与其 SHA留存；合格99进入 RT_DATA provider，wrong-date HK.02915隔离，缺项与原池身份留在结果。坏SHA、捕获迟到、全隔离仍失败关闭。 |
+| A失败、HK已有结果而 node=`SETTLED_PARTIAL` | 按市场 selection 状态判定。原预算和退避内仅重试失败市场，原 slot lock 下 CAS核原receipt，先封存原件和消耗 attempt，再执行。成功HK不采集、不重评分、不改不可变trio；过原窗口只报告 `SKIPPED_FORMAL_RETRY_WINDOW_CLOSED`，继续既有 afterfact 补选链。 |
+| provider抛异常或0行 | 查 `.collector_requests/{D}/{stage}/{market}/{sha}.json`；它保存实际请求codes、候选/池SHA、真实调用开始结束、原响应和原错，且 `authorizes_selection=false`。这是 collector 边界证据，不能宣称底层网络确已执行。Stage8另查 `.hk_stage8_rtdata_captures/{D}/{stage}/{sha}.json`。afterfact每批查 `snapshot_recovery/raw_requests/{D}/{sha}.json`；即使后续坏行过滤、无可选行或下一批失败，已返回的原批仍留存。 |
+
+**先复用已封存输入再补选。** 对已通过 ObservationStore reader 的既有快照，执行原纯引擎评分/排序/Top10；该命令禁止网络，要求原receipt SHA前置CAS，并持有原slot锁。将诊断回传的真实SHA替换下列占位符；占位符本身不是授权或有效值。
+
+```sh
+"$PANEL_PYTHON" -B "$V4_APP_ROOT/ops/stage_data_recovery.py" \
+  --config "$STAGE_CENTER_CONFIG" --trade-date 20261030 --stage-id STAGE_0925 \
+  --action select-existing --expected-receipt-sha256 '<诊断回传的64位SHA256>'
+```
+
+没有封存快照时该命令返回 `CANNOT_CONFIRM_NO_SEALED_OBSERVATION`，不触发历史行情请求。原receipt不存在时诊断返回 `CANNOT_CONFIRM` 与具体 `FileNotFoundError`；不能跳过CAS生成原历史成功。若需真实当前补采，沿既有自然 `after_natural_nodes → recover_and_select` 调度，以真实当前时钟、完整有效候选集合采集并落盘；不是修改 `evaluated_at` 或历史日期伪装成当时输入。池数据 expected-missing 的补数继续使用原 `PreselectionPoolStore.recover_expected_missing` 的旧SHA CAS与原materializer，不直接修改JSON/指针、不另建producer。
+
+**校验与不可补标记。** 原receipt/raw/selection和输入源SHA前后相同；用原 ObservationStore/SupplementStore reader 验证 observation→原引擎selection的绑定、实际采集/评分/出版时钟、WATCH_ONLY和安全旗标。2026-10-30 Stage8请求在RT_DATA前失败，当日未发现RT_DATA capture；原时点RT_DATA为 `CANNOT_CONFIRM / NO_SEALED_RTDATA`，不能由10月29数据改日期或新抓历史反认证当时可用。程序未运行、上游未返回时如实记缺口；失败请求记录不等于行情原始值已存在。
+
+**回滚。** 本批候选无服务切换；放弃候选时保留原件、失败账和验收结果，停止使用候选身份即可。未来若已授权换版，回到交接中固定的旧release/config/manifest identity tuple，不能删除新产生的原始capture、重置attempt预算、覆盖原正式结果或回写历史成功。独立补选若不可读，保留其原件并报告具体SHA/reader错误，不能把原失败涂绿。
+
+A分钟共享HQ/Futu子进程的原始响应另外保存在 raw 的 `.process_requests/{D}/{stage}/{market}/{sha}/`：`request.json`绑定实际子命令/计划codes、真实时钟、返回码或原异常与stdout/stderr的SHA，`stdout.bin`/`stderr.bin`在共享bridge解析、聚合及坏行过滤前保存。返回文本用可逆UTF-8 surrogatepass标记；不保存进程环境。超时有部分输出则保留部分输出；64MiB单流边界或落盘失败不宣称原始齐备。无网络返回仍有失败请求记录；ContextVar仅覆盖当前collector调用，退出即解除，不跨市场复用。
+
+
+### 8.1 API手动补采必须绑定同一封存Stage
+
+独审发现API手动补采曾另读旧配置，`stage_owner_root`指向`hk-stage8-network-20261020-r1`。仅升级主Stage不能修复这条实际`ManualCollectionService._invoke_owner`入口。本批r3在API app内封存`config/api-v4_manual_collection_stage_config.json`，保持原allowlisted键、原state根及业务功能，只绑定新Stage owner、解释器和与该Stage一致的既有shared来源。新Stage authority config的release_id与其实际目录身份一致，原服务端配置不覆盖。
+
+未来获准切换API时，除其自身V4_APP_ROOT/release/manifest身份，还须将API进程环境的`V4_MANUAL_COLLECTION_STAGE_CONFIG`设为：
+
+```
+/Users/lexi/Library/Application Support/com.lexi.v4.local/candidates/stage-four-repairs-20261101-r3/stage-four-repairs-20261101-r3-api/app/config/api-v4_manual_collection_stage_config.json
+```
+
+该值必须在API启动/装载手动router前生效，浏览器参数不能指定root/config。完整准备tuple、manual配置SHA与Stage authority config SHA见本批bundle的`activation-environment.json`和交接；这只是待验收、未应用的环境计划，不表示现役API env已修改。独审后若路径变动，必须重新封存并核对实际入口，不能继续使用旧pin。
+
+验证使用真实router→ManualCollectionService→_invoke_owner，Popen在创建前截获参数，确认新Stage的cwd、PYTHONPATH、V4_APP_ROOT、release_id与固定HK程序一致；不创建子进程、不调用行情provider、不写线上state。API manual_collection.py业务字节保持原样。当前固定子程序仅HK Stage8，未消费继承的API manifest环境字段；这些字段不能冒称Stage manifest见证，也不为未调用的A研究链扩大本轮改动。原配置/回执和独审FAIL证据保留；仅凭配置文件存在不宣称手动补采或自然运行成功。
+
+Stage8 SDK import/context/close异常的原始message只写入既有capture的provider_diagnostics；对外的类型/状态码保持原有边界，不将原始SDK异常体回显到用户入口或Git。
+
+
+### 8.2 实际API基线更新后的配套（r4 API，复用r3 Stage）
+
+前次审查后实际API已由另一任务发布为`junda-single-20261101-8e342a6d64746507`，当前disk与loaded身份一致；此前本批API组装基线陈旧，不能把旧API覆盖新现役研究面板。本次只从该实际API完整复制并应用SOP reader/文档和manual配置，复用已验收r3 Stage与A pre-capture，不改其根或manifest pin。
+
+当前配套API候选为`stage-four-repairs-20261101-r4-api`。未来获准切换其API身份时，manual环境改为该候选中的配置（替代8.1旧API路径）：
+
+```
+V4_MANUAL_COLLECTION_STAGE_CONFIG=/Users/lexi/Library/Application Support/com.lexi.v4.local/candidates/stage-four-repairs-20261101-r4-api/app/config/api-v4_manual_collection_stage_config.json
+```
+
+必须同时保留当前loaded的外置研究面板root、asset manifest、workbench host binding及manager config路径/对应SHA，不能从先前审查快照恢复旧值。具体tuple见r4 API根的`activation-environment.json`，其中研究面板仍指向Junda现役原目录；未复制、改造或改写外置面板及绑定。此次没有把Junda未包含的其它旧修复擅自回植；Stage执行修复继续由原r3身份提供。上线前再次核实际loaded与disk/API manifest的CAS；本批候选存在和隔离接口通过均不代表已经切换现役服务。

@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 
+from v4_core.api.workflows import stock_symbol, workflow_reads
 from v4_core.api.workbench_formula_groups import FORMULA_LABELS, list_formula_days, read_formula_day
 from v4_core.runner.slots import SIX_SLOT_DEFS
 from v4_core.storage.db import V4Store, normalize_symbol
@@ -161,7 +162,7 @@ def _build_chart_response(
     }
 
 
-def build_workbench_router(store: V4Store) -> APIRouter:
+def build_workbench_router(store: V4Store, publication_index=None, *, native=False) -> APIRouter:
     router = APIRouter(prefix="/api/v4/research", tags=["research-workbench"])
     formula_root = store.db_path.parent / "workbench_formula_groups"
 
@@ -305,6 +306,19 @@ def build_workbench_router(store: V4Store) -> APIRouter:
         revision: str | None = Query(default=None),
         market: str = Query(default="A"),
     ):
+        if native:
+            exact = workflow_reads(publication_index, source_date).stock(stock_symbol(symbol))
+            if exact["score"] is not None:
+                stage = exact.get("stage_selection") or {}
+                scores = {"status": "MATERIALIZED", "score": exact["score"], "hold_score": None, "action": None}
+                bars = exact["bars"]
+                return {"source_date": source_date, "symbol": exact["symbol"], "status": scores["status"],
+                        "revision": revision, "generation": exact["publication_id"], "publication_id": exact["publication_id"],
+                        "numeric_manifest": {"publication_id": exact["publication_id"]}, "row": {
+                            "symbol": exact["symbol"], "display_name": (exact["f10"] or {}).get("name") or stage.get("name"),
+                            "score": scores, "hold_score": None, "latest_bar": bars[-1] if bars else None,
+                            "bar_count": len(bars) if bars is not None else None,
+                        }}
         chart = _build_chart_response(store, symbol, market, source_date, 120)
         return {
             "source_date": source_date,
@@ -371,6 +385,12 @@ def build_workbench_router(store: V4Store) -> APIRouter:
 
     @router.get("/workbench/days/{source_date}/f10/{symbol}")
     def get_workbench_f10(source_date: str, symbol: str, revision: str | None = Query(default=None)):
+        if native:
+            exact = workflow_reads(publication_index, source_date).stock(stock_symbol(symbol))
+            f10 = exact["f10"]
+            return {"status": "READY" if f10 is not None else "CANNOT_CONFIRM", "source_date": source_date,
+                    "symbol": exact["symbol"], "display_name": (f10 or {}).get("name"), "revision": revision,
+                    "source_generation": exact["publication_id"], "publication_id": exact["publication_id"], "f10": f10}
         canon = normalize_symbol(symbol) or symbol
         scores = store.get_workbench_scores(source_date)
         gen = compute_workbench_lineage(source_date, scores)["generation"] if scores else _stable_hash({"date": source_date, "symbol": canon})

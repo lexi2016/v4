@@ -7,6 +7,7 @@ type Row = Readonly<Record<string, unknown>>;
 
 const props = defineProps<{ review?: DailyResearchReview; intraday?: IntradayResearchReview; date?: string; generating?: boolean; generationMessage?: string }>();
 const emit = defineEmits<{ generate: [] }>();
+const isolatedCandidate = (import.meta as ImportMeta & { env?: { MODE?: string } }).env?.MODE === "v4-candidate";
 
 const currentReview = computed(() => props.review);
 const ready = computed(() => currentReview.value?.status === "READY");
@@ -109,7 +110,7 @@ function memberKey(row: Row, index: number): string {
       <ul><li v-for="row in intraday.stage_evidence" :key="row.symbol">{{ row.market }} {{ row.name || row.symbol }} · {{ row.recommendation_status }}</li></ul>
     </section>
     <div v-if="date && !intraday?.publication_id" class="daily-research-review-meta">
-      <button type="button" :disabled="generating" @click="emit('generate')">生成所选日期复盘</button>
+      <button v-if="!isolatedCandidate" type="button" :disabled="generating" @click="emit('generate')">生成所选日期复盘</button>
       <span v-if="generating" role="status">所选日期正在生成；请勿重复提交。</span>
       <span v-if="generationMessage" role="status">{{ generationMessage }}</span>
     </div>

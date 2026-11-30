@@ -12,6 +12,7 @@ import ResearchAppendix from "../components/research/ResearchAppendix.vue";
 import "../styles/v3-research-lane.css";
 
 const props = defineProps<{ archiveDate: string; publication?: string; initialFeedFilter?: "latest" | "wechat" }>();
+const emit = defineEmits<{ publication: [binding: { date: string; id: string } | undefined] }>();
 
 const payload = ref<ResearchLane | null>(null);
 const loading = ref(false);
@@ -54,10 +55,14 @@ async function run(loader: () => Promise<ResearchLane>, expectedDate?: string) {
   loading.value = true;
   error.value = "";
   payload.value = null;
+  emit("publication", undefined);
   try {
     const result = await loader();
     validateResearchDate(result, expectedDate);
-    if (version === requestVersion) payload.value = result;
+    if (version === requestVersion) {
+      payload.value = result;
+      emit("publication", result.publication_id ? { date: result.research_date, id: result.publication_id } : undefined);
+    }
   } catch (reason) {
     if (version === requestVersion) {
       error.value = reason instanceof Error ? reason.message : "研报决策台读取失败；未用其他日期替代。";

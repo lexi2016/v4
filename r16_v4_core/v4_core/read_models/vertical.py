@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import Any
 
 from v4_core.publication_index import SLICE_STAGE, Publication
+from v4_core.contracts.workflows import STAGE_CLOCKS
 from v4_core.read_models.report_roles import canonical_title_code, project_report_roles
 from v4_core.runner.live_research_owner import SAFETY, STOCK, ZONE, canonical
 
@@ -19,7 +20,7 @@ def _time(value: str) -> datetime | None:
         return None
 
 
-def _news(row: dict, publication: Publication, cutoff: str | None) -> dict:
+def _news(row: dict, publication: Publication, cutoff: str | None, stage: str) -> dict:
     if isinstance(row.get("news_quality_score"), (float, int)):
         return {"news_article_count": row.get("news_article_count"), "news_evidence_status": "OWNER_STAGE_SCORE"}
     if not publication.morning_news or not cutoff or not row.get("name"):
@@ -46,7 +47,7 @@ def _news(row: dict, publication: Publication, cutoff: str | None) -> dict:
     if not matches:
         return {"news_evidence_status": "VERIFIED_NO_MATCH", "news_article_count": 0,
                 "news_missing_reason": "截至该阶段的新闻正文未匹配到该股票"}
-    entry = publication.source_index[f"A/{SLICE_STAGE}"]
+    entry = publication.source_index[f"A/{stage}"]
     return {
         "news_article_count": len(matches), "news_evidence_status": "VERIFIED_READ_ONLY_SUPPLEMENT",
         "news_missing_reason": "原阶段未生成新闻分；补关联分未计入原阶段分",
@@ -62,16 +63,19 @@ def _news(row: dict, publication: Publication, cutoff: str | None) -> dict:
 
 
 class VerticalReads:
-    def __init__(self, publication: Publication):
+    def __init__(self, publication: Publication, stage_id: str = SLICE_STAGE):
         self.publication = publication
+        self.stage_id = stage_id
+        self.markets = (publication.owned_stages.get(stage_id, {}) if publication.owned
+                        else publication.stage_markets if stage_id == SLICE_STAGE else {})
         self.compact = publication.trade_date.replace("-", "")
         self.metadata = {**publication.provenance(), **_PUBLIC_READ}
 
     def rows(self, market: str) -> list[dict]:
-        market_data = self.publication.stage_markets.get(market)
+        market_data = self.markets.get(market)
         if not market_data:
             return []
-        entry = self.publication.source_index[f"{market}/{SLICE_STAGE}"]
+        entry = self.publication.source_index[f"{market}/{self.stage_id}"]
         rows = []
         for fact in market_data["rows"]:
             symbol = fact["symbol"]
@@ -81,15 +85,16 @@ class VerticalReads:
             ticker_status = "WATCH_ONLY" if fact["owner_selection_status"] == "WATCH_ONLY" else "CANNOT_CONFIRM"
             row = {
                 **fact, "name": name, "stock_name": name, "display_name": name, "code": symbol, "market": market,
-                "canonical_symbol": symbol, "trade_date": self.compact, "stage": SLICE_STAGE, "stage_id": SLICE_STAGE,
+                "canonical_symbol": symbol, "trade_date": self.compact, "stage": self.stage_id, "stage_id": self.stage_id,
                 "status": ticker_status, "trade_status": ticker_status, "recommendation_status": ticker_status,
                 "data_completeness": market_data["data_completeness"], "source_verified": True,
                 "execution_mode": entry["execution_mode"], "publication_id": self.publication.publication_id,
-                "data_cutoff": fact.get("source_last_bar_time"), "formal_eligible": False,
+                "data_cutoff": fact.get("data_cutoff") or fact.get("source_last_bar_time") or entry.get("cutoff_at"),
+                "formal_eligible": False,
                 "selection_manifest_receipt_verified": True, **_DISPLAY_ONLY, **_PUBLIC_READ,
             }
             if market == "A" and row.get("news_link") is None:
-                row.update(_news(row, self.publication, entry["cutoff_at"]))
+                row.update(_news(row, self.publication, entry["cutoff_at"], self.stage_id))
             rows.append(row)
         return rows
 
@@ -98,16 +103,16 @@ class VerticalReads:
         choices = (requested,) if requested in _ALIASES else tuple(_ALIASES)
         totals, groups, all_rows = {}, {}, []
         for key, alias in _ALIASES.items():
-            source = self.publication.stage_markets.get(key) if key in choices else None
+            source = self.markets.get(key) if key in choices else None
             rows = self.rows(key) if source else []
             totals[key] = len(rows) if source is not None else None
             completeness = source["data_completeness"] if source else "CANNOT_CONFIRM"
             state = "PARTIAL_WITH_ROWS" if rows and completeness == "PARTIAL" else completeness
             gaps = source["gaps"] if source else ["SELECTION_ARTIFACT_UNAVAILABLE_OR_INVALID"]
-            entry = self.publication.source_index.get(f"{key}/{SLICE_STAGE}", {}) if source else {}
+            entry = self.publication.source_index.get(f"{key}/{self.stage_id}", {}) if source else {}
             all_rows.extend(rows)
             groups[key] = {
-                "market": alias, "trade_date": self.compact, "stage_id": SLICE_STAGE,
+                "market": alias, "trade_date": self.compact, "stage_id": self.stage_id,
                 "status": state, "selection_status": state, "source_status": completeness,
                 "source_verified": bool(source), "data_completeness": completeness,
                 "execution_mode": entry.get("execution_mode"), "recommendation_status": "WATCH_ONLY" if rows else "RESEARCH_ONLY",
@@ -126,10 +131,10 @@ class VerticalReads:
         status = ("READY" if actual and all(status == "READY" for status in actual) else "PARTIAL_WITH_ROWS") if visible else (
             "READY_EMPTY" if total == 0 and actual and all(v == "READY_EMPTY" for v in actual) else "CANNOT_CONFIRM"
         )
-        stage = {"stage_id": SLICE_STAGE, "status": status, "display_status": status, "window": "09:35-09:40"}
+        stage = {"stage_id": self.stage_id, "status": status, "display_status": status, "window": "09:35-09:40" if self.stage_id == SLICE_STAGE else STAGE_CLOCKS.get(self.stage_id)}
         return {
             **self.metadata, **_DISPLAY_ONLY, "schema_version": "v4.stage_workbench.v1",
-            "trade_date": self.compact, "date": self.compact, "target_date": self.compact, "stage_id": SLICE_STAGE,
+            "trade_date": self.compact, "date": self.compact, "target_date": self.compact, "stage_id": self.stage_id,
             "status": status, "stage": stage, "market": requested or "ALL",
             "source_verified": any(groups[key]["source_verified"] for key in choices),
             "data_completeness": "PARTIAL" if status == "PARTIAL_WITH_ROWS" else status,
@@ -137,8 +142,8 @@ class VerticalReads:
             "selection_markets": {_ALIASES[key]: group for key, group in groups.items()},
             "selected_a_rows": totals.get("A"), "selected_hk_rows": totals.get("HK"), "selected_total_rows": total,
             "count": len(visible), "unified_rows": visible, "rows": visible, "items": visible,
-            "execution_evidence": {"status": "SOURCE_BOUND" if self.publication.stage_markets else "CANNOT_CONFIRM",
-                                   "trade_date": self.compact, "stage_id": SLICE_STAGE, **_DISPLAY_ONLY, **_PUBLIC_READ,
+            "execution_evidence": {"status": "SOURCE_BOUND" if self.markets else "CANNOT_CONFIRM",
+                                   "trade_date": self.compact, "stage_id": self.stage_id, **_DISPLAY_ONLY, **_PUBLIC_READ,
                                    "cannot_confirm": list(self.publication.gaps)},
         }
 
@@ -160,15 +165,16 @@ class VerticalReads:
             "status": status, "lane_status": status, "daily_archive_status": "READY" if daily else "NOT_MATERIALIZED",
             "daily_archive_binding": daily, "source_verified": known,
             "data_completeness": payload.get("status", "CANNOT_CONFIRM"),
-            "execution_mode": "OWNER_LIVE_HOURLY" if known else None,
+            "execution_mode": binding.get("execution_mode", "OWNER_LIVE_HOURLY") if known else None,
             "endpoint_mode": mode, "reason": None if known else "RESEARCH_OWNER_PUBLICATION_UNAVAILABLE",
+            "machine_cards": payload.get("machine_cards", []),
             "stock_research_daily": eligible, "stock_research_timeline": timeline, "research_pool_bridge": eligible,
             "research_event_count": len(timeline) if known else None,
             "stock_pool_original_count": len(stocks) if known else None,
             "quarantined_row_count": len(quarantined) if known else None, "stock_pool_quarantined": quarantined,
             "source_binding": binding, "morning_news": publication.morning_news or {"status": "CANNOT_CONFIRM", "articles": []},
             "hourly_research": {"status": status, "latest_slot": binding.get("slot"),
-                                "slot_count": len(slots) if known else None, "source_binding": binding},
+                                "slot_count": len(slots) if known else None, "source_binding": binding, "slots": slots},
             "zsxq_hourly": {"status": status, "items": zsxq, "topic_count": len(zsxq) if known else None,
                             "item_count": len(zsxq) if known else None, "slot_count": len(slots) if known else None},
             "research_quality_summary": {"source_counts": payload.get("source_counts", {})},
@@ -184,7 +190,7 @@ class VerticalReads:
         lane = self.research()
         events = [event for event in lane["stock_research_timeline"]
                   if canonical_title_code(event.get("stock_code")) == canonical_title_code(symbol)]
-        return {**self.metadata, "stage_id": SLICE_STAGE, "symbol": symbol, "market": market,
+        return {**self.metadata, "stage_id": self.stage_id, "symbol": symbol, "market": market,
                 "stage_selection": row, "research_events": events,
                 "research_event_count": len(events) if self.publication.research is not None else None,
                 "recommendation_status": row["recommendation_status"]}

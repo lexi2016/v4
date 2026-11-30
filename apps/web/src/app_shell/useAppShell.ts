@@ -748,7 +748,8 @@ onMounted(async () => {
     const params = new URLSearchParams(window.location.search);
     const requestedDate = params.get("date");
     const requestedStage = params.get("stage");
-    const requestedView = params.get("view");
+    const requestedView = params.get("view")
+      || (window.location.pathname.startsWith("/v45/review") ? "review" : null);
     const userSelectedDate = userDateIntentVersion !== dateIntentAtMount
       && isAllowedDateForView(selectedDate.value)
       ? selectedDate.value

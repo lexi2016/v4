@@ -1,0 +1,55 @@
+"""Native workflow and alias entrypoints. No service forwarding."""
+from fastapi import APIRouter, HTTPException, Query
+
+from v4_core.contracts.workflows import STAGE_CLOCKS, WORKFLOWS
+from v4_core.read_models.workflows import WorkflowReads, match_trade_date
+from v4_core.runner.evidence import EvidenceError, symbol as normalize_symbol
+
+
+def workflow_reads(index, day: str | None, publication_id: str | None = None) -> WorkflowReads:
+    try:
+        return WorkflowReads(index, day, publication_id=publication_id)
+    except KeyError as exc:
+        raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE") from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+def stock_symbol(raw: str) -> str:
+    try:
+        for market in ("A", "HK"):
+            try:
+                return normalize_symbol(raw, market)
+            except EvidenceError:
+                continue
+    except TypeError as exc:
+        raise HTTPException(422, "INVALID_SECURITY_SYMBOL") from exc
+    raise HTTPException(422, "INVALID_SECURITY_SYMBOL")
+
+
+def build_workflow_router(index, store):
+    router = APIRouter(prefix="/api/v4", tags=["workflows"])
+
+    @router.get("/workflows/{workflow}")
+    def get_workflow(workflow: str, date: str | None = None, stage: str | None = None,
+                     symbol: str | None = None, publication_id: str | None = None):
+        if workflow not in WORKFLOWS:
+            raise HTTPException(404, "WORKFLOW_NOT_AVAILABLE")
+        if stage is not None and stage not in STAGE_CLOCKS:
+            raise HTTPException(422, "UNKNOWN_STAGE")
+        return workflow_reads(index, date, publication_id).workflow(
+            workflow, stage=stage, symbol=stock_symbol(symbol) if symbol else None)
+
+    @router.get("/research/preopen-slot")
+    def get_preopen_slot(date: str | None = None, publication_id: str | None = None):
+        reads = workflow_reads(index, date, publication_id)
+        return reads.preopen(store.get_slot_executions(reads.day))
+
+    @router.get("/workflows/stock/{symbol}")
+    def get_stock(symbol: str, date: str | None = None, stage: str | None = None,
+                  publication_id: str | None = None):
+        if stage is not None and stage not in STAGE_CLOCKS:
+            raise HTTPException(422, "UNKNOWN_STAGE")
+        return workflow_reads(index, date, publication_id).stock(stock_symbol(symbol), stage)
+
+    return router

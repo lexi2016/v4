@@ -1,0 +1,259 @@
+"""Thin, date-bound views over the same native publication."""
+from datetime import datetime
+from hashlib import sha256
+from pathlib import Path
+import re
+
+from v4_core.contracts.workflows import SAFE, STAGE_CLOCKS, WORKFLOWS, ZONE, timestamp
+from v4_core.read_models.vertical import VerticalReads
+from v4_core.read_models.review_evidence import summarize_hk_review
+from v4_core.runner.schedule import MAIN_STAGES
+
+READ_ONLY = {**SAFE, "RESEARCH_ONLY": True, "write_performed": False}
+_REVIEW_CLOCKS = ("09:25", "09:35", "10:00", "11:30", "14:00", "15:00")
+_SOP_DOCUMENTS = {
+    "overview": "SOP.md", "stage-selection": "operations/STAGE_SELECTION_SOP.md",
+    "repair-20261028-29": "operations/records/2026-10-28_29-stage-selection-repair.md",
+}
+_SOP_ALIASES = {"sop": "overview", "selection": "stage-selection"}
+
+
+def match_trade_date(value: str | None) -> str:
+    if value is not None:
+        from v4_core.contracts.publication import trade_date
+
+        return trade_date(value)
+    return datetime.now(ZONE).date().isoformat()
+
+
+def _page(n: int, start: int, size: int) -> dict:
+    displayed = max(0, min(n - start, size))
+    return {"total": n, "returned_rows": displayed, "offset": start, "limit": size,
+            "complete": start == 0 and displayed == n, "has_more": start + displayed < n}
+
+
+class WorkflowReads:
+    def __init__(self, index, day: str, *, publication_id=None):
+        self.index = index
+        self.day = match_trade_date(day)
+        self.compact = self.day.replace("-", "")
+        self.publication = index.resolve(self.day, publication_id=publication_id)
+        self.metadata = {**READ_ONLY, "trade_date": self.compact,
+                         "publication_id": self.publication.publication_id}
+
+    def stage(self, stage: str | None, market=None, limit=50):
+        stage = stage or (max(self.publication.owned_stages, key=STAGE_CLOCKS.get)
+                          if self.publication.owned_stages else "STAGE_0925")
+        result = VerticalReads(self.publication, stage).stage(market, limit)
+        observation = self.publication.owned.get("observation", {}).get(stage)
+        if observation:
+            record = observation["payload"]
+            result["late_observation"] = {
+                "status": "OBSERVATION_UNVERIFIED", "recommendation_status": "WATCH_ONLY",
+                "publication_id": observation["publication_id"], "execution_mode": observation["execution_mode"],
+                "observed_at": observation["observed_at"], "markets": {
+                    key: {**group, "rows": group["rows"][:limit] if limit > 0 else group["rows"]}
+                    for key, group in record["markets"].items()
+                }, **READ_ONLY,
+            }
+        return result
+
+    def pools(self, *, limit: int, offset: int, page: int) -> dict | None:
+        record = self.publication.owned.get("pool", {}).get("d1")
+        if not record:
+            return None
+        groups = record["payload"]["pools"]
+        start = offset if offset > 0 else max(0, (page - 1) * limit)
+        all_rows, market_rows, pools, pool_pages = [], {"A": {}, "HK": {}}, [], {}
+        for lane, data in groups.items():
+            market = data["market"]
+            items = []
+            for selected in data["rows"]:
+                code = selected["symbol"]
+                row = {**selected, "canonical_symbol": code, "display_name": selected["name"], "pool_name": lane,
+                       "status": "READY", "source_launch": {"input_sha256": record["input_sha256"],
+                                                            "publication_id": record["publication_id"]}}
+                items.append(row)
+                old = market_rows[market].get(code)
+                if old:
+                    old["source_pools"].append(lane)
+                    if not old.get("name") and row.get("name"):
+                        old.update(name=row["name"], display_name=row["name"])
+                else:
+                    market_rows[market][code] = {**row, "source_pools": [lane]}
+            all_rows.extend(items)
+            pagination = _page(len(items), start, limit)
+            pool_pages[lane] = pagination
+            pools.append({"pool_id": lane, "market": market, "status": "READY" if items else "READY_EMPTY",
+                          "pool_size": len(items), **pagination, "rows": items[start:start + limit]})
+        aggregates = {market: list(rows.values()) for market, rows in market_rows.items()}
+        aa = aggregates["A"]
+        unified = all_rows[start:start + limit]
+        a_page = _page(len(aa), start, limit)
+        root_page = _page(len(all_rows), start, limit)
+        result = "READY" if all_rows else "MATERIALIZED_EMPTY"
+        return {
+            **self.metadata, "status": result, "data_status": result, "date": self.compact,
+            "requested_date": self.compact, "selected_date": self.compact, "pool_count": len(pools), "pools": pools,
+            "row_count": len(all_rows), "rows": unified, "unified_rows": unified, "unified_row_count": len(all_rows),
+            "a_all_pool_rows": aa[start:start + limit], "a_all_pool_row_count": len(aa),
+            "a_source_only_rows": aa[start:start + limit], "a_source_only_row_count": len(aa),
+            "market_totals": {market: len(rows) for market, rows in aggregates.items()},
+            "pagination": {**root_page, "arrays": {"unified_rows": root_page,
+                           "a_all_pool_rows": a_page, "a_source_only_rows": a_page}, "pools": pool_pages},
+            "source_mode": "NATIVE_D1_PRESELECTION", "cannot_confirm": record["payload"]["cannot_confirm"],
+            "page": {"page": page, "limit": limit, "offset": start, "total": len(all_rows)}, "write_policy": "read_only",
+        }
+
+    def research(self, mode="EXACT"):
+        return VerticalReads(self.publication).research(mode)
+
+    def research_items(self, kind: str, limit: int):
+        lane = self.research()
+        if kind == "stock-clues":
+            items = [row for row in lane["stock_research_daily"] if row.get("report_subject_eligible") is True]
+            key, version = "clues", "v4.research.stock_clues.v1"
+        else:
+            items = lane["machine_cards"]
+            key, version = "cards", "v4.pdf_research.machine_cards.v1"
+        known = self.publication.research is not None
+        return {**self.metadata, "schema_version": version, "endpoint_mode": "EXACT", "research_date": self.compact,
+                "status": "READY" if items else "NOT_MATERIALIZED", "items": items[:limit], key: items[:limit],
+                "count": len(items) if known else None, f"{'clue' if key == 'clues' else 'card'}_count": len(items) if known else None,
+                "cannot_confirm": [] if items else [f"{kind.upper().replace('-', '_')}_EVIDENCE_UNAVAILABLE"],
+                "write_policy": "read_only", "recommendation_status": "RESEARCH_ONLY"}
+
+    def manager(self, *, run_id=None, phase=None, lane=None) -> dict:
+        candidates = self.publication.owned.get("manager", {})
+        if run_id:
+            records = [self.index.native.read(self.day, "manager", slot, publication_id=run_id) for slot in candidates]
+        else:
+            records = list(candidates.values())
+        chosen = next((record for record in reversed(records) if record and
+                       (not phase or record["payload"]["phase"] == phase.upper())), None)
+        if chosen is None:
+            return {**self.metadata, "date": self.compact, "status": "CANNOT_CONFIRM", "lanes": {},
+                    "versions": [], "cannot_confirm": ["NATIVE_MANAGER_PUBLICATION_UNAVAILABLE"]}
+        lanes = chosen["payload"]["lanes"]
+        return {**self.metadata, "date": self.compact, "status": "READY" if all(
+                    item["status"] != "CANNOT_CONFIRM" for item in lanes.values()) else "PARTIAL",
+                "run_id": chosen["publication_id"], "scheduler_run_id": chosen["run_id"],
+                "phase": chosen["payload"]["phase"], "stage_publication_id": chosen["payload"]["stage_publication_id"],
+                "lanes": {lane: lanes[lane]} if lane in lanes else lanes if not lane else {},
+                "versions": [{"phase": rec["payload"]["phase"], "run_id": rec["publication_id"],
+                              "observed_at": rec["observed_at"]} for rec in records if rec]}
+
+    def stock(self, symbol: str, stage=None):
+        ordered = sorted(self.publication.owned_stages, key=STAGE_CLOCKS.get, reverse=True)
+        stages = [stage] if stage else ordered
+        selection = next((item for key in stages if (item := VerticalReads(self.publication, key).stock(symbol))), None)
+        records = self.publication.owned.get("stocks", {})
+        extras = next((row for record in reversed(records.values()) for row in record["payload"]["rows"]
+                       if row["symbol"] == symbol), {})
+        research = self.research()
+        events = [event for event in research["stock_research_timeline"] if event.get("stock_code") == symbol]
+        selection = selection or {"stage_selection": None, "research_events": events,
+                                  "research_event_count": len(events) if self.publication.research else None}
+        return {**selection, **self.metadata, "symbol": symbol,
+                "status": "READY" if extras or selection.get("stage_selection") or events else "CANNOT_CONFIRM",
+                "market": "HK" if symbol.endswith(".HK") else "A", "f10": extras.get("f10"),
+                "score": extras.get("score"), "bars": extras.get("bars"), "cutoff_at": extras.get("cutoff_at"),
+                "tracking_clues": extras.get("tracking_clues"),
+                "cannot_confirm": [] if extras else ["NATIVE_STOCK_AUXILIARY_EVIDENCE_UNAVAILABLE"]}
+
+    def review(self, complete=None) -> dict:
+        snapshots = self.publication.owned.get("review", {})
+        close = snapshots.get("close")
+        if close:
+            complete = close["payload"]
+        target_stage = (max(self.publication.owned_stages, key=STAGE_CLOCKS.get)
+                        if self.publication.owned_stages else "STAGE_0935_0940")
+        report = VerticalReads(self.publication, target_stage).review(complete)
+        hk = report["market_reviews"].get("HK", {})
+        if isinstance(model := hk.get("model_selection_review"), dict):
+            hk["model_selection_review"] = summarize_hk_review(model)
+        if not self.publication.owned:
+            return report
+        current = report["intraday_research"]
+        bound_slots = {time: snapshots[time.replace(":", "")]["payload"] for time in _REVIEW_CLOCKS
+                       if time.replace(":", "") in snapshots}
+        current.update(evidence={"verified_slots": list(bound_slots)}, expected_slots=list(_REVIEW_CLOCKS),
+                       slots=[{"slot": time, **payload} for time, payload in bound_slots.items()],
+                       missing_slots=[time for time in _REVIEW_CLOCKS if time not in bound_slots])
+        return report
+
+    def preopen(self, executions: list[dict]) -> dict:
+        record = self.publication.owned.get("preopen", {}).get("0700")
+        payload = record["payload"] if record else {}
+        slot = next((item for item in executions if item["slot_id"] == "slot_1_preopen_research"), None)
+        required = ("materials", "announcements", "morning_news", "us_market")
+        gaps = [f"PREOPEN_{key.upper()}_EVIDENCE_UNAVAILABLE" for key in required if payload.get(key) is None]
+        return {**self.metadata, "status": "CANNOT_CONFIRM" if gaps else "READY",
+                "execution_ref": slot["execution_ref"] if slot else None, "slot": slot,
+                "sources": payload, "cannot_confirm": gaps}
+
+    def workflow(self, key: str, *, symbol=None, stage=None) -> dict:
+        if key == "selection":
+            payload = {"stage": self.stage(stage), "pools": self.pools(limit=200, offset=0, page=1),
+                       "manager": self.manager()}
+        elif key == "stock":
+            payload = {"stock": self.stock(symbol, stage) if symbol else None}
+        elif key == "research":
+            payload = {"lane": self.research(), "clues": self.research_items("stock-clues", 50),
+                       "cards": self.research_items("machine-cards", 50)}
+        else:
+            payload = {"review": self.review()}
+        return {**self.metadata, "workflow": key, "title": WORKFLOWS[key], "data": payload}
+
+
+def read_sop(root: Path, document: str) -> dict:
+    key = _SOP_ALIASES.get(document, document)
+    name = _SOP_DOCUMENTS.get(key)
+    path = root / name if name else None
+    if path is None or path.resolve() != path or not path.is_file():
+        return {**READ_ONLY, "doc_id": key, "status": "CANNOT_CONFIRM", "reason": "SOP_DOCUMENT_UNAVAILABLE"}
+    with path.open("rb") as handle:
+        raw = handle.read(2 * 1024**2 + 1)
+    if not raw or len(raw) > 2 * 1024**2:
+        return {**READ_ONLY, "doc_id": key, "status": "CANNOT_CONFIRM", "reason": "SOP_DOCUMENT_SIZE_UNVERIFIED"}
+    digest = sha256(raw).hexdigest()
+    return {**READ_ONLY, "status": "READY", "doc_id": key, "document": name,
+            "content": raw.decode("utf-8"), "sha256": digest,
+            "updated_at": datetime.fromtimestamp(path.stat().st_mtime, ZONE).isoformat()}
+
+
+def schedule_registrations(logs: Path, day: str) -> dict:
+    """Logical rows carry same-window receipts. Host process health stays independently unknown."""
+    timeline, registrations = {}, {}
+    prefix = logs / "daily_windows"
+    safe_day = match_trade_date(day)
+    for path in sorted(prefix.glob(f"{safe_day}_*.jsonl")):
+        if path.resolve() != path or not re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{4}\.jsonl", path.name):
+            continue
+        try:
+            from v4_core.runner.state import last_window_record
+
+            with path.open("rb") as handle:
+                record, _ = last_window_record(handle)
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict) and record.get("trade_date") == safe_day and record.get("schedule_status"):
+            clock = path.stem[-4:]
+            timeline[f"{clock[:2]}:{clock[2:]}"] = record
+    for (hour, minute), stage in MAIN_STAGES.items():
+        clock = f"{hour:02d}:{minute:02d}"
+        run = timeline.get(clock, {})
+        workload = run.get("workload") or {}
+        folded = (run.get("paired_workloads") or {}).get("folded_tasks", {})
+        scopes = [(stage.stage_id, clock, workload)] + [(task.name, task.verify_at, folded.get(task.name, {}))
+                                                       for task in stage.tasks]
+        for key, due, facts in scopes:
+            work_id = key if key == stage.stage_id else f"{stage.stage_id}/{key}"
+            registrations[work_id] = {
+                "workload_id": work_id, "enabled": True, "stage_id": stage.stage_id,
+                "graph_task_spec_id": work_id, "legacy_task_id": work_id, "execution_allowed": True,
+                "owner": "v4_core.workflow_owner", "status": facts.get("status", run.get("schedule_status", "SCHEDULED")),
+                "last_run": facts.get("finished_at") or run.get("recorded_at"),
+                "next_due": due, "receipt_path": f"daily_windows/{safe_day}_{hour:02d}{minute:02d}.jsonl" if run else None,
+            }
+    return {"registrations": list(registrations.values()), "timeline": timeline}

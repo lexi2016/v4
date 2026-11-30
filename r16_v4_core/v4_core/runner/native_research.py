@@ -45,7 +45,7 @@ def _row_time(value: Any, fallback: Any) -> str:
 
 def _rows(payload: dict, key: str, date: str) -> list[dict]:
     values = payload.get(key)
-    require(isinstance(values, list) and values, f"NATIVE_{key.upper()}_UNAVAILABLE")
+    require(isinstance(values, list), f"NATIVE_{key.upper()}_UNAVAILABLE")
     require(all(isinstance(row, dict) and iso_date(row.get("trade_date")) == date for row in values),
             f"NATIVE_{key.upper()}_DATE_MISMATCH")
     return values
@@ -79,9 +79,10 @@ def build_hourly_archive(
     payload = mapping(source_file.json(), "HOURLY_NATIVE_SOURCE_INVALID")
     day = inputs.trade_date
     compact = day.replace("-", "")
+    slot = entry.get("slot", "1900")
     manifest = mapping(payload.get("source_manifest"), "HOURLY_NATIVE_SOURCE_MANIFEST_UNAVAILABLE")
     require(iso_date(payload.get("trade_date")) == iso_date(manifest.get("trade_date")) == day
-            and payload.get("slot") == manifest.get("hourly_slot") == "1900"
+            and payload.get("slot") == manifest.get("hourly_slot") == slot
             and payload.get("default_status") == "RESEARCH_ONLY" and payload.get("write_policy") == "read_only"
             and payload.get("buy_gate_effect") == payload.get("live_order_effect") == "none",
             "HOURLY_NATIVE_IDENTITY_OR_SAFETY_MISMATCH")

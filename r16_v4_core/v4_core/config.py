@@ -22,14 +22,22 @@ class V4Config:
     api_host: str = "127.0.0.1"
     api_port: int = 8873
     log_retention_days: int = 30
+    enable_native_workflows: bool = False
 
     @classmethod
-    def from_env(cls, base_dir: str | Path | None = None, *, api_port: int | None = None) -> "V4Config":
+    def from_env(cls, base_dir: str | Path | None = None, *, api_port: int | None = None,
+                 enable_native_workflows: bool | None = None) -> "V4Config":
         root = Path(base_dir or os.environ.get("V4_CORE_HOME", Path.cwd() / "v4_data")).resolve()
         data_dir = root / "data"
         port = int(os.environ.get("V4_API_PORT", "8873")) if api_port is None else api_port
         if not 1 <= port <= 65535:
             raise ValueError("API port must be in the range 1–65535")
+        if enable_native_workflows is None:
+            enable_native_workflows = (
+                port == 18874 and os.environ.get("V4_ACT032_NATIVE_MODE") == "1"
+            ) or (
+                port == 18875 and os.environ.get("V4_ACT032_TEST_MODE") == "1"
+            )
         return cls(
             base_dir=root,
             data_dir=data_dir,
@@ -40,7 +48,12 @@ class V4Config:
             api_host=os.environ.get("V4_API_HOST", "127.0.0.1"),
             api_port=port,
             log_retention_days=int(os.environ.get("V4_LOG_RETENTION_DAYS", "30")),
+            enable_native_workflows=enable_native_workflows,
         )
+
+    @property
+    def native_workflows(self) -> bool:
+        return self.api_host == "127.0.0.1" and self.api_port in {18874, 18875} and self.enable_native_workflows
 
     def ensure_dirs(self) -> None:
         for path in (self.base_dir, self.data_dir, self.bars_dir, self.logs_dir):

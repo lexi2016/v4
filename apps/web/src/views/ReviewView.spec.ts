@@ -36,7 +36,7 @@ const payload = {
     },
     HK: { market: "HK", model_selection_review: {
       status: "MODEL_REVIEW_READY", primary_kpi: "全港股通收盘涨幅Top20覆盖率",
-      models: { "0.2_prob_active": { selected_count: 100, hit_count: 3 } },
+      models: { "0.2_prob_active": { evidence_status: "READY", selected_count: 100, hit_count: 3 } },
       stage_union: { selected_count: 17, hit_count: 2 }, row_counts: { close_top20: 20, stage_rows: 17 },
       top20_attribution: [{ rank: 1, code: "HK.00325", name: "布鲁可", pct_chg_close: 15.9343, model_0_2_hit: true, stage_union_hit: false, classification: "model_only" }],
       cannot_confirm: ["HK_GAP"],
@@ -156,7 +156,8 @@ describe("ReviewView", () => {
     expect(screen.getByText("布鲁可")).toBeTruthy();
     expect(screen.getByText("仅0.2")).toBeTruthy();
     expect(screen.queryByText("AI mainline")).toBeNull();
-    expect(within(container as HTMLElement).getByText(/production_allowed=false/)).toBeTruthy();
+    const safety = within(container as HTMLElement).getAllByText(/production_allowed=false/);
+    expect(safety.some((node) => node.textContent?.includes("orders_sent=false"))).toBe(true);
     expect(screen.getByText("a".repeat(64))).toBeTruthy();
   });
 
