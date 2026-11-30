@@ -6,6 +6,8 @@ import json
 
 from fastapi import APIRouter, HTTPException, Query
 
+from v4_core.read_models.workbench_native import read_workbench, top200_view
+from v4_core.contracts.publication import trade_date
 from v4_core.storage.db import V4Store
 
 
@@ -18,11 +20,22 @@ def _to_bool_eligibility(val: object) -> bool:
     return s in {"1", "true", "yes", "eligible_daily_close", "eligible"}
 
 
-def build_top200_router(store: V4Store) -> APIRouter:
+def build_top200_router(store: V4Store, publication_index=None) -> APIRouter:
     router = APIRouter(prefix="/api/v4/research", tags=["research-top200"])
 
     @router.get("/workbench/days/{source_date}/top200")
     def get_top200(source_date: str, revision: str | None = Query(default=None)):
+        if publication_index is not None:
+            try:
+                exact = trade_date(source_date) == source_date
+            except ValueError:
+                exact = False
+            if exact and (record := read_workbench(publication_index, source_date, revision)):
+                return top200_view(record)
+            if exact and publication_index.native.read(source_date, "pool", "d1", publication_id=revision):
+                return {"source_date": source_date, "status": "CANNOT_CONFIRM_NOT_MATERIALIZED",
+                        "top200": [], "RESEARCH_ONLY": True, "production_allowed": False,
+                        "buy_gate_updated": False, "orders_sent": False}
         rows = store.get_top200(source_date)
         if not rows:
             raise HTTPException(status_code=404, detail=f"TOP200_NOT_PUBLISHED:{source_date}")

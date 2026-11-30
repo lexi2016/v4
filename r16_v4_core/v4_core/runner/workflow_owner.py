@@ -24,6 +24,7 @@ from v4_core.runner.native_capture import (
     REAL_CAPTURE, futu_close_review, replay_asof, role_cutoff, validate_capture_member,
 )
 from v4_core.runner.native_capture_scope import require_capture_config
+from v4_core.runner.native_workbench import ROLE as WORKBENCH_ROLE, prepare_workbench_product
 from v4_core.runner.native_research import build_hk_close, build_hourly_archive
 from v4_core.runner.hourly_transform import build_research_lane_snapshot
 from v4_core.runner.replay_transform import FORMAL_POOL_PROXY_SCOPE, build_daily_replay_payload
@@ -45,7 +46,7 @@ _STAGE_DERIVED_ROLES = frozenset({
 _INGRESS_ROLES = frozenset({
     *(f"stage/{key}" for key in STAGE_CLOCKS), *(f"observation/{key}" for key in STAGE_CLOCKS),
     *(f"research/{slot}" for slot in HOURLY_RESEARCH_SLOTS),
-    "pool/d1", "preopen/0700", "stocks/exact", "review/close",
+    "pool/d1", "preopen/0700", "stocks/exact", "review/close", WORKBENCH_ROLE,
     *_STAGE_DERIVED_ROLES, "announcements/exact",
 })
 
@@ -325,7 +326,9 @@ class WorkflowOwner:
     def _project(self, day: str, role: str, binding: dict, asof: datetime) -> tuple[str, str, dict, str]:
         kind, slot = role.split("/", 1)
         source, digest = self._source(day, role, binding, asof)
-        if kind in {"stage", "observation"}:
+        if role == WORKBENCH_ROLE:
+            payload, _ = prepare_workbench_product(self.config, day, source, digest)
+        elif kind in {"stage", "observation"}:
             payload = _stage(day, slot, source, asof, afterfact=kind == "observation")
         elif kind == "pool" and slot == "d1":
             if source.get("native_d1_inputs") is not None:
@@ -694,7 +697,7 @@ class WorkflowOwner:
             kind, slot = role.split("/")
             clock = STAGE_CLOCKS.get(slot, "").replace(":", "") if kind in {"stage", "observation"} else slot
             clock = {"pool/d1": "0925", "preopen/0700": "0700", "review/close": "2115", "stocks/exact": "1540",
-                     "announcements/exact": "2115"}.get(role, clock)
+                     "announcements/exact": "2115", WORKBENCH_ROLE: "1610"}.get(role, clock)
             if scheduled_clock and clock != scheduled_clock:
                 continue
             if clock.isdecimal() and clock > bounded_clock:
@@ -714,6 +717,8 @@ class WorkflowOwner:
                     gaps[role] = "CURRENT_WINDOW_PUBLICATION_NOT_BOUND"
                     continue
                 published.append({key: record[key] for key in ("kind", "slot", "run_id", "publication_id", "input_sha256")})
+                if role == WORKBENCH_ROLE and record["payload"]["status"] == "PARTIAL":
+                    gaps[role] = ",".join(record["payload"]["cannot_confirm"]) or "WORKBENCH_PARTIAL"
             except (EvidenceError, OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
                 gaps[role] = str(exc)
         return {"trade_date": day, "status": "PARTIAL" if published and gaps else "READY" if published else "CANNOT_CONFIRM",

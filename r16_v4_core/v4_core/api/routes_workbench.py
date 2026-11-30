@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 from v4_core.api.workflows import stock_symbol, workflow_reads
 from v4_core.api.workbench_formula_groups import FORMULA_LABELS, list_formula_days, read_formula_day
+from v4_core.read_models import workbench_native
 from v4_core.runner.slots import SIX_SLOT_DEFS
 from v4_core.runner.state import json_bytes
 from v4_core.contracts.publication import trade_date
@@ -222,10 +223,23 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
     router = APIRouter(prefix="/api/v4/research", tags=["research-workbench"])
     formula_root = store.db_path.parent / "workbench_formula_groups"
 
+    def isolated_day(source_date, revision=None):
+        if not default_ui_compat or not _canonical_source_date(source_date):
+            return None
+        real = workbench_native.read_workbench(publication_index, source_date, revision)
+        if real is not None:
+            return workbench_native.day_view(real)
+        prior = publication_index.native.read(source_date, "pool", "d1", publication_id=revision)
+        return _native_workbench_day(prior, store.get_slot_executions(source_date)) if prior else None
+
     @router.get("/workbench/days/{source_date}")
     def get_workbench_day(source_date: str, revision: str | None = Query(default=None)):
         if not _canonical_source_date(source_date):
             raise HTTPException(status_code=404, detail=f"WORKBENCH_DATE_NOT_MATERIALIZED:{source_date}")
+        if default_ui_compat:
+            native_record = workbench_native.read_workbench(publication_index, source_date, revision)
+            if native_record is not None:
+                return workbench_native.day_view(native_record)
         formula_day = read_formula_day(formula_root, source_date)
         if formula_day is not None:
             if revision is not None and revision != formula_day["revision"]:
@@ -359,6 +373,10 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         market: str = Query(default="A"),
         limit: int = Query(default=120),
     ):
+        if default_ui_compat and _canonical_source_date(source_date):
+            record = workbench_native.read_workbench(publication_index, source_date, revision)
+            if record is not None:
+                return workbench_native.native_daily_chart(publication_index, record, stock_symbol(symbol), limit)
         payload = _build_chart_response(store, symbol, market, source_date, limit)
         payload["revision"] = revision
         return payload
@@ -381,6 +399,13 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         revision: str | None = Query(default=None),
         market: str = Query(default="A"),
     ):
+        if default_ui_compat and _canonical_source_date(source_date):
+            record = workbench_native.read_workbench(publication_index, source_date, revision)
+            if record is not None:
+                canon = stock_symbol(symbol)
+                return {**workbench_native.day_identity(record), "symbol": canon,
+                        "name": record["payload"]["security_names"].get(canon), "status": "CANNOT_CONFIRM",
+                        "cannot_confirm": ["BOUND_SINGLE_STOCK_RESEARCH_UNAVAILABLE"], **workbench_native.SAFETY_FLAGS}
         if native:
             exact = bound_stock(source_date, symbol, revision)
             identity = exact["publication_id"]
@@ -469,12 +494,23 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
 
     @router.get("/workbench/days/{source_date}/context")
     def get_workbench_context(source_date: str, revision: str | None = Query(None)):
+        if day := isolated_day(source_date, revision):
+            keys = ("source_date", "observation_date", "generation", "revision", "input_sha256", "numeric_manifest")
+            return workbench_native.context_view({key: day[key] for key in keys})
         scores = store.get_workbench_scores(source_date)
         return {**current_lineage(source_date, scores, revision), "workbench_count": len(scores),
                 "slot_executions": store.get_slot_executions(source_date), "RESEARCH_ONLY": True}
 
     @router.get("/workbench/days/{source_date}/company/{symbol}")
     def get_workbench_company(source_date: str, symbol: str, revision: str | None = Query(default=None)):
+        if default_ui_compat and _canonical_source_date(source_date):
+            record = workbench_native.read_workbench(publication_index, source_date, revision)
+            if record is not None:
+                canon = stock_symbol(symbol)
+                return {"schema": "V4_RECEIVED_COMPANY_VIEW_V1", **workbench_native.day_identity(record),
+                        "symbol": canon, "display_name": record["payload"]["security_names"].get(canon),
+                        "status": "CANNOT_CONFIRM", "business": {}, "facts": [],
+                        "cannot_confirm": ["BOUND_COMPANY_EVIDENCE_UNAVAILABLE"], **workbench_native.SAFETY_FLAGS}
         canon = normalize_symbol(symbol) or symbol
         name = store.resolve_security_name(source_date, canon) or canon
         materials = store.query_research_materials(trade_date=source_date, symbol=canon, limit=20)
@@ -491,6 +527,13 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
 
     @router.get("/workbench/days/{source_date}/f10/{symbol}")
     def get_workbench_f10(source_date: str, symbol: str, revision: str | None = Query(default=None)):
+        if default_ui_compat and _canonical_source_date(source_date):
+            record = workbench_native.read_workbench(publication_index, source_date, revision)
+            if record is not None:
+                canon = stock_symbol(symbol)
+                return {**workbench_native.day_identity(record), "symbol": canon,
+                        "display_name": record["payload"]["security_names"].get(canon), "status": "CANNOT_CONFIRM",
+                        "f10": None, "cannot_confirm": ["BOUND_F10_EVIDENCE_UNAVAILABLE"], **workbench_native.SAFETY_FLAGS}
         if native:
             exact = bound_stock(source_date, symbol, revision)
             f10 = exact["f10"]
@@ -514,6 +557,12 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
     @router.get("/workbench/days/{source_date}/observations")
     def get_workbench_observations(source_date: str, observation_date: str | None = Query(None),
                                    revision: str | None = Query(None)):
+        if day := isolated_day(source_date, revision):
+            try:
+                requested = trade_date(observation_date) if observation_date is not None else None
+            except ValueError as exc:
+                raise HTTPException(422, detail="WORKBENCH_OBSERVATION_DATE_INVALID") from exc
+            return workbench_native.observations_view(day, requested)
         scores = store.get_workbench_scores(source_date)
         lineage = current_lineage(source_date, scores, revision)
         if observation_date is not None and observation_date.replace("-", "") != lineage["observation_date"].replace("-", ""):
@@ -567,16 +616,24 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
     def get_workbench_history():
         formula_days = list_formula_days(formula_root)
         sqlite_dates = {source_date for source_date in store.list_workbench_dates() if _canonical_source_date(source_date)}
+        workbench_days = {}
         native_days = {}
         if default_ui_compat:
+            for day in publication_index.native.dates_for(workbench_native.KIND, workbench_native.SLOT):
+                if record := workbench_native.read_workbench(publication_index, day):
+                    workbench_days[day] = workbench_native.day_identity(record)
             for day in publication_index.native.dates_for("pool", "d1"):
                 if day not in formula_days and day not in sqlite_dates:
                     record = publication_index.native.read(day, "pool", "d1")
                     if record is not None:
                         native_days[day] = record["publication_id"]
-        dates = sorted(sqlite_dates | formula_days.keys() | native_days.keys(), reverse=True)
+        dates = sorted(sqlite_dates | formula_days.keys() | native_days.keys() | workbench_days.keys(), reverse=True)
         days = []
         for source_date in dates:
+            if native_day := workbench_days.get(source_date):
+                days.append({key: native_day[key] for key in ("source_date", "observation_date", "revision")}
+                            | {"observation_date_basis": "PINNED_NATIVE_SESSION_INPUT"})
+                continue
             formula_day = formula_days.get(source_date)
             if formula_day is not None:
                 days.append({

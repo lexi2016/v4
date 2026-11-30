@@ -848,6 +848,11 @@ def main(argv: list[str] | None = None) -> int:
     p_collect.add_argument("--materialize", action="store_true", help="Run the existing owner at the actual time, replay admitted inputs without acquisition flags")
     p_collect.add_argument("--prepare-d1", action="store_true", help="Prepare one verified next-session D-1 pool without recording a natural run")
 
+    p_workbench = sub.add_parser("materialize-native-workbench", help="Materialize one digest-pinned close session")
+    p_workbench.add_argument("--date", required=True)
+    p_workbench.add_argument("--home", required=True)
+    p_workbench.add_argument("--input-sha256", required=True)
+
     p_native_backfill = sub.add_parser("backfill-native", help="Replay exact-date admitted data without live acquisition")
     p_native_backfill.add_argument("--date", required=True)
     p_native_backfill.add_argument("--home", required=True)
@@ -953,6 +958,18 @@ def main(argv: list[str] | None = None) -> int:
             result = {"status": "CANNOT_CONFIRM", "reason": str(exc)}
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result.get("drop_sha256") or result.get("admission") == "EXISTING_VERIFIED" else 2
+    if args.cmd == "materialize-native-workbench":
+        from v4_core.runner.native_capture_scope import require_capture_home
+        from v4_core.runner.native_workbench import materialize_workbench
+
+        try:
+            home = require_capture_home(args.home, args.date)
+            cfg = V4Config.from_env(home, api_port=18874, enable_native_workflows=True)
+            result = materialize_workbench(cfg, args.date, args.input_sha256)
+        except (EvidenceError, OSError, ValueError, TypeError, KeyError, WriterBusy) as exc:
+            result = {"status": "CANNOT_CONFIRM", "reason": str(exc)}
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result["status"] == "READY" else 2
     if args.cmd == "backfill-native":
         from v4_core.runner.native_capture import replay_native_inputs
         from v4_core.runner.native_capture_scope import require_capture_home

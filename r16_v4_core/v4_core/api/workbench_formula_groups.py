@@ -9,13 +9,9 @@ import re
 from typing import Any
 
 
-FORMULA_LABELS = {"b23_entry": "192选股", "pb2_confirm": "回测选股"}
-APPROVED_FORMULA_SHA256 = {
-    "b23_entry": "7834657819023edfbe5c77628e478c0fca996e728689b7dcc609f3a8c3254581",
-    "pb2_confirm": "f7b5f5a543325c2e681671ca23c4039cb9cf6749931eb7c262b36e77d38a2307",
-}
+from v4_core.contracts.workbench import APPROVED_FORMULA_SHA256, FORMULA_LABELS, SAFETY_FLAGS
+
 ASSETS = frozenset({"owner_pointer.json", "owner_artifact.json", "owner_receipt.json", "numeric_manifest.json", "visible_scope.json"})
-SAFETY_FLAGS = {"RESEARCH_ONLY": True, "production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
 
 
 def _require(condition: object) -> None:

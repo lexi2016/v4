@@ -10,7 +10,7 @@ SHA256 = re.compile(r"[a-f0-9]{64}")
 SAFE = {"production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
 EXECUTION_MODES = frozenset({"NATURAL", "BACKFILL", "RECOVERY"})
 PRODUCTS = frozenset({"stage", "observation", "research", "pool", "manager", "review", "stocks", "preopen",
-                      "announcements"})
+                      "announcements", "workbench"})
 STAGE_CLOCKS = {
     "STAGE_0925": "09:25", "STAGE_0930_0935": "09:35", "STAGE_0935_0940": "09:40",
     "STAGE_0940_0945": "09:45", "STAGE_0945_1030": "10:30", "STAGE_1300_1315": "13:15",

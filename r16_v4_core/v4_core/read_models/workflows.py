@@ -7,6 +7,7 @@ import re
 from v4_core.contracts.native_stock_evidence import native_stock_evidence, post_close_quote
 from v4_core.contracts.workflows import SAFE, STAGE_CLOCKS, WORKFLOWS, ZONE, timestamp
 from v4_core.read_models.vertical import VerticalReads
+from v4_core.read_models.workbench_native import read_workbench
 from v4_core.read_models.review_evidence import summarize_hk_review
 from v4_core.runner.native_d1 import POOL_MARKETS
 from v4_core.runner.schedule import MAIN_STAGES
@@ -69,6 +70,7 @@ class WorkflowReads:
         groups = record["payload"]["pools"]
         start = offset if offset > 0 else max(0, (page - 1) * limit)
         all_rows, market_rows, pools, pool_pages = [], {"A": {}, "HK": {}}, [], {}
+        name_records = {}
         for lane, data in groups.items():
             market = data["market"]
             items = []
@@ -77,6 +79,20 @@ class WorkflowReads:
                 row = {**selected, "canonical_symbol": code, "display_name": selected["name"], "pool_name": lane,
                        "status": "READY", "source_launch": {"input_sha256": record["input_sha256"],
                                                             "publication_id": record["publication_id"]}}
+                if lane == "a_share_main_pool" and row.get("name") in (None, "", code, code.split(".", 1)[0]):
+                    signal = selected.get("signal_date")
+                    if signal is not None:
+                        prior = match_trade_date(signal)
+                        if prior not in name_records:
+                            candidate = read_workbench(self.index, prior)
+                            name_records[prior] = candidate if candidate and candidate["payload"]["observation_date"] == self.day else None
+                        names = name_records[prior]
+                        if names and (name := names["payload"]["security_names"].get(code)):
+                            row.update(name=name, display_name=name, name_evidence={
+                                "signal_date": prior,
+                                "publication_id": names["publication_id"],
+                                "master_sha256": names["payload"]["source_refs"]["security_master"]["sha256"],
+                            })
                 items.append(row)
                 old = market_rows[market].get(code)
                 if old:
