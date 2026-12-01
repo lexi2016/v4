@@ -3,6 +3,7 @@ from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import pytest
@@ -11,6 +12,7 @@ from v4_core.api.app import create_app
 from v4_core.config import V4Config
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workflows import SAFE, STAGE_CLOCKS, WORKFLOWS, ZONE
+from v4_core.read_models.review_evidence import bind_hk_close_observation
 from v4_core.runner.workflow_owner import WorkflowOwner
 from v4_core.strategies.manager_oversold import PRICE40_RULES_VERSION
 
@@ -246,6 +248,62 @@ def test_hk_close_joins_natural_stage_and_leaves_model_without_pit_unknown(tmp_p
     assert hk["models"]["0.2_prob_active"]["hit_count"] is None
     assert hk["top20_attribution"][0]["model_0_2_hit"] is None
     assert hk["top20_attribution"][0]["stage_union_hit"] is True
+
+
+def test_hk_top20_observation_attributes_exact_membership_and_retains_unknowns():
+    day = "2026-11-30"
+    top = [{"code": f"HK.{i:05d}", "rank": i, "name": f"Stock {i}", "pct_chg_close": 21 - i}
+           for i in range(1, 21)]
+    report = {"close_top20": top, "stage_union": {"evidence_status": "CANNOT_CONFIRM"}}
+    stages = set(tuple(STAGE_CLOCKS)[:-1])
+    incomplete_stages = {}
+    model_gaps = []
+
+    def read(trade_day, kind, role):
+        assert trade_day == day
+        if kind == "pool":
+            assert role == "d1"
+            group = {
+                "status": "READY",
+                "cannot_confirm": model_gaps,
+                "source_binding": {"role": "HK_CONNECT_D1_TOP100_0_2", "source_sha256": "a" * 64,
+                                   "receipt_sha256": "b" * 64, "signal_date": "2026-11-27"},
+                "rows": [{"symbol": f"{i:05d}.HK", "target_date": day} for i in (1, 2, *range(21, 119))],
+            }
+            return {"payload": {"pools": {"hk_connect_pool": group}}, "publication_id": "pool",
+                    "execution_mode": "NATURAL"}
+        if role in stages:
+            completeness, gaps = incomplete_stages.get(role, ("READY", []))
+            group = {"data_origin": "NATIVE_RAW_RANKED", "cutoff_at": f"{day}T{STAGE_CLOCKS[role]}:00+08:00",
+                     "data_completeness": completeness, "gaps": gaps,
+                     "rows": [{"symbol": "00001.HK", "rank": 1}, {"symbol": "00003.HK", "rank": 2}]}
+            return {"payload": {"markets": {"HK": group}}, "publication_id": role, "input_sha256": "c" * 64,
+                    "execution_mode": "BACKFILL", "run_id": role}
+
+    index = SimpleNamespace(native=SimpleNamespace(read=read))
+    complete = bind_hk_close_observation(report, index, day)
+    rows = complete["top20_attribution"]
+    assert len(rows) == 20
+    assert rows[0] == {**top[0], "model_0_2_hit": True, "stage_union_hit": True, "classification": "shared"}
+    assert [row["classification"] for row in rows[:4]] == ["shared", "model_only", "stage_only", "neither"]
+    assert complete["attribution_evidence_status"] == "PARTIAL_RESEARCH_ONLY"
+    assert complete["stage_union"] == report["stage_union"]
+
+    first_stage = next(iter(STAGE_CLOCKS))
+    for completeness in ("PARTIAL", "READY"):
+        incomplete_stages[first_stage] = (completeness, ["OBSERVATION_ONLY"])
+        partial = bind_hk_close_observation(report, index, day)
+        assert len(partial["observed_stage_union"]["stage_ids"]) == len(stages)
+        rows = partial["top20_attribution"]
+        assert rows[0]["classification"] == "shared"
+        assert rows[1]["model_0_2_hit"] is True
+        assert rows[1]["stage_union_hit"] is None and rows[1]["classification"] is None
+
+    stages.remove(first_stage)
+    model_gaps.append("MODEL_SOURCE_NOT_COMPLETE")
+    rows = bind_hk_close_observation(report, index, day)["top20_attribution"]
+    assert rows[0]["model_0_2_hit"] is None and rows[0]["stage_union_hit"] is True
+    assert rows[1]["stage_union_hit"] is None and rows[1]["classification"] is None
 
 
 def test_manager_oversold_raw_production_and_historical_reopen(tmp_path):
