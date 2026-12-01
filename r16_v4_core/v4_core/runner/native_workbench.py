@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from hashlib import sha256
+import json
 import math
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ from v4_core.publications import NativePublications, read_json_file
 from v4_core.qfq.engine import ex_rights_reference_close
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.state import ConcurrentHistoryChange, file_identity, json_bytes, publish_json, writer_lease
+from v4_core.strategies.workbench_score import score_symbol_from_bars
 
 INPUT_SCHEMA = "v4.native_workbench_session_input.v1"
 _SYMBOL = re.compile(r"\d{6}\.(SH|SZ|BJ)")
@@ -80,7 +82,7 @@ def _validate_input(value, day):
         raise ValueError("WORKBENCH_EVALUATOR_OR_ADJUSTMENT_PROVENANCE_UNBOUND")
     if not isinstance(value.get("rows"), list) or not value["rows"]:
         raise ValueError("WORKBENCH_SESSION_ROWS_UNAVAILABLE")
-    session_rows, candidates, quote_rows, names = {}, [], [], {}
+    session_rows, candidates, quote_rows, names, close_reference = {}, [], [], {}, {}
     for row in value["rows"]:
         symbol = _code(row["symbol"])
         if symbol in session_rows:
@@ -109,6 +111,9 @@ def _validate_input(value, day):
             reference = _number(reference, positive=True)
             quote_rows.append({"symbol": symbol, "name": name or symbol, "close": close, "amount_cny": amount,
                                "change_pct": (close / reference - 1) * 100, "reference_pre_close": reference})
+        if "TRUE" in states.values():
+            close_reference[symbol] = {"symbol": symbol, "price": close, "amount_source": amount,
+                                       "change_percent_source": (close / reference - 1) * 100 if reference else None}
         session_rows[symbol] = {"close": close, "amount_cny": amount, "group_states": states}
 
     counts = {group: sum(row["group_states"][group] == "TRUE" for row in candidates) for group in FORMULA_LABELS}
@@ -120,7 +125,7 @@ def _validate_input(value, day):
               for rank, row in enumerate(quote_rows[:200], 1)]
     histories = {symbol: _validated_history(symbol, bars, session_rows[symbol], day)
                  for symbol, bars in value.get("history", {}).items()}
-    return observation, refs, candidates, counts, top200, names, histories, len(session_rows), len(quote_rows)
+    return observation, refs, candidates, counts, top200, names, histories, len(session_rows), len(quote_rows), close_reference
 
 
 class HistoryDependencyMoved(ValueError):
@@ -157,11 +162,36 @@ def _materialize_stock_checkpoint(root, day, symbol, rows, source_sha, lease):
     raise HistoryDependencyMoved(f"HISTORY_CHECKPOINT_DEPENDENCY_MOVED:{symbol}")
 
 
+def _materialize_scores(day, rows, histories, outcomes):
+    scores = {}
+    for row in rows:
+        symbol = row["symbol"]
+        history = histories.get(symbol, [])
+        if len(history) < 120 or symbol not in outcomes:
+            continue
+        bars = []
+        for index, bar in enumerate(history):
+            previous = history[index - 1]["close"] if index else None
+            bars.append({**bar, "pre_close": previous,
+                         "pct_chg": (bar["close"] / previous - 1) * 100 if previous is not None else None})
+        score = score_symbol_from_bars(day, symbol, "NATIVE_WORKBENCH", bars)
+        detail = json.loads(score.get("detail_json", "{}"))
+        if not detail.get("hold_score"):
+            continue
+        scores[symbol] = {"trade_date": day.replace("-", ""), "symbol": symbol, "hold_score": detail["hold_score"],
+                          "kb": detail["kb"], "action": detail["kb_action"], "n_structure": detail["n_structure"],
+                          "cache_identity": {"rules": detail["rule_contract_sha256"],
+                                             "history_sha256": outcomes[symbol][1],
+                                             "input_prefix_sha256": detail["input_prefix_sha256"],
+                                             "input_rows": detail["input_rows"]}}
+    return scores
+
+
 def prepare_workbench_product(cfg, day, value, source_sha):
     require_capture_config(cfg, day, roles=frozenset({ROLE}))
     if not SHA256.fullmatch(str(source_sha)):
         raise ValueError("WORKBENCH_INPUT_SHA256_INVALID")
-    observation, refs, rows, counts, top200, names, histories, nominal, eligible = _validate_input(value, day)
+    observation, refs, rows, counts, top200, names, histories, nominal, eligible, close_reference = _validate_input(value, day)
     if value.get("history_price_basis", "RAW") != "RAW" and "history" not in refs:
         raise ValueError("WORKBENCH_ADJUSTED_HISTORY_SOURCE_UNBOUND")
     assert_disk_space(cfg.base_dir, cfg.min_free_gib)
@@ -177,11 +207,15 @@ def prepare_workbench_product(cfg, day, value, source_sha):
             except HistoryDependencyMoved as exc:
                 history_gaps[symbol] = str(exc)
     group_gaps = [] if all(counts.values()) else ["WORKBENCH_REQUIRED_FORMULA_GROUPS_UNAVAILABLE"]
+    basis = value.get("history_price_basis", "RAW")
+    volume_basis = value.get("history_volume_basis", "SHARES")
+    scores = (_materialize_scores(day, rows, histories, outcomes)
+              if basis == f"QFQ_ASOF_{day.replace('-', '')}" and volume_basis == "QFQ_EVENT_VOLUME" else {})
     payload = {"schema": "v4.native_workbench_day.v1", "observation_date": observation, "rows": rows,
                "group_counts": counts, "formula_sha256": APPROVED_FORMULA_SHA256, "top200": top200,
                "security_names": names, "history_sha256": {symbol: digest for symbol, (_, digest) in outcomes.items()},
-               "history_price_basis": value.get("history_price_basis", "RAW"),
-               "history_volume_basis": value.get("history_volume_basis", "SHARES"),
+               "history_price_basis": basis, "history_volume_basis": volume_basis,
+               "close_reference": close_reference, "daily_scores": scores,
                "directory_count": nominal, "eligible_count": eligible, "source_refs": refs,
                "status": "PARTIAL" if group_gaps or history_gaps else "READY",
                "cannot_confirm": group_gaps + list(history_gaps.values()), **SAFETY_FLAGS}

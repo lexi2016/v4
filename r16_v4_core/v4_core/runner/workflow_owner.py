@@ -19,7 +19,7 @@ from v4_core.contracts.workflows import (
 )
 from v4_core.publications import NativePublications, read_json_file
 from v4_core.runner.evidence import DatedInputs, EvidenceError, FileEvidence, symbol
-from v4_core.runner.native_d1 import POOL_MARKETS as _POOL_MARKETS, PREPARED_MODE, build_d1
+from v4_core.runner.native_d1 import POOL_MARKETS as _POOL_MARKETS, PREPARED_MODE, STAGE7_POOL, build_d1, prior_session, stage7_review_pool
 from v4_core.runner.native_capture import (
     REAL_CAPTURE, futu_close_review, replay_asof, role_cutoff, validate_capture_member,
 )
@@ -49,6 +49,14 @@ _INGRESS_ROLES = frozenset({
     "pool/d1", "preopen/0700", "stocks/exact", "review/close", WORKBENCH_ROLE,
     *_STAGE_DERIVED_ROLES, "announcements/exact",
 })
+
+
+def role_window(role: str) -> str:
+    kind, slot = role.split("/")
+    if kind in {"stage", "observation"}:
+        return STAGE_CLOCKS.get(slot, "").replace(":", "")
+    return {"pool/d1": "0925", "preopen/0700": "0700", "review/close": "2115", "stocks/exact": "1540",
+            "announcements/exact": "2115", WORKBENCH_ROLE: "1610"}.get(role, slot)
 
 
 def _object(value, error: str) -> dict:
@@ -335,6 +343,17 @@ class WorkflowOwner:
                 if source.get("pools"):
                     raise ValueError("NATIVE_D1_SOURCE_AMBIGUOUS")
                 pools, rejected = build_d1(day, source["native_d1_inputs"], asof)
+                try:
+                    calendar = source["native_d1_inputs"]["calendars"]["A"]
+                    prior = prior_session(day, calendar)
+                    stage_role = "stage/STAGE_1445_1500"
+                    prior_source, prior_sha = self._source(prior, stage_role, self._manifest(prior)[stage_role], asof)
+                    pools[STAGE7_POOL] = stage7_review_pool(day, prior, prior_source, prior_sha, calendar)
+                    rejected.pop(STAGE7_POOL, None)
+                    digest = sha256(json_bytes({"source": digest, "stage7": prior_sha})).hexdigest()
+                except (EvidenceError, OSError, TypeError, ValueError, KeyError) as exc:
+                    rejected[STAGE7_POOL] = (str(exc) if isinstance(exc, (ValueError, EvidenceError))
+                                             else "D1_STAGE7_PRIOR_SESSION_SOURCE_UNAVAILABLE")
                 payload = {
                     "pools": pools,
                     "cannot_confirm": sorted(set(_POOL_MARKETS) - pools.keys()) +
@@ -573,6 +592,22 @@ class WorkflowOwner:
                 return record
         return None
 
+    def _manager_hk_pool(self, day: str, asof: datetime):
+        record = self.publications.read(day, "pool", "d1")
+        if not record or aware_timestamp(record["observed_at"]) > asof:
+            return None
+        group = record["payload"]["pools"].get("hk_connect_pool")
+        if not group or group.get("status") != "READY" or len(group["rows"]) != 100:
+            return None
+        binding = group.get("source_binding") or {}
+        if binding.get("role") != "HK_CONNECT_D1_TOP100_0_2":
+            return None
+        return {"status": "PARTIAL", "count": len(group["rows"]), "rows": group["rows"],
+                "cannot_confirm": ["MANAGER_FULL_HK_CONNECT_QUOTE_AND_STAGE_SCOPE_UNAVAILABLE"],
+                "data_origin": "NATIVE_D1_HK_MODEL_TOP100", "scope": "MODEL_TOP100_ONLY", "source_binding": binding,
+                "publication_id": record["publication_id"], "input_sha256": record["input_sha256"],
+                "execution_mode": record["execution_mode"]}
+
     def _derive_stage_role(self, day: str, role: str, asof: datetime, mode: str) -> tuple[str, str, dict, str]:
         kind, slot = role.split("/")
         cutoff = role_cutoff(day, role)
@@ -580,16 +615,31 @@ class WorkflowOwner:
         markets = stage["payload"]["markets"] if stage else {}
         raw_markets = {market: record for market, record in markets.items()
                        if record["data_origin"] == "NATIVE_RAW_RANKED"}
-        if (not raw_markets or (kind == "manager" and "HK" not in raw_markets)
-                or (mode == "NATURAL" and stage["execution_mode"] != "NATURAL")):
+        stage_usable = bool(raw_markets) and (mode != "NATURAL" or stage["execution_mode"] == "NATURAL")
+        model_pool = self._manager_hk_pool(day, asof) if kind == "manager" else None
+        if not stage_usable and not model_pool:
             raise ValueError("NATIVE_STAGE_DEPENDENCY_UNAVAILABLE")
         dependency = {
             "kind": "stage", "slot": stage["slot"], "publication_id": stage["publication_id"],
             "input_sha256": stage["input_sha256"], "execution_mode": stage["execution_mode"],
-        }
+        } if stage_usable else None
         if kind == "manager":
-            raw_stage = {**stage, "payload": {**stage["payload"], "markets": raw_markets}}
-            payload = _manager(day, slot, {}, raw_stage, cutoff)
+            if stage_usable and "HK" in raw_markets:
+                raw_stage = {**stage, "payload": {**stage["payload"], "markets": raw_markets}}
+                payload = _manager(day, slot, {}, raw_stage, cutoff)
+            elif model_pool:
+                payload = {"phase": _MANAGER_PHASE.get(slot, "INTRADAY"), "stage_publication_id": None,
+                           "lanes": {lane: _manager_unavailable(f"MANAGER_SOURCE_UNAVAILABLE:{lane}") for lane in _MANAGER_LANES}}
+            else:
+                raise ValueError("NATIVE_HK_STAGE_DEPENDENCY_UNAVAILABLE")
+            if model_pool:
+                stage_rows = {row["symbol"]: row for row in raw_markets.get("HK", {}).get("rows", [])} if stage_usable else {}
+                model_pool["stage_join_count"] = sum(row["symbol"] in stage_rows for row in model_pool["rows"])
+                model_pool["stage_publication_id"] = dependency["publication_id"] if stage_rows else None
+                model_pool["rows"] = [{**row, **{key: stage_rows[row["symbol"]].get(key) for key in
+                                                   ("stage_rtdata_score", "last_price", "current_change_pct", "data_cutoff")}}
+                                      if row["symbol"] in stage_rows else row for row in model_pool["rows"]]
+                payload["lanes"]["hk_core"] = model_pool
         else:
             payload = {"trade_date": day, "status": "PARTIAL", "summary": "阶段候选与来源证据",
                        "market_evidence": {market: {"rows": record["rows"], "row_count": len(record["rows"]),
@@ -597,7 +647,9 @@ class WorkflowOwner:
                             "cannot_confirm": record["gaps"]} for market, record in raw_markets.items()},
                        "cannot_confirm": ["INTRADAY_OUTCOME_EVIDENCE_UNAVAILABLE"], **SAFE}
         data = {"role": role, "cutoff_at": cutoff.isoformat(), "source_binding": dependency,
-                "data_origin": "NATIVE_STAGE_PUBLICATION"}
+                "data_origin": "NATIVE_STAGE_PUBLICATION" if dependency else "NATIVE_D1_HK_MODEL_TOP100"}
+        if model_pool:
+            data["model_pool_publication_id"] = model_pool["publication_id"]
         return kind, slot, {**payload, **data}, sha256(json_bytes(data)).hexdigest()
 
     def source_digest(self, day: str, role: str, *, asof: datetime) -> str | None:
@@ -631,6 +683,19 @@ class WorkflowOwner:
                 "publication_id": record["publication_id"],
                 "counts": {lane: len(value["rows"]) for lane, value in record["payload"]["pools"].items()},
                 "cannot_confirm": record["payload"]["cannot_confirm"], **SAFE}
+
+    def _supplement_stage7(self, record, payload, asof, executed_at):
+        lane = payload["pools"].get(STAGE7_POOL)
+        if (record["execution_mode"] != "NATURAL" or STAGE7_POOL in record["payload"]["pools"] or not lane):
+            return None
+        source = lane["source_binding"]
+        body = {"schema": "v4.native_d1_stage7_supplement.v1", "trade_date": record["trade_date"],
+                "base_publication_id": record["publication_id"], "stage7_source_sha256": source["source_sha256"],
+                "signal_date": source["signal_date"], "pool": lane, **SAFE}
+        digest = sha256(json_bytes(body)).hexdigest()
+        return self.publications.publish(record["trade_date"], "pool", "d1_stage7", body, input_sha256=digest,
+            observed_at=asof.isoformat(), mode="BACKFILL", run_id=f"d1-stage7-{digest[:16]}",
+            executed_at=executed_at.isoformat() if executed_at else None)
 
     @staticmethod
     def product_status(record: dict | None) -> str:
@@ -695,9 +760,7 @@ class WorkflowOwner:
                 gaps[str(role)] = "NATIVE_WORKFLOW_ROLE_UNKNOWN"
                 continue
             kind, slot = role.split("/")
-            clock = STAGE_CLOCKS.get(slot, "").replace(":", "") if kind in {"stage", "observation"} else slot
-            clock = {"pool/d1": "0925", "preopen/0700": "0700", "review/close": "2115", "stocks/exact": "1540",
-                     "announcements/exact": "2115", WORKBENCH_ROLE: "1610"}.get(role, clock)
+            clock = role_window(role)
             if scheduled_clock and clock != scheduled_clock:
                 continue
             if clock.isdecimal() and clock > bounded_clock:
@@ -717,6 +780,10 @@ class WorkflowOwner:
                     gaps[role] = "CURRENT_WINDOW_PUBLICATION_NOT_BOUND"
                     continue
                 published.append({key: record[key] for key in ("kind", "slot", "run_id", "publication_id", "input_sha256")})
+                if role == "pool/d1" and mode == "BACKFILL":
+                    if supplement := self._supplement_stage7(record, payload, asof, executed_at):
+                        published.append({key: supplement[key] for key in
+                                          ("kind", "slot", "run_id", "publication_id", "input_sha256")})
                 if role == WORKBENCH_ROLE and record["payload"]["status"] == "PARTIAL":
                     gaps[role] = ",".join(record["payload"]["cannot_confirm"]) or "WORKBENCH_PARTIAL"
             except (EvidenceError, OSError, ValueError, TypeError, AttributeError, KeyError) as exc:

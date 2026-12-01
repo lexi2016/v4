@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date as dt_date, datetime
+import os
 import uuid
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -9,7 +10,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 
 from v4_core.api.workflows import manager_envelope, workflow_reads
-from v4_core.contracts.workflows import safe_record
+from v4_core.contracts.workflows import aware_timestamp, safe_record
 from v4_core.read_models.workflows import read_sop, schedule_registrations
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.api.routes_workbench import SIX_SLOT_CONTRACT
@@ -25,6 +26,41 @@ def _catalog_date(raw: str) -> str:
     return iso.replace("-", "") if parsed.isoformat() == iso else ""
 
 
+def _runtime_identity(request: Request) -> dict:
+    fallback = {"application": "V4", "status": "CANNOT_CONFIRM", "release_id": "", "process_status": "CANNOT_CONFIRM"}
+    facts = getattr(request.app.state, "runtime_identity", None)
+    if not facts or facts.get("status") != "MANIFEST_EXECUTION_FILES_VERIFIED" or facts.get("pid") != os.getpid():
+        return fallback
+    commit = facts.get("candidate_commit_sha", "")
+    if not isinstance(commit, str) or len(commit) != 40 or any(ch not in "0123456789abcdef" for ch in commit):
+        return fallback
+    try:
+        started_at = aware_timestamp(facts.get("started_at"))
+    except ValueError:
+        return fallback
+    if started_at > datetime.now(ZoneInfo("Asia/Shanghai")):
+        return fallback
+    return {"application": "V4", "status": facts["status"], "release_id": commit[:12], "process_status": "RUNNING",
+            "pid": os.getpid(), "candidate_commit_sha": commit, "started_at": started_at.isoformat()}
+
+
+def _scheduler_registration(request: Request) -> dict | None:
+    facts = getattr(request.app.state, "scheduler_registration", None)
+    if not facts or facts.get("status") != "VERIFIED":
+        return None
+    from v4_core.runner.cli import NATURAL_SCHEDULER_LABEL, NATIVE_WORKFLOW_WINDOWS
+
+    labels = (NATURAL_SCHEDULER_LABEL, "com.lexi.v4core.r21-d30-admission-observer")
+    windows = [f"{hour:02d}:{minute:02d}" for hour, minute in NATIVE_WORKFLOW_WINDOWS]
+    jobs = facts.get("jobs")
+    if (not isinstance(jobs, list) or len(jobs) != len(labels)
+            or any(not isinstance(job, dict) or job.get("windows") != windows for job in jobs)
+            or any(job.get("label") not in labels for job in jobs)
+            or jobs[0]["label"] == jobs[1]["label"]):
+        return None
+    return {"status": "VERIFIED", "jobs": jobs, "window_count": len(windows), "verified_at": facts.get("verified_at")}
+
+
 def build_review_router(store: V4Store, publication_index=None, *, native=False, sop_root=None, default_ui_compat=False) -> APIRouter:
     router = APIRouter(tags=["review-status"])
 
@@ -33,7 +69,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         return {"status": "ready", "mode": "v4_core_single_root", "version": "4.0.0"}
 
     @router.get("/api/v1/runs/date-list")
-    def get_v1_runs_date_list(date: str | None = None):
+    def get_v1_runs_date_list(request: Request, date: str | None = None):
         if date is not None and (not date or _catalog_date(date) != date):
             raise HTTPException(422, "date must be a real calendar date in YYYYMMDD format")
         timezone = "Asia/Shanghai"
@@ -98,9 +134,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             "materialized_stage_dates": [],
             "partial_stage_dates": [],
             "blocked_stage_dates": [],
-            "runtime_identity": {
-                "application": "V4", "status": "CANNOT_CONFIRM", "release_id": "", "process_status": "CANNOT_CONFIRM",
-            },
+            "runtime_identity": _runtime_identity(request),
         }
 
     @router.get("/api/v4/runtime-graph/frontend-build")
@@ -280,6 +314,16 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         logical_rows.extend(active_registrations)
         recorded = [node for node in timeline_nodes if node["execution_ref"]]
         finished_count = sum(bool(node["finished_at"]) for node in recorded)
+        identity = _runtime_identity(request)
+        registrations = _scheduler_registration(request)
+        runtime_verified = identity["process_status"] == "RUNNING"
+        host_verified = runtime_verified and registrations is not None
+        message = (f"{len(recorded)}/{len(timeline_nodes)} stored slot records for {target_date}; process unverified")
+        if runtime_verified:
+            message = f"18874 PID {identity['pid']} · 提交 {identity['candidate_commit_sha']} · 启动 {identity['started_at']}"
+        if registrations is not None:
+            labels = "、".join(job["label"] for job in registrations["jobs"])
+            message += f" · {len(registrations['jobs'])} 项 launchd 注册，每项 {registrations['window_count']} 个窗口 · {labels}"
         return {
             "business_date": target_date,
             "logical_workload_count": len(logical_rows),
@@ -302,16 +346,18 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
                 "HK": {"status": "READY" if hk_bars else "CANNOT_CONFIRM", "bar_count": len(hk_bars)},
             },
             "scheduler_observation": {
-                "status": "CANNOT_CONFIRM",
+                "status": "VERIFIED" if host_verified else "CANNOT_CONFIRM",
                 "mode": "v4_core_single_root_6_slots",
                 "receipt_count": len(scopes.get("timeline", {})) if native else len(recorded),
-                "process_status": "CANNOT_CONFIRM",
+                "process_status": identity["process_status"],
                 "logical_row_evidence": "SQLITE_SLOT_EXECUTIONS" if recorded else "NO_SQLITE_SLOT_EXECUTIONS",
-                "message": f"{len(recorded)}/{len(timeline_nodes)} stored slot records for {target_date}; process unverified",
+                "message": message,
                 "slot_count": len(timeline_nodes),
                 "executed_slots": finished_count,
             },
-            "cannot_confirm": ["SCHEDULER_PROCESS_AND_REGISTRATION_UNVERIFIED"],
+            "runtime_identity": identity,
+            "scheduler_registration": registrations,
+            "cannot_confirm": [] if host_verified else ["SCHEDULER_PROCESS_AND_REGISTRATION_UNVERIFIED"],
             "RESEARCH_ONLY": True,
             "production_allowed": False,
             "buy_gate_updated": False,

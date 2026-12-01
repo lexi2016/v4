@@ -1,9 +1,11 @@
 """Read the isolated daily workbench revision consumed by the archived UI."""
 
 from hashlib import sha256
+from datetime import datetime
 from pathlib import Path
 
-from v4_core.contracts.workbench import FORMULA_LABELS, KIND, SAFETY_FLAGS, SLOT
+from v4_core.contracts.workbench import CONTEXT_SLOT, FORMULA_LABELS, KIND, SAFETY_FLAGS, SLOT
+from v4_core.contracts.workflows import ZONE
 from v4_core.publications import read_json_file
 from v4_core.runner.state import json_bytes
 
@@ -30,6 +32,14 @@ def day_view(record):
     rows = payload["rows"] if complete else []
     group_ref = {"path": f"v4_core://admitted/{identity['source_date']}/formula_evaluation",
                  "sha256": refs["formula_evaluation"]["sha256"]} if complete else None
+    prices = payload.get("close_reference", {})
+    price_basis = f"QFQ_ASOF_{identity['source_date'].replace('-', '')}"
+    close_reference = {"source_date": identity["source_date"], "selector": selector, "snapshot": snapshot}
+    if prices and payload.get("history_price_basis") == price_basis:
+        close_reference = {**identity, **close_reference, "schema": "V4_WORKBENCH_SOURCE_CLOSE_REFERENCE_V1",
+                           "status": "BOUND_SOURCE_CLOSE", "quote_role": "SOURCE_DATE_CLOSE_REFERENCE",
+                           "currency": "CNY", "source_asof": None, "source_asof_precision": "DATE_ONLY",
+                           "price_basis": price_basis, "amount_basis": "RAW_TURNOVER", "rows": prices, **SAFETY_FLAGS}
     return {"schema": "RESEARCH_SYSTEM_DAY_V1", **identity, "source_selector_sha256": selector["sha256"],
             "count": len(rows), "scope_count": len(rows), "rows": rows,
             "observation_date_basis": "PINNED_NATIVE_SESSION_INPUT", "formula_review": "PENDING",
@@ -38,20 +48,66 @@ def day_view(record):
                                "formula_sha256": payload["formula_sha256"],
                                "status": "READY" if complete else "CANNOT_CONFIRM_NOT_MATERIALIZED", "artifact": group_ref},
             "workflow": [], "materials": [], "reference_links": [],
-            "source_close_reference": {"source_date": identity["source_date"], "selector": selector, "snapshot": snapshot},
+            "source_close_reference": close_reference,
             "native_evidence": {"input_refs": refs, "execution_mode": record["execution_mode"]}, **SAFETY_FLAGS}
 
 
-def context_view(day):
+def _read_market_context(index, day):
+    record = index.native.read(day["observation_date"], KIND, CONTEXT_SLOT)
+    if record:
+        body = record["payload"]
+        if (body.get("schema") == "v4.native_workbench_market_context.v1"
+                and body.get("source_date") == day["source_date"] and body.get("observation_date") == day["observation_date"]
+                and body.get("workbench_input_sha256") == day["input_sha256"]):
+            return record
+    return None
+
+
+def context_view(day, index):
     markets = {name: {"status": "UNKNOWN", "summary": "当日市场来源未绑定 · CANNOT_CONFIRM"}
                for name in ("US", "JP", "KR")}
-    return {**day, "markets": markets, "us_context": {"status": "US_SESSION_UNBOUND"}, **SAFETY_FLAGS}
+    record = _read_market_context(index, day)
+    if record:
+        quotes = record["payload"]["asia"]
+        if jp := quotes.get("^N225"):
+            markets["JP"] = {**jp, "schema": "V4_WORKBENCH_JAPAN_V1", "status": "DATED_INDEX_OBSERVATION", "symbol": "JP..N225",
+                             "observation_date": day["observation_date"], "summary": f"日本日经225 {jp['change_pct']:+.2f}%",
+                             "source_time_beijing": datetime.fromisoformat(jp["source_asof"]).astimezone(ZONE).strftime("%H:%M"),
+                             "provider": "Yahoo", **SAFETY_FLAGS}
+        if all(code in quotes for code in ("^KS11", "^KQ11")):
+            korea = [quotes[code] for code in ("^KS11", "^KQ11")]
+            detail = " / ".join(f"{row['symbol']} {row['value']} ({row['change_pct']:+.6f}%)" for row in korea)
+            markets["KR"] = {"status": "DATED_INDEX_OBSERVATION", "summary": f"{detail} · 后到留档",
+                             "source_asof": " / ".join(row["source_asof"] for row in korea),
+                             "recorded_at": max(row["recorded_at"] for row in korea), "provider": "Yahoo", "rows": korea,
+                             "source": {"path": f"/publications/{day['observation_date']}/{KIND}/{CONTEXT_SLOT}/{record['publication_id']}.json",
+                                        "sha256": sha256(json_bytes(record)).hexdigest()}, **SAFETY_FLAGS}
+    return {**day, "markets": markets, "us_context": {"status": "US_SESSION_UNBOUND", "benchmark_reason": "FUTU_DATED_CLOSE_SOURCE_UNAVAILABLE"},
+            **SAFETY_FLAGS}
 
 
-def observations_view(day, requested=None):
+def observations_view(day, requested=None, *, index=None):
     keys = ("source_date", "observation_date", "generation", "input_sha256", "numeric_manifest")
     identity = {k: day.get(k) for k in keys}
     exact = requested in (None, day.get("observation_date"))
+    record = _read_market_context(index, day) if exact and index is not None else None
+    observation = record["payload"]["a_observation"] if record else None
+    if observation:
+        rows = observation["rows"]
+        observed = len(rows)
+        expected = day["scope_count"]
+        missing = expected - observed
+        snapshot = {"schema": "OBSERVATION_SNAPSHOT_VIEW_V1", **identity, "source_generation": day["generation"],
+                    "parent_admission_sha256": day["generation"], "daily_contract_sha256": record["input_sha256"],
+                    "snapshot_sha256": record["publication_id"], "recorded_at": observation["recorded_at"],
+                    "slot": datetime.fromisoformat(observation["recorded_at"]).strftime("%H%M"),
+                    "analysis_admission": "NOT_GRANTED", "formula_review": "PENDING", "context": {}, "rows": rows,
+                    "source_ref": observation["source_ref"], **SAFETY_FLAGS}
+        coverage = {"schema": "V4_WORKBENCH_OBSERVATION_COVERAGE_V1", "scope_kind": "SOURCE_PRODUCT", **identity,
+                    "status": "PARTIAL" if missing else "COMPLETE", "expected_count": expected,
+                    "observed_count": observed, "valid_count": observed, "missing_count": missing,
+                    "reasons": ["BOUNDED_NATIVE_FUTU_CAPTURE"] if missing else [], **SAFETY_FLAGS}
+        return {**identity, "status": "STORED_ONLY", "latest": snapshot, "count": observed, "coverage": coverage, **SAFETY_FLAGS}
     reasons = ["NO_BOUND_INTRADAY_SNAPSHOT" if exact else "OBSERVATION_DATE_NOT_MATERIALIZED"]
     return {**identity, "status": "UNKNOWN_NO_BOUND_INTRADAY_SNAPSHOT", "latest": None, "count": None,
             "coverage": {"schema": "V4_WORKBENCH_OBSERVATION_COVERAGE_V1", "scope_kind": "SOURCE_PRODUCT",
@@ -68,6 +124,19 @@ def top200_view(record):
             "valid_quote_count": payload["eligible_count"],
             "missing_quote_count": payload["directory_count"] - payload["eligible_count"],
             "historical_PIT": False, **SAFETY_FLAGS}
+
+
+def single_research_view(record, symbol):
+    payload = record["payload"]
+    identity = {**day_identity(record), "schema": "v4.workbench.daily_kb_research.v1", "symbol": symbol,
+                "name": payload["security_names"].get(symbol), "historical_PIT": False, **SAFETY_FLAGS}
+    row = payload.get("daily_scores", {}).get(symbol)
+    if not row or row["cache_identity"]["history_sha256"] != payload["history_sha256"].get(symbol):
+        return {**identity, "status": "CANNOT_CONFIRM", "row": None, "reason": "BOUND_SINGLE_STOCK_RESEARCH_UNAVAILABLE"}
+    rules = row["cache_identity"]["rules"]
+    return {**identity, "status": "MATERIALIZED", "row": row, "action_contract_sha256": rules["a_share_kb_action_v1.json"],
+            "hold_score_contract_sha256": rules["a_share_kb_hold_score_v1.json"],
+            "score_row_sha256": sha256(json_bytes(row)).hexdigest()}
 
 
 def native_daily_chart(index, record, symbol, limit):

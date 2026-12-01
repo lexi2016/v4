@@ -1,5 +1,6 @@
 """Date-list compatibility on an isolated r19 store."""
 from datetime import datetime
+import os
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -7,6 +8,9 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from v4_core.api.routes_review import build_review_router
+from v4_core.api.app import create_app
+from v4_core.config import V4Config
+from v4_core.runner.cli import NATURAL_SCHEDULER_LABEL, NATIVE_WORKFLOW_WINDOWS
 from v4_core.storage.db import V4Store
 
 
@@ -15,6 +19,26 @@ UNBOUND_LISTS = (
     "hk_observation_only_dates", "materialized", "partial", "blocked",
     "materialized_stage_dates", "partial_stage_dates", "blocked_stage_dates",
 )
+
+
+def test_default_navigation_and_verified_runtime_facts(tmp_path):
+    cfg = V4Config.from_env(tmp_path, api_port=18874, enable_native_workflows=True)
+    identity = {"status": "MANIFEST_EXECUTION_FILES_VERIFIED", "pid": os.getpid(),
+                "candidate_commit_sha": "a" * 40, "started_at": "2026-01-01T00:00:00+08:00"}
+    stamps = [f"{hour:02d}:{minute:02d}" for hour, minute in NATIVE_WORKFLOW_WINDOWS]
+    jobs = [{"label": tag, "windows": stamps} for tag in
+            (NATURAL_SCHEDULER_LABEL, "com.lexi.v4core.r21-d30-admission-observer")]
+    app = create_app(config=cfg, default_ui_compat=True, runtime_identity=identity,
+                     scheduler_registration={"status": "VERIFIED", "jobs": jobs})
+    with TestClient(app, follow_redirects=False) as client:
+        assert client.get("/v45/research/").headers["location"] == "/research-panel/workbench.html?mode=current"
+        assert client.get("/v45/review/?date=20261130").headers["location"] == "/?view=review&date=20261130"
+        assert client.get(URL).json()["runtime_identity"]["release_id"] == "a" * 12
+        tasks = client.get("/api/v4/tasks/status?date=20261201").json()
+        assert tasks["scheduler_observation"]["status"] == "VERIFIED"
+        assert tasks["scheduler_registration"]["window_count"] == 31
+        app.state.scheduler_registration["jobs"][1] = {**jobs[1], "windows": stamps[:-1]}
+        assert client.get("/api/v4/tasks/status?date=20261201").json()["scheduler_observation"]["status"] == "CANNOT_CONFIRM"
 
 
 @pytest.fixture

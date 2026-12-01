@@ -373,6 +373,7 @@ def run_scheduled_window(
     completion_clock: Callable[[], datetime] | None = None,
     wait_for_deadlines: bool = False,
     resume_window: str | None = None,
+    native_capture_pin: str | None = None,
     poll_sleep: Callable[[float], None] = time.sleep,
     _scheduled_cli: bool = False,
 ) -> dict:
@@ -585,6 +586,11 @@ def run_scheduled_window(
                     completed_at = finished.astimezone(BEIJING)
                     if completed_at < local or completed_at.date() != local.date():
                         raise ValueError("Completion clock falls outside the dispatched Beijing date")
+                    capture = None
+                    if cfg.native_workflows:
+                        from v4_core.runner.native_capture import collect_window_inputs
+
+                        capture = collect_window_inputs(cfg, start, completed_at, staged_pin=native_capture_pin)
                     def run_a_pipeline(bound_factors: dict[str, dict[str, float]]) -> dict:
                         selected = selections_json or _environment_path("V4_SELECTIONS_JSON")
                         try:
@@ -612,9 +618,16 @@ def run_scheduled_window(
                         wait_for_observation=wait_for_observation, stage_owner_root=stage_root,
                         receipt_provenance=provenance, preopen_owner_root=owner_root,
                     )
+                    if cfg.native_workflows and provenance["execution_mode"] == "NATURAL":
+                        from v4_core.runner.zsxq_capture import capture_for_next_research_window
+
+                        if next_capture := capture_for_next_research_window(cfg, start):
+                            capture["next_window_acquisition"] = next_capture
                     retry_state = {}
                     if phase == "evening":
                         retry_state["evening_evidence_fingerprint"] = evening_evidence_fingerprint(inputs, completed_at)
+                    if capture is not None:
+                        retry_state["native_capture"] = capture
                     return persist(status, workload=workload, paired_workloads=paired,
                                    evidence_observed_through=completed_at.isoformat(),
                                    dated_inputs_sha256=inputs.sha256 if inputs is not None else None, **retry_state)
@@ -853,6 +866,11 @@ def main(argv: list[str] | None = None) -> int:
     p_workbench.add_argument("--home", required=True)
     p_workbench.add_argument("--input-sha256", required=True)
 
+    p_market_context = sub.add_parser("materialize-native-market-context", help="Attach dated index and quote observations")
+    p_market_context.add_argument("--date", required=True)
+    p_market_context.add_argument("--home", required=True)
+    p_market_context.add_argument("--input-sha256", required=True)
+
     p_native_backfill = sub.add_parser("backfill-native", help="Replay exact-date admitted data without live acquisition")
     p_native_backfill.add_argument("--date", required=True)
     p_native_backfill.add_argument("--home", required=True)
@@ -882,6 +900,7 @@ def main(argv: list[str] | None = None) -> int:
                       help="Run one expired early window on the bound isolated 18874 release")
     p_slot.add_argument("--resume-window", choices=[f"{h:02d}:{m:02d}" for h, m in NATIVE_WORKFLOW_WINDOWS],
                         help="Recover a recorded same-date stale attempt or resume a partial 19:00 attempt")
+    p_slot.add_argument("--native-capture-pin", help="Optional digest selecting one exact scheduled native intake index")
     p_slot.add_argument("--home", default=None)
     p_slot.add_argument("--evidence-dir", type=Path, default=None)
     p_slot.add_argument("--stage-owner-root", type=Path, default=None)
@@ -958,14 +977,16 @@ def main(argv: list[str] | None = None) -> int:
             result = {"status": "CANNOT_CONFIRM", "reason": str(exc)}
         print(json.dumps(result, ensure_ascii=False))
         return 0 if result.get("drop_sha256") or result.get("admission") == "EXISTING_VERIFIED" else 2
-    if args.cmd == "materialize-native-workbench":
+    if args.cmd in {"materialize-native-workbench", "materialize-native-market-context"}:
         from v4_core.runner.native_capture_scope import require_capture_home
+        from v4_core.runner.native_market_context import materialize_market_context
         from v4_core.runner.native_workbench import materialize_workbench
 
         try:
             home = require_capture_home(args.home, args.date)
             cfg = V4Config.from_env(home, api_port=18874, enable_native_workflows=True)
-            result = materialize_workbench(cfg, args.date, args.input_sha256)
+            materialize = materialize_market_context if args.cmd == "materialize-native-market-context" else materialize_workbench
+            result = materialize(cfg, args.date, args.input_sha256)
         except (EvidenceError, OSError, ValueError, TypeError, KeyError, WriterBusy) as exc:
             result = {"status": "CANNOT_CONFIRM", "reason": str(exc)}
         print(json.dumps(result, ensure_ascii=False))
@@ -1005,6 +1026,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "run-slot":
         cfg = V4Config.from_env(args.home)
+        if args.native_capture_pin and (not args.scheduled or not cfg.native_workflows):
+            p_slot.error("--native-capture-pin requires the isolated native schedule")
         if args.resume_window and not args.scheduled:
             p_slot.error("--resume-window requires --scheduled")
         if args.backfill_early_window:
@@ -1033,7 +1056,8 @@ def main(argv: list[str] | None = None) -> int:
                 v35_owner_root=args.v35_owner_root, a_calendar=args.a_calendar,
                 a_calendar_sha256=args.a_calendar_sha256,
                 completion_clock=lambda: datetime.now(BEIJING),
-                wait_for_deadlines=True, resume_window=args.resume_window, _scheduled_cli=True,
+                wait_for_deadlines=True, resume_window=args.resume_window, native_capture_pin=args.native_capture_pin,
+                _scheduled_cli=True,
             )
             print(json.dumps(result, ensure_ascii=False))
             return 0

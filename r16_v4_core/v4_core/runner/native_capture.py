@@ -1,7 +1,7 @@
 """Bounded acquisition for the existing native workflow owner."""
 from __future__ import annotations
 
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from hashlib import sha256
 import json
 import logging
@@ -16,10 +16,11 @@ from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workflows import SAFE, SHA256, STAGE_CLOCKS, ZONE, aware_timestamp, safe_record, timestamp
 from v4_core.runner.native_d1 import PREPARED_MODE, SOURCE_SCHEMA, prior_session
 from v4_core.runner.native_capture_scope import require_capture_config
-from v4_core.runner.state import json_bytes, publish_bytes, writer_lease
+from v4_core.runner.state import WriterBusy, json_bytes, publish_bytes, writer_lease
 
 STAGING_SCHEMA = "v4.native_capture_staging.v1"
 REAL_CAPTURE = "REAL_OBSERVATION"
+ZSXQ_CAPTURE_OWNER = "v4_core.native_zsxq_capture"
 PLATES = ("HK.GangGuTong", "HK.LIST1922")
 CLOSE_CUTOFF = time(16, 10)
 CLOSING_SESSION_START = time(16, 0)
@@ -150,7 +151,8 @@ def _member(raw: bytes, day: str, role: str, observed_before: datetime) -> dict:
     return validate_capture_member(_object(raw), day, role, observed_before)
 
 
-def _staged(folder: Path, pin: str, day: str, before: datetime, allowed: frozenset) -> tuple[dict, dict]:
+def _staged(folder: Path, pin: str, day: str, before: datetime, allowed: frozenset, *,
+            role_filter: frozenset | None = None, earliest: datetime | None = None) -> tuple[dict, dict]:
     index = _object(_read_local(folder, f"{pin}.json", pin))
     refs = index.get("sources")
     owner = index.get("capture_owner")
@@ -161,6 +163,8 @@ def _staged(folder: Path, pin: str, day: str, before: datetime, allowed: frozens
         raise ValueError("CAPTURE_STAGING_CONTRACT_INVALID")
     members, evidence, size = {}, {}, 0
     for role, ref in refs.items():
+        if role_filter is not None and role not in role_filter:
+            continue
         if not isinstance(ref, dict) or set(ref) != {"path", "sha256"} or not isinstance(ref["path"], str):
             raise ValueError("CAPTURE_REFERENCE_INVALID")
         raw = _read_local(folder, ref["path"], ref["sha256"])
@@ -168,6 +172,12 @@ def _staged(folder: Path, pin: str, day: str, before: datetime, allowed: frozens
         if size > PACKAGE_LIMIT:
             raise ValueError("CAPTURE_PACKAGE_TOO_LARGE")
         evidence[role] = {**_member(raw, day, role, before), "sha256": ref["sha256"], "capture_owner": owner}
+        age_floor = earliest
+        # The provider completes after the current window cutoff and prepares the next slot.
+        if age_floor is not None and owner == ZSXQ_CAPTURE_OWNER and role.startswith("research/"):
+            age_floor -= timedelta(minutes=50)
+        if age_floor is not None and aware_timestamp(evidence[role]["observed_at"]) < age_floor:
+            raise ValueError("CAPTURE_MEMBER_PRECEDES_WINDOW")
         members[role] = raw
     return members, evidence
 
@@ -400,7 +410,8 @@ def futu_close_review(day: str, source: dict) -> dict:
 
 def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=False, futu_history=False, hkex=False,
                           hkex_issuers=(), hkex_max_documents=48, admit=False,
-                          materialize=False, prepare_d1=False, clock=_now, open_quote=_open_futu) -> dict:
+                          materialize=False, prepare_d1=False, clock=_now, open_quote=_open_futu,
+                          staged_roles: frozenset | None = None, earliest_staged_at: datetime | None = None) -> dict:
     from v4_core.runner.workflow_owner import _DROP_CONTRACT, _INGRESS_ROLES, WorkflowOwner
 
     day = trade_date(day)
@@ -424,7 +435,8 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     if staged_pin:
         if not SHA256.fullmatch(staged_pin):
             raise ValueError("CAPTURE_STAGING_DIGEST_INVALID")
-        payloads, evidence = _staged(folder / "staged", staged_pin, day, asof, allowed_roles)
+        payloads, evidence = _staged(folder / "staged", staged_pin, day, asof, allowed_roles,
+                                     role_filter=staged_roles, earliest=earliest_staged_at)
     if futu:
         if "review/close" in payloads:
             raise ValueError("CAPTURE_CLOSE_SOURCE_AMBIGUOUS")
@@ -447,7 +459,8 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
         else:
             payloads[ROLE] = raw
             evidence[ROLE] = {**receipt, "sha256": sha256(raw).hexdigest()}
-    needed = allowed_roles - {role for role in allowed_roles if role.startswith("observation/")}
+    needed = staged_roles if staged_roles is not None else allowed_roles - {
+        role for role in allowed_roles if role.startswith("observation/")}
     result = {"trade_date": day, "status": "PARTIAL" if payloads else "CANNOT_CONFIRM",
               "capture_mode": REAL_CAPTURE, "sources": evidence, "errors": errors,
               "missing_roles": sorted(needed - payloads.keys()), "materialization": "NOT_RUN",
@@ -505,6 +518,50 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
         result["role_states"] = replay["role_states"]
         result["execution_mode"] = replay["execution_mode"]
     return result
+
+
+def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *, staged_pin: str | None = None) -> dict:
+    """Admit already collected, exact-window evidence from the existing staged intake."""
+    from v4_core.runner.workflow_owner import _INGRESS_ROLES, role_window
+
+    day, window = start.date().isoformat(), start.strftime("%H%M")
+    roles = frozenset(role for role in _INGRESS_ROLES if role_window(role) == window
+                      and role != "pool/d1" and not role.startswith("observation/"))
+    base = {"collector_invoked": bool(roles), "capture_performed": False, "new_capture_verified": False,
+            "trade_date": day, "window": f"{window[:2]}:{window[2:]}", "expected_roles": sorted(roles), **SAFE}
+    if not roles:
+        return {**base, "status": "NO_ELIGIBLE_CAPTURE_ROLES"}
+    try:
+        require_capture_config(cfg, day, roles=roles)
+        if staged_pin is None:
+            folder = cfg.data_dir / "native_inputs" / day / "staged"
+            pins = []
+            if folder.is_dir():
+                for checked, path in enumerate(folder.iterdir(), start=1):
+                    if checked > 512:
+                        raise ValueError("CAPTURE_WINDOW_INDEX_SEARCH_LIMIT")
+                    if (path.suffix != ".json" or not SHA256.fullmatch(path.stem) or path.is_symlink()
+                            or not path.is_file() or path.stat().st_size > 64 * 1024):
+                        continue
+                    index = _object(_read_local(folder, path.name, path.stem))
+                    if (index.get("schema") == STAGING_SCHEMA and isinstance(index.get("sources"), dict)
+                            and roles.intersection(index["sources"])):
+                        pins.append(path.stem)
+            if len(pins) > 1:
+                raise ValueError("CAPTURE_WINDOW_STAGED_SOURCE_AMBIGUOUS")
+            staged_pin = next(iter(pins), None)
+        if staged_pin is None:
+            return {**base, "status": "CANNOT_CONFIRM", "reason": "CAPTURE_WINDOW_OWNER_DROP_UNAVAILABLE"}
+        intake = collect_native_inputs(cfg, day, staged_pin=staged_pin, staged_roles=roles, admit=True,
+                                       earliest_staged_at=start - timedelta(minutes=15), clock=lambda: observed)
+    except (OSError, ValueError, WriterBusy) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) and str(exc).startswith("CAPTURE_") else type(exc).__name__
+        return {**base, "status": "CANNOT_CONFIRM", "reason": reason}
+    if intake["admission"] == "NOT_RUN":
+        return {**base, "status": "CANNOT_CONFIRM", "reason": "CAPTURE_WINDOW_OWNER_ROLES_ABSENT"}
+    return {**base, "status": "PARTIAL" if intake["missing_roles"] else "READY", "acquisition_mode": "OWNER_DROP_ADMISSION",
+            "new_capture_verified": True, "stage_manifest_sha256": staged_pin, "sources": intake["sources"],
+            "admission": intake["admission"], "missing_roles": intake["missing_roles"]}
 
 
 def replay_native_inputs(cfg: V4Config, day: str, *, executed_at: datetime,

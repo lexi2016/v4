@@ -4,6 +4,7 @@ from v4_core.contracts.workflows import SAFE
 
 KIND = "workbench"
 SLOT = "daily"
+CONTEXT_SLOT = "market-context"
 ROLE = f"{KIND}/{SLOT}"
 SAFETY_FLAGS = {"RESEARCH_ONLY": True, **SAFE}
 FORMULA_LABELS = {"b23_entry": "192选股", "pb2_confirm": "回测选股"}

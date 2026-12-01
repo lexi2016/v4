@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Query
 from v4_core.api.workflows import stock_symbol, workflow_reads
 from v4_core.api.workbench_formula_groups import FORMULA_LABELS, list_formula_days, read_formula_day
 from v4_core.read_models import workbench_native
+from v4_core.read_models.a_close_review import a_close_intersections
 from v4_core.runner.slots import SIX_SLOT_DEFS
 from v4_core.runner.state import json_bytes
 from v4_core.contracts.publication import trade_date
@@ -402,10 +403,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         if default_ui_compat and _canonical_source_date(source_date):
             record = workbench_native.read_workbench(publication_index, source_date, revision)
             if record is not None:
-                canon = stock_symbol(symbol)
-                return {**workbench_native.day_identity(record), "symbol": canon,
-                        "name": record["payload"]["security_names"].get(canon), "status": "CANNOT_CONFIRM",
-                        "cannot_confirm": ["BOUND_SINGLE_STOCK_RESEARCH_UNAVAILABLE"], **workbench_native.SAFETY_FLAGS}
+                return workbench_native.single_research_view(record, stock_symbol(symbol))
         if native:
             exact = bound_stock(source_date, symbol, revision)
             identity = exact["publication_id"]
@@ -496,7 +494,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
     def get_workbench_context(source_date: str, revision: str | None = Query(None)):
         if day := isolated_day(source_date, revision):
             keys = ("source_date", "observation_date", "generation", "revision", "input_sha256", "numeric_manifest")
-            return workbench_native.context_view({key: day[key] for key in keys})
+            return workbench_native.context_view({key: day[key] for key in keys}, publication_index)
         scores = store.get_workbench_scores(source_date)
         return {**current_lineage(source_date, scores, revision), "workbench_count": len(scores),
                 "slot_executions": store.get_slot_executions(source_date), "RESEARCH_ONLY": True}
@@ -562,7 +560,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                 requested = trade_date(observation_date) if observation_date is not None else None
             except ValueError as exc:
                 raise HTTPException(422, detail="WORKBENCH_OBSERVATION_DATE_INVALID") from exc
-            return workbench_native.observations_view(day, requested)
+            return workbench_native.observations_view(day, requested, index=publication_index)
         scores = store.get_workbench_scores(source_date)
         lineage = current_lineage(source_date, scores, revision)
         if observation_date is not None and observation_date.replace("-", "") != lineage["observation_date"].replace("-", ""):
@@ -772,6 +770,17 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
 
     @router.get("/a-share/top200-hit")
     def get_a_share_top200_hit(date: str | None = Query(default=None)):
+        if default_ui_compat:
+            available = publication_index.native.dates_for("workbench", "daily")
+            try:
+                day = trade_date(date) if date else (max(available) if available else None)
+            except ValueError as exc:
+                raise HTTPException(422, "A_CLOSE_REVIEW_DATE_INVALID") from exc
+            entry = a_close_intersections(publication_index, day) if day else None
+            return {"schema_version": "v4.research.a_share_pool_top200.v1", "requested_date": day.replace("-", "") if day else None,
+                    "selected_source_status": entry["status"] if entry else "CANNOT_CONFIRM", "dates": [entry] if entry else [],
+                    "latest_available_date": max(available).replace("-", "") if available else None,
+                    "archive_source": "V4_CORE_ISOLATED_NATIVE_PUBLICATIONS", **workbench_native.SAFETY_FLAGS}
         target_date = date or (store.list_workbench_dates()[0] if store.list_workbench_dates() else "")
         top_rows = store.get_top200(target_date) if target_date else []
         return {"status": "READY" if top_rows else "EMPTY", "date": target_date, "top200": top_rows, "rows": top_rows}

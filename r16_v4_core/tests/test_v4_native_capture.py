@@ -2,6 +2,8 @@
 import base64
 from datetime import datetime
 from hashlib import sha256
+from pathlib import Path
+import sys
 
 from fastapi.testclient import TestClient
 import pytest
@@ -11,6 +13,7 @@ from v4_core.config import V4Config
 from v4_core.contracts.native_stock_evidence import validate_asset, validate_position
 from v4_core.contracts.workflows import SAFE
 from v4_core.runner import native_capture
+from v4_core.runner.zsxq_capture import capture_for_next_research_window
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workflow_owner import WorkflowOwner
 
@@ -60,6 +63,47 @@ def stage(cfg, body=None, *, index_change=None, relative="capture.json", digest=
 
 def capture(cfg, pin, **kwargs):
     return native_capture.collect_native_inputs(cfg, DAY, staged_pin=pin, clock=lambda: NOW, **kwargs)
+
+
+def test_scheduled_provider_prepares_next_window_without_rewriting_first_observation(cfg):
+    prior = "2026-11-27"
+    root = cfg.data_dir / "native_inputs"
+    (root / prior).mkdir(parents=True)
+    role = "research/0900"
+    securities = {"688036.SH": "传音控股", "688050.SH": {"stock_name": "爱博医疗", "aliases": ["爱博诊疗"]},
+                  "600173.SH": "卧龙新能"}
+    master = json_bytes({"trade_date": prior, "role": role, "observed_at": f"{prior}T09:00:00+08:00",
+                         "stock_master": securities, **SAFE})
+    digest = sha256(master).hexdigest()
+    (root / prior / "master.json").write_bytes(master)
+    (root / prior / "manifest.json").write_bytes(json_bytes({"schema": "v4.native_workflow_inputs.v1",
+        "trade_date": prior, "sources": {role: {"path": "master.json", "sha256": digest}}, **SAFE}))
+    exe = Path(sys.executable).resolve()
+    executable_digest = sha256(exe.read_bytes()).hexdigest()
+    config = json_bytes({"schema": "v4.native_zsxq_capture_config.v1", "executable": str(exe),
+        "executable_sha256": executable_digest, "groups": [{"group_id": "12345", "source_name": "fixture-source"}],
+        "stock_master": {"source_date": prior, "role": role, "sha256": digest}})
+    (root / "zsxq-collector.json").write_bytes(config)
+    first_seen = datetime.fromisoformat(f"{DAY}T10:00:10+08:00")
+    published = f"{DAY}T09:59:00+08:00"
+
+    def fake_fetch(executable, group_id):
+        assert executable == str(exe) and group_id == "12345"
+        return ([{"create_time": published, "topic_id": 12345, "content": "传音控股和爱博诊疗当日资料"}], first_seen, "a" * 64)
+
+    start = datetime.fromisoformat(f"{DAY}T10:00:00+08:00")
+    next_start = datetime.fromisoformat(f"{DAY}T11:00:00+08:00")
+    staged = capture_for_next_research_window(cfg, start, config_sha=sha256(config).hexdigest(), fetch_topics=fake_fetch)
+    assert staged["status"] == "STAGED" and staged["role"] == "research/1100"
+    assert native_capture.collect_window_inputs(cfg, start, first_seen)["reason"] == "CAPTURE_WINDOW_OWNER_DROP_UNAVAILABLE"
+    admitted = native_capture.collect_window_inputs(cfg, next_start, next_start)
+    assert admitted["status"] == "READY" and admitted["sources"]["research/1100"]["observed_at"] == first_seen.isoformat()
+    owner = WorkflowOwner(cfg)
+    scope = owner._manifest(DAY)["research/1100"]
+    source, _ = owner._source(DAY, "research/1100", scope, next_start)
+    assert source["stock_master"] == {code: securities[code] for code in ("688036.SH", "688050.SH")}
+    result = owner.run_date(DAY, asof=next_start, mode="BACKFILL", roles=frozenset({"research/1100"}))
+    assert [row["slot"] for row in result["publications"]] == ["1100"], result["cannot_confirm"]
 
 
 def test_real_capture_shape_retains_member_bytes_and_admission_replays(cfg):

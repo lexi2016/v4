@@ -6,10 +6,11 @@ import re
 
 from v4_core.contracts.native_stock_evidence import native_stock_evidence, post_close_quote
 from v4_core.contracts.workflows import SAFE, STAGE_CLOCKS, WORKFLOWS, ZONE, timestamp
+from v4_core.read_models.a_close_review import a_close_intersections
 from v4_core.read_models.vertical import VerticalReads
 from v4_core.read_models.workbench_native import read_workbench
-from v4_core.read_models.review_evidence import summarize_hk_review
-from v4_core.runner.native_d1 import POOL_MARKETS
+from v4_core.read_models.review_evidence import bind_hk_close_observation, summarize_hk_review
+from v4_core.runner.native_d1 import POOL_MARKETS, STAGE7_POOL
 from v4_core.runner.schedule import MAIN_STAGES
 
 READ_ONLY = {**SAFE, "RESEARCH_ONLY": True, "write_performed": False}
@@ -64,21 +65,37 @@ class WorkflowReads:
         return result
 
     def pools(self, *, limit: int, offset: int, page: int) -> dict | None:
-        record = self.publication.owned.get("pool", {}).get("d1")
+        owned_pools = self.publication.owned.get("pool", {})
+        record = owned_pools.get("d1")
         if not record:
             return None
-        groups = record["payload"]["pools"]
+        payload = record["payload"]
+        groups = payload["pools"]
+        rejected, gaps = payload.get("rejected_pools", {}), payload["cannot_confirm"]
+        supplement = owned_pools.get("d1_stage7")
+        supplement_body = supplement["payload"] if supplement else {}
+        attached = (record["execution_mode"] == "NATURAL" and STAGE7_POOL not in groups
+                    and supplement_body.get("schema") == "v4.native_d1_stage7_supplement.v1"
+                    and supplement_body.get("trade_date") == self.day
+                    and supplement_body.get("base_publication_id") == record["publication_id"])
+        if attached:
+            stage7 = supplement_body["pool"]
+            groups = {**groups, STAGE7_POOL: stage7}
+            rejected = {key: value for key, value in rejected.items() if key != STAGE7_POOL}
+            gaps = [gap for gap in gaps if gap.partition(":")[0] != STAGE7_POOL]
+            gaps.extend(f"{STAGE7_POOL}:{gap}" for gap in stage7["cannot_confirm"])
         start = offset if offset > 0 else max(0, (page - 1) * limit)
         all_rows, market_rows, pools, pool_pages = [], {"A": {}, "HK": {}}, [], {}
         name_records = {}
         for lane, data in groups.items():
             market = data["market"]
+            lineage = supplement if attached and lane == STAGE7_POOL else record
             items = []
             for selected in data["rows"]:
                 code = selected["symbol"]
                 row = {**selected, "canonical_symbol": code, "display_name": selected["name"], "pool_name": lane,
-                       "status": "READY", "source_launch": {"input_sha256": record["input_sha256"],
-                                                            "publication_id": record["publication_id"]}}
+                       "status": "READY", "source_launch": {"input_sha256": lineage["input_sha256"],
+                                                            "publication_id": lineage["publication_id"]}}
                 if lane == "a_share_main_pool" and row.get("name") in (None, "", code, code.split(".", 1)[0]):
                     signal = selected.get("signal_date")
                     if signal is not None:
@@ -108,6 +125,8 @@ class WorkflowReads:
             pools.append({"pool_id": lane, "market": market, "status": status,
                           "data_origin": data.get("data_origin"), "cannot_confirm": data.get("cannot_confirm", []),
                           "source_binding": data.get("source_binding"),
+                          **({"publication_id": lineage["publication_id"], "execution_mode": lineage["execution_mode"],
+                              "base_publication_id": record["publication_id"]} if lineage is supplement else {}),
                           "pool_size": len(items), "page_offset": start, "page_limit": limit,
                           **pagination, "rows": items[start:start + limit]})
         aggregates = {market: list(rows.values()) for market, rows in market_rows.items()}
@@ -115,8 +134,6 @@ class WorkflowReads:
         unified = all_rows[start:start + limit]
         a_page = _page(len(aa), start, limit)
         root_page = _page(len(all_rows), start, limit)
-        rejected = record["payload"].get("rejected_pools", {})
-        gaps = record["payload"]["cannot_confirm"]
         unavailable_pools = {
             name: {"status": "CANNOT_CONFIRM", "row_count": None, "rows": [],
                    "cannot_confirm": [rejected.get(name) or "NATIVE_D1_OWNER_SOURCE_UNAVAILABLE"]}
@@ -257,9 +274,18 @@ class WorkflowReads:
         target_stage = (max(self.publication.owned_stages, key=STAGE_CLOCKS.get)
                         if self.publication.owned_stages else "STAGE_0935_0940")
         report = VerticalReads(self.publication, target_stage).review(complete)
+        if intersections := a_close_intersections(self.index, self.day):
+            a_review = report["market_reviews"]["A"]
+            counts = intersections["a_pool"]["hit_count"], intersections["seven_stage"]["hit_count"], intersections["pool_stage_top200_intersection"]["count"]
+            text = f"来源池命中 {counts[0]}/200 · 阶段名单命中 {counts[1]}/200 · 三路交集 {counts[2]}/200"
+            evidence = {"source": "原生来源池 × 阶段名单 × 收盘 Top200", "name": "原生来源池 × 阶段名单 × 收盘 Top200",
+                        "status": intersections["status"], "reason": text, "value": text,
+                        "sha256": intersections["top200"]["input_sha256"], "id": "a_close_intersections"}
+            a_review.update(top200_intersections=intersections, source_evidence=[*a_review.get("source_evidence", []), evidence],
+                            source_status_rows=[*a_review.get("source_status_rows", []), evidence])
         hk = report["market_reviews"].get("HK", {})
         if isinstance(model := hk.get("model_selection_review"), dict):
-            hk["model_selection_review"] = summarize_hk_review(model)
+            hk["model_selection_review"] = summarize_hk_review(bind_hk_close_observation(model, self.index, self.day))
         if not self.publication.owned:
             return report
         current = report["intraday_research"]

@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from urllib.parse import urlencode
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from v4_core.api.routes_research import build_research_router
@@ -54,6 +55,8 @@ def create_app(
     publication_index: PublicationIndex | None = None,
     sop_root: Path | None = None,
     default_ui_compat: bool = False,
+    runtime_identity: dict | None = None,
+    scheduler_registration: dict | None = None,
 ) -> FastAPI:
     cfg = config or V4Config.from_env()
     if default_ui_compat and (not cfg.native_workflows or (publication_index and publication_index.reference)):
@@ -78,12 +81,13 @@ def create_app(
     index = publication_index or PublicationIndex(cfg.data_dir, cfg.logs_dir)
     app.state.publication_index = index
     native = cfg.native_workflows and not index.reference
+    app.state.runtime_identity = runtime_identity if default_ui_compat else None
+    app.state.scheduler_registration = scheduler_registration if default_ui_compat else None
 
     @app.get("/healthz")
     def healthz():
         return {"status": "ok", "mode": "v4_core_single_root", "version": "4.0.0", "port": cfg.api_port}
 
-    # All legacy V4.5 browser aliases load the canonical workflow app shell.
     @app.get("/research-panel/workbench.html", response_class=HTMLResponse)
     def research_panel_workbench_page(source_date: str | None = None, observation_date: str | None = None):
         panel_page = panel_dir / "workbench.html" if panel_dir else None
@@ -100,9 +104,25 @@ def create_app(
         )
         return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
 
-    for alias in ALIASES:
+    def stock_research_entry(request: Request):
+        params = {key: request.query_params[key] for key in ("source_date", "observation_date", "symbol")
+                  if key in request.query_params}
+        raw_date = request.query_params.get("date", "")
+        if len(raw_date) == 8 and raw_date.isascii() and raw_date.isdigit() and "source_date" not in params:
+            params["source_date"] = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:]}"
+        return RedirectResponse(f"/research-panel/workbench.html?{urlencode({'mode': 'current', **params})}")
+
+    def review_entry(request: Request):
+        params = {"view": "review"}
+        if requested := request.query_params.get("date"):
+            params["date"] = requested
+        return RedirectResponse(f"/?{urlencode(params)}")
+
+    default_entries = {"stock": stock_research_entry, "review": review_entry}
+    for alias, role in ALIASES.items():
+        handler = default_entries.get(role, root_page) if default_ui_compat else root_page
         for target in (alias, f"{alias}/", f"{alias}/index.html"):
-            app.add_api_route(target, root_page, methods=["GET"], include_in_schema=False)
+            app.add_api_route(target, handler, methods=["GET"], include_in_schema=False)
 
     if default_ui_compat and dist_dir:
         @app.get("/v45/entry-nav.js", include_in_schema=False)

@@ -13,6 +13,7 @@ import math
 from v4_core.contracts.a_share_instruments import a_share_instrument_rejection
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workflows import SAFE, SHA256, aware_timestamp, safe_record
+from v4_core.runner.cache_lanes import STAGE7_POOL, STAGE7_ROLE
 from v4_core.runner.evidence import EvidenceError, FileEvidence, symbol
 
 POOL_MARKETS = {
@@ -326,3 +327,44 @@ def build_d1(day: str, binding: dict, asof: datetime) -> tuple[dict, dict]:
                                    **{key: group[key] for key in ("source_sha256", "manifest_sha256", "receipt_sha256")}},
             }
     return output, rejected
+
+
+def stage7_review_pool(day: str, prior: str, source: dict, source_sha: str, calendar: dict) -> dict:
+    """Retain verified prior-session minute evidence as its own source-only D-1 lane."""
+    start = datetime.fromisoformat(f"{prior}T14:45:00+08:00")
+    end = datetime.fromisoformat(f"{prior}T15:00:00+08:00")
+    group = source["markets"]["A"]
+    evidence = source["upstream_evidence"]["A"]
+    artifact_sha = evidence["artifact_ref"]["sha256"]
+    manifest_sha = evidence["manifest_ref"]["sha256"]
+    candidates = group["candidate_rows"]
+    if (source.get("role") != "stage/STAGE_1445_1500" or aware_timestamp(group["cutoff_at"]) != end
+            or group["status"] not in {"READY", "PARTIAL"} or not safe_record(group)
+            or not all(SHA256.fullmatch(value) for value in (source_sha, artifact_sha, manifest_sha))
+            or not isinstance(candidates, list) or not candidates or len(candidates) != evidence["eligible"]
+            or not isinstance(evidence["requested"], int) or evidence["requested"] < len(candidates)):
+        raise ValueError("D1_STAGE7_SOURCE_IDENTITY_INVALID")
+    rows, seen = [], set()
+    for item in candidates:
+        code = symbol(item["symbol"], "A")
+        captured = aware_timestamp(item["available_at"])
+        if (code in seen or item.get("trade_date") != prior or item.get("market") != "A"
+                or not start <= captured <= end or item.get("raw_artifact_sha256") != artifact_sha
+                or item.get("raw_manifest_sha256") != manifest_sha):
+            raise ValueError("D1_STAGE7_ROW_BINDING_INVALID")
+        rows.append({"symbol": code, "name": item.get("name") or code, "market": "A", "rank": len(rows) + 1,
+                     "trade_date": day, "signal_date": prior, "target_date": day, "data_cutoff": captured.isoformat(),
+                     "source_merge_role": "SOURCE_ONLY", "stage_selection_eligible": False,
+                     **{key: item.get(key) for key in ("open_price", "last_price", "high_price", "low_price", "volume",
+                                                      "stage_window_change_pct", "stage_close_position", "source_bar_count")},
+                     **SAFE})
+        seen.add(code)
+    gaps = list(group.get("gaps", []))
+    if evidence["requested"] > len(candidates):
+        gaps.append("D1_STAGE7_REQUESTED_SCOPE_INCOMPLETE")
+    return {"market": "A", "rows": rows, "data_origin": "NATIVE_STAGE7_MINUTE_EVIDENCE",
+            "status": "PARTIAL_WITH_ROWS" if gaps or group["status"] == "PARTIAL" else "READY", "cannot_confirm": gaps,
+            "source_binding": {"role": STAGE7_ROLE, "signal_date": prior, "target_date": day, "source_sha256": source_sha,
+                               "artifact_sha256": artifact_sha, "manifest_sha256": manifest_sha,
+                               "calendar_sha256": calendar["source_sha256"], "source_count": len(candidates),
+                               "requested_count": evidence["requested"], "observed_at": source["observed_at"]}}

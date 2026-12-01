@@ -11,7 +11,7 @@ from v4_core.api.app import create_app
 from v4_core.config import V4Config
 from v4_core.contracts.workflows import SAFE
 from v4_core.runner.native_capture import REAL_CAPTURE, STAGING_SCHEMA, collect_native_inputs
-from v4_core.runner.native_d1 import PREPARED_MODE, SOURCE_SCHEMA, build_d1
+from v4_core.runner.native_d1 import PREPARED_MODE, SOURCE_SCHEMA, STAGE7_POOL, build_d1
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workflow_owner import WorkflowOwner
 
@@ -214,6 +214,46 @@ def test_prepared_d1_remains_preview_only_and_same_input_can_publish_at_open(cap
     result = owner.run_date(DAY, asof=due, mode="NATURAL", run_id="read-test", scheduled_for=due)
     assert result["publications"][0]["kind"] == "pool"
     assert client.get(path, params=params).json()["execution_mode"] == "NATURAL"
+
+    # A prior-minute close was admitted after the natural publication. Backfill
+    # adds the narrow supplement and must leave the original active file intact.
+    stage_role = "stage/STAGE_1445_1500"
+    prior = owner.inputs / PRIOR
+    prior.mkdir()
+    source = {"trade_date": PRIOR, "role": stage_role, "capture_mode": REAL_CAPTURE,
+              "source_timestamp": f"{PRIOR}T14:59:00+08:00", "observed_at": f"{PRIOR}T21:00:00+08:00",
+              "upstream_evidence": {"A": {"artifact_ref": {"sha256": HASH}, "manifest_ref": {"sha256": "b" * 64},
+                                           "eligible": 1, "requested": 2}},
+              "markets": {"A": {"status": "PARTIAL", "cutoff_at": f"{PRIOR}T15:00:00+08:00",
+                                "gaps": ["RAW_UPSTREAM_PARTIAL"], "candidate_rows": [{"symbol": "600001.SH",
+                                    "name": "分钟样本", "trade_date": PRIOR, "market": "A", "last_price": 11.5,
+                                    "available_at": f"{PRIOR}T14:59:00+08:00", "raw_artifact_sha256": HASH,
+                                    "raw_manifest_sha256": "b" * 64}]}}, **SAFE}
+    stage_raw = json_bytes(source)
+    (prior / "stage7.json").write_bytes(stage_raw)
+    (prior / "manifest.json").write_bytes(json_bytes({"schema": "v4.native_workflow_inputs.v1", "trade_date": PRIOR,
+        "sources": {stage_role: {"path": "stage7.json", "sha256": digest(stage_raw)}}, **SAFE}))
+    base = owner.publications.read(DAY, "pool", "d1")
+    pointer = config.data_dir / "publications" / DAY / "pool" / "d1" / "active.json"
+    before = (pointer.read_bytes(), pointer.stat().st_mtime_ns)
+    later = datetime.fromisoformat(DAY + "T10:00:00+08:00")
+    replay = owner.run_date(DAY, asof=later, mode="BACKFILL", roles=frozenset({role}))
+    assert [item["slot"] for item in replay["publications"]] == ["d1", "d1_stage7"], replay["cannot_confirm"]
+    supplement_id = replay["publications"][1]["publication_id"]
+    assert before == (pointer.read_bytes(), pointer.stat().st_mtime_ns)
+    assert owner.publications.read(DAY, "pool", "d1") == base
+    attached = client.get(path, params={"date": "20261201", "limit": 200}).json()
+    lane = next(group for group in attached["pools"] if group["pool_id"] == STAGE7_POOL)
+    assert attached["execution_mode"] == "NATURAL" and attached["input_fingerprint"] == base["publication_id"]
+    assert lane["base_publication_id"] == base["publication_id"] and lane["execution_mode"] == "BACKFILL"
+    assert lane["status"] == "PARTIAL_WITH_ROWS" and lane["pool_size"] == 1
+    assert lane["rows"][0]["symbol"] == "600001.SH" and lane["rows"][0]["last_price"] == 11.5
+    assert lane["rows"][0]["source_launch"]["publication_id"] == supplement_id
+    assert owner.run_date(DAY, asof=later, mode="BACKFILL", roles=frozenset({role}))["publications"][1]["publication_id"] == supplement_id
+    owner.publications.publish(DAY, "pool", "d1", base["payload"], input_sha256="d" * 64,
+                               observed_at=later.isoformat(), mode="NATURAL", run_id="new-natural-base")
+    unbound = client.get(path, params={"date": "20261201", "limit": 200}).json()
+    assert not any(group["pool_id"] == STAGE7_POOL for group in unbound["pools"])
 
 
 def test_default_ui_retains_native_api_and_refuses_panel_data(tmp_path):
