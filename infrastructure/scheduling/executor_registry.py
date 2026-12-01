@@ -800,6 +800,14 @@ class FixedExecutorRegistry:
         result["orders_sent"] = False
         if result["status"] != "SUCCEEDED":
             raise WorkloadExecutionError(result)
+        if workload.workload_id == "research_panel_daily_a" and request.mode.value == "LIVE":
+            try:
+                from infrastructure.perfect_pattern_radar import complete_daily_perfect_pattern
+                result["perfect_pattern"] = complete_daily_perfect_pattern(request.business_date)
+            except Exception as error:
+                result["perfect_pattern"] = {
+                    "status": "CANNOT_CONFIRM", "reason": "PERFECT_PATTERN_SUPPLEMENT_FAILED:" + type(error).__name__,
+                }
         return result
 
 

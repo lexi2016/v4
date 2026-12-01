@@ -878,6 +878,8 @@ def create_workbench_router(source):
     from fastapi.responses import Response,StreamingResponse
     from starlette.concurrency import run_in_threadpool
     router=APIRouter(prefix='/workbench',tags=['local-research-workbench'])
+    from infrastructure.perfect_pattern_radar import create_perfect_pattern_router
+    router.include_router(create_perfect_pattern_router(source._a_product_root()))
     binding_path=os.environ.get('V4_WORKBENCH_HOST_BINDING');binding_sha=os.environ.get('V4_WORKBENCH_HOST_BINDING_SHA256')
     host=ResearchWorkbenchHost(source,checked(dict(path=binding_path,sha256=binding_sha))) if binding_path and binding_sha else None
     if host is not None:router.add_event_handler('shutdown',host.classifications.close)

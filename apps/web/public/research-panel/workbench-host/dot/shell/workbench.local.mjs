@@ -1,3 +1,4 @@
+import {refreshPerfectPattern} from './perfect-pattern.mjs';
 import {sortHistoryRates,rateLabel,historyRate} from '../../rate-sort.mjs';
 import {requestedEntry,resolveCatalogRequest,entryUrl,preferredCatalogEntry,shanghaiToday} from '../../entry-date.mjs';
 import {matchesClassification} from '../../classification-local.mjs';
@@ -26,6 +27,7 @@ const preferredDay=preferredCatalogEntry;
 function syncResearchCalendar(){const current=entryBinding?.entry,input=$('researchCalendar');input.value=current?.observation_date??entryIntent?.observation_date??entryIntent?.source_date??entryIntent?.legacy_date??'';$('researchDateStatus').textContent=current?`观察 ${current.observation_date} · 来源 ${current.source_date} 收盘`:`${input.value} ${entryBinding?.status??'未物化'} · CANNOT_CONFIRM`;}
 function setResolvedEntry(resolution){
  entryBinding=resolution;entryIntent=resolution.intent;
+ if(apiBound)refreshPerfectPattern(integrationBase,document.getElementById('groupFilters'),resolution,shanghaiToday());
  const entry=resolution.entry,select=$('date'),key=entry?catalogKey(entry):(entryIntent.observation_date??entryIntent.source_date??entryIntent.legacy_date??'');
  let option=Array.from(select.options).find(item=>item.value===key);
  if(!option){option=node('option',key+(entry?'':' · 未物化 / CANNOT_CONFIRM'));option.value=key;select.append(option)}select.value=key;
