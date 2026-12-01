@@ -2,7 +2,8 @@
 """Scan the latest verified canonical close. Requires the ACT083 delivery Git tree.
 
 Run with the V4 PANEL_PYTHON and its established owner checkout. Only the exact
-800-session named-column projection reaches this process. No post-signal
+800-session named-column projection reaches this process. With --with-kline,
+each confirmed hit also exports its already-loaded latest 60 daily bars. No post-signal
 outcomes or historic ACT083 tape, checkpoint or .day files are used.
 """
 from argparse import ArgumentParser
@@ -10,9 +11,11 @@ from collections import Counter,defaultdict
 from datetime import date,datetime,timedelta
 from hashlib import sha256
 from importlib.util import module_from_spec,spec_from_file_location
+from io import BytesIO
 from pathlib import Path
 from resource import RUSAGE_SELF,getrusage
 from zoneinfo import ZoneInfo
+from zipfile import ZipFile
 import json
 import math
 import os
@@ -29,6 +32,12 @@ COLUMNS=["trade_date","ts_code","exchange","market_type","name","open","high","l
 LOCAL=ZoneInfo("Asia/Shanghai")
 OUT="ACT083_DAILY_RADAR_SAMPLE_SCAN.json"
 CODES="ACT083_DAILY_RADAR_TDX_CODES.txt"
+KLINE_OUT="ACT083B_DAILY_RADAR_WITH_KLINE.json"
+KLINE_ROWS=60
+KLINE_MAX_BYTES=2_000_000
+KLINE_FIELDS=("date","open","high","low","close","volume","W","Y","J")
+KLINE_ARRAYS=("o","h","l","c","v","w","y","j")
+NAME_INPUT_ROOT=Path("/Users/lexi/Library/Application Support/com.lexi.v35.local/state/research_panel_daily/receipts/a_sync_authority/official_daily")
 GUARDS=dict(RESEARCH_ONLY=True,S_FIT=0,B_FIT=0,PRODUCTION_ALLOWED=False,buy_gate_updated=False,orders_sent=False)
 
 
@@ -48,6 +57,109 @@ def save(path,obj):
     with path.open("x",encoding="utf-8") as f:
         json.dump(obj,f,ensure_ascii=False,allow_nan=False,sort_keys=True,indent=2)
         f.write("\n")
+
+
+def kline_tail(days, features, target):
+    """Project and validate the final 60 already-admitted per-stock observations."""
+    tail = list(map(int, days[-KLINE_ROWS:]))
+    if len(tail) != KLINE_ROWS or tail[-1] != target or any(a >= b for a, b in zip(tail, tail[1:])):
+        raise ValueError("Golden hit lacks 60 unique ordered daily K-line dates ending at the target close")
+    if any(len(features[key]) != len(days) for key in KLINE_ARRAYS):
+        raise ValueError("K-line price and indicator arrays are not aligned to the daily date index")
+    values = np.column_stack([np.asarray(features[key][-KLINE_ROWS:], dtype=float) for key in KLINE_ARRAYS])
+    o, high, low, c, volume, w, y, _ = values.T
+    if (not np.isfinite(values).all() or np.any(low <= 0) or np.any(volume <= 0)
+            or np.any(w <= 0) or np.any(y <= 0)
+            or not ((low <= np.minimum(o, c)) & (high >= np.maximum(o, c))).all()):
+        raise ValueError("Golden hit K-line contains missing or inconsistent OHLCV or indicator data")
+    return [dict(zip(KLINE_FIELDS, (day, *row.tolist()), strict=True)) for day, row in zip(tail, values, strict=True)]
+
+
+def daily_identity_names(source, expected_sha, target, codes):
+    """Read only the dated official package's market identity members."""
+    text = text_date(target).strftime("%Y%m%d")
+    source = source.resolve() if source is not None else NAME_INPUT_ROOT / text / "input.json"
+    descriptor = source.read_bytes()
+    descriptor_sha = sha256(descriptor).hexdigest()
+    if expected_sha is not None and descriptor_sha != expected_sha:
+        raise ValueError("Official daily name descriptor digest mismatch")
+    identity = json.loads(descriptor)
+    if (identity.get("schema_version") != "a_sync_official_daily_input.v1"
+            or identity.get("source_kind") != "TDX_OFFICIAL_G4DAY"
+            or identity.get("target_date") != target):
+        raise ValueError("Official daily name descriptor date or kind differs from radar")
+    package = Path(identity["package"]["path"])
+    packages_dir = source.parent / "packages"
+    if (not package.is_absolute() or package.resolve() != package or package.parent != packages_dir
+            or not 0 < package.stat().st_size <= 32 * 1024 * 1024):
+        raise ValueError("Official daily identity archive is outside its bound cache or size")
+    raw = package.read_bytes()
+    package_sha = sha256(raw).hexdigest()
+    if package_sha != identity["package"]["sha256"]:
+        raise ValueError("Official daily identity archive digest mismatch")
+    picked = {}
+    members = {}
+    with ZipFile(BytesIO(raw)) as archive:
+        names = archive.namelist()
+        if len(names) != len(set(names)):
+            raise ValueError("Official daily identity archive has duplicate members")
+        for market in ("SH", "SZ"):
+            wanted = {c for c in codes if c.endswith("." + market)}
+            if not wanted:
+                continue
+            fname = market.lower() + text[2:] + ".cod"
+            info = archive.getinfo(fname)
+            if info.file_size % 150 or not 0 < info.file_size <= 32 * 1024 * 1024:
+                raise ValueError("Official daily identity member record width or size invalid")
+            body = archive.read(info)
+            members[fname] = {"sha256": sha256(body).hexdigest(), "bytes": len(body)}
+            for offset in range(0, len(body), 150):
+                rec = body[offset:offset+150]
+                raw_code = rec[:6].rstrip(b"\0 ")
+                if len(raw_code) != 6 or not raw_code.isdigit():
+                    continue
+                code = raw_code.decode("ascii") + "." + market
+                if code not in wanted:
+                    continue
+                value = rec[40:72].split(b"\0")[0].decode("gbk").strip()
+                if code in picked or not value:
+                    raise ValueError("Official daily identity has a duplicate or blank hit name")
+                picked[code] = value
+    if set(picked) != codes:
+        raise ValueError("One or more golden hits lack a verified target-date stock short name")
+    return picked, {"descriptor_sha256": descriptor_sha, "archive_sha256": package_sha,
+                    "target_date": target, "matched_count": len(picked), "opened_members": members}
+
+
+def assign_short_names(result, source, expected_sha):
+    """Use the selector's name or the same target date's pinned official identity."""
+    hits = result["all_hits_sorted_for_TDX"]
+    missing = {row["code"] for row in hits if not (row["name"] or "").strip()}
+    fallback, pin = daily_identity_names(source, expected_sha, result["D"], missing) if missing else ({}, None)
+    for row in hits:
+        code = row["code"]
+        name = fallback[code] if code in fallback else row["name"].strip()
+        route = "TDX_OFFICIAL_G4DAY_COD" if code in fallback else "CANONICAL_SELECTOR_AT_TARGET_CLOSE"
+        row.update(stock_short_name=name, stock_short_name_asof=result["D"], stock_short_name_source=route)
+    result["stock_short_name_lineage"] = {"selector_target_close_count": len(hits)-len(missing),
+                                          "official_daily_identity": pin}
+
+
+def save_outputs(output, result, with_kline):
+    if with_kline:
+        encoded = (json.dumps(result, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
+                   + "\n").encode("utf-8")
+        if len(encoded) > KLINE_MAX_BYTES:
+            raise ValueError("ACT083B single-file export exceeds 2,000,000 bytes")
+        with (output / KLINE_OUT).open("xb") as handle:
+            handle.write(encoded)
+        return
+    if (output / OUT).exists() or (output / CODES).exists():
+        raise FileExistsError("Choose a fresh run directory; existing close outputs are immutable")
+    save(output / OUT, result)
+    with (output / CODES).open("x", encoding="ascii") as out:
+        for row in result["all_hits_sorted_for_TDX"]:
+            out.write(row["tdx_code"] + "\n")
 
 
 def dependencies(repo):
@@ -123,7 +235,7 @@ def weekly_facts(days,closes,groups):
     return len(seq),float(e2),float(y),1 if e2>y else 2 if e2==y else 3
 
 
-def evaluate(frame,sessions,d,deps):
+def evaluate(frame,sessions,d,deps,*,with_kline=False):
     _,feature_fn,rule_fn,names,qualify,sort_key=deps
     frame["trade_date"]=frame["trade_date"].astype(int)
     if not (frame.trade_date.isin(sessions).all() and frame.exchange.isin(["SH","SZ"]).all()
@@ -203,6 +315,8 @@ def evaluate(frame,sessions,d,deps):
                   daily_W=number(dw[i]),daily_Y=number(dy[i]),daily_J=number(features["j"][i]),
                   weekly_W=w,weekly_Y=y,VR5=number(vr),shape_width_over_close=number(tight),daily_wy_slope=number(slope),
                   V01_confirmed_CLEAR=True,R4_reference_L_D_QFQ_ASOF=number(l[i]))
+        if with_kline:
+            vals["recent_60_daily_OHLCV_W_Y_J"] = kline_tail(days, features, d)
         out.append((vals,sort_key(liq,slope,vr,tight,code),int(np.log2(mask & -mask))))
     if sum(base.values())!=len(idx) or sum(branch.values())!=base["BASE50"]:
         raise ValueError("Latest scanner BASE or R1/R2/R3 denominator did not close")
@@ -269,9 +383,14 @@ def main(args):
     frame=frame[frame.exchange.isin(["SH","SZ"])&(frame.market_type=="A_SHARE")]
     if set(frame[frame.trade_date.astype(int)==d].ts_code)!=codes:
         raise ValueError("Latest-price identity and close key projection differ")
-    result=evaluate(frame,sessions,d,deps)
+    with_kline = getattr(args, "with_kline", False)
+    result=evaluate(frame,sessions,d,deps,with_kline=with_kline)
     if result["outcome_calculations"]!=0:
         raise ValueError("Close radar outcome count nonzero")
+    if with_kline:
+        assign_short_names(result, args.name_input, args.expected_name_input_sha)
+        result.update(export_mode="ACT083B_KLINE", daily_kline_rows_per_hit=KLINE_ROWS,
+                      daily_kline_basis=basis["price_basis"])
     resource=getrusage(RUSAGE_SELF)
     result.update(pins={**pins,"session_sha256":window_sha,"interface_sha256":sha(args.interface)},basis=basis,
         operational=dict(analysis_start=begin,finish=datetime.now(LOCAL).isoformat(),wall_seconds=time.monotonic()-started,
@@ -281,12 +400,7 @@ def main(args):
              returned_market_values_outside_date_window=0,storage_physical_outside_window_bytes="CANNOT_CONFIRM_MIXED_ROWGROUP_PAGE_DECODING"),
         projection=dict(key_only=key_stats,identity_at_D=id_stats,price_bound=projection),
         close_time_policy="Asia/Shanghai latest verified complete date. Current calendar day requires 15:30 or later.")
-    if args.output.resolve().joinpath(OUT).exists() or args.output.resolve().joinpath(CODES).exists():
-        raise FileExistsError("Choose a fresh run directory; existing close outputs are immutable")
-    save(args.output/OUT,result)
-    with (args.output/CODES).open("x",encoding="ascii") as out:
-        for row in result["all_hits_sorted_for_TDX"]:
-            out.write(row["tdx_code"]+"\n")
+    save_outputs(args.output.resolve(), result, with_kline)
     print(json.dumps({k:result[k] for k in ("D","status","full_market_symbols","BASE_50M_classification","coverage","all_golden_hit_count",
                                           "market_breadth","complete_market_weeks")},ensure_ascii=False),flush=True)
 
@@ -299,6 +413,11 @@ if __name__=="__main__":
     parser.add_argument("--owner-root",type=Path,default=DEFAULT_OWNER)
     parser.add_argument("--interface",type=Path,default=DEFAULT_INTERFACE)
     parser.add_argument("--output",type=Path,required=True,help="existing dedicated output directory, no overwrite")
+    parser.add_argument("--with-kline",action="store_true",
+                        help="export only the ACT083B JSON including 60 daily OHLCV and W/Y/J rows per hit")
+    parser.add_argument("--name-input",type=Path,
+                        help="optional cached official daily identity descriptor for the verified radar date")
+    parser.add_argument("--expected-name-input-sha",help="optional SHA-256 pin for the cached name descriptor")
     parser.add_argument("--expected-close",type=int)
     parser.add_argument("--expected-generation")
     parser.add_argument("--expected-manifest-sha")
