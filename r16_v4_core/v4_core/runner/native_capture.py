@@ -21,6 +21,7 @@ from v4_core.runner.state import WriterBusy, json_bytes, publish_bytes, writer_l
 STAGING_SCHEMA = "v4.native_capture_staging.v1"
 REAL_CAPTURE = "REAL_OBSERVATION"
 ZSXQ_CAPTURE_OWNER = "v4_core.native_zsxq_capture"
+FUTU_STAGE_CAPTURE_OWNER = "v4_core.native_futu_stage_snapshot"
 PLATES = ("HK.GangGuTong", "HK.LIST1922")
 CLOSE_CUTOFF = time(16, 10)
 CLOSING_SESSION_START = time(16, 0)
@@ -29,6 +30,8 @@ PACKAGE_LIMIT = 64 * 1024 * 1024
 MAX_HK_UNIVERSE = 1800
 MIN_HK_UNIVERSE = 600
 HISTORY_CLOSE_REQUEST_LIMIT = 45
+STAGE_SNAPSHOT_A_LIMIT = 2500
+STAGE_SNAPSHOT_BATCH_SIZE = 200
 HK_CODE = re.compile(r"HK\.[0-9]{5}\Z")
 OWNER = re.compile(r"[A-Za-z0-9._-]{1,80}\Z")
 
@@ -203,6 +206,168 @@ def _futu_number(value: object) -> float:
     if not math.isfinite(number):
         raise ValueError("FUTU_NONFINITE_QUOTE")
     return number
+
+
+def futu_stage_role(start: datetime) -> str | None:
+    day = start.date().isoformat()
+    for stage in STAGE_CLOCKS:
+        role = f"stage/{stage}"
+        cutoff = role_cutoff(day, role)
+        begin = stage.split("_")[-2] if stage.count("_") == 2 else "0915"
+        open_at = timestamp(f"{day}T{begin[:2]}:{begin[2:]}:00+08:00", day)
+        if max(open_at, cutoff - timedelta(minutes=15)) <= start <= cutoff:
+            return role
+    return None
+
+
+def _futu_stage_row(row: dict, source: dict, market: str, day: str, lower: datetime, upper: datetime) -> dict:
+    stamp = _futu_time(row.get("update_time"), day)
+    if not lower <= stamp <= upper:
+        raise ValueError("FUTU_STAGE_QUOTE_OUTSIDE_WINDOW")
+    fields = ("last_price", "open_price", "high_price", "low_price", "prev_close_price")
+    values = {key: _futu_number(row.get(key)) for key in fields}
+    turnover = _futu_number(row.get("turnover"))
+    if min(values.values()) <= 0 or turnover < 0 or not values["low_price"] <= values["last_price"] <= values["high_price"]:
+        raise ValueError("FUTU_STAGE_QUOTE_VALUES_INVALID")
+    pct = (values["last_price"] / values["prev_close_price"] - 1) * 100
+    name = row.get("name")
+    return {"symbol": source["symbol"], "name": name if isinstance(name, str) and name else source.get("name"), "market": market,
+            "trade_date": day, "available_at": stamp.isoformat(), **values, "pct_chg": pct,
+            "current_change_pct": pct, "turnover": turnover,
+            "turnover_cny" if market == "A" else "turnover_hkd": turnover,
+            "quote_source": "FUTU_OPENAPI_GET_MARKET_SNAPSHOT", "stage_window_complete": False, **SAFE}
+
+
+def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now, open_quote=_open_futu) -> dict:
+    """Stage a bounded, unadjusted quote observation for the existing native stage owner."""
+    from v4_core.publications import NativePublications
+
+    day = start.date().isoformat()
+    base = {"role": role, "collector_invoked": False, "capture_performed": False,
+            "new_capture_verified": False, "acquisition_mode": "FUTU_OPENAPI_GET_MARKET_SNAPSHOT",
+            "history_requests": 0, **SAFE}
+    try:
+        require_capture_config(cfg, day, roles=frozenset({role}))
+        if futu_stage_role(start) != role:
+            raise ValueError("FUTU_STAGE_UNSCHEDULED_SCOPE")
+        cutoff = role_cutoff(day, role)
+        started = timestamp(clock().isoformat(), day)
+        if not start <= started <= cutoff + timedelta(seconds=119):
+            raise ValueError("FUTU_STAGE_COLLECTION_OUTSIDE_WINDOW")
+        lower = max(start - timedelta(seconds=120), cutoff - timedelta(minutes=15))
+        publications = NativePublications(cfg.data_dir, cfg.logs_dir)
+        pool = publications.read(day, "pool", "d1")
+        if not pool:
+            raise ValueError("FUTU_STAGE_D1_OWNER_POOL_UNAVAILABLE")
+        groups = pool["payload"]["pools"]
+        a_scope, source_only = {}, set()
+        for group in groups.values():
+            if group.get("market") != "A":
+                continue
+            for item in group["rows"]:
+                code = item["symbol"]
+                if item.get("stage_selection_eligible") is False or item.get("source_merge_role") == "SOURCE_ONLY":
+                    source_only.add(code)
+                else:
+                    a_scope.setdefault(code, item)
+        supplement = publications.read(day, "pool", "d1_stage7")
+        supplement_body = supplement["payload"] if supplement else {}
+        if (supplement_body.get("schema") == "v4.native_d1_stage7_supplement.v1"
+                and supplement_body.get("trade_date") == day
+                and supplement_body.get("base_publication_id") == pool["publication_id"]):
+            source_only.update(item["symbol"] for item in supplement_body["pool"]["rows"])
+        excluded_source_only = len(source_only - a_scope.keys())
+        a_rows = list(a_scope.values())[:STAGE_SNAPSHOT_A_LIMIT]
+        hk = groups.get("hk_connect_pool") or {}
+        hk_binding = hk.get("source_binding") or {}
+        hk_scope = {item["symbol"]: item for item in hk.get("rows", []) if item["symbol"].endswith(".HK")
+                    and item.get("target_date") in {day, day.replace("-", "")}}
+        hk_rows = (list(hk_scope.values()) if hk.get("status") == "READY" and not hk.get("cannot_confirm")
+                   and hk_binding.get("role") == "HK_CONNECT_D1_TOP100_0_2" and len(hk_scope) == 100 else [])
+        # A-share trading ended before the 15:55 Hong Kong window. The last
+        # verified A-stage remains at 15:00 on its own publication.
+        candidates = {"HK": hk_rows} if role == "stage/STAGE_1545_1555" else {"A": a_rows, "HK": hk_rows}
+        totals = {"A": len(a_scope), "HK": len(hk_rows)}
+        for market in candidates:
+            candidates[market] = {f"{exchange}.{code}": item for item in candidates[market]
+                                  for code, exchange in [item["symbol"].split(".")]
+                                  if exchange in {"SH", "SZ", "HK"}}
+        if not any(candidates.values()):
+            raise ValueError("FUTU_STAGE_NO_ELIGIBLE_D1_CANDIDATES")
+        base["collector_invoked"] = True
+        ctx = open_quote()
+        markets, counts, batches = {}, {}, []
+        try:
+            for market, wanted in candidates.items():
+                rows, seen, rejected = [], set(), 0
+                codes = list(wanted)
+                for offset in range(0, len(codes), STAGE_SNAPSHOT_BATCH_SIZE):
+                    batch = codes[offset:offset + STAGE_SNAPSHOT_BATCH_SIZE]
+                    status, frame = ctx.get_market_snapshot(batch)
+                    returned = frame.to_dict(orient="records") if status == 0 else []
+                    batch_captured = timestamp(clock().isoformat(), day)
+                    added = []
+                    for row in returned:
+                        code = row.get("code")
+                        if code not in batch or code in seen:
+                            continue
+                        seen.add(code)
+                        try:
+                            added.append(_futu_stage_row(row, wanted[code], market, day, lower, min(cutoff, batch_captured)))
+                        except (TypeError, ValueError, OverflowError):
+                            rejected += 1
+                    rows.extend(added)
+                    batches.append({"market": market, "requested": len(batch), "returned": len(returned),
+                                    "eligible": len(added), "provider_status": status,
+                                    "recorded_at": batch_captured.isoformat(), "eligible_rows_sha256": sha256(json_bytes(added)).hexdigest()})
+                counts[market] = {"eligible_d1_rows": totals[market], "requested": len(wanted),
+                                  "same_window_verified": len(rows), "out_of_window_or_invalid": rejected}
+                if rows:
+                    gaps = ["FUTU_SNAPSHOT_ONLY_NO_MINUTE_OR_ORDERBOOK_PROOF"]
+                    if market == "HK":
+                        gaps.append("HK_SCOPE_IS_D1_MODEL_TOP100_NOT_HK_CONNECT_UNIVERSE")
+                    if len(rows) != totals[market]:
+                        gaps.append(f"FUTU_STAGE_WINDOW_COVERAGE:{len(rows)}/{totals[market]}")
+                    markets[market] = {"status": "PARTIAL", "candidate_rows": rows, "gaps": gaps, **SAFE}
+        finally:
+            ctx.close()
+        base["capture_performed"] = True
+        if not markets:
+            return {**base, "status": "CANNOT_CONFIRM", "reason": "FUTU_STAGE_NO_QUALIFIED_WINDOW_QUOTES",
+                    "market_counts": counts, "batches": batches}
+        observed = timestamp(clock().isoformat(), day)
+        source_at = max((row["available_at"] for group in markets.values() for row in group["candidate_rows"]),
+                        key=aware_timestamp)
+        for group in markets.values():
+            group["cutoff_at"] = source_at
+        member = {"role": role, "trade_date": day, "capture_mode": REAL_CAPTURE, "markets": markets,
+                  "observed_at": observed.isoformat(), "source_timestamp": source_at,
+                  "upstream_evidence": {"acquisition_mode": base["acquisition_mode"], "batches": batches,
+                                        "market_counts": counts, "d1_publication_id": pool["publication_id"],
+                                        "a_source_only_excluded_count": excluded_source_only,
+                                        "history_requests": 0}, **SAFE}
+        validate_capture_member(member, day, role, observed)
+        assert_disk_space(cfg.base_dir, cfg.min_free_gib)
+        raw = json_bytes(member)
+        source_sha = sha256(raw).hexdigest()
+        index_raw = json_bytes({"schema": STAGING_SCHEMA, "trade_date": day, "capture_mode": REAL_CAPTURE,
+                                "capture_owner": FUTU_STAGE_CAPTURE_OWNER,
+                                "sources": {role: {"path": f"{source_sha}.json", "sha256": source_sha}}, **SAFE})
+        pin = sha256(index_raw).hexdigest()
+        staged = cfg.data_dir / "native_inputs" / day / "staged"
+        with writer_lease(staged, cfg.logs_dir, f"native-futu-stage-{day}-{role.split('/')[1]}"):
+            for digest, content in ((source_sha, raw), (pin, index_raw)):
+                target = staged / f"{digest}.json"
+                if target.exists():
+                    _read_local(staged, target.name, digest)
+                else:
+                    publish_bytes(target, content)
+        return {**base, "status": "STAGED", "new_capture_verified": True, "stage_manifest_sha256": pin,
+                "source_sha256": source_sha, "market_counts": counts, "snapshot_requests": len(batches),
+                "a_source_only_excluded_count": excluded_source_only}
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, WriterBusy) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) and str(exc).startswith(("FUTU_", "CAPTURE_")) else type(exc).__name__
+        return {**base, "status": "CANNOT_CONFIRM", "reason": reason}
 
 
 def _quote_coverage(universe_count: int, times: list[datetime | None], supplements: int = 0,
@@ -543,7 +708,10 @@ def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *,
                     if (path.suffix != ".json" or not SHA256.fullmatch(path.stem) or path.is_symlink()
                             or not path.is_file() or path.stat().st_size > 64 * 1024):
                         continue
-                    index = _object(_read_local(folder, path.name, path.stem))
+                    try:
+                        index = _object(_read_local(folder, path.name, path.stem))
+                    except (OSError, ValueError):
+                        continue
                     if (index.get("schema") == STAGING_SCHEMA and isinstance(index.get("sources"), dict)
                             and roles.intersection(index["sources"])):
                         pins.append(path.stem)
@@ -555,7 +723,7 @@ def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *,
         intake = collect_native_inputs(cfg, day, staged_pin=staged_pin, staged_roles=roles, admit=True,
                                        earliest_staged_at=start - timedelta(minutes=15), clock=lambda: observed)
     except (OSError, ValueError, WriterBusy) as exc:
-        reason = str(exc) if isinstance(exc, ValueError) and str(exc).startswith("CAPTURE_") else type(exc).__name__
+        reason = str(exc) if isinstance(exc, ValueError) and re.fullmatch(r"[A-Z][A-Z0-9_]{3,95}", str(exc)) else type(exc).__name__
         return {**base, "status": "CANNOT_CONFIRM", "reason": reason}
     if intake["admission"] == "NOT_RUN":
         return {**base, "status": "CANNOT_CONFIRM", "reason": "CAPTURE_WINDOW_OWNER_ROLES_ABSENT"}

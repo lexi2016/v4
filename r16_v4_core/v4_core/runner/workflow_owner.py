@@ -216,8 +216,10 @@ def _manager(day: str, slot: str, source: dict, stage: dict | None, asof: dateti
         rows = [_selection(_object(row, "NATIVE_MANAGER_ROW_INVALID"), day, row.get("market", "HK")) for row in raw]
         if not rows and group.get("status") != "READY_EMPTY":
             raise ValueError("NATIVE_MANAGER_EMPTY_WITHOUT_PROOF")
-        output[lane] = {"status": "READY" if rows else "READY_EMPTY", "count": len(rows), "rows": rows,
-                        "cannot_confirm": _array(group.get("cannot_confirm", []), "NATIVE_MANAGER_GAPS_INVALID"),
+        gaps = _array(group.get("cannot_confirm", []), "NATIVE_MANAGER_GAPS_INVALID")
+        state = "PARTIAL" if gaps or group.get("status") in {"PARTIAL", "PARTIAL_WITH_ROWS"} else "READY" if rows else "READY_EMPTY"
+        output[lane] = {"status": state, "count": len(rows) if state != "PARTIAL" else None, "rows": rows,
+                        "cannot_confirm": gaps,
                         "data_origin": "ATTESTED_PRESELECTED_INPUT"}
     for lane, raw in computed_sources.items():
         if raw is None:
@@ -617,7 +619,10 @@ class WorkflowOwner:
                        if record["data_origin"] == "NATIVE_RAW_RANKED"}
         stage_usable = bool(raw_markets) and (mode != "NATURAL" or stage["execution_mode"] == "NATURAL")
         model_pool = self._manager_hk_pool(day, asof) if kind == "manager" else None
-        if not stage_usable and not model_pool:
+        disclosure = self.publications.read(day, "announcements", "exact") if kind == "manager" else None
+        if disclosure and timestamp(disclosure["observed_at"], day) > cutoff:
+            disclosure = None
+        if not stage_usable and not model_pool and not disclosure:
             raise ValueError("NATIVE_STAGE_DEPENDENCY_UNAVAILABLE")
         dependency = {
             "kind": "stage", "slot": stage["slot"], "publication_id": stage["publication_id"],
@@ -627,7 +632,7 @@ class WorkflowOwner:
             if stage_usable and "HK" in raw_markets:
                 raw_stage = {**stage, "payload": {**stage["payload"], "markets": raw_markets}}
                 payload = _manager(day, slot, {}, raw_stage, cutoff)
-            elif model_pool:
+            elif model_pool or disclosure:
                 payload = {"phase": _MANAGER_PHASE.get(slot, "INTRADAY"), "stage_publication_id": None,
                            "lanes": {lane: _manager_unavailable(f"MANAGER_SOURCE_UNAVAILABLE:{lane}") for lane in _MANAGER_LANES}}
             else:
@@ -640,6 +645,15 @@ class WorkflowOwner:
                                                    ("stage_rtdata_score", "last_price", "current_change_pct", "data_cutoff")}}
                                       if row["symbol"] in stage_rows else row for row in model_pool["rows"]]
                 payload["lanes"]["hk_core"] = model_pool
+            if disclosure:
+                evidence = disclosure["payload"]
+                payload["lanes"]["announcement"] = {
+                    "status": "PARTIAL", "count": None, "rows": [],
+                    "cannot_confirm": ["MANAGER_ANNOUNCEMENT_SELECTION_UNVERIFIED", *evidence["cannot_confirm"]],
+                    "data_origin": "NATIVE_HKEX_OFFICIAL_DISCLOSURE", "publication_id": disclosure["publication_id"],
+                    "input_sha256": disclosure["input_sha256"], "publication_cutoff_at": evidence["publication_cutoff_at"],
+                    "coverage": {key: evidence[key] for key in ("directory_rows", "pdf_candidates", "body_count")},
+                }
         else:
             payload = {"trade_date": day, "status": "PARTIAL", "summary": "阶段候选与来源证据",
                        "market_evidence": {market: {"rows": record["rows"], "row_count": len(record["rows"]),
@@ -763,7 +777,8 @@ class WorkflowOwner:
             clock = role_window(role)
             if scheduled_clock and clock != scheduled_clock:
                 continue
-            if clock.isdecimal() and clock > bounded_clock:
+            standalone_disclosure = role == "announcements/exact" and mode == "BACKFILL" and roles == {role} and not scheduled
+            if clock.isdecimal() and clock > bounded_clock and not standalone_disclosure:
                 continue
             try:
                 kind, slot, payload, digest = (self._project(day, role, sources[role], asof) if role in sources

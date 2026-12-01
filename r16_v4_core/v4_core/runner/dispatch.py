@@ -191,8 +191,10 @@ def _native_window(cfg, start, observed, slot, lease, provenance):
             }
             expected = {"HK"} if main.stage_id == "STAGE_1545_1555" else {"A", "HK"}
             complete = expected <= detail["markets"].keys() and all(
-                group["status"] in {"READY", "READY_EMPTY"} for group in detail["markets"].values())
-            if record["execution_mode"] != mode:
+                group["status"] in {"READY", "READY_EMPTY"} and not group["cannot_confirm"]
+                for group in detail["markets"].values()
+            )
+            if record["execution_mode"] != mode or record["run_id"] != lease.owner["token"]:
                 detail["referenced_execution_mode"] = record["execution_mode"]
                 detail["natural_verified"] = False
                 complete = False

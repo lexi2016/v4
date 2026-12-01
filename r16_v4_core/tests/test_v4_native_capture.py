@@ -12,7 +12,9 @@ from v4_core.api.app import create_app
 from v4_core.config import V4Config
 from v4_core.contracts.native_stock_evidence import validate_asset, validate_position
 from v4_core.contracts.workflows import SAFE
+from v4_core.publications import NativePublications
 from v4_core.runner import native_capture
+from v4_core.runner.native_market_context import _us_benchmarks
 from v4_core.runner.zsxq_capture import capture_for_next_research_window
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workflow_owner import WorkflowOwner
@@ -63,6 +65,40 @@ def stage(cfg, body=None, *, index_change=None, relative="capture.json", digest=
 
 def capture(cfg, pin, **kwargs):
     return native_capture.collect_native_inputs(cfg, DAY, staged_pin=pin, clock=lambda: NOW, **kwargs)
+
+
+def test_futunn_us_benchmarks_require_exact_provider_close_and_calendar(cfg):
+    day = "2026-12-01"
+    recorded = f"{day}T10:55:00+08:00"
+    close = "2026-11-30T16:00:00-05:00"
+    staged = cfg.data_dir / "native_inputs" / day / "staged"
+    staged.mkdir(parents=True)
+
+    def reference(name, content, url):
+        (staged / name).write_bytes(content)
+        return {"path": name, "sha256": sha256(content).hexdigest(), "recorded_at": recorded, "source_url": url}
+
+    calendar = reference("calendar.json", b"hours-calendars: Core Trading Session: 9:30 a.m. to 4:00 p.m. ET",
+                         "https://www.nyse.com/trade/hours-calendars")
+    calendar["session_close_at"] = close
+    benchmarks = {}
+    for symbol, last, prior, change in ((".DJI", 50823.73, 50774.94, "+0.10%"),
+                                         (".SPX", 7344.73, 7297.49, "+0.65%"),
+                                         (".IXIC", 24479.21, 24129.50, "+1.45%")):
+        quote = {"stockCode": symbol, "marketLabel": "US", "time": int(datetime.fromisoformat(close).timestamp() * 1000),
+                 "priceNominal": str(last), "priceLastClose": str(prior), "changeRatio": change}
+        state = {"stock_info": {"stockCode": symbol, "marketLabel": "US"}, "index_quote": {"indexQuotes": [quote]}}
+        page = "已收盘 window.__INITIAL_STATE__=".encode() + json_bytes(state)
+        benchmarks[symbol] = reference(f"{symbol.lstrip('.')}.json", page, f"https://www.futunn.com/index/{symbol}-US")
+    sources = {"calendar": calendar, "benchmarks": benchmarks}
+    input_ref = {"path": "/input.json", "sha256": "a" * 64}
+    now = datetime.fromisoformat(recorded)
+    bound = _us_benchmarks(staged, day, sources, now, input_ref)
+    assert bound["session_close_at"] == close and bound["us_session_date"] == "20261130"
+    assert [row["change_pct"] for row in bound["rows"]] == [0.10, 0.65, 1.45]
+    benchmarks[".DJI"]["source_url"] = "https://finance.yahoo.com/quote/%5EDJI"
+    with pytest.raises(ValueError, match="MARKET_CONTEXT_US_FUTU_SOURCE_INVALID"):
+        _us_benchmarks(staged, day, sources, now, input_ref)
 
 
 def test_scheduled_provider_prepares_next_window_without_rewriting_first_observation(cfg):
@@ -248,6 +284,65 @@ class FakeFutu:
 
     def close(self):
         self.closed = True
+
+
+def test_futu_stage_prepares_snapshot_without_history_and_preserves_partial_scope(cfg):
+    a_rows = [{"symbol": code, "name": name} for code, name in
+              [("688036.SH", "传音控股"), ("688050.SH", "爱博医疗"), ("430001.BJ", "北交所样本")]]
+    hk_rows = [{"symbol": f"{i:05d}.HK", "name": f"港股{i}", "target_date": DAY} for i in range(1, 101)]
+    pool = {"pools": {
+        "a_share_main_pool": {"market": "A", "rows": a_rows},
+        "stage7": {"market": "A", "rows": [{"symbol": code, "stage_selection_eligible": False}
+                                           for code in ("688036.SH", "600001.SH")]},
+        "hk_connect_pool": {"market": "HK", "rows": hk_rows, "status": "READY", "cannot_confirm": [],
+                            "source_binding": {"role": "HK_CONNECT_D1_TOP100_0_2"}},
+    }}
+    NativePublications(cfg.data_dir, cfg.logs_dir).publish(
+        DAY, "pool", "d1", pool, input_sha256="d" * 64, observed_at=f"{DAY}T09:25:01+08:00",
+        mode="NATURAL", run_id="pool-fixture",
+    )
+    batches = []
+
+    class StageProvider:
+        def get_market_snapshot(self, codes):
+            batches.append(codes)
+            return 0, Frame([
+                {"code": code, "name": "Fixture Company", "last_price": 11.0, "prev_close_price": 10.0,
+                 "open_price": 10.5, "high_price": 11.5, "low_price": 10.0, "turnover": 20000000.0,
+                 "update_time": f"{DAY} {'12:59:59' if code == 'SH.688050' else '13:00:02'}"}
+                for code in codes
+            ])
+
+        def close(self):
+            assert batches
+
+    scheduled = datetime.fromisoformat(f"{DAY}T13:00:00+08:00")
+    moment = datetime.fromisoformat(f"{DAY}T13:00:10+08:00")
+    cutoff = datetime.fromisoformat(f"{DAY}T13:15:00+08:00")
+    role = native_capture.futu_stage_role(scheduled)
+    assert role == "stage/STAGE_1300_1315"
+    captured = native_capture.prepare_futu_stage_snapshot(
+        cfg, scheduled, role, clock=lambda: moment, open_quote=StageProvider,
+    )
+    assert captured["status"] == "STAGED", captured
+    assert captured["history_requests"] == 0 and captured["snapshot_requests"] == 2
+    assert captured["a_source_only_excluded_count"] == 1
+    assert captured["market_counts"]["A"] == {
+        "eligible_d1_rows": 3, "requested": 2, "same_window_verified": 1, "out_of_window_or_invalid": 1,
+    }
+    assert "SH.688036" in batches[0] and "SH.600001" not in batches[0]
+    admitted = native_capture.collect_window_inputs(cfg, cutoff, cutoff)
+    assert admitted["status"] == "READY" and admitted["sources"][role]["capture_owner"] == native_capture.FUTU_STAGE_CAPTURE_OWNER
+    owner = WorkflowOwner(cfg)
+    result = owner.run_date(DAY, asof=cutoff, mode="NATURAL", run_id="stage-fixture", scheduled_for=cutoff)
+    assert [row["slot"] for row in result["publications"]] == ["STAGE_1300_1315"], result
+    record = owner.publications.read(DAY, "stage", "STAGE_1300_1315")
+    markets = record["payload"]["markets"]
+    assert markets["A"]["data_completeness"] == markets["HK"]["data_completeness"] == "PARTIAL"
+    assert markets["A"]["rows"][0]["symbol"] == "688036.SH"
+    assert markets["A"]["rows"][0]["stage_window_complete"] is False
+    assert markets["HK"]["source_rows"] == 100
+    assert markets["HK"]["rows"][0]["current_change_pct"] == pytest.approx(10)
 
 
 @pytest.mark.parametrize(("mode", "older_count"), [

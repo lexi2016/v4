@@ -1,6 +1,7 @@
 """Attach exact observation-day market evidence to an isolated workbench input."""
 
-from datetime import datetime
+from datetime import datetime, time, timedelta
+import json
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 from zoneinfo import ZoneInfo
@@ -14,14 +15,75 @@ from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.native_workbench import _number
 
 _ASIA_ZONES = {"^N225": "Asia/Tokyo", "^KS11": "Asia/Seoul", "^KQ11": "Asia/Seoul"}
+_US_SYMBOLS = (".DJI", ".SPX", ".IXIC")
+_US_ZONE = ZoneInfo("America/New_York")
+_NYSE_CALENDAR = "https://www.nyse.com/trade/hours-calendars"
 
 
-def _read_source(root, day, ref):
+def _read_source_bytes(root, day, ref):
     local = Path(ref["path"])
     if local.name != str(local):
         raise ValueError("MARKET_CONTEXT_SOURCE_PATH_INVALID")
-    source = _object(_read_local(root, local.name, ref["sha256"]))
+    source = _read_local(root, local.name, ref["sha256"])
     return source, {"path": f"/native_inputs/{day}/staged/{local.name}", "sha256": ref["sha256"]}
+
+
+def _read_source(root, day, ref):
+    source, artifact = _read_source_bytes(root, day, ref)
+    return _object(source), artifact
+
+
+def _us_benchmarks(root, day, source, now, input_artifact):
+    calendar = source["calendar"]
+    raw_calendar, calendar_ref = _read_source_bytes(root, day, calendar)
+    closed = datetime.fromisoformat(calendar["session_close_at"])
+    calendar_at = aware_timestamp(calendar["recorded_at"])
+    if (calendar.get("source_url") != _NYSE_CALENDAR or closed.utcoffset() is None
+            or closed.astimezone(_US_ZONE).isoformat() != closed.isoformat()
+            or closed.time() != time(16) or closed.weekday() > 4
+            or (closed + timedelta(minutes=15)).astimezone(ZONE).date().isoformat() != day
+            or not closed <= calendar_at <= now or calendar_at.date().isoformat() != day
+            or b"Core Trading Session: 9:30 a.m. to 4:00 p.m. ET" not in raw_calendar
+            or b"hours-calendars" not in raw_calendar):
+        raise ValueError("MARKET_CONTEXT_US_CALENDAR_UNBOUND")
+    benchmarks = source["benchmarks"]
+    if set(benchmarks) != set(_US_SYMBOLS):
+        raise ValueError("MARKET_CONTEXT_US_BENCHMARK_SCOPE_INVALID")
+    rows = []
+    for symbol in _US_SYMBOLS:
+        ref = benchmarks[symbol]
+        raw, artifact = _read_source_bytes(root, day, ref)
+        source_url = f"https://www.futunn.com/index/{symbol}-US"
+        captured = aware_timestamp(ref["recorded_at"])
+        marker = "window.__INITIAL_STATE__="
+        html = raw.decode("utf-8")
+        if (ref.get("source_url") != source_url or "已收盘" not in html or marker not in html
+                or not closed <= captured <= now or captured.date().isoformat() != day):
+            raise ValueError("MARKET_CONTEXT_US_FUTU_SOURCE_INVALID")
+        state, _ = json.JSONDecoder().raw_decode(html.split(marker, 1)[1].lstrip())
+        stock = state["stock_info"]
+        matches = [row for row in state["index_quote"]["indexQuotes"] if row.get("stockCode") == symbol]
+        if (stock.get("marketLabel") != "US" or stock.get("stockCode") != symbol or len(matches) != 1
+                or matches[0].get("marketLabel") != "US" or type(matches[0].get("time")) is not int):
+            raise ValueError("MARKET_CONTEXT_US_FUTU_IDENTITY_MISMATCH")
+        row = matches[0]
+        stamp = datetime.fromtimestamp(row["time"] / 1000, _US_ZONE)
+        value = _number(float(row["priceNominal"]), positive=True)
+        previous = _number(float(row["priceLastClose"]), positive=True)
+        change = _number(float(row["changeRatio"].removesuffix("%")))
+        if stamp != closed or abs((value / previous - 1) * 100 - change) > 0.015:
+            raise ValueError("MARKET_CONTEXT_US_FUTU_CLOSE_MISMATCH")
+        rows.append({"symbol": symbol, "status": "DATED_CLOSE", "provider": "Futunn", "value": value,
+                     "previous_close": previous, "change_pct": change, "source_url": source_url,
+                     "session_date": closed.strftime("%Y%m%d"), "timezone": _US_ZONE.key,
+                     "source_asof": closed.isoformat(), "read_at": captured.isoformat(),
+                     "raw_sha256": artifact["sha256"], "raw_ref": artifact})
+    recorded = max([calendar_at, *(aware_timestamp(row["read_at"]) for row in rows)]).isoformat()
+    return {"schema": "V4_WORKBENCH_US_BENCHMARKS_V1", "status": "DATED_US_BENCHMARKS", "observation_date": day,
+            "us_session_date": closed.strftime("%Y%m%d"), "session_close_at": closed.isoformat(),
+            "provider": "Futunn", "recorded_at": recorded, "market_context_research_date": day.replace("-", ""),
+            "rows": rows, "calendar_ref": {**calendar_ref, "source_url": _NYSE_CALENDAR},
+            "raw_ref": input_artifact, **SAFETY_FLAGS}
 
 
 def _asia_quote(root, day, code, ref, now):
@@ -90,10 +152,16 @@ def materialize_market_context(cfg, day, input_sha, *, clock=None):
     if not set(asia) <= _ASIA_ZONES.keys():
         raise ValueError("MARKET_CONTEXT_ASIA_SCOPE_INVALID")
     quotes = {code: _asia_quote(root, day, code, ref, now) for code, ref in asia.items()}
+    us = None
+    if ref := source.get("us"):
+        us = _us_benchmarks(root, day, ref, now, {"path": f"/native_inputs/{day}/staged/{input_sha}.json",
+                                                "sha256": input_sha})
     observation = None
     if ref := source.get("a_quotes"):
         observation = _a_quotes(root, day, ref, {row["symbol"] for row in workbench["payload"]["rows"]}, now)
     captures = [quote["recorded_at"] for quote in quotes.values()]
+    if us:
+        captures.append(us["recorded_at"])
     if observation:
         captures.append(observation["recorded_at"])
     if not captures:
@@ -102,9 +170,12 @@ def materialize_market_context(cfg, day, input_sha, *, clock=None):
     payload = {"schema": "v4.native_workbench_market_context.v1", "source_date": source_date, "observation_date": day,
                "workbench_input_sha256": workbench["input_sha256"], "asia": quotes, "a_observation": observation,
                **SAFETY_FLAGS}
+    if us:
+        payload["us_benchmarks"] = us
     result = publications.publish(day, KIND, CONTEXT_SLOT, payload, input_sha256=input_sha, observed_at=observed_at,
                                   mode="BACKFILL", run_id=f"market-context-{input_sha[:16]}", executed_at=now.isoformat())
     if result["payload"] != payload or result["input_sha256"] != input_sha:
         raise ValueError("MARKET_CONTEXT_ACTIVE_PUBLICATION_CONFLICT")
     return {"status": "READY", "trade_date": day, "publication_id": result["publication_id"],
-            "indexes": sorted(quotes), "quote_count": len(observation["rows"]) if observation else 0, **SAFETY_FLAGS}
+            "indexes": list(_US_SYMBOLS if us else ()) + sorted(quotes),
+            "quote_count": len(observation["rows"]) if observation else 0, **SAFETY_FLAGS}

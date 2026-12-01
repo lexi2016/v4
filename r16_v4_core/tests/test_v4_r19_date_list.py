@@ -10,7 +10,10 @@ from fastapi.testclient import TestClient
 from v4_core.api.routes_review import build_review_router
 from v4_core.api.app import create_app
 from v4_core.config import V4Config
+from v4_core.contracts.workflows import SAFE
+from v4_core.publications import NativePublications
 from v4_core.runner.cli import NATURAL_SCHEDULER_LABEL, NATIVE_WORKFLOW_WINDOWS
+from v4_core.runner.state import json_bytes
 from v4_core.storage.db import V4Store
 
 
@@ -39,6 +42,51 @@ def test_default_navigation_and_verified_runtime_facts(tmp_path):
         assert tasks["scheduler_registration"]["window_count"] == 31
         app.state.scheduler_registration["jobs"][1] = {**jobs[1], "windows": stamps[:-1]}
         assert client.get("/api/v4/tasks/status?date=20261201").json()["scheduler_observation"]["status"] == "CANNOT_CONFIRM"
+
+
+def test_native_task_row_requires_exact_same_attempt_research_publication(tmp_path):
+    day = "2026-12-01"
+    cfg = V4Config.from_env(tmp_path, api_port=18874, enable_native_workflows=True)
+    source = "c" * 64
+    token = "d" * 32
+    publication = NativePublications(cfg.data_dir, cfg.logs_dir).publish(
+        day, "research", "1000", {"article_count": 2, "stock_pool_count": 1, "status": "PARTIAL", **SAFE}, input_sha256=source,
+        observed_at=f"{day}T10:00:04+08:00", mode="NATURAL", run_id=token,
+    )
+    intake_pin = "f" * 64
+    capture = {"status": "READY", "collector_invoked": True, "capture_performed": False, "stage_manifest_sha256": intake_pin,
+               "new_capture_verified": True, "admission": {"status": "ADMITTED"}}
+    entry = {key: publication[key] for key in ("kind", "slot", "run_id", "publication_id", "input_sha256")}
+    receipt = {"schedule_status": "DONE", "phase": "native_workflow", "trade_date": day, "window": "10:00",
+               "scheduled_for": f"{day}T10:00:00+08:00", "observed_at": f"{day}T10:00:03+08:00",
+               "completed_at": f"{day}T10:00:05+08:00", "execution_mode": "NATURAL",
+               "candidate_commit_sha": "a" * 40, "release_manifest_sha256": "b" * 64,
+               "attempt_id": "e" * 32, "lease_token": token, "pid": 12345,
+               "workload": {"publications": [entry]}, "native_capture": capture}
+    journal = cfg.logs_dir / "daily_windows" / f"{day}_1000.jsonl"
+    journal.parent.mkdir(parents=True)
+    journal.write_bytes(json_bytes(receipt))
+    prior = {**receipt, "window": "09:00", "scheduled_for": f"{day}T09:00:00+08:00", "pid": 12344,
+             "workload": {}, "native_capture": {"next_window_acquisition": {
+                 "role": "research/1000", "status": "STAGED", "capture_performed": True, "new_capture_verified": True,
+                 "stage_manifest_sha256": intake_pin, "source_sha256": source,
+             }}}
+    (journal.parent / f"{day}_0900.jsonl").write_bytes(json_bytes(prior))
+    with TestClient(create_app(cfg)) as client:
+        tasks = client.get("/api/v4/tasks/status?date=20261201").json()
+        row = next(row for row in tasks["groups"]["logical"] if row["workload_id"] == "research/1000")
+        assert tasks["scheduler_observation"]["logical_row_evidence"] == "NATIVE_DAILY_WINDOW_RECEIPTS"
+        assert row["status"] == "DONE" and row["capture_status"] == "READY"
+        assert row["business_run_id"] == token and row["business_data_date"] == "20261201"
+        assert row["duration_ms"] == 2000 and row["dispatch_pid"] == 12345
+        assert row["native_publications"] == [entry]
+        assert row["business_evidence_status"] == "NATIVE_PUBLICATION_BOUND"
+        assert row["data_update_status"] == "PARTIAL"
+        assert row["capture_origin"]["pid"] == 12344 and "归档文章 2 篇" in row["business_message"]
+        journal.write_bytes(json_bytes({**receipt, "lease_token": "z" * 32}))
+        tasks = client.get("/api/v4/tasks/status?date=20261201").json()
+        row = next(row for row in tasks["groups"]["logical"] if row["workload_id"] == "research/1000")
+        assert row["business_evidence_status"] == "CANNOT_CONFIRM" and row["native_publications"] == []
 
 
 @pytest.fixture

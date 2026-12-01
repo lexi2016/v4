@@ -309,7 +309,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
                     "receipt_path": exec_ref,
                 }
             )
-        scopes = schedule_registrations(request.app.state.config.logs_dir, iso_date) if native else {}
+        scopes = schedule_registrations(request.app.state.config.logs_dir, iso_date, publication_index) if native else {}
         active_registrations = scopes.get("registrations", [])
         logical_rows.extend(active_registrations)
         recorded = [node for node in timeline_nodes if node["execution_ref"]]
@@ -350,7 +350,9 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
                 "mode": "v4_core_single_root_6_slots",
                 "receipt_count": len(scopes.get("timeline", {})) if native else len(recorded),
                 "process_status": identity["process_status"],
-                "logical_row_evidence": "SQLITE_SLOT_EXECUTIONS" if recorded else "NO_SQLITE_SLOT_EXECUTIONS",
+                "logical_row_evidence": ("NATIVE_DAILY_WINDOW_RECEIPTS" if scopes.get("timeline") else "NO_NATIVE_DAILY_WINDOW_RECEIPTS")
+                if native else ("SQLITE_SLOT_EXECUTIONS" if recorded else "NO_SQLITE_SLOT_EXECUTIONS"),
+                "receipt_namespace": "daily_windows" if native else None,
                 "message": message,
                 "slot_count": len(timeline_nodes),
                 "executed_slots": finished_count,

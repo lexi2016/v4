@@ -67,8 +67,19 @@ def context_view(day, index):
     markets = {name: {"status": "UNKNOWN", "summary": "当日市场来源未绑定 · CANNOT_CONFIRM"}
                for name in ("US", "JP", "KR")}
     record = _read_market_context(index, day)
+    us_context = {"status": "US_SESSION_UNBOUND", "benchmark_reason": "FUTU_DATED_CLOSE_SOURCE_UNAVAILABLE"}
+    us = None
     if record:
-        quotes = record["payload"]["asia"]
+        body = record["payload"]
+        if us := body.get("us_benchmarks"):
+            markets["US"] = {"status": us["status"], "summary": "富途三大指数对应交易日收盘已绑定",
+                             "provider": us["provider"], "source_asof": us["session_close_at"],
+                             "recorded_at": us["recorded_at"], **SAFETY_FLAGS}
+            us_context = {"status": "SESSION_BOUND", "session_completed": True,
+                          "us_session_date": us["us_session_date"], "session_close_at": us["session_close_at"],
+                          "capture_research_date": us["market_context_research_date"],
+                          "context_cutoff_at": record["observed_at"], "calendar_ref": us["calendar_ref"]}
+        quotes = body["asia"]
         if jp := quotes.get("^N225"):
             markets["JP"] = {**jp, "schema": "V4_WORKBENCH_JAPAN_V1", "status": "DATED_INDEX_OBSERVATION", "symbol": "JP..N225",
                              "observation_date": day["observation_date"], "summary": f"日本日经225 {jp['change_pct']:+.2f}%",
@@ -76,14 +87,14 @@ def context_view(day, index):
                              "provider": "Yahoo", **SAFETY_FLAGS}
         if all(code in quotes for code in ("^KS11", "^KQ11")):
             korea = [quotes[code] for code in ("^KS11", "^KQ11")]
-            detail = " / ".join(f"{row['symbol']} {row['value']} ({row['change_pct']:+.6f}%)" for row in korea)
+            detail = " / ".join(f"{row['symbol']} {row['value']} ({row['change_pct']:+.2f}%)" for row in korea)
             markets["KR"] = {"status": "DATED_INDEX_OBSERVATION", "summary": f"{detail} · 后到留档",
                              "source_asof": " / ".join(row["source_asof"] for row in korea),
                              "recorded_at": max(row["recorded_at"] for row in korea), "provider": "Yahoo", "rows": korea,
                              "source": {"path": f"/publications/{day['observation_date']}/{KIND}/{CONTEXT_SLOT}/{record['publication_id']}.json",
                                         "sha256": sha256(json_bytes(record)).hexdigest()}, **SAFETY_FLAGS}
-    return {**day, "markets": markets, "us_context": {"status": "US_SESSION_UNBOUND", "benchmark_reason": "FUTU_DATED_CLOSE_SOURCE_UNAVAILABLE"},
-            **SAFETY_FLAGS}
+    return {**day, "markets": markets, "us_context": us_context,
+            **({"us_benchmarks": us} if us else {}), **SAFETY_FLAGS}
 
 
 def observations_view(day, requested=None, *, index=None):

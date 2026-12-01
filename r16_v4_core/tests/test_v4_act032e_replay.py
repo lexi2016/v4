@@ -93,6 +93,14 @@ def test_hkex_source_dates_redirect_scope_and_cross_stock_binding(cfg):
     assert body["status"] == "READY" and body["body"] == source["documents"][0]["body_text"]
     assert client.get(endpoint, params={**pin, "symbol": "00005.HK"}).json()["status"] == "CANNOT_CONFIRM"
     assert client.get(endpoint, params={**pin, "product_sha256": "0" * 64}).json()["status"] == "CANNOT_CONFIRM"
+    workbench = client.get("/api/v4/manager-workbench/announcement-flash", params={"target_date": DAY}).json()
+    disclosure = workbench["data"]
+    assert disclosure["state"] == "PARTIAL" and disclosure["stocks"] == []
+    assert disclosure["counts"]["model_succeeded"] is None
+    article = disclosure["daily_delivery"]["articles"][0]
+    assert article["article_id"] == "1241" and article["state"] == "NOT_ASSESSED"
+    assert article["published_at"] == source["documents"][0]["published_at"]
+    assert article["source_sha256"] == sha256(pdf).hexdigest()
     source["documents"][0]["body_text"] += " unbound bytes"
     with pytest.raises(ValueError, match="HKEX_BODY_ROW_BINDING_INVALID"):
         validate_hkex_documents(DAY, source)

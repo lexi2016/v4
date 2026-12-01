@@ -20,7 +20,7 @@ import uuid
 from zoneinfo import ZoneInfo
 
 from v4_core.config import V4Config, assert_disk_space
-from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS
+from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, timestamp
 from v4_core.ingest.daily_ingest import ingest_trade_date
 from v4_core.runner.dispatch import dispatch_window
 from v4_core.runner.evidence import EvidenceError
@@ -587,10 +587,23 @@ def run_scheduled_window(
                     if completed_at < local or completed_at.date() != local.date():
                         raise ValueError("Completion clock falls outside the dispatched Beijing date")
                     capture = None
+                    stage_capture_role = None
                     if cfg.native_workflows:
-                        from v4_core.runner.native_capture import collect_window_inputs
+                        from v4_core.runner.native_capture import collect_window_inputs, futu_stage_role, prepare_futu_stage_snapshot, role_cutoff
 
                         capture = collect_window_inputs(cfg, start, completed_at, staged_pin=native_capture_pin)
+                        if (provenance["execution_mode"] == "NATURAL"
+                                and os.environ.get("V4_NATIVE_FUTU_STAGE_SNAPSHOT") == "1"):
+                            stage_capture_role = futu_stage_role(start)
+                        if (stage_capture_role and role_cutoff(date, stage_capture_role) == start
+                                and capture.get("reason") == "CAPTURE_WINDOW_OWNER_DROP_UNAVAILABLE"):
+                            stage_capture = prepare_futu_stage_snapshot(cfg, start, stage_capture_role, clock=current)
+                            if stage_capture.get("stage_manifest_sha256"):
+                                completed_at = timestamp(current().isoformat(), date)
+                                capture = collect_window_inputs(cfg, start, completed_at,
+                                                                staged_pin=stage_capture["stage_manifest_sha256"])
+                            capture.update(stage_acquisition=stage_capture,
+                                           capture_performed=stage_capture["capture_performed"])
                     def run_a_pipeline(bound_factors: dict[str, dict[str, float]]) -> dict:
                         selected = selections_json or _environment_path("V4_SELECTIONS_JSON")
                         try:
@@ -623,11 +636,17 @@ def run_scheduled_window(
 
                         if next_capture := capture_for_next_research_window(cfg, start):
                             capture["next_window_acquisition"] = next_capture
+                        if stage_capture_role and role_cutoff(date, stage_capture_role) > start:
+                            capture["next_stage_acquisition"] = prepare_futu_stage_snapshot(
+                                cfg, start, stage_capture_role, clock=current,
+                            )
                     retry_state = {}
                     if phase == "evening":
                         retry_state["evening_evidence_fingerprint"] = evening_evidence_fingerprint(inputs, completed_at)
                     if capture is not None:
                         retry_state["native_capture"] = capture
+                        finished_at = timestamp(current().isoformat(), date)
+                        retry_state["completed_at"] = finished_at.isoformat()
                     return persist(status, workload=workload, paired_workloads=paired,
                                    evidence_observed_through=completed_at.isoformat(),
                                    dated_inputs_sha256=inputs.sha256 if inputs is not None else None, **retry_state)

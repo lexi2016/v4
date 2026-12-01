@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 from v4_core.contracts.native_stock_evidence import native_stock_evidence, post_close_quote
-from v4_core.contracts.workflows import SAFE, STAGE_CLOCKS, WORKFLOWS, ZONE, timestamp
+from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SAFE, STAGE_CLOCKS, WORKFLOWS, ZONE, timestamp
 from v4_core.read_models.a_close_review import a_close_intersections
 from v4_core.read_models.vertical import VerticalReads
 from v4_core.read_models.workbench_native import read_workbench
@@ -186,6 +186,8 @@ class WorkflowReads:
                                    "cannot_confirm": ["HKEX_EVENT_NOT_BOUND"]})
         return {**binding, "status": payload["status"] if rows else "CANNOT_CONFIRM", "count": len(rows),
                 "items": [{key: value for key, value in row.items() if key != "body_text"} for row in rows[:limit]],
+                "publication_cutoff_at": payload["publication_cutoff_at"],
+                "coverage": {key: payload[key] for key in ("directory_rows", "pdf_candidates", "body_count")},
                 "cannot_confirm": payload["cannot_confirm"] if rows else ["HKEX_SYMBOL_NOT_BOUND"]}
 
     def research_items(self, kind: str, limit: int):
@@ -339,38 +341,149 @@ def read_sop(root: Path, document: str) -> dict:
             "updated_at": datetime.fromtimestamp(path.stat().st_mtime, ZONE).isoformat()}
 
 
-def schedule_registrations(logs: Path, day: str) -> dict:
+def _native_window_row(index, day: str, clock: str, phase: str, run: dict, origins: dict) -> dict:
+    status = run.get("schedule_status", "SCHEDULED")
+    finished = run.get("completed_at") or run.get("evidence_observed_through")
+    capture = run.get("native_capture") or {}
+    workload = run.get("workload") or {}
+    paired = run.get("paired_workloads") or {}
+    outcome = paired.get("native_publications") or (workload if phase == "native_workflow" else {})
+    execution_mode = run.get("execution_mode")
+    proof = []
+    research_counts = []
+    for item in outcome.get("publications", []) if index is not None else []:
+        if (not isinstance(item, dict) or item.get("run_id") != run.get("lease_token")
+                or item.get("kind") not in {"stage", "research", "pool", "observation", "manager",
+                                            "review", "announcements", "preopen", "stocks"}):
+            continue
+        try:
+            record = index.native.read(day, item["kind"], item["slot"], publication_id=item["publication_id"])
+            observed = timestamp(record["observed_at"], day) if record else None
+            if (observed is None or not timestamp(run["scheduled_for"], day) <= observed <= timestamp(finished, day)
+                    or record["run_id"] != item["run_id"] or record["input_sha256"] != item["input_sha256"]
+                    or record["execution_mode"] != execution_mode):
+                continue
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        proof.append(item)
+        if item["kind"] == "research":
+            payload = record["payload"]
+            if type(payload.get("article_count")) is int and type(payload.get("stock_pool_count")) is int:
+                research_counts.append((payload["article_count"], payload["stock_pool_count"], payload.get("status")))
+    business_data_date = day.replace("-", "") if proof else None
+    facts = "、".join(f"{item['kind']}/{item['slot']}" for item in proof)
+    if facts and execution_mode == "NATURAL" and run.get("pid") and run.get("candidate_commit_sha"):
+        message = f"自然调度已发布 {facts}，调度 PID {run['pid']}，提交 {run['candidate_commit_sha']}"
+    elif facts:
+        message = f"{execution_mode} 已发布 {facts}"
+    else:
+        message = None
+    origin = origins.get(capture.get("stage_manifest_sha256"))
+    if origin and origin["window"] < clock and any(
+        origin["role"] == f"{item['kind']}/{item['slot']}" and origin["source_sha256"] == item["input_sha256"]
+        for item in proof
+    ):
+        message += f"，来源为 {origin['window']} 自然采集，采集 PID {origin['pid']}"
+    else:
+        origin = None
+    if research_counts:
+        articles, stocks, _ = research_counts[0]
+        message += f"，归档文章 {articles} 篇，关联股票 {stocks} 只"
+    seen = datetime.now(ZONE)
+    try:
+        duration = int((timestamp(finished, day) - timestamp(run["observed_at"], day)).total_seconds() * 1000)
+        freshness = "SAME_DAY_RECEIPT" if seen.date().isoformat() == day else "HISTORICAL_RECEIPT"
+    except (ValueError, TypeError, KeyError):
+        duration, freshness = None, None
+    capture_status = capture.get("status")
+    return {
+        "status": status, "last_run": finished or run.get("observed_at"), "duration_ms": duration,
+        "result_code": status, "receipt_freshness": freshness,
+        "receipt_path": f"daily_windows/{day}_{clock.replace(':', '')}.jsonl" if run else None,
+        "execution_mode": execution_mode, "dispatch_pid": run.get("pid"), "attempt_id": run.get("attempt_id"),
+        "candidate_commit_sha": run.get("candidate_commit_sha"), "release_manifest_sha256": run.get("release_manifest_sha256"),
+        "capture_status": capture_status, "collector_invoked": capture.get("collector_invoked"),
+        "capture_performed": capture.get("capture_performed"), "new_capture_verified": capture.get("new_capture_verified"),
+        "business_data_date": business_data_date, "business_run_id": proof[0]["run_id"] if proof else None,
+        "business_evidence_status": "NATIVE_PUBLICATION_BOUND" if proof else "CANNOT_CONFIRM",
+        "data_update_status": ("PARTIAL" if status == "PARTIAL" or any(row[2] == "PARTIAL" for row in research_counts)
+                               else "PUBLISHED") if proof else "CANNOT_CONFIRM",
+        "business_message": message, "breakpoint": capture.get("reason") or run.get("error"),
+        "native_publications": proof, "capture_origin": origin,
+    }
+
+
+def schedule_registrations(logs: Path, day: str, index) -> dict:
     """Logical rows carry same-window receipts. Host process health stays independently unknown."""
+    from v4_core.runner.cli import NATIVE_WORKFLOW_WINDOWS
+    from v4_core.runner.state import last_window_record
+
     timeline, registrations = {}, {}
     prefix = logs / "daily_windows"
     safe_day = match_trade_date(day)
     for path in sorted(prefix.glob(f"{safe_day}_*.jsonl")):
         if path.resolve() != path or not re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{4}\.jsonl", path.name):
             continue
+        stamp = path.stem[-4:]
+        point = (int(stamp[:2]), int(stamp[2:]))
+        clock = f"{stamp[:2]}:{stamp[2:]}"
+        window = NATIVE_WORKFLOW_WINDOWS.get(point)
+        if window is None:
+            continue
         try:
-            from v4_core.runner.state import last_window_record
-
             with path.open("rb") as handle:
                 record, _ = last_window_record(handle)
+            if (record and record.get("window") == clock and record.get("trade_date") == safe_day
+                    and record.get("phase") == window[1]
+                    and timestamp(record.get("scheduled_for"), safe_day).strftime("%H:%M:%S") == f"{clock}:00"):
+                timeline[clock] = record
         except (OSError, ValueError):
             continue
-        if isinstance(record, dict) and record.get("trade_date") == safe_day and record.get("schedule_status"):
-            clock = path.stem[-4:]
-            timeline[f"{clock[:2]}:{clock[2:]}"] = record
+    origins = {}
+    for clock, record in timeline.items():
+        if record.get("execution_mode") != "NATURAL":
+            continue
+        capture = record.get("native_capture") or {}
+        for key in ("next_window_acquisition", "next_stage_acquisition"):
+            origin = capture.get(key) or {}
+            if (origin.get("capture_performed") is True and origin.get("new_capture_verified") is True
+                    and all(isinstance(origin.get(name), str) for name in ("stage_manifest_sha256", "source_sha256", "role"))):
+                origins[origin["stage_manifest_sha256"]] = {
+                    "window": clock, "pid": record.get("pid"), "role": origin["role"],
+                    "source_sha256": origin["source_sha256"], "candidate_commit_sha": record.get("candidate_commit_sha"),
+                    "release_manifest_sha256": record.get("release_manifest_sha256"),
+                }
     for (hour, minute), stage in MAIN_STAGES.items():
         clock = f"{hour:02d}:{minute:02d}"
         run = timeline.get(clock, {})
-        workload = run.get("workload") or {}
+        phase = NATIVE_WORKFLOW_WINDOWS[(hour, minute)][1]
+        facts = _native_window_row(index, safe_day, clock, phase, run, origins)
+        registrations[stage.stage_id] = {
+            "workload_id": stage.stage_id, "enabled": True, "stage_id": stage.stage_id,
+            "graph_task_spec_id": stage.stage_id, "legacy_task_id": stage.stage_id, "execution_allowed": True,
+            "owner": "v4_core.workflow_owner", "next_due": clock, **facts,
+        }
         folded = (run.get("paired_workloads") or {}).get("folded_tasks", {})
-        scopes = [(stage.stage_id, clock, workload)] + [(task.name, task.verify_at, folded.get(task.name, {}))
-                                                       for task in stage.tasks]
-        for key, due, facts in scopes:
-            work_id = key if key == stage.stage_id else f"{stage.stage_id}/{key}"
+        for task in stage.tasks:
+            work_id = f"{stage.stage_id}/{task.name}"
+            task_facts = folded.get(task.name) or {}
             registrations[work_id] = {
                 "workload_id": work_id, "enabled": True, "stage_id": stage.stage_id,
                 "graph_task_spec_id": work_id, "legacy_task_id": work_id, "execution_allowed": True,
-                "owner": "v4_core.workflow_owner", "status": facts.get("status", run.get("schedule_status", "SCHEDULED")),
-                "last_run": facts.get("finished_at") or run.get("recorded_at"),
-                "next_due": due, "receipt_path": f"daily_windows/{safe_day}_{hour:02d}{minute:02d}.jsonl" if run else None,
+                "owner": "v4_core.workflow_owner", "next_due": task.verify_at,
+                "status": task_facts.get("status", "SCHEDULED"), "last_run": task_facts.get("finished_at"),
+                "receipt_path": facts["receipt_path"] if task_facts else None,
             }
+    for clock, record in timeline.items():
+        point = tuple(int(value) for value in clock.split(":"))
+        if point in MAIN_STAGES:
+            continue
+        stamp = clock.replace(":", "")
+        work_id = f"research/{stamp}" if stamp in HOURLY_RESEARCH_SLOTS else f"native/{stamp}"
+        registrations[work_id] = {
+            "workload_id": work_id, "enabled": True, "stage_id": None,
+            "graph_task_spec_id": work_id, "legacy_task_id": work_id, "execution_allowed": True,
+            "owner": "v4_core.workflow_owner", "next_due": clock,
+            **_native_window_row(index, safe_day, clock, record["phase"], record, origins),
+        }
     return {"registrations": list(registrations.values()), "timeline": timeline}

@@ -216,6 +216,33 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
 
     @router.get("/manager-workbench/announcement-flash")
     def get_announcement_flash(target_date: str | None = Query(default=None)):
+        if native:
+            read = workflow_reads(publication_index, target_date)
+            facts = read.announcements()
+            articles = [{
+                "article_id": row["event_id"], "title": row["title"], "state": "NOT_ASSESSED",
+                "source_sha256": row["document_sha256"], "body_sha256": row["body_sha256"],
+                "source_url": row["source_url"], "published_at": row["published_at"],
+                "reason": f"港交所官方正文已核验 · 发布时间 {row['published_at']} · 选股结论待核",
+            } for row in facts["items"]]
+            gaps = [{"code": "MANAGER_ANNOUNCEMENT_SELECTION_UNVERIFIED"}]
+            raw_gaps = facts["cannot_confirm"]
+            if isinstance(raw_gaps, dict):
+                gaps.extend({"code": key, "count": value} for key, value in raw_gaps.items())
+            else:
+                gaps.extend({"code": key} for key in raw_gaps)
+            data = {"state": "PARTIAL" if articles else "CANNOT_CONFIRM", "source_date": read.day,
+                    "target_trade_date": read.day, "stocks": [], "failures": [], "pending": [], "gaps": gaps,
+                    "counts": {"displayed_stocks": 0, "model_succeeded": None,
+                               "source_catalogue_articles": facts.get("coverage", {}).get("directory_rows")},
+                    "review_status": "OFFICIAL_DISCLOSURE_ONLY" if articles else "CANNOT_CONFIRM",
+                    "provenance": {"provider": facts.get("provider"), "product_sha256": facts.get("product_sha256")},
+                    "write_policy": "read_only", "RESEARCH_ONLY": True, **_NO_SIDE_EFFECTS}
+            if articles:
+                data["daily_delivery"] = {"publication_id": facts["product_sha256"], "state": "PARTIAL",
+                                          "target_trade_date": read.day, "articles": articles,
+                                          "counts": facts["coverage"]}
+            return {**manager_envelope({"status": data["state"], "target_date": read.day}, data), "gaps": gaps}
         t_date = target_date or (store.list_run_dates()[0] if store.list_run_dates() else dt_date.today().isoformat())
         rows = store.query_announcements(trade_date=t_date)
         return {"target_date": t_date, "data": {"items": rows, "count": len(rows)}, "gaps": []}
