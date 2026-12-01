@@ -1,0 +1,64 @@
+{
+  "task": "ACT086",
+  "result": "INDEPENDENT_REVIEW_PASS_FOR_DECLARED_STATUSES",
+  "reviewer": "sol_high_reviewer",
+  "reviewed_at_shanghai": "2026-12-01T16:25:17.925677+08:00",
+  "baseline_commit": "7d389a9de6e002870d5161169f03d7b9c80eac9c",
+  "work_item_statuses": {
+    "1": {
+      "scope": "provenance_and_exposure",
+      "status": "PASS_RECORDING_ONLY",
+      "evidence": "5/5 SHA; direct local user-supplied full text plus secondary archive and original machine artifacts"
+    },
+    "2": {
+      "scope": "complete_mechanical_contract",
+      "status": "PASS_RECORDING_ONLY",
+      "evidence": "Original ACT082/083/084 QA source SHA and ACT084 X/Y implementation chain close"
+    },
+    "3": {
+      "scope": "checkpoint_existing_evidence",
+      "status": "PASS_RECORDING_ONLY",
+      "evidence": "Two exact original complete books, two STRICT curves with matching drawdown dates/values"
+    },
+    "4": {
+      "scope": "fixed_sequence_stress",
+      "status": "PASS_RECORDING_ONLY",
+      "evidence": "S0 agrees with official NAV, CAGR and MDD. S1/S2 stop at first insufficient cash, with no executable CAGR"
+    },
+    "5": {
+      "scope": "review_cards_and_tracking",
+      "status": "PASS_RECORDING_ONLY",
+      "evidence": "ACT083B exposed 11/30 verified 5/3; synthetic isolated 0/1/2 sample"
+    },
+    "6": {
+      "scope": "forward_recording",
+      "status": "HOLD_NEEDS_EVIDENCE",
+      "evidence": "Signed executable recorder and synthetic engineering checks; first live complete day and actual paper execution source NOT_RUN / UNKNOWN"
+    }
+  },
+  "checkpoint_book_comparison": {
+    "arms": 2,
+    "sessions_each": 1214,
+    "events_each": 3127,
+    "strict_exit2_daily_compared": 1214
+  },
+  "checks": {
+    "upstream_lock_packages_verified": 5,
+    "original_execution_sources_verified": 8,
+    "independent_decimal_cash_reconciliation": true,
+    "recorder_regressions_passed": 9,
+    "actual_CLI_dates_rejected_before_reader_and_db": 3
+  },
+  "sha256": {
+    "ACT086_FROZEN_MECHANICAL_CONTRACT_V1.json": "901807c86a75f931c89783eaf1fa1bfbdefb6fa40d5873a908fbd12c7479b42c",
+    "ACT086_FORWARD_FREEZE.json": "efa2c445a71202d9a21f5975446353ceafd1ca35c05d5363aa2f8ae77a24fdba",
+    "run_act086_forward_paper_recorder.py": "b5a2fad5d7c21bd231afd9f93827b82076cefab2b827a5a5a84635c073cc663e",
+    "ACT086_QA_RECEIPT.json": "6a473963042035f7672bbadd7dbe9c9e9019fe4d06d0cdb1327f2e12de63200d"
+  },
+  "forward_first_session": 20261202,
+  "natural_run": "NOT_RUN",
+  "real_execution_source": "HOLD_NEEDS_EVIDENCE",
+  "S_FIT": 0,
+  "B_FIT": 0,
+  "RESEARCH_ONLY": true
+}
