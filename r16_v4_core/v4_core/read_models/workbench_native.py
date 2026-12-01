@@ -104,7 +104,11 @@ def observations_view(day, requested=None, *, index=None):
     record = _read_market_context(index, day) if exact and index is not None else None
     observation = record["payload"]["a_observation"] if record else None
     if observation:
-        rows = observation["rows"]
+        rows = [
+            {**row, "change_percent_source": round(change, 2)}
+            if type(change := row.get("change_percent_source")) in (int, float) else row
+            for row in observation["rows"]
+        ]
         observed = len(rows)
         expected = day["scope_count"]
         missing = expected - observed

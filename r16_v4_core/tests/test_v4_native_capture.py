@@ -4,6 +4,7 @@ from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import pytest
@@ -13,6 +14,7 @@ from v4_core.config import V4Config
 from v4_core.contracts.native_stock_evidence import validate_asset, validate_position
 from v4_core.contracts.workflows import SAFE
 from v4_core.publications import NativePublications
+from v4_core.read_models.workbench_native import observations_view
 from v4_core.runner import native_capture
 from v4_core.runner.native_market_context import _us_benchmarks
 from v4_core.runner.zsxq_capture import capture_for_next_research_window
@@ -99,6 +101,30 @@ def test_futunn_us_benchmarks_require_exact_provider_close_and_calendar(cfg):
     benchmarks[".DJI"]["source_url"] = "https://finance.yahoo.com/quote/%5EDJI"
     with pytest.raises(ValueError, match="MARKET_CONTEXT_US_FUTU_SOURCE_INVALID"):
         _us_benchmarks(staged, day, sources, now, input_ref)
+
+
+def test_workbench_observation_dto_rounds_the_frozen_quote_field():
+    day = {"source_date": "2026-11-30", "observation_date": "2026-12-01", "generation": "a" * 64,
+           "input_sha256": "b" * 64, "numeric_manifest": {}, "scope_count": 4}
+    rows = [
+        {"symbol": "688050.SH", "change_percent_source": -1.4965001206854844},
+        {"symbol": "688036.SH", "change_percent_source": -1.6420094293610799},
+        {"symbol": "002694.SZ", "change_percent_source": 0.0},
+        {"symbol": "600001.SH", "change_percent_source": None},
+    ]
+    observation = {"rows": rows, "recorded_at": "2026-12-01T09:46:31+08:00", "source_ref": {}}
+    record = {
+        "input_sha256": "c" * 64, "publication_id": "d" * 64,
+        "payload": {"schema": "v4.native_workbench_market_context.v1", "source_date": day["source_date"],
+                    "observation_date": day["observation_date"], "workbench_input_sha256": day["input_sha256"],
+                    "a_observation": observation},
+    }
+    index = SimpleNamespace(native=SimpleNamespace(read=lambda *_: record))
+    result = observations_view(day, index=index)
+    values = [row["change_percent_source"] for row in result["latest"]["rows"]]
+    assert values == [-1.50, -1.64, 0, None]
+    assert rows[0]["change_percent_source"] == -1.4965001206854844
+    assert rows[1]["change_percent_source"] == -1.6420094293610799
 
 
 def test_scheduled_provider_prepares_next_window_without_rewriting_first_observation(cfg):
