@@ -316,7 +316,7 @@ def _hk_source_profile(item, symbol, day):
     raise ValueError("HK_WORKBENCH_SOURCE_PROVENANCE_UNBOUND")
 
 
-def _materialize_hk_workbench(cfg, day, source, source_sha, now):
+def build_hk_workbench(cfg, day, source, source_sha, now):
     """Publish HK bars through the same stock checkpoint owner as A-share bars."""
     require_capture_config(cfg, day, roles=frozenset({HK_DAILY_ROLE}))
     captured = timestamp(source["captured_at"], day)
@@ -383,21 +383,34 @@ def _materialize_hk_workbench(cfg, day, source, source_sha, now):
                              "price_basis": basis, "volume_basis": volume}
     if not index:
         raise ValueError("HK_WORKBENCH_NO_VERIFIED_HISTORY")
+    source_gaps = {item["symbol"]: item["reason"] for item in source.get("gaps", [])
+                   if isinstance(item, dict) and isinstance(item.get("symbol"), str)
+                   and _HK_SYMBOL.fullmatch(item["symbol"]) and isinstance(item.get("reason"), str)}
     for symbol in names.keys() - seen:
-        errors[symbol] = "HK_WORKBENCH_TOP100_SOURCE_ROW_MISSING"
+        errors[symbol] = source_gaps.get(symbol, "HK_WORKBENCH_TOP100_SOURCE_ROW_MISSING")
     payload = {"schema": "v4.native_workbench_hk_history.v1", "source_date": source_date,
                "observation_date": day, "source_pool_publication_id": pool["publication_id"],
                "history": index, "scope": names, "calendar": {"sessions": sessions,
                    "source_url": calendar_url, "sha256": calendar["sha256"]},
                "status": "PARTIAL" if errors or window_gaps or any(x["quarantined_dates"] for x in index.values()) else "READY",
                "gaps": errors, "window_gaps": window_gaps, **SAFETY_FLAGS}
+    details = {"status": payload["status"], "trade_date": day, "source_date": source_date,
+                "history_checkpoints": states, "chart_count": len(index),
+                "core_chart_count": len(names.keys() & index.keys()), "required_count": len(names),
+                "gaps": errors, "window_gaps": window_gaps,
+                "OHLC_quarantined_symbols": sum(bool(x["quarantined_dates"]) for x in index.values()),
+                **SAFETY_FLAGS}
+    return payload, details
+
+
+def _materialize_hk_workbench(cfg, day, source, source_sha, now):
+    """Backfill wrapper: build the HK payload and publish it explicitly."""
+    payload, details = build_hk_workbench(cfg, day, source, source_sha, now)
+    publications = NativePublications(cfg.data_dir, cfg.logs_dir)
+    captured = timestamp(source["captured_at"], day)
     record = publications.publish(day, KIND, HK_DAILY_SLOT, payload, input_sha256=source_sha,
                                   observed_at=captured.isoformat(), mode="BACKFILL",
                                   run_id=f"workbench-hk-{source_sha[:16]}", executed_at=now.isoformat())
     if record["payload"] != payload or record["input_sha256"] != source_sha:
         raise ValueError("HK_WORKBENCH_ACTIVE_PUBLICATION_CONFLICT")
-    return {"status": payload["status"], "trade_date": day, "source_date": source_date,
-            "publication_id": record["publication_id"], "history_checkpoints": states,
-            "chart_count": len(index), "core_chart_count": len(names.keys() & index.keys()),
-            "required_count": len(names), "gaps": errors, "window_gaps": window_gaps,
-            "OHLC_quarantined_symbols": sum(bool(x["quarantined_dates"]) for x in index.values()), **SAFETY_FLAGS}
+    return {**details, "publication_id": record["publication_id"]}

@@ -73,8 +73,16 @@ def fence(actor, release):
                 capture = sys.modules.get("v4_core.runner.native_capture")
                 if capture is not None and capture.futu_stage_socket_allowed():
                     return
+            if actor == "public-source":
+                capture = sys.modules.get("v4_core.runner.native_source_capture")
+                if capture is not None and capture.public_source_socket_allowed(address):
+                    return
             if endpoint not in endpoints:
                 raise PermissionError("ACT032J_OUTBOUND_SOCKET_DENIED")
+        if event == "socket.getaddrinfo" and actor == "public-source":
+            capture = sys.modules.get("v4_core.runner.native_source_capture")
+            if capture is None or args[0] not in capture.PUBLIC_SOURCE_HOSTS or args[1] != 443:
+                raise PermissionError("ACT032J_PUBLIC_SOURCE_DNS_DENIED")
         if event == "import" and (args[0].startswith("content_projection")
                                   or args[0] in ("ops","domains","services","scripts","contracts","apps")):
             raise ImportError("ACT032J_LEGACY_IMPORT_DENIED")
@@ -164,10 +172,17 @@ def registered_schedule(seal, release):
 def web_app(seal, release):
     from v4_core.api.app import create_app
     from v4_core.config import V4Config
+    from v4_core.read_models.perfect_pattern import ROOT_ENV, root_path
 
     cfg = V4Config.from_env(HOME, api_port=PORT, enable_native_workflows=True)
     if cfg.api_host!=HOST or not cfg.native_workflows:
         raise SystemExit("ACT032J_WEB_SCOPE_MISMATCH")
+    os.environ.pop(ROOT_ENV, None)
+    if "shared_perfect_pattern_root" in release:
+        root = root_path(release["shared_perfect_pattern_root"])
+        if root is None or any(root.is_relative_to(path) for path in release["protected_roots"]):
+            raise SystemExit("ACT032J_SHARED_PERFECT_PATTERN_ROOT_INVALID")
+        os.environ[ROOT_ENV] = str(root)
     runtime_identity = {
         "status": "MANIFEST_EXECUTION_FILES_VERIFIED",
         "release_id": release["candidate_commit_sha"][:12],
@@ -233,13 +248,16 @@ def observe(seal,release,local):
 
 
 def main():
-    roles = {"web", "dispatch", "observer", "self-check"}
-    if len(sys.argv) != 2 or sys.argv[1] not in roles:
+    roles = {"web", "dispatch", "observer", "self-check", "public-source"}
+    if len(sys.argv) < 2 or sys.argv[1] not in roles or len(sys.argv) != (5 if sys.argv[1] == "public-source" else 2):
         raise SystemExit("ACT032J_ACTOR_UNRECOGNIZED")
     actor = sys.argv[1]
     seal, release = pin()
     if actor == "self-check":
         print(json.dumps({"status": "VERIFIED", "sha256": seal, "candidate_commit_sha": release["candidate_commit_sha"],
+                          "trade_date": release["trade_date"], "futu_stage_snapshot": release.get("futu_stage_snapshot"),
+                          "native_window_count": len(release["native_windows"]),
+                          "scheduler_registration": registered_schedule(seal, release),
                           "safety_canary": safety_canary(release)}))
         return
     sys.path[:0] = [str(CORE), str(DEPS)]
@@ -247,6 +265,7 @@ def main():
                       V4_ACT032_NATIVE_MODE="1", V4_WEB_DIST=str(HERE/"dist"), V4_SOP_ROOT=str(HERE/"docs"))
     os.environ.pop("V4_NATIVE_ZSXQ_CONFIG_SHA256", None)
     os.environ.pop("V4_NATIVE_FUTU_STAGE_SNAPSHOT", None)
+    os.environ.pop("V4_SHARED_PERFECT_PATTERN_ROOT", None)
     if actor == "dispatch" and release.get("futu_stage_snapshot") is True:
         os.environ["V4_NATIVE_FUTU_STAGE_SNAPSHOT"] = "1"
     if actor == "dispatch" and release.get("zsxq_config_sha256"):
@@ -262,6 +281,19 @@ def main():
         serve(seal, release)
         return
     local = datetime.now(ZONE)
+    if actor == "public-source":
+        from v4_core.runner import native_source_capture
+
+        day, window, home = sys.argv[2:]
+        if (day != release["trade_date"] or local.date().isoformat() != day
+                or home != str(HOME) or window not in native_source_capture.SOURCE_WINDOWS):
+            raise SystemExit("ACT032J_PUBLIC_SOURCE_SCOPE_MISMATCH")
+        hour, minute = int(window[:2]), int(window[2:])
+        bound = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if [hour, minute] not in release["native_windows"] or not 0 <= (local - bound).total_seconds() <= 119:
+            raise SystemExit("ACT032J_PUBLIC_SOURCE_OUTSIDE_BOUND_WINDOW")
+        sys.argv = [sys.argv[0], day, window, home]
+        raise SystemExit(native_source_capture.main())
     due = any(0 <= (local - local.replace(hour=h, minute=m, second=0, microsecond=0)).total_seconds() <= 119
               for h, m in release["native_windows"])
     if local.date().isoformat() != release["trade_date"] or not due:

@@ -62,7 +62,7 @@ MAIN_STAGES = {
 }
 
 
-_SOURCE_WAIT_DEADLINES = {"a_daily": "16:55", "hk_cache_write": "17:45", "evening": "19:05"}
+_SOURCE_WAIT_DEADLINES = {"a_daily": "16:20", "hk_cache_write": "17:45", "evening": "19:05"}
 
 
 def read_dispatch_inputs(root: Path | None, day: str) -> tuple[DatedInputs | None, str]:
@@ -102,16 +102,20 @@ def _available(inputs: DatedInputs | None, phase: str, asof: datetime) -> bool:
         return False
 
 
-def dispatch_evidence_deadline(start: datetime, phase: str) -> datetime | None:
+def dispatch_evidence_deadline(start: datetime, phase: str, *, native_live: bool = False) -> datetime | None:
     clock = _SOURCE_WAIT_DEADLINES.get(phase)
+    if phase == "a_daily" and not native_live:
+        # Historical reruns retain the original close-evidence boundary.
+        clock = "16:55"
     return at_time(start, clock) if clock else None
 
 
 def wait_for_dispatch_evidence(
     root: Path | None, start: datetime, phase: str, current: Callable[[], datetime],
     sleep: Callable[[float], None], *, loader: Callable[[], tuple[DatedInputs | None, str]] | None = None,
+    native_live: bool = False,
 ) -> tuple[DatedInputs | None, str, datetime]:
-    deadline = dispatch_evidence_deadline(start, phase) if root is not None else None
+    deadline = dispatch_evidence_deadline(start, phase, native_live=native_live) if root is not None else None
     while True:
         observed = current()
         inputs, gap = loader() if loader is not None else read_dispatch_inputs(root, start.date().isoformat())

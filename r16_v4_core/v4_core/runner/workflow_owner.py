@@ -14,7 +14,7 @@ from v4_core.config import V4Config, assert_disk_space
 from v4_core.contracts.a_share_instruments import a_share_instrument_rejection
 from v4_core.contracts.native_stock_evidence import native_stock_evidence, post_close_quote
 from v4_core.contracts.publication import trade_date
-from v4_core.contracts.workbench import CONTEXT_SLOT, HK_DAILY_SLOT, KIND as WORKBENCH_KIND
+from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, HK_DAILY_ROLE, HK_DAILY_SLOT, KIND as WORKBENCH_KIND
 from v4_core.contracts.workflows import (
     EXECUTION_MODES, HOURLY_RESEARCH_SLOTS, SAFE, SHA256, STAGE_CLOCKS, ZONE, aware_timestamp, safe_record, timestamp,
 )
@@ -26,7 +26,7 @@ from v4_core.runner.native_capture import (
     REAL_CAPTURE, futu_close_review, replay_asof, role_cutoff, validate_capture_member,
 )
 from v4_core.runner.native_capture_scope import require_capture_config
-from v4_core.runner.native_workbench import ROLE as WORKBENCH_ROLE, prepare_workbench_product
+from v4_core.runner.native_workbench import ROLE as WORKBENCH_ROLE, build_hk_workbench, prepare_workbench_product
 from v4_core.runner.native_research import build_hk_close, build_hourly_archive
 from v4_core.runner.hourly_transform import build_research_lane_snapshot
 from v4_core.runner.replay_transform import FORMAL_POOL_PROXY_SCOPE, build_daily_replay_payload
@@ -50,7 +50,8 @@ _INGRESS_ROLES = frozenset({
     *(f"stage/{key}" for key in STAGE_CLOCKS), *(f"observation/{key}" for key in STAGE_CLOCKS),
     *(f"research/{slot}" for slot in HOURLY_RESEARCH_SLOTS),
     "pool/d1", "preopen/0700", "stocks/exact", "review/close", WORKBENCH_ROLE,
-    *_STAGE_DERIVED_ROLES, "announcements/exact", "announcements/connect-membership", _MANAGER_WORKBENCH_ROLE,
+    HK_DAILY_ROLE, CONTEXT_ROLE,
+    *_STAGE_DERIVED_ROLES, "announcements/exact", "announcements/connect-membership", "announcements/connect-membership-late", _MANAGER_WORKBENCH_ROLE,
 })
 
 
@@ -59,7 +60,9 @@ def role_window(role: str) -> str:
     if kind in {"stage", "observation"}:
         return STAGE_CLOCKS.get(slot, "").replace(":", "")
     return {"pool/d1": "0925", "preopen/0700": "0700", "review/close": "2115", "stocks/exact": "1540",
-            "announcements/exact": "2115", WORKBENCH_ROLE: "1610"}.get(role, slot)
+            "announcements/exact": "1540", "announcements/connect-membership": "0800", "announcements/connect-membership-late": "1540",
+            HK_DAILY_ROLE: "0800", CONTEXT_ROLE: "0830",
+            WORKBENCH_ROLE: "1610", _MANAGER_WORKBENCH_ROLE: "1610"}.get(role, slot)
 
 
 def _object(value, error: str) -> dict:
@@ -334,7 +337,7 @@ class WorkflowOwner:
             validate_capture_member(data, day, role, asof)
         else:
             timestamp(data.get("observed_at"), day)
-        if role == "announcements/connect-membership":
+        if role in {"announcements/connect-membership", "announcements/connect-membership-late"}:
             from v4_core.runner.hkex_capture import validate_connect_membership
 
             validate_connect_membership(day, data)
@@ -345,19 +348,24 @@ class WorkflowOwner:
             raise ValueError("WORKBENCH_MANAGER_INPUT_SCHEMA_INVALID")
         cutoff = timestamp(source["observed_at"], day)
         dependencies = {}
-        for key, kind, product_slot in (
-            ("hk_history", WORKBENCH_KIND, HK_DAILY_SLOT),
-            ("market_context", WORKBENCH_KIND, CONTEXT_SLOT),
-            ("membership", "announcements", "connect-membership"),
+        for key, kind, product_slot, required in (
+            ("hk_history", WORKBENCH_KIND, HK_DAILY_SLOT, True),
+            ("membership", "announcements", "connect-membership", True),
+            ("market_context", WORKBENCH_KIND, CONTEXT_SLOT, False),
+            ("announcements_exact", "announcements", "exact", False),
+            ("review_close", "review", "close", False),
         ):
             pin = source.get(key + "_publication_id")
+            if pin is None and not required:
+                continue
             if not isinstance(pin, str) or not SHA256.fullmatch(pin):
                 raise ValueError(f"WORKBENCH_MANAGER_DEPENDENCY_ID_UNBOUND:{key}")
             record = self.publications.read(day, kind, product_slot, publication_id=pin)
             if not record or not timestamp(record["observed_at"], day) <= cutoff <= asof:
                 raise ValueError(f"WORKBENCH_MANAGER_DEPENDENCY_AFTER_CUTOFF_OR_MISSING:{key}")
             dependencies[key] = record
-        history, market, membership = (dependencies[k] for k in ("hk_history", "market_context", "membership"))
+        history, membership = dependencies["hk_history"], dependencies["membership"]
+        market = dependencies.get("market_context")
         pool = self.publications.read(day, "pool", "d1", publication_id=history["payload"]["source_pool_publication_id"])
         if not pool:
             raise ValueError("WORKBENCH_MANAGER_EXACT_CORE_POOL_UNAVAILABLE")
@@ -368,13 +376,57 @@ class WorkflowOwner:
                 "cannot_confirm": ["HK_CORE_D1_TOP100_ONLY_NO_FULL_QUOTE_STAGE_SCOPE"]}},
             "oversold_inputs": inputs,
         }, self.latest_stage(day, asof=cutoff), cutoff)
-        payload["lanes"]["hk_core"].update(count=len(core), scope="MODEL_TOP100_ONLY", publication_id=pool["publication_id"])
+        body = history["payload"]
+        history_symbols = set(body.get("history") or {})
+        scope_symbols = set(body.get("scope") or {})
+        complete = len((history_symbols & scope_symbols) - (body.get("window_gaps") or {}).keys())
+        charts, scope = len(history_symbols), len(scope_symbols)
+        window_gaps = scope - complete
+        label = f"{charts} 图 / {scope} 核心 / {complete} 完整 61 日 / {window_gaps} 待核"
+        payload["lanes"]["hk_core"].update(count=len(core), scope="MODEL_TOP100_ONLY",
+                                           publication_id=pool["publication_id"],
+                                           coverage={"scope": "MODEL_TOP100_ONLY", "scope_count": scope,
+                                                     "observed_count": len(core), "chart_count": charts,
+                                                     "window_gaps": window_gaps, "window_coverage_label": label})
         payload["lanes"]["oversold"]["coverage"].update(
-            scope="MODEL_TOP100_ONLY", connect_authority_count=len(members))
-        if lane := workbench_us_issuer_lane(market, membership, members):
-            payload["lanes"]["us_mapping"] = lane
+            scope="MODEL_TOP100_ONLY", connect_authority_count=len(members),
+            chart_count=charts, window_gaps=window_gaps, window_coverage_label=label)
+        if market:
+            if lane := workbench_us_issuer_lane(market, membership, members):
+                payload["lanes"]["us_mapping"] = lane
+        else:
+            payload["lanes"]["us_mapping"] = {
+                **_manager_unavailable("WORKBENCH_MARKET_CONTEXT_PUBLICATION_UNAVAILABLE"),
+                "data_origin": "NATIVE_WORKBENCH_MARKET_CONTEXT",
+                "coverage": {"scope": "US_ISSUER_OBSERVATIONS_UNAVAILABLE", "scope_count": None,
+                             "observed_count": 0, "assessed_count": 0, "unassessed_count": 0},
+            }
+        disclosure = dependencies.get("announcements_exact")
+        if disclosure:
+            evidence = disclosure["payload"]
+            payload["lanes"]["announcement"] = {
+                "status": "PARTIAL", "count": None, "rows": [],
+                "cannot_confirm": ["MANAGER_ANNOUNCEMENT_SELECTION_UNVERIFIED",
+                                   *(evidence.get("cannot_confirm") or [])],
+                "data_origin": "NATIVE_HKEX_OFFICIAL_DISCLOSURE",
+                "publication_id": disclosure["publication_id"], "input_sha256": disclosure["input_sha256"],
+                "publication_cutoff_at": evidence.get("publication_cutoff_at"),
+                "coverage": {key: evidence.get(key) for key in ("directory_rows", "pdf_candidates", "body_count")},
+            }
+        review = dependencies.get("review_close")
+        if review:
+            model = ((review["payload"].get("market_reviews") or {}).get("HK") or {}).get("model_selection_review") or {}
+            status = model.get("status") if model.get("status") in {"READY", "PARTIAL", "CANNOT_CONFIRM"} else "CANNOT_CONFIRM"
+            payload["lanes"]["review"] = {
+                "status": status, "count": None, "rows": [],
+                "cannot_confirm": model.get("cannot_confirm") or ["MANAGER_REVIEW_CLOSE_EVIDENCE_UNAVAILABLE"],
+                "data_origin": "NATIVE_HK_CLOSE_REVIEW", "publication_id": review["publication_id"],
+                "input_sha256": review["input_sha256"],
+                "coverage": model.get("close_quote_evidence") or {},
+            }
         payload["cutoff_at"] = cutoff.isoformat()
         payload["workbench_bindings"] = {k: record["publication_id"] for k, record in dependencies.items()}
+        payload["workbench_source_sha256s"] = {k: record["input_sha256"] for k, record in dependencies.items()}
         return payload
 
     def _project(self, day: str, role: str, binding: dict, asof: datetime) -> tuple[str, str, dict, str]:
@@ -382,6 +434,12 @@ class WorkflowOwner:
         source, digest = self._source(day, role, binding, asof)
         if role == WORKBENCH_ROLE:
             payload, _ = prepare_workbench_product(self.config, day, source, digest)
+        elif role == HK_DAILY_ROLE:
+            payload, _ = build_hk_workbench(self.config, day, source, digest, asof)
+        elif role == CONTEXT_ROLE:
+            from v4_core.runner.native_market_context import build_market_context_payload
+
+            payload, _, _ = build_market_context_payload(self.config, day, source, digest, asof)
         elif kind in {"stage", "observation"}:
             payload = _stage(day, slot, source, asof, afterfact=kind == "observation")
         elif kind == "pool" and slot == "d1":
@@ -431,10 +489,11 @@ class WorkflowOwner:
             from v4_core.runner.hkex_capture import validate_hkex_documents
 
             payload = validate_hkex_documents(day, source)
-        elif role == "announcements/connect-membership":
+        elif role in {"announcements/connect-membership", "announcements/connect-membership-late"}:
             from v4_core.runner.hkex_capture import validate_connect_membership
 
             payload = validate_connect_membership(day, source)
+            slot = "connect-membership"
         elif role == _MANAGER_WORKBENCH_ROLE:
             payload = self._workbench_manager(day, slot, source, asof)
         elif kind == "manager":

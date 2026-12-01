@@ -541,9 +541,13 @@ def run_scheduled_window(
             persist("RUNNING", **heartbeat_record(local))
 
         waiting_main = bool(wait_for_deadlines and main and resume_window is None and stale_reason is None)
+        started = False
+        capture = None
+        stage_capture_role = None
         try:
             if waiting_main:
                 begin(uuid.uuid4().hex)
+                started = True
                 deadline = at_time(start, main.tasks[-1].verify_at)
                 while (remaining := (deadline - current()).total_seconds()) > 0:
                     sleep_with_heartbeat(min(remaining, 60))
@@ -556,12 +560,42 @@ def run_scheduled_window(
                             sleep_with_heartbeat(min(5, max(0, (owner_deadline - current()).total_seconds())))
                         else:
                             break
-        except Exception as exc:
-            persist("FAILED", error=str(exc))
-            heartbeat_path.unlink(missing_ok=True)
-            raise
 
-        try:
+            # The owner-evidence wait must never hold the global writer lock. A window
+            # that waits (16:10 a_daily in particular) keeps only the heartbeat and lets
+            # later launchd windows acquire the writer lock or run concurrently.
+            native_live = cfg.native_workflows and provenance["execution_mode"] == "NATURAL"
+            source_deadline = dispatch_evidence_deadline(start, phase, native_live=native_live)
+            wait_within_deadline = wait_for_deadlines and (source_deadline is None or local < source_deadline)
+            if wait_within_deadline and not started:
+                begin(uuid.uuid4().hex)
+                started = True
+            if wait_within_deadline:
+                inputs, inputs_gap, finished = wait_for_dispatch_evidence(
+                    root or owner_root, start, phase, current, sleep_with_heartbeat, loader=load_current_inputs,
+                    native_live=native_live,
+                )
+            else:
+                inputs, inputs_gap = load_current_inputs()
+                finished = current()
+            if finished.utcoffset() is None:
+                raise ValueError("Completion clock requires an aware datetime")
+            completed_at = finished.astimezone(BEIJING)
+            if completed_at < local or completed_at.date() != local.date():
+                raise ValueError("Completion clock falls outside the dispatched Beijing date")
+            # Manager capture has its own completion clock. Freeze the A-close evidence readback first.
+            a_daily_evidence_asof = (
+                min(completed_at, source_deadline)
+                if native_live and phase == "a_daily" and source_deadline is not None else None
+            )
+
+            source_capture = None
+            if native_live:
+                from v4_core.runner.native_source_capture import capture_due_sources
+                source_capture = capture_due_sources(cfg, start)
+                if source_capture is not None:
+                    completed_at = timestamp(current().isoformat(), date)
+
             with _publication_lease(cfg, f"{date}/{start:%H:%M}/{phase}", wait=waiting_main) as lease:
                 if stale_reason is not None:
                     archive = (archive_torn_window(receipt, torn_offset, cfg.logs_dir / "daily_window_recovery",
@@ -569,97 +603,90 @@ def run_scheduled_window(
                     persist("STALE_RUNNING_RECOVERED", stale_reason=stale_reason, stale_pid=previous.get("pid"),
                             stale_attempt_id=previous.get("attempt_id"), stale_lease_token=previous.get("lease_token"),
                             **archive)
-                if not waiting_main:
+                if started:
+                    binding.update(lease_token=lease.owner["token"])
+                else:
                     begin(lease.owner["token"])
-                try:
-                    source_deadline = dispatch_evidence_deadline(start, phase)
-                    wait_within_deadline = wait_for_deadlines and (source_deadline is None or local < source_deadline)
-                    if wait_within_deadline:
-                        inputs, inputs_gap, finished = wait_for_dispatch_evidence(
-                            root or owner_root, start, phase, current, sleep_with_heartbeat, loader=load_current_inputs,
+                    started = True
+                if cfg.native_workflows:
+                    from v4_core.runner.native_capture import collect_window_inputs, futu_stage_role, prepare_futu_stage_snapshot, role_cutoff
+
+                    captured_pin = source_capture.get("pin") if source_capture and source_capture.get("status") == "STAGED" else None
+                    capture = collect_window_inputs(cfg, start, completed_at, staged_pin=native_capture_pin or captured_pin)
+                    if source_capture is not None:
+                        capture = {**capture, "source_capture": source_capture}
+                    if (provenance["execution_mode"] == "NATURAL"
+                            and os.environ.get("V4_NATIVE_FUTU_STAGE_SNAPSHOT") == "1"):
+                        stage_capture_role = futu_stage_role(start)
+                    if (stage_capture_role and role_cutoff(date, stage_capture_role) == start
+                            and capture.get("reason") == "CAPTURE_WINDOW_OWNER_DROP_UNAVAILABLE"):
+                        stage_capture = prepare_futu_stage_snapshot(cfg, start, stage_capture_role, clock=current)
+                        if stage_capture.get("stage_manifest_sha256"):
+                            completed_at = timestamp(current().isoformat(), date)
+                            capture = collect_window_inputs(cfg, start, completed_at,
+                                                            staged_pin=stage_capture["stage_manifest_sha256"])
+                        capture.update(stage_acquisition=stage_capture,
+                                       capture_performed=stage_capture["capture_performed"])
+
+                def run_a_pipeline(bound_factors: dict[str, dict[str, float]]) -> dict:
+                    selected = selections_json or _environment_path("V4_SELECTIONS_JSON")
+                    try:
+                        selection_bytes = selected.read_bytes() if selected is not None else None
+                    except OSError:
+                        return {"status": "CANNOT_CONFIRM", "reason": "A_SELECTION_SOURCE_UNREADABLE"}
+                    return run_a_downstream(cfg, date, lease, bound_factors, selections=selection_bytes,
+                                            sse_notifier=sse_notifier)
+
+                wait_for_observation = None
+                if wait_within_deadline and (root is not None or owner_root is not None) and phase == "evening":
+                    deadline = dispatch_evidence_deadline(start, phase, native_live=native_live)
+
+                    def wait_for_observation(hourly: dict) -> dict:
+                        nonlocal completed_at
+                        observation, finalized = await_linked_observation(
+                            cfg, hourly, deadline, current, sleep_with_heartbeat, loader=load_current_inputs,
                         )
-                    else:
-                        inputs, inputs_gap = load_current_inputs()
-                        finished = current()
-                    if finished.utcoffset() is None:
-                        raise ValueError("Completion clock requires an aware datetime")
-                    completed_at = finished.astimezone(BEIJING)
-                    if completed_at < local or completed_at.date() != local.date():
-                        raise ValueError("Completion clock falls outside the dispatched Beijing date")
-                    capture = None
-                    stage_capture_role = None
-                    if cfg.native_workflows:
-                        from v4_core.runner.native_capture import collect_window_inputs, futu_stage_role, prepare_futu_stage_snapshot, role_cutoff
+                        completed_at = finalized.astimezone(BEIJING)
+                        return observation
 
-                        capture = collect_window_inputs(cfg, start, completed_at, staged_pin=native_capture_pin)
-                        if (provenance["execution_mode"] == "NATURAL"
-                                and os.environ.get("V4_NATIVE_FUTU_STAGE_SNAPSHOT") == "1"):
-                            stage_capture_role = futu_stage_role(start)
-                        if (stage_capture_role and role_cutoff(date, stage_capture_role) == start
-                                and capture.get("reason") == "CAPTURE_WINDOW_OWNER_DROP_UNAVAILABLE"):
-                            stage_capture = prepare_futu_stage_snapshot(cfg, start, stage_capture_role, clock=current)
-                            if stage_capture.get("stage_manifest_sha256"):
-                                completed_at = timestamp(current().isoformat(), date)
-                                capture = collect_window_inputs(cfg, start, completed_at,
-                                                                staged_pin=stage_capture["stage_manifest_sha256"])
-                            capture.update(stage_acquisition=stage_capture,
-                                           capture_performed=stage_capture["capture_performed"])
-                    def run_a_pipeline(bound_factors: dict[str, dict[str, float]]) -> dict:
-                        selected = selections_json or _environment_path("V4_SELECTIONS_JSON")
-                        try:
-                            selection_bytes = selected.read_bytes() if selected is not None else None
-                        except OSError:
-                            return {"status": "CANNOT_CONFIRM", "reason": "A_SELECTION_SOURCE_UNREADABLE"}
-                        return run_a_downstream(cfg, date, lease, bound_factors, selections=selection_bytes,
-                                                sse_notifier=sse_notifier)
+                status, workload, paired = dispatch_window(
+                    cfg, start, completed_at, phase, slot, lease, inputs=inputs, inputs_gap=inputs_gap,
+                    run_slot=run_slot, hk_bars_json=hk_bars_json, run_a_pipeline=run_a_pipeline,
+                    wait_for_observation=wait_for_observation, stage_owner_root=stage_root,
+                    receipt_provenance=provenance, preopen_owner_root=owner_root,
+                    a_daily_evidence_asof=a_daily_evidence_asof,
+                )
 
-                    wait_for_observation = None
-                    if wait_within_deadline and (root is not None or owner_root is not None) and phase == "evening":
-                        deadline = dispatch_evidence_deadline(start, phase)
+            # The writer lease is released before the next-window collectors run and
+            # before the final receipt is written.
+            retry_state = {}
+            if cfg.native_workflows and provenance["execution_mode"] == "NATURAL" and capture is not None:
+                from v4_core.runner.zsxq_capture import capture_for_next_research_window
 
-                        def wait_for_observation(hourly: dict) -> dict:
-                            nonlocal completed_at
-                            observation, finalized = await_linked_observation(
-                                cfg, hourly, deadline, current, sleep_with_heartbeat, loader=load_current_inputs,
-                            )
-                            completed_at = finalized.astimezone(BEIJING)
-                            return observation
-
-                    status, workload, paired = dispatch_window(
-                        cfg, start, completed_at, phase, slot, lease, inputs=inputs, inputs_gap=inputs_gap,
-                        run_slot=run_slot, hk_bars_json=hk_bars_json, run_a_pipeline=run_a_pipeline,
-                        wait_for_observation=wait_for_observation, stage_owner_root=stage_root,
-                        receipt_provenance=provenance, preopen_owner_root=owner_root,
+                if next_capture := capture_for_next_research_window(cfg, start):
+                    capture["next_window_acquisition"] = next_capture
+                if stage_capture_role and role_cutoff(date, stage_capture_role) > start:
+                    capture["next_stage_acquisition"] = prepare_futu_stage_snapshot(
+                        cfg, start, stage_capture_role, clock=current,
                     )
-                    if cfg.native_workflows and provenance["execution_mode"] == "NATURAL":
-                        from v4_core.runner.zsxq_capture import capture_for_next_research_window
-
-                        if next_capture := capture_for_next_research_window(cfg, start):
-                            capture["next_window_acquisition"] = next_capture
-                        if stage_capture_role and role_cutoff(date, stage_capture_role) > start:
-                            capture["next_stage_acquisition"] = prepare_futu_stage_snapshot(
-                                cfg, start, stage_capture_role, clock=current,
-                            )
-                    retry_state = {}
-                    if phase == "evening":
-                        retry_state["evening_evidence_fingerprint"] = evening_evidence_fingerprint(inputs, completed_at)
-                    if capture is not None:
-                        retry_state["native_capture"] = capture
-                        finished_at = timestamp(current().isoformat(), date)
-                        retry_state["completed_at"] = finished_at.isoformat()
-                    return persist(status, workload=workload, paired_workloads=paired,
-                                   evidence_observed_through=completed_at.isoformat(),
-                                   dated_inputs_sha256=inputs.sha256 if inputs is not None else None, **retry_state)
-                except Exception as exc:
-                    persist("FAILED", error=str(exc))
-                    raise
-                finally:
-                    heartbeat_path.unlink(missing_ok=True)
+            if phase == "evening":
+                retry_state["evening_evidence_fingerprint"] = evening_evidence_fingerprint(inputs, completed_at)
+            if capture is not None:
+                retry_state["native_capture"] = capture
+                finished_at = timestamp(current().isoformat(), date)
+                retry_state["completed_at"] = finished_at.isoformat()
+            return persist(status, workload=workload, paired_workloads=paired,
+                           evidence_observed_through=(a_daily_evidence_asof or completed_at).isoformat(),
+                           dated_inputs_sha256=inputs.sha256 if inputs is not None else None, **retry_state)
         except WriterBusy as exc:
-            if waiting_main:
-                heartbeat_path.unlink(missing_ok=True)
+            if started:
                 return persist("WRITER_BUSY", reason=str(exc))
             return {**binding, "schedule_status": "WRITER_BUSY", "reason": str(exc)}
+        except Exception as exc:
+            persist("FAILED", error=str(exc))
+            raise
+        finally:
+            heartbeat_path.unlink(missing_ok=True)
 
 
 def run_a_downstream(cfg, date, lease, bound_factors, *, selections=None, sse_notifier=None, **options):

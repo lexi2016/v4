@@ -9,7 +9,7 @@ from urllib.parse import unquote, urlparse
 from zoneinfo import ZoneInfo
 
 from v4_core.contracts.publication import trade_date
-from v4_core.contracts.workbench import CONTEXT_SLOT, KIND, ROLE, SAFETY_FLAGS, SLOT
+from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, KIND, ROLE, SAFETY_FLAGS, SLOT
 from v4_core.contracts.workflows import SHA256, ZONE, aware_timestamp, safe_record
 from v4_core.publications import NativePublications
 from v4_core.runner.native_capture import _object, _read_local
@@ -196,14 +196,13 @@ def _issuer_observations(root, day, source, benchmarks, now):
             "rows": rows, **SAFETY_FLAGS}
 
 
-def materialize_market_context(cfg, day, input_sha, *, clock=None):
+def build_market_context_payload(cfg, day, source, input_sha, now):
+    """Validate one market-context source and return its publication payload."""
     day = trade_date(day)
-    require_capture_config(cfg, day, roles=frozenset({ROLE}))
+    require_capture_config(cfg, day, roles=frozenset({CONTEXT_ROLE}))
     if not isinstance(input_sha, str) or not SHA256.fullmatch(input_sha):
         raise ValueError("MARKET_CONTEXT_INPUT_SHA256_INVALID")
     root = cfg.data_dir / "native_inputs" / day / "staged"
-    source = _object(_read_local(root, f"{input_sha}.json", input_sha))
-    now = datetime.now(ZONE) if clock is None else clock
     if (source.get("schema") != "v4.native_workbench_market_context_input.v1" or source.get("trade_date") != day
             or source.get("RESEARCH_ONLY") is not True or not safe_record(source) or now.date().isoformat() != day):
         raise ValueError("MARKET_CONTEXT_INPUT_SCOPE_INVALID")
@@ -244,10 +243,24 @@ def materialize_market_context(cfg, day, input_sha, *, clock=None):
         payload["us_benchmarks"] = us
     if issuers:
         payload["us_issuer_observations"] = issuers
+    details = {"status": "READY", "trade_date": day,
+               "indexes": list(_US_SYMBOLS if us else ()) + sorted(quotes),
+               "quote_count": len(observation["rows"]) if observation else 0, **SAFETY_FLAGS}
+    return payload, details, observed_at
+
+
+def materialize_market_context(cfg, day, input_sha, *, clock=None):
+    day = trade_date(day)
+    require_capture_config(cfg, day, roles=frozenset({ROLE}))
+    if not isinstance(input_sha, str) or not SHA256.fullmatch(input_sha):
+        raise ValueError("MARKET_CONTEXT_INPUT_SHA256_INVALID")
+    root = cfg.data_dir / "native_inputs" / day / "staged"
+    source = _object(_read_local(root, f"{input_sha}.json", input_sha))
+    now = datetime.now(ZONE) if clock is None else clock
+    payload, details, observed_at = build_market_context_payload(cfg, day, source, input_sha, now)
+    publications = NativePublications(cfg.data_dir, cfg.logs_dir)
     result = publications.publish(day, KIND, CONTEXT_SLOT, payload, input_sha256=input_sha, observed_at=observed_at,
                                   mode="BACKFILL", run_id=f"market-context-{input_sha[:16]}", executed_at=now.isoformat())
     if result["payload"] != payload or result["input_sha256"] != input_sha:
         raise ValueError("MARKET_CONTEXT_ACTIVE_PUBLICATION_CONFLICT")
-    return {"status": "READY", "trade_date": day, "publication_id": result["publication_id"],
-            "indexes": list(_US_SYMBOLS if us else ()) + sorted(quotes),
-            "quote_count": len(observation["rows"]) if observation else 0, **SAFETY_FLAGS}
+    return {**details, "publication_id": result["publication_id"]}

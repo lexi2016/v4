@@ -42,6 +42,22 @@ _FUTU_STAGE_LOCK = Lock()
 def _now() -> datetime:
     return datetime.now(ZONE)
 
+def bounded_error_reason(exc: BaseException, limit: int = 120) -> str:
+    """Keep an attributable, bounded error identity for unattended windows."""
+    text = " ".join(str(exc).split())
+    if isinstance(exc, WriterBusy):
+        prefix = "WRITER_BUSY"
+    elif isinstance(exc, ValueError):
+        if re.fullmatch(r"[A-Z][A-Z0-9_]{3,95}", text):
+            return text
+        prefix = "VALUE_ERROR"
+    elif isinstance(exc, OSError):
+        prefix = "OSERROR"
+    else:
+        prefix = type(exc).__name__.upper()
+    return f"{prefix}:{text[:limit]}" if text else prefix
+
+
 
 def replay_asof(day: str, now: datetime) -> datetime:
     """An exact-date evidence boundary separate from the execution clock."""
@@ -391,8 +407,7 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now, 
                 "source_sha256": source_sha, "market_counts": counts, "snapshot_requests": len(batches),
                 "a_source_only_excluded_count": excluded_source_only}
     except (OSError, TypeError, ValueError, KeyError, AttributeError, WriterBusy) as exc:
-        reason = str(exc) if isinstance(exc, ValueError) and str(exc).startswith(("FUTU_", "CAPTURE_")) else type(exc).__name__
-        return {**base, "status": "CANNOT_CONFIRM", "reason": reason}
+        return {**base, "status": "CANNOT_CONFIRM", "reason": bounded_error_reason(exc)}
 
 
 def _quote_coverage(universe_count: int, times: list[datetime | None], supplements: int = 0,
@@ -624,8 +639,7 @@ def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *,
         intake = collect_native_inputs(cfg, day, staged_pin=staged_pin, staged_roles=roles, admit=True,
                                        earliest_staged_at=start - timedelta(minutes=15), clock=lambda: observed)
     except (OSError, ValueError, WriterBusy) as exc:
-        reason = str(exc) if isinstance(exc, ValueError) and re.fullmatch(r"[A-Z][A-Z0-9_]{3,95}", str(exc)) else type(exc).__name__
-        return {**base, "status": "CANNOT_CONFIRM", "reason": reason}
+        return {**base, "status": "CANNOT_CONFIRM", "reason": bounded_error_reason(exc)}
     if intake["admission"] == "NOT_RUN":
         return {**base, "status": "CANNOT_CONFIRM", "reason": "CAPTURE_WINDOW_OWNER_ROLES_ABSENT"}
     return {**base, "status": "PARTIAL" if intake["missing_roles"] else "READY", "acquisition_mode": "OWNER_DROP_ADMISSION",

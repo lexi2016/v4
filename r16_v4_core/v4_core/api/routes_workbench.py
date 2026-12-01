@@ -4,13 +4,15 @@ from __future__ import annotations
 from datetime import date, timedelta
 import hashlib
 import json
+import os
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import HTMLResponse, Response
 
 from v4_core.api.workflows import stock_symbol, workflow_reads
 from v4_core.api.workbench_formula_groups import FORMULA_LABELS, list_formula_days, read_formula_day
-from v4_core.read_models import workbench_native
+from v4_core.read_models import perfect_pattern, workbench_native
 from v4_core.read_models.a_close_review import a_close_intersections
 from v4_core.runner.slots import SIX_SLOT_DEFS
 from v4_core.runner.state import json_bytes
@@ -223,6 +225,7 @@ def _native_workbench_day(record: dict, executions: list[dict]) -> dict[str, Any
 def build_workbench_router(store: V4Store, publication_index=None, *, native=False, default_ui_compat=False) -> APIRouter:
     router = APIRouter(prefix="/api/v4/research", tags=["research-workbench"])
     formula_root = store.db_path.parent / "workbench_formula_groups"
+    shared_pattern_root = perfect_pattern.root_path(os.environ.get(perfect_pattern.ROOT_ENV)) if default_ui_compat else None
 
     def isolated_day(source_date, revision=None):
         if not default_ui_compat or not _canonical_source_date(source_date):
@@ -233,8 +236,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         prior = publication_index.native.read(source_date, "pool", "d1", publication_id=revision)
         return _native_workbench_day(prior, store.get_slot_executions(source_date)) if prior else None
 
-    @router.get("/workbench/days/{source_date}")
-    def get_workbench_day(source_date: str, revision: str | None = Query(default=None)):
+    def workbench_day(source_date: str, revision: str | None):
         if not _canonical_source_date(source_date):
             raise HTTPException(status_code=404, detail=f"WORKBENCH_DATE_NOT_MATERIALIZED:{source_date}")
         if default_ui_compat:
@@ -365,6 +367,49 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             "reference_links": [],
             "source_close_reference": {"source_date": source_date, "basis": f"QFQ_ASOF_{compact_date}"},
         }
+
+    @router.get("/workbench/days/{source_date}")
+    def get_workbench_day(source_date: str, revision: str | None = Query(default=None)):
+        day = workbench_day(source_date, revision)
+        return perfect_pattern.add_material(day, shared_pattern_root) if shared_pattern_root is not None else day
+
+    if default_ui_compat:
+        pattern_path = "/workbench/days/{source_date}/perfect-pattern"
+
+        def pattern_publication(source_date, observation_date=None):
+            if shared_pattern_root is not None:
+                try:
+                    return perfect_pattern.read(shared_pattern_root, source_date, observation_date)
+                except perfect_pattern.Unavailable:
+                    pass
+            return None
+
+        @router.get(pattern_path, response_class=HTMLResponse)
+        def get_perfect_pattern(source_date: str, observation_date: str | None = Query(default=None)):
+            publication = pattern_publication(source_date, observation_date)
+            return HTMLResponse(
+                perfect_pattern.detail_html(publication), status_code=200 if publication is not None else 404,
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                         "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"},
+            )
+
+        @router.get(pattern_path + "/original/{kind}")
+        def get_perfect_pattern_original(
+            source_date: str, kind: str, artifact_sha: str = Query(alias="sha256", pattern=r"^[0-9a-f]{64}$"),
+        ):
+            if kind not in perfect_pattern.ARTIFACT_LABELS:
+                raise HTTPException(status_code=404, detail="PERFECT_PATTERN_ORIGINAL_UNAVAILABLE")
+            publication = pattern_publication(source_date)
+            if publication is None:
+                raise HTTPException(status_code=404, detail="PERFECT_PATTERN_ORIGINAL_UNAVAILABLE")
+            ref = publication["manifest"]["files"][kind]
+            if artifact_sha != ref["sha256"]:
+                raise HTTPException(status_code=412, detail="PERFECT_PATTERN_ORIGINAL_VERSION_MOVED")
+            return Response(
+                publication["originals"][kind], media_type="application/octet-stream",
+                headers={"Content-Disposition": f'attachment; filename="{ref["name"]}"',
+                         "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            )
 
     @router.get("/workbench/days/{source_date}/formula-daily-k/{symbol}")
     def get_formula_daily_k(
@@ -676,6 +721,19 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                     "finished_at": rec["finished_at"] if rec else None,
                 }
             )
+        nodes = []
+        if shared_pattern_root is not None and source_date and _canonical_source_date(source_date):
+            try:
+                day = workbench_day(source_date, None)
+            except HTTPException:
+                day = {}
+            if observation := day.get("observation_date"):
+                material = perfect_pattern.material(shared_pattern_root, source_date, observation)
+                nodes.append({
+                    "id": "shared-perfect-pattern", "stage_index": 4, "label_zh": material["label"],
+                    "rule_zh": f"共享研究资料，{source_date} 收盘、{observation} 观察",
+                    "execution_status": "共享研究资料（不作调度回执）", "materials": [material],
+                })
         return {
             "source_date": target_date,
             "slot_count": len(rows),
@@ -683,7 +741,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             "name_overlay": {},
             "status": "READY",
             "visual_stages": [],
-            "time_contract": {"nodes": [], "status": "CANNOT_CONFIRM"},
+            "time_contract": {"nodes": nodes, "status": "CANNOT_CONFIRM"},
         }
 
     @router.get("/a-share/company-materials")

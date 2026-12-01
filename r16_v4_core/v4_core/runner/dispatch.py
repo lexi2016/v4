@@ -220,6 +220,7 @@ def dispatch_window(
     stage_owner_root: Path | None = None,
     receipt_provenance: dict[str, str] | None = None,
     preopen_owner_root: Path | None = None,
+    a_daily_evidence_asof: datetime | None = None,
 ) -> tuple[str, dict, dict]:
     day = start.date().isoformat()
     native_outcome = None
@@ -328,10 +329,11 @@ def dispatch_window(
         return "CANNOT_CONFIRM", _gap(inputs_gap), paired
 
     if phase == "a_daily":
-        hk_close = lane_or_gap(cfg, inputs, "hk_close", observed, stage_owner_root=stage_owner_root)
+        evidence_asof = a_daily_evidence_asof or observed
+        hk_close = lane_or_gap(cfg, inputs, "hk_close", evidence_asof, stage_owner_root=stage_owner_root)
         phases = {"hk_connect_close_review": hk_close}
         try:
-            _qualified_asof(inputs.entry("a_daily"), day, observed, "A_DAILY")
+            _qualified_asof(inputs.entry("a_daily"), day, evidence_asof, "A_DAILY")
             store = V4Store(cfg.db_path)
             authority = publish_a_daily(cfg.data_dir, store, inputs, lease)
         except EvidenceError as exc:
