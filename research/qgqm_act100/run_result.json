@@ -1,0 +1,65 @@
+{
+  "task": "QGQM/P5.15 ACT-100",
+  "platform": "Mac",
+  "status": "FAIL_CLOSED",
+  "gate_results": {
+    "C1": "FAIL",
+    "C2": "NOT_RUN",
+    "C3": "NOT_RUN",
+    "C4": "NOT_RUN",
+    "C5": "NOT_RUN",
+    "C6": "NOT_RUN"
+  },
+  "scope": "FAIL_CLOSED delivery independently accepted. C1 failed its nonempty, defined comparison prerequisite. Paired invariance comparison not reached.",
+  "market_run": false,
+  "selected_count": 0,
+  "delta1": null,
+  "delta2": null,
+  "governance": {
+    "FIT": 0,
+    "OOS_UNLOCK_ALLOWED": false,
+    "PFT_V4_ZERO_CONTACT": true,
+    "PFT_V4_contacts": 0,
+    "RESEARCH_ONLY": true,
+    "TACTIC_ACT080_payloads_read": 0,
+    "action_permission": "NONE",
+    "buy_gate_updated": false,
+    "cumulative_FIT_frozen": 291,
+    "holdout_or_sealed_payloads_read": 0,
+    "later_market_rows_decoded": 0,
+    "market_rows_decoded": 0,
+    "minute_payloads_read": 0,
+    "model_fit_calls": 0,
+    "orders_sent": false,
+    "parameter_search_runs": 0,
+    "pool_redraws": 0,
+    "production_allowed": false,
+    "seed_trials": 0,
+    "threshold_updates": 0,
+    "unselected_inner_members_semantically_decoded": 0
+  },
+  "source_identity_sha256": "687c1456534e9d7317a5d7c529193a510343d71bcda349c7f3f42284e2ef2292",
+  "carrier_sha256": "df7efbd0907f1527cac0511586daf199dba548dfa552f790bac1713188de6c66",
+  "artifacts": {
+    "csv": {
+      "name": "ACT100_QGQM_V2_1_PORTRAIT_CARDS_2019_2023.csv",
+      "sha256": "11ab6707bcb954e0c1aaf35d4abdfb8b9e65d31b102c0f67997a783f187e7d4a",
+      "size": 2686
+    },
+    "receipt": {
+      "name": "ACT100_QGQM_V2_1_0FIT_RECEIPT_20261201.json",
+      "sha256": "3829e9359dc1c5b72352a0b4d39f626a88d1184299ec3fc1d4379b20eb69894d",
+      "size": 12842
+    },
+    "report": {
+      "name": "ACT100_QGQM_V2_1_DIAGNOSTIC_REPORT_20261201.md",
+      "sha256": "02a14ed9ce6ea7723042087c82b65e7f72c1b8935dfbf9afab3fb5cf5bb0c884",
+      "size": 3418
+    },
+    "summary": {
+      "name": "ACT100_QGQM_V2_1_SUMMARY_AND_TESTS_20261201.json",
+      "sha256": "1150958c36b963f96fa9b879ffd2b4e7440f1f3797fe02480714a1a90985518d",
+      "size": 25865
+    }
+  }
+}
