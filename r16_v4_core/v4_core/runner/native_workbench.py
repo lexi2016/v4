@@ -6,19 +6,26 @@ import json
 import math
 from pathlib import Path
 import re
+from urllib.parse import parse_qs, urlsplit
 
 from v4_core.config import assert_disk_space
 from v4_core.contracts.publication import trade_date
-from v4_core.contracts.workbench import APPROVED_FORMULA_SHA256, FORMULA_LABELS, KIND, ROLE, SAFETY_FLAGS, SLOT
-from v4_core.contracts.workflows import SHA256, ZONE
+from v4_core.contracts.workbench import (
+    APPROVED_FORMULA_SHA256, FORMULA_LABELS, HK_DAILY_ROLE, HK_DAILY_SLOT,
+    HK_HISTORY_BASIS, HK_TENCENT_HISTORY_BASIS, HK_TENCENT_NO_ADJUSTMENT_BASIS, KIND, ROLE, SAFETY_FLAGS, SLOT,
+)
+from v4_core.contracts.workflows import SHA256, ZONE, safe_record, timestamp
 from v4_core.publications import NativePublications, read_json_file
 from v4_core.qfq.engine import ex_rights_reference_close
+from v4_core.runner.native_capture import _read_local
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.state import ConcurrentHistoryChange, file_identity, json_bytes, publish_json, writer_lease
 from v4_core.strategies.workbench_score import score_symbol_from_bars
 
 INPUT_SCHEMA = "v4.native_workbench_session_input.v1"
+HK_INPUT_SCHEMA = "v4.native_workbench_hk_history_input.v1"
 _SYMBOL = re.compile(r"\d{6}\.(SH|SZ|BJ)")
+_HK_SYMBOL = re.compile(r"\d{5}\.HK")
 _CJK = re.compile(r"[\u3400-\u9fff]")
 _GROUP_STATES = frozenset({"TRUE", "FALSE", "UNKNOWN"})
 _REQUIRED_SOURCES = frozenset({"selector_close", "security_master"})
@@ -231,6 +238,8 @@ def materialize_workbench(cfg, day, source_sha, *, clock=None):
     if observed_sha != source_sha:
         raise ValueError("WORKBENCH_INPUT_SHA256_MISMATCH")
     now = datetime.now(ZONE) if clock is None else clock
+    if value.get("schema") == HK_INPUT_SCHEMA:
+        return _materialize_hk_workbench(cfg, day, value, source_sha, now)
     source_close = datetime.fromisoformat(day + "T15:00:00+08:00")
     if now < source_close:
         raise ValueError("WORKBENCH_CLOSE_NOT_YET_AVAILABLE")
@@ -245,3 +254,150 @@ def materialize_workbench(cfg, day, source_sha, *, clock=None):
             "group_counts": payload["group_counts"], "top200_count": len(payload["top200"]),
             "publication_id": record["publication_id"], "cannot_confirm": payload["cannot_confirm"],
             "history_checkpoints": outcomes, **SAFETY_FLAGS}
+
+
+def _hk_checkpoint_rows(item, sessions):
+    bars = item.get("bars")
+    if not isinstance(bars, list) or not bars or len(bars) > 180:
+        raise ValueError("HK_WORKBENCH_HISTORY_ROWS_INVALID")
+    dates = [trade_date(bar["trade_date"]) for bar in bars]
+    if dates != sorted(set(dates)) or dates[-1] != sessions[-1]:
+        raise ValueError("HK_WORKBENCH_HISTORY_SESSION_UNBOUND")
+    # Normalize Yahoo factors to the comparison session. Tencent's verified
+    # alternate series already supplies comparable prices and stays intact.
+    last = bars[-1]
+    comparable_series = item["adjustment"] in {HK_TENCENT_HISTORY_BASIS, HK_TENCENT_NO_ADJUSTMENT_BASIS}
+    if comparable_series:
+        if any(row["adjusted_close"] != row["close"] for row in bars):
+            raise ValueError("HK_WORKBENCH_TENCENT_DOUBLE_ADJUSTMENT")
+        if abs(_number(item["anchor_close"], positive=True) - _number(last["close"], positive=True)) > 0.005:
+            raise ValueError("HK_WORKBENCH_TENCENT_ANCHOR_CLOSE_MISMATCH")
+    anchor = _number(last["adjusted_close"], positive=True) / _number(last["close"], positive=True)
+    normalized, quarantined = [], {}
+    official_dates = set(sessions)
+    for row, date in zip(bars, dates, strict=True):
+        if date not in official_dates:
+            continue
+        prices = {field: _number(row[field], positive=True) for field in ("open", "high", "low", "close")}
+        if not prices["low"] <= min(prices["open"], prices["close"]) <= max(prices["open"], prices["close"]) <= prices["high"]:
+            quarantined[date] = "HK_WORKBENCH_HISTORY_OHLC_INVALID"
+            continue
+        factor = (_number(row["adjusted_close"], positive=True) / prices["close"]) / anchor
+        normalized.append({"trade_date": date, **{field: price * factor for field, price in prices.items()},
+                           "volume": _number(row["volume"])})
+    if not normalized or normalized[-1]["trade_date"] != sessions[-1]:
+        raise ValueError("HK_WORKBENCH_HISTORY_SESSION_UNBOUND")
+    return normalized, quarantined
+
+
+def _hk_source_profile(item, symbol, day):
+    if (item.get("data_currency") != "HKD" or not SHA256.fullmatch(str(item.get("source_sha256", "")))
+            or not isinstance(item.get("source_url"), str)):
+        raise ValueError("HK_WORKBENCH_SOURCE_PROVENANCE_UNBOUND")
+    price = item.get("adjustment")
+    url = urlsplit(item["source_url"])
+    if url.scheme != "https" or url.fragment:
+        raise ValueError("HK_WORKBENCH_SOURCE_PROVENANCE_UNBOUND")
+    if price == HK_HISTORY_BASIS and url.netloc in {"query1.finance.yahoo.com", "query2.finance.yahoo.com"}:
+        return price, "RAW_SHARES"
+    if price in {HK_TENCENT_HISTORY_BASIS, HK_TENCENT_NO_ADJUSTMENT_BASIS}:
+        param = parse_qs(url.query).get("param", [])
+        fields = param[0].split(",") if len(param) == 1 else []
+        valid_capture = (url.netloc == "web.ifzq.gtimg.cn" and url.path == "/appstock/app/fqkline/get"
+                         and len(fields) == 6 and fields[:2] == ["hk" + symbol[:5], "day"]
+                         and trade_date(fields[2]) < day and fields[3] == day
+                         and fields[4].isdigit() and 61 <= int(fields[4]) <= 180 and fields[5] == "qfq"
+                         and item.get("volume_unit") == "TENCENT_REPORTED_VOLUME")
+        valid_series = (item.get("provider_series_key") == "qfqday" if price == HK_TENCENT_HISTORY_BASIS else
+                        item.get("provider_series_key") == "day" and item.get("reference_adjustment_invariant") is True
+                        and SHA256.fullmatch(str(item.get("reference_adjustment_sha256", ""))))
+        if valid_capture and valid_series:
+            return price, item["volume_unit"]
+    raise ValueError("HK_WORKBENCH_SOURCE_PROVENANCE_UNBOUND")
+
+
+def _materialize_hk_workbench(cfg, day, source, source_sha, now):
+    """Publish HK bars through the same stock checkpoint owner as A-share bars."""
+    require_capture_config(cfg, day, roles=frozenset({HK_DAILY_ROLE}))
+    captured = timestamp(source["captured_at"], day)
+    if (not safe_record(source) or source["observation_date"] != day
+            or captured > now or now.date().isoformat() != day):
+        raise ValueError("HK_WORKBENCH_CAPTURE_TIME_UNBOUND")
+    source_date = trade_date(source["source_date"])
+    calendar = source["calendar"]
+    calendar_ref = source["source_refs"]["calendar"]
+    calendar_url = calendar.get("source_url", calendar_ref.get("source_url"))
+    sessions = calendar["sessions"]
+    if (not SHA256.fullmatch(str(calendar_ref.get("sha256", ""))) or not calendar_ref.get("provenance")
+            or calendar["sha256"] != calendar_ref["sha256"] or not isinstance(calendar_url, str)
+            or not calendar_url.startswith("https://www.hkex.com.hk/")
+            or not isinstance(sessions, list) or not 61 <= len(sessions) <= 180
+            or sessions != sorted({trade_date(session) for session in sessions})
+            or sessions[-1] != source_date or source_date >= day):
+        raise ValueError("HK_WORKBENCH_OFFICIAL_CALENDAR_UNBOUND")
+    if path := calendar_ref.get("path"):
+        _read_local(cfg.data_dir / "native_inputs" / day / "staged", path, calendar_ref["sha256"], suffixes=(".pdf",))
+    publications = NativePublications(cfg.data_dir, cfg.logs_dir)
+    pool = publications.read(day, "pool", "d1")
+    pool_group = pool["payload"]["pools"].get("hk_connect_pool", {}) if pool else {}
+    pool_rows = pool_group.get("rows", [])
+    names = {row["symbol"]: row.get("name") for row in pool_rows}
+    if (pool_group.get("status") != "READY" or pool_group.get("cannot_confirm")
+            or pool_group.get("source_binding", {}).get("role") != "HK_CONNECT_D1_TOP100_0_2"
+            or pool_group["source_binding"].get("signal_date") != source_date
+            or len(pool_rows) != 100 or len(names) != 100
+            or any(not _HK_SYMBOL.fullmatch(symbol) for symbol in names)):
+        raise ValueError("HK_WORKBENCH_D1_CORE_SCOPE_UNBOUND")
+    securities = source["securities"]
+    if not isinstance(securities, list) or not securities:
+        raise ValueError("HK_WORKBENCH_SECURITY_HISTORY_UNAVAILABLE")
+    if len(securities) > 120:
+        raise ValueError("HK_WORKBENCH_HISTORY_SCOPE_LIMIT")
+    assert_disk_space(cfg.base_dir, cfg.min_free_gib)
+    checkpoint_root = cfg.data_dir / "workbench_history"
+    if checkpoint_root.resolve() != checkpoint_root or (checkpoint_root / ".r16-writer.lock").resolve() != checkpoint_root / ".r16-writer.lock":
+        raise ValueError("WORKBENCH_HISTORY_ROOT_ESCAPE")
+    index, errors, states, window_gaps = {}, {}, {}, {}
+    seen = set()
+    with writer_lease(checkpoint_root, cfg.logs_dir, f"workbench-hk-history-{source_date}") as lease:
+        for item in securities:
+            symbol = item["symbol"]
+            if not isinstance(symbol, str) or not _HK_SYMBOL.fullmatch(symbol) or symbol in seen:
+                raise ValueError("HK_WORKBENCH_SYMBOL_SCOPE_OR_DUPLICATE")
+            seen.add(symbol)
+            try:
+                basis, volume = _hk_source_profile(item, symbol, source_date)
+                bars, quarantined = _hk_checkpoint_rows(item, sessions)
+                status, digest = _materialize_stock_checkpoint(checkpoint_root, source_date, symbol, bars, source_sha, lease)
+            except (KeyError, TypeError, ValueError) as exc:
+                errors[symbol] = str(exc)
+                continue
+            states[symbol] = status
+            if [bar["trade_date"] for bar in bars[-61:]] != sessions[-61:]:
+                window_gaps[symbol] = ("HK_WORKBENCH_61_WINDOW_OHLC_QUARANTINE"
+                    if set(quarantined).intersection(sessions[-61:])
+                    else "HK_WORKBENCH_EXACT_61_SESSIONS_UNAVAILABLE")
+            index[symbol] = {"name": names.get(symbol) or item.get("name"), "sha256": digest,
+                             "count": len(bars), "provider_sha256": item["source_sha256"],
+                             "source_url": item["source_url"], "quarantined_dates": quarantined,
+                             "price_basis": basis, "volume_basis": volume}
+    if not index:
+        raise ValueError("HK_WORKBENCH_NO_VERIFIED_HISTORY")
+    for symbol in names.keys() - seen:
+        errors[symbol] = "HK_WORKBENCH_TOP100_SOURCE_ROW_MISSING"
+    payload = {"schema": "v4.native_workbench_hk_history.v1", "source_date": source_date,
+               "observation_date": day, "source_pool_publication_id": pool["publication_id"],
+               "history": index, "scope": names, "calendar": {"sessions": sessions,
+                   "source_url": calendar_url, "sha256": calendar["sha256"]},
+               "status": "PARTIAL" if errors or window_gaps or any(x["quarantined_dates"] for x in index.values()) else "READY",
+               "gaps": errors, "window_gaps": window_gaps, **SAFETY_FLAGS}
+    record = publications.publish(day, KIND, HK_DAILY_SLOT, payload, input_sha256=source_sha,
+                                  observed_at=captured.isoformat(), mode="BACKFILL",
+                                  run_id=f"workbench-hk-{source_sha[:16]}", executed_at=now.isoformat())
+    if record["payload"] != payload or record["input_sha256"] != source_sha:
+        raise ValueError("HK_WORKBENCH_ACTIVE_PUBLICATION_CONFLICT")
+    return {"status": payload["status"], "trade_date": day, "source_date": source_date,
+            "publication_id": record["publication_id"], "history_checkpoints": states,
+            "chart_count": len(index), "core_chart_count": len(names.keys() & index.keys()),
+            "required_count": len(names), "gaps": errors, "window_gaps": window_gaps,
+            "OHLC_quarantined_symbols": sum(bool(x["quarantined_dates"]) for x in index.values()), **SAFETY_FLAGS}

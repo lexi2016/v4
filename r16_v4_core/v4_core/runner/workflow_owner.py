@@ -14,10 +14,12 @@ from v4_core.config import V4Config, assert_disk_space
 from v4_core.contracts.a_share_instruments import a_share_instrument_rejection
 from v4_core.contracts.native_stock_evidence import native_stock_evidence, post_close_quote
 from v4_core.contracts.publication import trade_date
+from v4_core.contracts.workbench import CONTEXT_SLOT, HK_DAILY_SLOT, KIND as WORKBENCH_KIND
 from v4_core.contracts.workflows import (
     EXECUTION_MODES, HOURLY_RESEARCH_SLOTS, SAFE, SHA256, STAGE_CLOCKS, ZONE, aware_timestamp, safe_record, timestamp,
 )
 from v4_core.publications import NativePublications, read_json_file
+from v4_core.read_models.manager_evidence import workbench_oversold_inputs, workbench_us_issuer_lane
 from v4_core.runner.evidence import DatedInputs, EvidenceError, FileEvidence, symbol
 from v4_core.runner.native_d1 import POOL_MARKETS as _POOL_MARKETS, PREPARED_MODE, STAGE7_POOL, build_d1, prior_session, stage7_review_pool
 from v4_core.runner.native_capture import (
@@ -37,6 +39,7 @@ from v4_core.strategies.stage_scoring import rank_a_stage_rows, rank_hk_stage_ro
 _REVIEW_CLOCKS = ("09:25", "09:35", "10:00", "11:30", "14:00", "15:00")
 _MANAGER_LANES = ("us_mapping", "oversold", "announcement", "hk_core", "review")
 _MANAGER_PHASE = {"0925": "PREOPEN", "1630": "NEXT_DAY"}
+_MANAGER_WORKBENCH_ROLE = "manager/workbench-research"
 _CONTRACT = "v4.native_workflow_inputs.v1"
 _DROP_CONTRACT = "v4.native_workflow_input_drop.v1"
 _STAGE_DERIVED_ROLES = frozenset({
@@ -47,7 +50,7 @@ _INGRESS_ROLES = frozenset({
     *(f"stage/{key}" for key in STAGE_CLOCKS), *(f"observation/{key}" for key in STAGE_CLOCKS),
     *(f"research/{slot}" for slot in HOURLY_RESEARCH_SLOTS),
     "pool/d1", "preopen/0700", "stocks/exact", "review/close", WORKBENCH_ROLE,
-    *_STAGE_DERIVED_ROLES, "announcements/exact", "announcements/connect-membership",
+    *_STAGE_DERIVED_ROLES, "announcements/exact", "announcements/connect-membership", _MANAGER_WORKBENCH_ROLE,
 })
 
 
@@ -337,6 +340,43 @@ class WorkflowOwner:
             validate_connect_membership(day, data)
         return data, digest
 
+    def _workbench_manager(self, day, slot, source, asof):
+        if source.get("schema") != "v4.native_workbench_manager_input.v1":
+            raise ValueError("WORKBENCH_MANAGER_INPUT_SCHEMA_INVALID")
+        cutoff = timestamp(source["observed_at"], day)
+        dependencies = {}
+        for key, kind, product_slot in (
+            ("hk_history", WORKBENCH_KIND, HK_DAILY_SLOT),
+            ("market_context", WORKBENCH_KIND, CONTEXT_SLOT),
+            ("membership", "announcements", "connect-membership"),
+        ):
+            pin = source.get(key + "_publication_id")
+            if not isinstance(pin, str) or not SHA256.fullmatch(pin):
+                raise ValueError(f"WORKBENCH_MANAGER_DEPENDENCY_ID_UNBOUND:{key}")
+            record = self.publications.read(day, kind, product_slot, publication_id=pin)
+            if not record or not timestamp(record["observed_at"], day) <= cutoff <= asof:
+                raise ValueError(f"WORKBENCH_MANAGER_DEPENDENCY_AFTER_CUTOFF_OR_MISSING:{key}")
+            dependencies[key] = record
+        history, market, membership = (dependencies[k] for k in ("hk_history", "market_context", "membership"))
+        pool = self.publications.read(day, "pool", "d1", publication_id=history["payload"]["source_pool_publication_id"])
+        if not pool:
+            raise ValueError("WORKBENCH_MANAGER_EXACT_CORE_POOL_UNAVAILABLE")
+        core = pool["payload"]["pools"]["hk_connect_pool"]["rows"]
+        inputs, members = workbench_oversold_inputs(self.publications, history, membership, cutoff)
+        payload = _manager(day, slot, {
+            "lanes": {"hk_core": {"status": "PARTIAL", "rows": core,
+                "cannot_confirm": ["HK_CORE_D1_TOP100_ONLY_NO_FULL_QUOTE_STAGE_SCOPE"]}},
+            "oversold_inputs": inputs,
+        }, self.latest_stage(day, asof=cutoff), cutoff)
+        payload["lanes"]["hk_core"].update(count=len(core), scope="MODEL_TOP100_ONLY", publication_id=pool["publication_id"])
+        payload["lanes"]["oversold"]["coverage"].update(
+            scope="MODEL_TOP100_ONLY", connect_authority_count=len(members))
+        if lane := workbench_us_issuer_lane(market, membership, members):
+            payload["lanes"]["us_mapping"] = lane
+        payload["cutoff_at"] = cutoff.isoformat()
+        payload["workbench_bindings"] = {k: record["publication_id"] for k, record in dependencies.items()}
+        return payload
+
     def _project(self, day: str, role: str, binding: dict, asof: datetime) -> tuple[str, str, dict, str]:
         kind, slot = role.split("/", 1)
         source, digest = self._source(day, role, binding, asof)
@@ -395,6 +435,8 @@ class WorkflowOwner:
             from v4_core.runner.hkex_capture import validate_connect_membership
 
             payload = validate_connect_membership(day, source)
+        elif role == _MANAGER_WORKBENCH_ROLE:
+            payload = self._workbench_manager(day, slot, source, asof)
         elif kind == "manager":
             cutoff = role_cutoff(day, role) if source.get("capture_mode") == REAL_CAPTURE else None
             best = self.latest_stage(day, asof=asof, cutoff=cutoff)

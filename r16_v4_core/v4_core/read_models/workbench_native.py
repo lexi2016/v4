@@ -93,7 +93,9 @@ def context_view(day, index):
                              "recorded_at": max(row["recorded_at"] for row in korea), "provider": "Yahoo", "rows": korea,
                              "source": {"path": f"/publications/{day['observation_date']}/{KIND}/{CONTEXT_SLOT}/{record['publication_id']}.json",
                                         "sha256": sha256(json_bytes(record)).hexdigest()}, **SAFETY_FLAGS}
+    issuers = record["payload"].get("us_issuer_observations") if record else None
     return {**day, "markets": markets, "us_context": us_context,
+            **({"us_issuer_observations": issuers} if issuers else {}),
             **({"us_benchmarks": us} if us else {}), **SAFETY_FLAGS}
 
 
@@ -178,3 +180,48 @@ def native_daily_chart(index, record, symbol, limit):
             "volume_basis": "QFQ_EVENT_VOLUME", "historical_PIT": False,
             "rows": [{**row, "trade_date": row["trade_date"].replace("-", "")}
                      for row in history["rows"][-max(1, min(120, limit)):]], **SAFETY_FLAGS}
+
+
+def read_hk_checkpoint(native, record, symbol):
+    body = record["payload"]
+    entry = body.get("history", {}).get(symbol)
+    if not entry:
+        return None
+    filename = f"{body['source_date']}-{record['input_sha256']}.json"
+    try:
+        obj, digest = read_json_file(native.root, Path("workbench_history") / symbol / filename)
+    except (OSError, ValueError):
+        return None
+    if (digest != entry["sha256"] or obj.get("symbol") != symbol
+            or obj.get("source_date") != body["source_date"]
+            or obj.get("source_input_sha256") != record["input_sha256"]
+            or len(obj.get("rows", [])) != entry["count"]):
+        return None
+    return obj["rows"]
+
+
+def native_hk_daily_chart(index, source_date, symbol, limit, revision=None):
+    from v4_core.contracts.workbench import HK_DAILY_SLOT
+
+    result = {"schema": "v4.native_workbench_hk_daily_chart.v1", "source_date": source_date,
+              "symbol": symbol, "market": "HK", "status": "CANNOT_CONFIRM", "rows": [],
+              "cannot_confirm": ["BOUND_HK_DAILY_CHART_UNAVAILABLE"], **SAFETY_FLAGS}
+    if index is None:
+        return result
+    native = index.native
+    for observation in native.dates_for(KIND, HK_DAILY_SLOT):
+        record = native.read(observation, KIND, HK_DAILY_SLOT, publication_id=revision)
+        if not record or record["payload"].get("source_date") != source_date:
+            continue
+        bars = read_hk_checkpoint(native, record, symbol)
+        if bars:
+            body = record["payload"]
+            entry = body["history"][symbol]
+            quarantine = entry.get("quarantined_dates", {})
+            return {**result, "status": "PARTIAL" if quarantine else "READY",
+                    "cannot_confirm": sorted(set(quarantine.values())), "rows": bars[-max(1, min(120, limit)):],
+                    "observation_date": observation, "generation": record["publication_id"],
+                    "input_sha256": record["input_sha256"], "price_basis": entry["price_basis"],
+                    "volume_basis": entry["volume_basis"], "currency": "HKD", "historical_PIT": False,
+                    "history": entry, "window_limit": body["window_gaps"].get(symbol)}
+    return result

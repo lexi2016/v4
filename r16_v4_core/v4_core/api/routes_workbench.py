@@ -375,9 +375,12 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         limit: int = Query(default=120),
     ):
         if default_ui_compat and _canonical_source_date(source_date):
+            canon = stock_symbol(symbol)
+            if canon.endswith(".HK"):
+                return workbench_native.native_hk_daily_chart(publication_index, source_date, canon, limit, revision)
             record = workbench_native.read_workbench(publication_index, source_date, revision)
             if record is not None:
-                return workbench_native.native_daily_chart(publication_index, record, stock_symbol(symbol), limit)
+                return workbench_native.native_daily_chart(publication_index, record, canon, limit)
         payload = _build_chart_response(store, symbol, market, source_date, limit)
         payload["revision"] = revision
         return payload

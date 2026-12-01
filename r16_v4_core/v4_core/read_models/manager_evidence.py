@@ -5,12 +5,88 @@ import re
 import unicodedata
 
 from v4_core.contracts.workflows import SAFE, timestamp
+from v4_core.read_models.workbench_native import read_hk_checkpoint
+from v4_core.strategies.manager_oversold import PRICE40_RULES_VERSION
 
 _RULE = "HKEX_FF301_ROUTINE_DISCLOSURE_V1"
 _MONTHLY_REPORT = re.compile(r"[證证]券[變变][動动]月[報报]表")
 _HK_CODE = re.compile(r"HK\.[0-9]{5}")
 _STRICT = {"SELECTED"}
 _EXTENDED = {"SELECTED", "CONDITIONAL_WATCH"}
+
+
+def workbench_oversold_inputs(native, history, membership, asof):
+    """Use the native panel's audited checkpoint data for the existing 60/5 engine."""
+    day = history["trade_date"]
+    date = day.replace("-", "")
+    body = history["payload"]
+    dates = body["calendar"]["sessions"][-61:]
+    compact = [session.replace("-", "") for session in dates]
+    capture = max(history["observed_at"], membership["observed_at"], key=lambda value: timestamp(value, day))
+    member_body = membership["payload"]
+    scopes = member_body.get("providers", {})
+    scope_sets = [set(scopes.get(p, {}).get("members", ())) for p in ("SSE", "SZSE")]
+    if member_body.get("membership_effective_date") != day or not scope_sets[0] or scope_sets[0] != scope_sets[1]:
+        raise ValueError("MANAGER_WORKBENCH_CONNECT_AUTHORITY_UNBOUND")
+    members = scope_sets[0]
+    calendar = {"verification": "VERIFIED", "sha256": body["calendar"]["sha256"], "target_date": date,
+                "previous_session": compact[-1], "expected_high_sessions60": compact[:-1],
+                "expected_volume_sessions5": compact[-6:-1]}
+    records = []
+    for symbol, name in body["scope"].items():
+        entry = body["history"].get(symbol, {})
+        volumes, price = entry.get("volume_basis"), entry.get("price_basis")
+        rows = (read_hk_checkpoint(native, history, symbol) or [])[-61:]
+        member = {"verification": "VERIFIED", "sha256": membership["input_sha256"],
+                  "owner": membership["producer"], "available_at": membership["observed_at"],
+                  "effective_from": date, "effective_through": date, "eligible": symbol in members}
+        record = {"market": "HK_CONNECT", "symbol": "HK." + symbol[:5], "target_date": date, "name": name,
+                  "owner": history["producer"], "source_sha256": entry.get("sha256", history["input_sha256"]),
+                  "available_at": capture, "price_unit": "HKD", "volume_unit": volumes, "adjustment": price,
+                  "calendar": calendar, "membership": member, "evidence_ids": [history["publication_id"], membership["publication_id"]]}
+        if [row["trade_date"] for row in rows] != dates:
+            record["window_gap"] = body["window_gaps"].get(symbol, "WORKBENCH_HK_CHECKPOINT_OR_WINDOW_UNAVAILABLE")
+        else:
+            last = rows[-1]
+            record["previous_bar"] = {"session": compact[-1], "available_at": history["observed_at"],
+                "close": str(last["close"]), "volume": str(last["volume"]), "adjustment": price,
+                "price_unit": "HKD", "volume_unit": volumes, "suspended": last["volume"] == 0}
+            record["high_history60"] = [{"session": row["trade_date"].replace("-", ""),
+                "high": str(row["high"]), "price_unit": "HKD", "adjustment": price} for row in rows[:-1]]
+            record["volume_history5"] = [{"session": row["trade_date"].replace("-", ""),
+                "volume": str(row["volume"]), "volume_unit": volumes} for row in rows[-6:-1]]
+        records.append(record)
+    current = {"market": "HK_CONNECT", "target_date": date, "phase": "INTRADAY", "trigger": "MANUAL",
+               "cutoff": asof.isoformat(), "rules_version": PRICE40_RULES_VERSION,
+               "source_sessions": {"HK": compact[-1]}, "scope_refs": {}}
+    return {"context": current, "batch": {"records": records, "input_sha256": history["input_sha256"],
+                "coverage": {"scope_count": len(body["scope"]), "observed_count": len(records)},
+                "gaps": ["OVERSOLD_SCOPE_D1_TOP100_ONLY"],
+                "evidence_refs": [history["publication_id"], membership["publication_id"]]}}, members
+
+
+def workbench_us_issuer_lane(context, membership, members):
+    """Show verified same-issuer observations without passing the full selection universe."""
+    source = context["payload"].get("us_issuer_observations")
+    if not source:
+        return None
+    rows = []
+    for value in source["rows"]:
+        eligible = value["hk_symbol"] in members
+        quote = value["quote"]
+        verdict = "OBSERVATION_ONLY" if eligible else "NOT_SELECTED"
+        reason = (f"{value['us_symbol']} 同发行人双市场挂牌 · {quote['trade_date']} 美股收盘 "
+                  f"{quote['close']:.2f} USD（{quote['change_pct']:+.2f}%）· "
+                  f"当日港股通 {'IN' if eligible else 'OUT'}")
+        rows.append({**value, **SAFE, "symbol": value["hk_symbol"], "market": "HK", "decision": verdict,
+                     "recommendation_status": "WATCH_ONLY" if eligible else "RESEARCH_ONLY", "reason": reason,
+                     "membership_status": "IN" if eligible else "OUT",
+                     "evidence_ids": [context["publication_id"], membership["publication_id"]]})
+    return {"status": "PARTIAL", "rows": rows, "count": None, "diagnostic_rows": rows,
+            "data_origin": "NATIVE_WORKBENCH_DIRECT_ISSUER_OBSERVATIONS",
+            "coverage": {"scope_count": len(rows), "observed_count": len(rows), "assessed_count": len(rows),
+                         "unassessed_count": 0, "scope": "VERIFIED_DIRECT_ISSUER_RELATION_ROWS_ONLY"},
+            "cannot_confirm": ["US_MAPPING_FULL_SELECTION_UNIVERSE_NOT_CERTIFIED"]}
 
 
 def _compact_text(value: str) -> str:

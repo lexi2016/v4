@@ -46,9 +46,25 @@ def _manager_display_stock(row: dict, lane: str) -> dict | None:
     decision = row.get("decision")
     if decision not in _MANAGER_DISPLAY_DECISIONS:
         decision = "OBSERVATION_ONLY" if row.get("recommendation_status") == "WATCH_ONLY" else "UNASSESSED"
+    metrics = row.get("metrics") or {}
+    reason = row.get("reason")
+    if lane == "OVERSOLD" and all(metrics.get(key) is not None for key in ("close", "max_high_60", "volume_ratio")):
+        reason = (f"{reason} · 收盘 {float(metrics['close']):.3f} HKD / 近60日最高 "
+                  f"{float(metrics['max_high_60']):.3f} HKD · 5日量比 {float(metrics['volume_ratio']):.2f}")
     return {**row, "market": "HK_CONNECT", "symbol": "HK." + code.removesuffix(".HK"), "decision": decision,
-            "lane_decisions": {lane: [{**row, "decision": decision}]}, "reasons": [],
-            "conditions": [], "invalidation_conditions": [], "risks": [], "evidence_ids": []}
+            "reason": reason, "lane_decisions": {lane: [{**row, "decision": decision, "reason": reason}]},
+            "reasons": row.get("reasons", []), "conditions": row.get("conditions", []),
+            "invalidation_conditions": row.get("invalidation_conditions", []), "risks": row.get("risks", []),
+            "evidence_ids": row.get("evidence_ids", [])}
+
+
+def _manager_lane_counts(group: dict) -> dict | None:
+    if not isinstance(group.get("diagnostic_rows"), list):
+        return None
+    decisions = [row.get("decision") for row in group["diagnostic_rows"]]
+    keys = {"selected": "SELECTED", "watch": "CONDITIONAL_WATCH", "unassessed": "UNASSESSED",
+            "observation_only": "OBSERVATION_ONLY", "not_selected": "NOT_SELECTED"}
+    return {key: decisions.count(decision) for key, decision in keys.items()}
 
 
 def _manager_display_day(item: dict, rows: list[dict], offset: int, limit: int) -> dict:
@@ -66,7 +82,7 @@ def _manager_display_day(item: dict, rows: list[dict], offset: int, limit: int) 
         snapshot = {**_NO_SIDE_EFFECTS, "RESEARCH_ONLY": True, "run_id": selected["run_id"], "lanes": lanes,
                     "observed_at": selected["observed_at"],
                     "context": {"market": "HK_CONNECT", "target_date": item["date"],
-                                "phase": selected["phase"], "cutoff": None}}
+                                "phase": selected["phase"], "cutoff": item.get("cutoff_at")}}
     return {"snapshot": snapshot, "versions": versions, "stocks": rows[offset:offset + limit], "counts": None,
             "pagination": {"total": len(rows), "offset": offset, "limit": limit}}
 
@@ -348,6 +364,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
             ]
             raw_status = group.get("status", "CANNOT_CONFIRM")
             response = _manager_display_day(item, rows, offset, limit)
+            response["counts"] = _manager_lane_counts(group)
             response["gaps"] = [{"code": code} for code in group.get("cannot_confirm", item.get("cannot_confirm", []))]
             return {**manager_envelope(item, response, status=raw_status), "lane": lane, "status": raw_status}
         items = store.query_research_materials(trade_date=date, symbol=symbol, q=q, limit=limit)

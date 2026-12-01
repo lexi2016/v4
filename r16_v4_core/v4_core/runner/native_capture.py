@@ -84,9 +84,9 @@ def _object(raw: bytes) -> dict:
     return value
 
 
-def _read_local(root: Path, relative: str, digest: str) -> bytes:
+def _read_local(root: Path, relative: str, digest: str, *, suffixes: tuple[str, ...] = (".json",)) -> bytes:
     path = Path(relative)
-    if (not path.parts or path.is_absolute() or ".." in path.parts or path.suffix != ".json"
+    if (not path.parts or path.is_absolute() or ".." in path.parts or path.suffix not in suffixes
             or len(path.parts) > 6 or not isinstance(digest, str) or not SHA256.fullmatch(digest)):
         raise ValueError("CAPTURE_REFERENCE_INVALID")
     # Open each ancestor relative to a verified directory descriptor. A renamed

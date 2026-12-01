@@ -2,7 +2,9 @@
 
 from datetime import datetime, time, timedelta
 import json
+import math
 from pathlib import Path
+import re
 from urllib.parse import unquote, urlparse
 from zoneinfo import ZoneInfo
 
@@ -18,13 +20,17 @@ _ASIA_ZONES = {"^N225": "Asia/Tokyo", "^KS11": "Asia/Seoul", "^KQ11": "Asia/Seou
 _US_SYMBOLS = (".DJI", ".SPX", ".IXIC")
 _US_ZONE = ZoneInfo("America/New_York")
 _NYSE_CALENDAR = "https://www.nyse.com/trade/hours-calendars"
+_ISSUER_RELATION_HOSTS = {
+    "data.alibabagroup.com", "www.prnewswire.com", "ir.baidu.com", "ir.jd.com",
+    "ir.trip.com", "www.sec.gov", "www.hkexnews.hk", "www1.hkexnews.hk",
+}
 
 
-def _read_source_bytes(root, day, ref):
+def _read_source_bytes(root, day, ref, *, suffixes=(".json",)):
     local = Path(ref["path"])
     if local.name != str(local):
         raise ValueError("MARKET_CONTEXT_SOURCE_PATH_INVALID")
-    source = _read_local(root, local.name, ref["sha256"])
+    source = _read_local(root, local.name, ref["sha256"], suffixes=suffixes)
     return source, {"path": f"/native_inputs/{day}/staged/{local.name}", "sha256": ref["sha256"]}
 
 
@@ -131,6 +137,65 @@ def _a_quotes(root, day, ref, symbols, now):
     return {"rows": list(quotes.values()), "recorded_at": observed.isoformat(), "source_ref": artifact}
 
 
+def _issuer_observations(root, day, source, benchmarks, now):
+    """Bind quoted US issuers to the same completed US session as the panel."""
+    if not benchmarks or source.get("session_date", "").replace("-", "") != benchmarks["us_session_date"]:
+        raise ValueError("WORKBENCH_ISSUER_US_SESSION_UNBOUND")
+    session = trade_date(source["session_date"])
+    captured = aware_timestamp(source["captured_at"])
+    if not aware_timestamp(benchmarks["session_close_at"]) <= captured <= now or captured.date().isoformat() != day:
+        raise ValueError("WORKBENCH_ISSUER_CAPTURE_TIME_INVALID")
+    items = source["rows"]
+    if not isinstance(items, list) or not 1 <= len(items) <= 48:
+        raise ValueError("WORKBENCH_ISSUER_SCOPE_INVALID")
+    rows, seen = [], set()
+    for row in items:
+        us, hk = row["us_symbol"], row["hk_symbol"]
+        if (not isinstance(us, str) or not re.fullmatch(r"[A-Z][A-Z.]{0,9}", us)
+                or not isinstance(hk, str) or not re.fullmatch(r"[0-9]{5}\.HK", hk)
+                or hk in seen or row.get("relation_type") != "SAME_ISSUER_CROSS_LISTING"
+                or not isinstance(row.get("name"), str) or not row["name"].strip()):
+            raise ValueError("WORKBENCH_ISSUER_IDENTITY_OR_RELATION_INVALID")
+        seen.add(hk)
+        relation, quote = row["relation_source"], row["quote_source"]
+        relation_url, quote_url = urlparse(relation["url"]), urlparse(quote["url"])
+        if (relation_url.scheme != "https" or relation_url.netloc not in _ISSUER_RELATION_HOSTS
+                or trade_date(relation["published_date"]) > session or quote_url.scheme != "https"
+                or quote_url.netloc not in {"query1.finance.yahoo.com", "query2.finance.yahoo.com"}
+                or unquote(quote_url.path) != f"/v8/finance/chart/{us}"):
+            raise ValueError("WORKBENCH_ISSUER_SOURCE_IDENTITY_INVALID")
+        raw_relation, relation_ref = _read_source_bytes(root, day, relation, suffixes=(".pdf", ".html"))
+        raw_quote, quote_ref = _read_source(root, day, quote)
+        if not raw_relation:
+            raise ValueError("WORKBENCH_ISSUER_RELATION_SOURCE_EMPTY")
+        encoded = raw_quote["chart"]["result"][0]
+        meta = encoded["meta"]
+        if meta.get("symbol") != us or meta.get("currency") != "USD" or meta.get("exchangeTimezoneName") != _US_ZONE.key:
+            raise ValueError("WORKBENCH_ISSUER_QUOTE_IDENTITY_INVALID")
+        closes = encoded["indicators"]["quote"][0]["close"]
+        stamped = [(datetime.fromtimestamp(t, _US_ZONE).date().isoformat(), close)
+                   for t, close in zip(encoded["timestamp"], closes, strict=True)]
+        if (len(stamped) < 2 or [x[0] for x in stamped] != sorted({x[0] for x in stamped})
+                or stamped[-1][0] != session):
+            raise ValueError("WORKBENCH_ISSUER_QUOTE_DATE_UNBOUND")
+        close = _number(stamped[-1][1], positive=True)
+        previous = _number(stamped[-2][1], positive=True)
+        declared = row["quote"]
+        if (declared.get("trade_date") != session or declared.get("currency") != "USD"
+                or not math.isclose(close, _number(declared["close"], positive=True), abs_tol=1e-6)
+                or not math.isclose(previous, _number(declared["previous_close"], positive=True), abs_tol=1e-6)):
+            raise ValueError("WORKBENCH_ISSUER_QUOTE_VALUES_UNBOUND")
+        rows.append({"us_symbol": us, "hk_symbol": hk, "name": row["name"], "relation_type": row["relation_type"],
+                     "relation_source": {**relation_ref, "url": relation["url"], "published_date": relation["published_date"]},
+                     "quote_source": {**quote_ref, "url": quote["url"]},
+                     "quote": {"close": close, "previous_close": previous, "trade_date": session,
+                               "previous_trade_date": stamped[-2][0], "currency": "USD",
+                               "change_pct": (close / previous - 1) * 100}})
+    return {"schema": "v4.native_workbench_us_issuer_observations.v1", "session_date": session,
+            "session_close_at": benchmarks["session_close_at"], "captured_at": captured.isoformat(),
+            "rows": rows, **SAFETY_FLAGS}
+
+
 def materialize_market_context(cfg, day, input_sha, *, clock=None):
     day = trade_date(day)
     require_capture_config(cfg, day, roles=frozenset({ROLE}))
@@ -156,6 +221,9 @@ def materialize_market_context(cfg, day, input_sha, *, clock=None):
     if ref := source.get("us"):
         us = _us_benchmarks(root, day, ref, now, {"path": f"/native_inputs/{day}/staged/{input_sha}.json",
                                                 "sha256": input_sha})
+    issuers = None
+    if ref := source.get("us_issuer_observations"):
+        issuers = _issuer_observations(root, day, ref, us, now)
     observation = None
     if ref := source.get("a_quotes"):
         observation = _a_quotes(root, day, ref, {row["symbol"] for row in workbench["payload"]["rows"]}, now)
@@ -164,6 +232,8 @@ def materialize_market_context(cfg, day, input_sha, *, clock=None):
         captures.append(us["recorded_at"])
     if observation:
         captures.append(observation["recorded_at"])
+    if issuers:
+        captures.append(issuers["captured_at"])
     if not captures:
         raise ValueError("MARKET_CONTEXT_NO_VERIFIED_SOURCES")
     observed_at = max(captures, key=aware_timestamp)
@@ -172,6 +242,8 @@ def materialize_market_context(cfg, day, input_sha, *, clock=None):
                **SAFETY_FLAGS}
     if us:
         payload["us_benchmarks"] = us
+    if issuers:
+        payload["us_issuer_observations"] = issuers
     result = publications.publish(day, KIND, CONTEXT_SLOT, payload, input_sha256=input_sha, observed_at=observed_at,
                                   mode="BACKFILL", run_id=f"market-context-{input_sha[:16]}", executed_at=now.isoformat())
     if result["payload"] != payload or result["input_sha256"] != input_sha:

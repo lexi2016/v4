@@ -257,6 +257,8 @@ class WorkflowReads:
                 "run_id": chosen["publication_id"], "scheduler_run_id": chosen["run_id"],
                 "phase": chosen["payload"]["phase"], "stage_publication_id": chosen["payload"]["stage_publication_id"],
                 "cutoff_at": chosen["payload"].get("cutoff_at"), "plan_input_sha256": chosen["input_sha256"],
+                **({"workbench_bindings": chosen["payload"]["workbench_bindings"]}
+                   if "workbench_bindings" in chosen["payload"] else {}),
                 "execution_mode": chosen["execution_mode"],
                 "lanes": {lane: lanes[lane]} if lane in lanes else lanes if not lane else {},
                 "versions": [{"phase": rec["payload"]["phase"], "run_id": rec["publication_id"],
