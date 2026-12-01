@@ -1,0 +1,170 @@
+"""Deterministic manager views over verified, same-date native evidence."""
+from collections import Counter
+import math
+import re
+import unicodedata
+
+from v4_core.contracts.workflows import SAFE, timestamp
+
+_RULE = "HKEX_FF301_ROUTINE_DISCLOSURE_V1"
+_MONTHLY_REPORT = re.compile(r"[證证]券[變变][動动]月[報报]表")
+_HK_CODE = re.compile(r"HK\.[0-9]{5}")
+_STRICT = {"SELECTED"}
+_EXTENDED = {"SELECTED", "CONDITIONAL_WATCH"}
+
+
+def _compact_text(value: str) -> str:
+    return "".join(unicodedata.normalize("NFKC", value).split())
+
+
+def screen_disclosures(record: dict, positive_pool: dict | None, authority_record: dict | None = None) -> dict:
+    """Apply only the verified document-type exclusion and scoped membership evidence."""
+    payload = record["payload"]
+    day = record["trade_date"]
+    group = (positive_pool or {}).get("payload", {}).get("pools", {}).get("hk_connect_pool", {})
+    binding = group.get("source_binding") or {}
+    positive = set()
+    if (positive_pool and positive_pool["trade_date"] == day
+            and timestamp(positive_pool["observed_at"], day) <= timestamp(record["observed_at"], day)
+            and group.get("status") == "READY" and not group.get("cannot_confirm")
+            and binding.get("role") == "HK_CONNECT_D1_TOP100_0_2"):
+        positive = {row["symbol"] for row in group["rows"] if row.get("target_date") in {day, day.replace("-", "")}}
+
+    providers = {}
+    if authority_record and authority_record["trade_date"] == day:
+        authority = authority_record["payload"]
+        if authority.get("membership_effective_date") == day:
+            providers = authority["providers"]
+    authority_members = {symbol for scope in providers.values() for symbol in scope["members"]}
+    complete_authority = providers.keys() == {"SZSE", "SSE"}
+    qualified_members = authority_members if complete_authority else authority_members | positive
+
+    articles = []
+    for row in payload["documents"]:
+        title, head = _compact_text(row["title"]), _compact_text(row["body_text"][:400])
+        routine = bool(_MONTHLY_REPORT.search(title) and head.upper().startswith("FF301") and _MONTHLY_REPORT.search(head))
+        member_states = {symbol: "IN" if symbol in qualified_members else "OUT" if complete_authority else "UNKNOWN"
+                         for symbol in row["stock_symbols"]}
+        reason = "FF301 例行证券变动月报，规则筛除" if routine else "本规则未覆盖该公告类型，等待原生事件评估"
+        membership = "、".join(f"{symbol} {state}" for symbol, state in member_states.items())
+        articles.append({
+            "article_id": row["event_id"], "title": row["title"], "state": "NOT_SELECTED" if routine else "NOT_ASSESSED",
+            "disposition": "RULE_ARCHIVED" if routine else "SOURCE_GAP",
+            "reason": f"港交所官方正文已核验 · {reason} · 港股通资格 {membership} · 发布时间 {row['published_at']}",
+            "source_sha256": row["document_sha256"], "body_sha256": row["body_sha256"], "source_url": row["source_url"],
+            "published_at": row["published_at"], "membership_by_symbol": member_states,
+        })
+    counts = Counter(article["state"] for article in articles)
+    symbols = {symbol for article in articles for symbol in article["membership_by_symbol"]}
+    qualified = len(symbols & qualified_members)
+    unqualified = len(symbols) - qualified
+    return {
+        "articles": articles, "scope": "ADMITTED_HKEX_FULL_BODIES", "rule_id": _RULE,
+        "classification_counts": {state: counts[state] for state in ("SELECTED", "CONDITIONAL_WATCH", "NOT_SELECTED", "NOT_ASSESSED")},
+        "membership_counts": {"IN": qualified, "OUT": unqualified if complete_authority else 0,
+                              "UNKNOWN": 0 if complete_authority else unqualified},
+        "membership_evidence": {
+            "status": "VERIFIED" if complete_authority else "CANNOT_CONFIRM", "target_date": day,
+            "member_count": len(authority_members) if providers else None,
+            "effective_from": day if providers else None, "effective_to": day if providers else None,
+            "cutoff": authority_record["payload"]["observed_at"] if providers else None,
+            "authority_sha256": authority_record["input_sha256"] if providers else None,
+            "publication_id": authority_record["publication_id"] if providers else None,
+            "authority_scopes": {provider: {key: scope[key] for key in ("effective_date", "record_count", "source_pages")}
+                                 for provider, scope in providers.items()},
+            "failure_code": None if complete_authority else "HK_CONNECT_EXACT_DAY_AUTHORITY_UNAVAILABLE",
+            "positive_scope": "EXACT_DAY_EXCHANGE_LISTS" if complete_authority else "AVAILABLE_LISTS_AND_D1_MODEL_TOP100",
+            "positive_publication_id": positive_pool["publication_id"] if positive and not complete_authority else None,
+        },
+    }
+
+
+def _plan_decisions(plan: dict) -> dict[str, str]:
+    order = ("SELECTED", "CONDITIONAL_WATCH", "OBSERVATION_ONLY", "NOT_SELECTED", "UNASSESSED")
+    priority = {decision: len(order) - i for i, decision in enumerate(order)}
+    decisions = {}
+    for name, lane in plan["lanes"].items():
+        if name == "review":
+            continue
+        for row in lane["rows"]:
+            code = row.get("symbol", "")
+            if not isinstance(code, str) or not code.endswith(".HK"):
+                continue
+            code = "HK." + code.removesuffix(".HK")
+            if not _HK_CODE.fullmatch(code):
+                continue
+            decision = row.get("decision")
+            if decision not in priority:
+                decision = "OBSERVATION_ONLY" if row.get("recommendation_status") == "WATCH_ONLY" else "UNASSESSED"
+            if priority[decision] > priority.get(decisions.get(code), 0):
+                decisions[code] = decision
+    return decisions
+
+
+def manager_close_review(day: str, plan: dict, close: dict, model: dict) -> dict | None:
+    """Evaluate the saved manager classification only within its recorded scope."""
+    quotes = model.get("close_quote_evidence") or {}
+    compact = day.replace("-", "")
+    top = model.get("close_top20") or []
+    if (close.get("trade_date") != day or close.get("kind") != "review" or close.get("slot") != "close"
+            or not plan.get("run_id") or plan.get("date") != compact or plan.get("phase") == "NEXT_DAY"
+            or quotes.get("coverage_status") != "READY" or len(top) != 20
+            or {row.get("rank") for row in top} != set(range(1, 21))
+            or len({row.get("code") for row in top}) != 20
+            or any(not _HK_CODE.fullmatch(row.get("code") or "") or row.get("trade_date") not in {compact, day}
+                   or type(row.get("pct_chg_close")) not in {int, float} or not math.isfinite(row["pct_chg_close"])
+                   for row in top)):
+        return None
+    try:
+        if timestamp(plan["cutoff_at"], day) > timestamp(quotes["source_timestamp"], day):
+            return None
+    except (KeyError, ValueError, TypeError):
+        return None
+    decisions = _plan_decisions(plan)
+    compared = ("announcement", "us_mapping", "oversold", "hk_core")
+    unresolved = [lane for lane in compared if plan["lanes"].get(lane, {}).get("status") not in {"READY", "READY_EMPTY"}]
+    complete = not unresolved
+    union = model.get("observed_stage_union")
+    model_reference = (model.get("models") or {}).get("observed_0.2_prob_active")
+    rows = []
+    for row in sorted(top, key=lambda item: item["rank"]):
+        code = row["code"]
+        decision = decisions.get(code)
+        rows.append({"rank": row["rank"], "symbol": code, "name": row.get("name"),
+                     "actual_change": row["pct_chg_close"], "stock_decision": decision or ("NOT_IN_PLAN" if complete else None),
+                     "strict_hit": True if decision in _STRICT else False if complete else None,
+                     "extended_hit": True if decision in _EXTENDED else False if complete else None,
+                     "missed_reason": (None if decision in _EXTENDED else "冻结计划内仅观察，无严格/扩展入选"
+                         if decision == "OBSERVATION_ONLY" else "冻结计划策略证据不齐" if not complete else "冻结计划无入选")})
+    metrics = {}
+    for key in ("strict", "extended"):
+        hits = sum(row[key + "_hit"] is True for row in rows)
+        metrics[key + "_coverage"] = {"covered": hits, "denominator": 20, "ratio": hits / 20,
+                                     "status": "COMPLETE" if complete else "SAVED_DECISIONS_LOWER_BOUND"}
+    gap_codes = [f"MANAGER_PLAN_{lane.upper()}_DECISION_COVERAGE_INCOMPLETE" for lane in unresolved]
+    if not union:
+        gap_codes.append("MANAGER_REVIEW_STAGE_UNION_UNAVAILABLE")
+    elif (len(union["stage_ids"]) != union["expected_stage_count"]
+          or any(item["status"] not in {"READY", "READY_EMPTY"} or item["cannot_confirm"]
+                 for item in model.get("observed_stage_inputs", {}).values())):
+        gap_codes.append("MANAGER_REVIEW_STAGE_UNION_PARTIAL")
+    mode = ("BACKFILL_RESEARCH_ONLY" if close["execution_mode"] != "NATURAL" or plan["execution_mode"] != "NATURAL"
+            else "NATURAL_RESEARCH_ONLY")
+    stage_count = len(union["stage_ids"]) if union else 0
+    stage_expected = union["expected_stage_count"] if union else len(model.get("observed_stage_inputs", {}))
+    return {
+        "target_date": compact, "plan_run_id": plan["run_id"], "ranking_date": day, "mode": mode,
+        "evaluation_scope_ref": ("完整收盘 Top20 · 冻结计划已保存判定" + ("（覆盖率下限）" if unresolved else "")
+                                 + (f" · 已核阶段并集 {stage_count}/{stage_expected}" if stage_expected else "")),
+        "status": "PARTIAL" if gap_codes else "READY",
+        "selected_denominator": sum(decision == "SELECTED" for decision in decisions.values()), "top20_rows": rows,
+        "lane_incremental_coverage": {key: {field: metric[field] for field in ("hit_count", "coverage_pct", "evidence_status")}
+                                      for key, metric in (("stage_union", union), ("d1_model_reference", model_reference))
+                                      if metric},
+        **metrics, "stage_input_evidence": model.get("observed_stage_inputs", {}),
+        "source_binding": {"plan_publication_id": plan["run_id"], "plan_input_sha256": plan["plan_input_sha256"],
+                           "plan_cutoff_at": plan["cutoff_at"], "plan_execution_mode": plan["execution_mode"],
+                           "close_publication_id": close["publication_id"], "close_input_sha256": close["input_sha256"],
+                           "close_execution_mode": close["execution_mode"], "close_quote_evidence": quotes},
+        "uncovered_reasons": gap_codes, "gaps": [{"code": reason} for reason in gap_codes], **SAFE,
+    }

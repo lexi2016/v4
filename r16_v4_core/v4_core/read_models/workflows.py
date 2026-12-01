@@ -7,6 +7,7 @@ import re
 from v4_core.contracts.native_stock_evidence import native_stock_evidence, post_close_quote
 from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SAFE, STAGE_CLOCKS, WORKFLOWS, ZONE, timestamp
 from v4_core.read_models.a_close_review import a_close_intersections
+from v4_core.read_models.manager_evidence import manager_close_review, screen_disclosures
 from v4_core.read_models.vertical import VerticalReads
 from v4_core.read_models.workbench_native import read_workbench
 from v4_core.read_models.review_evidence import bind_hk_close_observation, summarize_hk_review
@@ -190,6 +191,22 @@ class WorkflowReads:
                 "coverage": {key: payload[key] for key in ("directory_rows", "pdf_candidates", "body_count")},
                 "cannot_confirm": payload["cannot_confirm"] if rows else ["HKEX_SYMBOL_NOT_BOUND"]}
 
+    def announcement_screen(self) -> dict:
+        sources = self.publication.owned.get("announcements", {})
+        if not (disclosed := sources.get("exact")):
+            return {}
+        return screen_disclosures(disclosed, self.publication.owned.get("pool", {}).get("d1"),
+                                  sources.get("connect-membership"))
+
+    def manager_bound_review(self, plan: dict) -> dict | None:
+        close = self.publication.owned.get("review", {}).get("close")
+        if not close:
+            return None
+        model = close["payload"].get("market_reviews", {}).get("HK", {}).get("model_selection_review")
+        if not isinstance(model, dict):
+            return None
+        return manager_close_review(self.day, plan, close, bind_hk_close_observation(model, self.index, self.day))
+
     def research_items(self, kind: str, limit: int):
         lane = self.research()
         if kind == "stock-clues":
@@ -223,13 +240,24 @@ class WorkflowReads:
             }
             return {**self.metadata, "date": self.compact, "status": "CANNOT_CONFIRM", "lanes": unresolved,
                     "versions": [], "cannot_confirm": [reason]}
-        lanes = chosen["payload"]["lanes"]
+        lanes = dict(chosen["payload"]["lanes"])
+        missing_sources = {
+            "us_mapping": "NATIVE_VERIFIED_COMPANY_RELATION_LEDGER_UNAVAILABLE",
+            "oversold": "NATIVE_HK_EXACT_60_HIGH_5_VOLUME_CACHE_UNAVAILABLE",
+        }
+        for key, reason in missing_sources.items():
+            value = lanes.get(key, {})
+            old_reason = f"MANAGER_SOURCE_UNAVAILABLE:{key}"
+            if old_reason in value.get("cannot_confirm", []):
+                lanes[key] = {**value, "cannot_confirm": [*value["cannot_confirm"], reason]}
         lane = lane.lower() if lane else None
         versions = {rec["publication_id"]: rec for rec in (*active, chosen)}
         return {**self.metadata, "date": self.compact, "status": "READY" if all(
                     item["status"] in {"READY", "READY_EMPTY"} for item in lanes.values()) else "PARTIAL",
                 "run_id": chosen["publication_id"], "scheduler_run_id": chosen["run_id"],
                 "phase": chosen["payload"]["phase"], "stage_publication_id": chosen["payload"]["stage_publication_id"],
+                "cutoff_at": chosen["payload"].get("cutoff_at"), "plan_input_sha256": chosen["input_sha256"],
+                "execution_mode": chosen["execution_mode"],
                 "lanes": {lane: lanes[lane]} if lane in lanes else lanes if not lane else {},
                 "versions": [{"phase": rec["payload"]["phase"], "run_id": rec["publication_id"],
                               "observed_at": rec["observed_at"]} for rec in versions.values()]}

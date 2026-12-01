@@ -7,7 +7,7 @@ from html import unescape
 from http.client import HTTPException
 import json
 import re
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from v4_core.contracts.publication import trade_date
@@ -238,3 +238,63 @@ def validate_hkex_documents(day: str, source: dict) -> dict:
         "status", "provider", "publication_cutoff_at", "directory_url", "directory_sha256",
         "directory_rows", "pdf_candidates", "body_count", "requested_stock_symbols", "cannot_confirm", "documents"
     )}
+
+
+CONNECT_MEMBERSHIP_ROLE = "announcements/connect-membership"
+_MEMBERSHIP_SCHEMA = "v4.hk_connect_membership_snapshot.v1"
+_CONNECT_URLS = {
+    "SZSE": ("www.szse.cn", "/api/report/ShowReport/data"),
+    "SSE": ("query.sse.com.cn", "/commonQuery.do"),
+}
+
+
+def validate_connect_membership(day: str, source: dict) -> dict:
+    """Verify the same-date complete domestic-exchange scopes and source references."""
+    observed = timestamp(source["observed_at"], day)
+    timestamp(source["source_timestamp"], day)
+    providers = source.get("providers")
+    if (source.get("schema") != _MEMBERSHIP_SCHEMA or not isinstance(providers, dict) or not providers
+            or not providers.keys() <= _CONNECT_URLS.keys()):
+        raise ValueError("HK_CONNECT_MEMBERSHIP_SCOPE_INVALID")
+    for provider, evidence in providers.items():
+        if not isinstance(evidence, dict):
+            raise ValueError("HK_CONNECT_MEMBERSHIP_COMPLETE_LIST_UNBOUND")
+        count = evidence.get("record_count")
+        symbols = evidence.get("members")
+        pages = evidence.get("source_pages")
+        if (evidence.get("effective_date") != day or type(count) is not int or not 1 <= count <= 2000
+                or not isinstance(symbols, list) or len(symbols) != count
+                or not all(isinstance(code, str) and re.fullmatch(r"[0-9]{5}\.HK", code) for code in symbols)
+                or symbols != sorted(set(symbols)) or not isinstance(pages, list) or not 1 <= len(pages) <= 64):
+            raise ValueError("HK_CONNECT_MEMBERSHIP_COMPLETE_LIST_UNBOUND")
+        rows, seen = 0, set()
+        for page in pages:
+            if not isinstance(page, dict) or not isinstance(page.get("url"), str):
+                raise ValueError("HK_CONNECT_MEMBERSHIP_SOURCE_PAGE_INVALID")
+            link = urlsplit(page["url"])
+            query = parse_qs(link.query, keep_blank_values=True)
+            host, path = _CONNECT_URLS[provider]
+            if provider == "SZSE":
+                expected = {"SHOWTYPE": ["JSON"], "CATALOGID": ["SGT_GGTBDQD"], "TABKEY": ["tab1"]}
+                number = query.get("PAGENO", [])
+                page_key = "PAGENO"
+            else:
+                number = query.get("pageHelp.pageNo", [])
+                page_key = "pageHelp.pageNo"
+                expected = {"sqlId": ["COMMON_SSE_JYFW_HGT_XXPL_BDZQQD_L"], "isPagination": ["true"], "keyword": [""],
+                            "pageHelp.pageSize": ["100"], "pageHelp.cacheSize": ["1"], "pageHelp.beginPage": number,
+                            "pageHelp.endPage": number}
+            if (link.scheme != "https" or link.netloc != host or link.path != path or link.fragment
+                    or any(query.get(key) != value for key, value in expected.items())
+                    or query.keys() != expected.keys() | {page_key}
+                    or len(number) != 1 or re.fullmatch(r"[1-9][0-9]?", number[0]) is None
+                    or not isinstance(page.get("sha256"), str) or not SHA256.fullmatch(page["sha256"])
+                    or type(page.get("rows")) is not int or page["rows"] <= 0):
+                raise ValueError("HK_CONNECT_MEMBERSHIP_SOURCE_PAGE_INVALID")
+            seen.add(int(number[0]))
+            rows += page["rows"]
+        if rows != count or seen != set(range(1, len(pages) + 1)):
+            raise ValueError("HK_CONNECT_MEMBERSHIP_PAGE_COUNT_UNBOUND")
+    return {"schema": _MEMBERSHIP_SCHEMA, "status": "READY" if len(providers) == 2 else "PARTIAL",
+            "trade_date": day, "membership_effective_date": day, "observed_at": observed.isoformat(),
+            "providers": providers, **SAFE}

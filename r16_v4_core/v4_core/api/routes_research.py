@@ -219,29 +219,45 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         if native:
             read = workflow_reads(publication_index, target_date)
             facts = read.announcements()
-            articles = [{
-                "article_id": row["event_id"], "title": row["title"], "state": "NOT_ASSESSED",
-                "source_sha256": row["document_sha256"], "body_sha256": row["body_sha256"],
-                "source_url": row["source_url"], "published_at": row["published_at"],
-                "reason": f"港交所官方正文已核验 · 发布时间 {row['published_at']} · 选股结论待核",
-            } for row in facts["items"]]
-            gaps = [{"code": "MANAGER_ANNOUNCEMENT_SELECTION_UNVERIFIED"}]
+            screened = read.announcement_screen()
+            articles = screened.get("articles", [])
+            counts = screened.get("classification_counts", {})
+            membership = screened.get("membership_counts", {})
+            pending = counts.get("NOT_ASSESSED")
+            gaps = []
+            if not articles or pending:
+                gaps.append({"code": "MANAGER_ANNOUNCEMENT_SELECTION_UNVERIFIED"})
+            if screened.get("membership_evidence", {}).get("status") == "CANNOT_CONFIRM":
+                gaps.append({"code": "HK_CONNECT_EXACT_DAY_AUTHORITY_UNAVAILABLE"})
             raw_gaps = facts["cannot_confirm"]
             if isinstance(raw_gaps, dict):
                 gaps.extend({"code": key, "count": value} for key, value in raw_gaps.items())
             else:
                 gaps.extend({"code": key} for key in raw_gaps)
+            coverage = facts.get("coverage", {})
+            missing_bodies = coverage["pdf_candidates"] - coverage["body_count"] if coverage else None
             data = {"state": "PARTIAL" if articles else "CANNOT_CONFIRM", "source_date": read.day,
                     "target_trade_date": read.day, "stocks": [], "failures": [], "pending": [], "gaps": gaps,
                     "counts": {"displayed_stocks": 0, "model_succeeded": None,
-                               "source_catalogue_articles": facts.get("coverage", {}).get("directory_rows")},
-                    "review_status": "OFFICIAL_DISCLOSURE_ONLY" if articles else "CANNOT_CONFIRM",
-                    "provenance": {"provider": facts.get("provider"), "product_sha256": facts.get("product_sha256")},
+                               "source_catalogue_articles": coverage.get("directory_rows"), "body_gaps": missing_bodies,
+                               "membership_eligible_stocks": membership.get("IN"), "membership_excluded_stocks": membership.get("OUT"),
+                               "membership_unknown_stocks": membership.get("UNKNOWN")},
+                    "classification_counts": counts, "membership": screened.get("membership_evidence"),
+                    "review_status": "BOUNDED_NATIVE_RULE_SCREEN" if articles else "CANNOT_CONFIRM",
+                    "provenance": {"provider": facts.get("provider"), "product_sha256": facts.get("product_sha256"),
+                                   "rule_id": screened.get("rule_id"), "scope": screened.get("scope")},
                     "write_policy": "read_only", "RESEARCH_ONLY": True, **_NO_SIDE_EFFECTS}
             if articles:
                 data["daily_delivery"] = {"publication_id": facts["product_sha256"], "state": "PARTIAL",
                                           "target_trade_date": read.day, "articles": articles,
-                                          "counts": facts["coverage"]}
+                                          "counts": {**coverage, **counts}}
+                data["preprocessing"] = {
+                    "source": "港交所官方正文 · 已核验正文样本", "cutoff": facts["publication_cutoff_at"],
+                    "counts": {"raw_rows": len(articles), "exact_duplicates": 0, "unique_articles": len(articles),
+                               "primary_dispositions": counts, "workload_unknown_articles": pending},
+                    "rules_explanation": ["FF301 例行证券变动月报不进入经营事件候选。",
+                                          "计数限已核验正文。港股通资格按官方有效日证据确认，D-1 Top100 仅能确认正例。"],
+                }
             return {**manager_envelope({"status": data["state"], "target_date": read.day}, data), "gaps": gaps}
         t_date = target_date or (store.list_run_dates()[0] if store.list_run_dates() else dt_date.today().isoformat())
         rows = store.query_announcements(trade_date=t_date)

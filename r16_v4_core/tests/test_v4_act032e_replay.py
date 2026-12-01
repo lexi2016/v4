@@ -205,3 +205,67 @@ def test_derived_review_and_manager_use_exact_native_stage_before_their_cutoff(c
     assert review["payload"]["market_evidence"]["HK"]["rows"][0]["symbol"] == "00001.HK"
     assert review["payload"]["cannot_confirm"] == ["INTRADAY_OUTCOME_EVIDENCE_UNAVAILABLE"]
     assert review["execution_mode"] == "BACKFILL"
+
+
+def test_ff301_screen_joins_both_same_day_exchange_publications(cfg):
+    pdf = b"%PDF- official fixture"
+    raw, _ = capture_hkex(DAY, issuers=("07688",), max_documents=4, clock=lambda: NOW,
+        fetch=lambda url, maximum: _official_source() if "titleSearchServlet" in url else pdf,
+        extract=lambda data: "FF301 股份發行人的證券變動月報表")
+    source = json.loads(raw)
+    source["documents"][0]["title"] = "截至2026年11月的證券變動月報表"
+    _capture(cfg, "announcements/exact", source)
+    role = "announcements/connect-membership"
+    stamp = NOW.isoformat()
+    szse = "https://www.szse.cn/api/report/ShowReport/data?SHOWTYPE=JSON&CATALOGID=SGT_GGTBDQD&TABKEY=tab1&PAGENO=1"
+    sse = ("https://query.sse.com.cn/commonQuery.do?sqlId=COMMON_SSE_JYFW_HGT_XXPL_BDZQQD_L&isPagination=true"
+           "&pageHelp.pageSize=100&pageHelp.pageNo=1&pageHelp.beginPage=1&pageHelp.cacheSize=1&pageHelp.endPage=1&keyword=")
+    authorities = {
+        name: {"effective_date": DAY, "record_count": 1, "members": [code],
+               "source_pages": [{"url": url, "rows": 1, "sha256": "1" * 64}]}
+        for name, code, url in (("SZSE", "00700.HK", szse), ("SSE", "00005.HK", sse))
+    }
+    common = {"trade_date": DAY, "role": role, "schema": "v4.hk_connect_membership_snapshot.v1",
+              "capture_mode": REAL_CAPTURE, "observed_at": stamp, "source_timestamp": stamp, **SAFE}
+    with pytest.raises(ValueError, match="HK_CONNECT_MEMBERSHIP_COMPLETE_LIST_UNBOUND"):
+        _capture(cfg, role, {**common, "providers": {"SZSE": {**authorities["SZSE"], "record_count": 2}}})
+    _capture(cfg, role, {**common, "providers": authorities})
+    for lane in ("announcements/exact", role):
+        out = replay_native_inputs(cfg, DAY, executed_at=NOW, roles=frozenset({lane}))
+        assert out["role_states"][lane]["status"] in {"READY", "PARTIAL"}
+
+    client = TestClient(create_app(cfg))
+    data = client.get("/api/v4/manager-workbench/announcement-flash", params={"target_date": DAY}).json()["data"]
+    item = data["daily_delivery"]["articles"][0]
+    assert item["state"] == "NOT_SELECTED" and item["disposition"] == "RULE_ARCHIVED"
+    assert item["membership_by_symbol"] == {"00700.HK": "IN", "07688.HK": "OUT"}
+    assert data["membership"]["status"] == "VERIFIED" and data["membership"]["member_count"] == 2
+    assert data["classification_counts"] == {"SELECTED": 0, "CONDITIONAL_WATCH": 0, "NOT_SELECTED": 1, "NOT_ASSESSED": 0}
+    assert data["counts"]["model_succeeded"] is None
+
+
+def test_bound_manager_review_preserves_saved_decisions_and_partial_coverage():
+    from v4_core.read_models.manager_evidence import manager_close_review
+
+    cutoff = f"{DAY}T09:40:00+08:00"
+    rows = [{"rank": n, "code": f"HK.{n:05d}", "trade_date": DAY, "pct_chg_close": 20 - n}
+            for n in range(1, 21)]
+    plan = {"run_id": "fixture", "date": DAY.replace("-", ""), "phase": "INTRADAY", "cutoff_at": cutoff,
+            "execution_mode": "BACKFILL", "plan_input_sha256": "a" * 64, "lanes": {
+                "announcement": {"status": "READY", "rows": [{"symbol": "00001.HK", "decision": "SELECTED"}]},
+                "us_mapping": {"status": "CANNOT_CONFIRM", "rows": []},
+                "hk_core": {"status": "PARTIAL", "rows": [{"symbol": "00002.HK", "recommendation_status": "WATCH_ONLY"}]},
+                "oversold": {"status": "READY", "rows": [{"symbol": "00003.HK", "decision": "CONDITIONAL_WATCH"}]},
+            }}
+    close = {"trade_date": DAY, "kind": "review", "slot": "close", "execution_mode": "BACKFILL",
+             "publication_id": "b" * 64, "input_sha256": "c" * 64}
+    model = {"close_top20": rows, "close_quote_evidence": {"coverage_status": "READY",
+                                                         "source_timestamp": f"{DAY}T16:08:10+08:00"}}
+    result = manager_close_review(DAY, plan, close, model)
+    assert result["strict_coverage"] == {"covered": 1, "denominator": 20, "ratio": 0.05, "status": "SAVED_DECISIONS_LOWER_BOUND"}
+    assert result["extended_coverage"]["ratio"] == 0.10 and result["status"] == "PARTIAL"
+    assert result["top20_rows"][1]["stock_decision"] == "OBSERVATION_ONLY"
+    assert result["top20_rows"][1]["extended_hit"] is None
+    assert manager_close_review(DAY, {**plan, "phase": "NEXT_DAY"}, close, model) is None
+    assert manager_close_review(DAY, {**plan, "cutoff_at": f"{DAY}T16:30:00+08:00"}, close, model) is None
+    assert manager_close_review(DAY, plan, close, {**model, "close_top20": rows[:-1]}) is None

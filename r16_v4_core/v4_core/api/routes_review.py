@@ -222,6 +222,8 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             status = report.get("status", "PARTIAL") if report else "CANNOT_CONFIRM"
             if report is None and rec:
                 report, status = rec["payload"], rec["status"]
+            if report is None and (bound := reads.manager_bound_review(plan)):
+                report, status = bound, bound["status"]
             report_date = report.get("target_date", report.get("trade_date", reads.day)) if isinstance(report, dict) else None
             if (not isinstance(report, dict) or not safe_record(report)
                     or report.get("plan_run_id", plan_run_id) != plan_run_id
@@ -230,8 +232,10 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             data = {**(report or {}), "target_date": reads.compact, "plan_run_id": plan_run_id,
                     "top20_rows": (report or {}).get("top20_rows")}
             if report is None:
-                data["gaps"] = [{"code": "MANAGER_BOUND_REVIEW_NOT_MATERIALIZED"}]
-                plan = {**plan, "cannot_confirm": ["MANAGER_BOUND_REVIEW_NOT_MATERIALIZED"]}
+                gap = ("MANAGER_SAME_DAY_REVIEW_REQUIRES_PRE_CLOSE_PLAN" if plan.get("phase") == "NEXT_DAY"
+                       else "MANAGER_BOUND_REVIEW_NOT_MATERIALIZED")
+                data["gaps"] = [{"code": gap}]
+                plan = {**plan, "cannot_confirm": [gap]}
             return manager_envelope(plan, data, status=status)
         rec = store.get_review_record(date, plan_run_id=plan_run_id)
         return {

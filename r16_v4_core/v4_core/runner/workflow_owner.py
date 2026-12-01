@@ -47,7 +47,7 @@ _INGRESS_ROLES = frozenset({
     *(f"stage/{key}" for key in STAGE_CLOCKS), *(f"observation/{key}" for key in STAGE_CLOCKS),
     *(f"research/{slot}" for slot in HOURLY_RESEARCH_SLOTS),
     "pool/d1", "preopen/0700", "stocks/exact", "review/close", WORKBENCH_ROLE,
-    *_STAGE_DERIVED_ROLES, "announcements/exact",
+    *_STAGE_DERIVED_ROLES, "announcements/exact", "announcements/connect-membership",
 })
 
 
@@ -331,6 +331,10 @@ class WorkflowOwner:
             validate_capture_member(data, day, role, asof)
         else:
             timestamp(data.get("observed_at"), day)
+        if role == "announcements/connect-membership":
+            from v4_core.runner.hkex_capture import validate_connect_membership
+
+            validate_connect_membership(day, data)
         return data, digest
 
     def _project(self, day: str, role: str, binding: dict, asof: datetime) -> tuple[str, str, dict, str]:
@@ -387,6 +391,10 @@ class WorkflowOwner:
             from v4_core.runner.hkex_capture import validate_hkex_documents
 
             payload = validate_hkex_documents(day, source)
+        elif role == "announcements/connect-membership":
+            from v4_core.runner.hkex_capture import validate_connect_membership
+
+            payload = validate_connect_membership(day, source)
         elif kind == "manager":
             cutoff = role_cutoff(day, role) if source.get("capture_mode") == REAL_CAPTURE else None
             best = self.latest_stage(day, asof=asof, cutoff=cutoff)
@@ -777,7 +785,8 @@ class WorkflowOwner:
             clock = role_window(role)
             if scheduled_clock and clock != scheduled_clock:
                 continue
-            standalone_disclosure = role == "announcements/exact" and mode == "BACKFILL" and roles == {role} and not scheduled
+            standalone_disclosure = (kind == "announcements" and mode == "BACKFILL"
+                                     and roles == {role} and not scheduled)
             if clock.isdecimal() and clock > bounded_clock and not standalone_disclosure:
                 continue
             try:
