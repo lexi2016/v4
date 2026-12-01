@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ from ops.research_storage_retention import fsync_dir
 DELTA_SCHEMA = 'v4.a_share.history_checkpoint_delta.v1'
 HEAD_SCHEMA = 'v4.a_share.history_checkpoint_head.v1'
 _UNCHECKED = object()
+_LOG = logging.getLogger(__name__)
 
 
 class HistoryCheckpointError(ValueError):
@@ -51,31 +53,55 @@ def _stamp(stat):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def _named_checkpoint_sha(path):
+    match = re.fullmatch(r'(?:delta|seed)-([a-f0-9]{64})\.json', Path(path).name)
+    return match[1] if match else None
+
+
+def _log_reattest(path, expected_sha, actual_sha):
+    _LOG.warning('HISTORY_CHECKPOINT_DEPENDENCY_REATTESTED path=%s before_sha256=%s after_sha256=%s',
+                 path, expected_sha, actual_sha)
+
+
 def _assert_dependencies(dependencies):
-    for name, expected in dependencies.items():
+    for name, (expected_stamp, pinned_sha) in dependencies.items():
         try:
             current = _stamp(_path(name).stat())
         except OSError as error:
             raise HistoryCheckpointError('HISTORY_CHECKPOINT_DEPENDENCY_MOVED:' + name) from error
-        if current != expected:
+        if current == expected_stamp:
+            continue
+        if pinned_sha != _named_checkpoint_sha(name):
             raise HistoryCheckpointError('HISTORY_CHECKPOINT_DEPENDENCY_MOVED:' + name)
+        # Content-addressed checkpoints can acquire new stat metadata while
+        # retaining exactly the bytes already admitted. Re-pin only that SHA.
+        refreshed = {}
+        ref, _ = _read_bytes(name, pinned_sha, refreshed)
+        dependencies[name] = refreshed[name]
+        _log_reattest(name, pinned_sha, ref['sha256'])
 
 
 def _read_bytes(path, expected_sha=None, dependencies=None):
     path = _path(path)
+    eligible_retry = expected_sha is not None and expected_sha == _named_checkpoint_sha(path)
     try:
-        with path.open('rb') as stream:
-            stamp = _stamp(os.fstat(stream.fileno()))
-            raw = stream.read()
-            if stamp != _stamp(os.fstat(stream.fileno())) or stamp != _stamp(path.stat()):
-                raise HistoryCheckpointError('HISTORY_CHECKPOINT_DEPENDENCY_MOVED:' + str(path))
+        for attempt in range(2 if eligible_retry else 1):
+            with path.open('rb') as stream:
+                stamp = _stamp(os.fstat(stream.fileno()))
+                raw = stream.read()
+                if stamp == _stamp(os.fstat(stream.fileno())) == _stamp(path.stat()):
+                    break
+        else:
+            raise HistoryCheckpointError('HISTORY_CHECKPOINT_DEPENDENCY_MOVED:' + str(path))
     except OSError as error:
         raise HistoryCheckpointError('HISTORY_CHECKPOINT_UNREADABLE:' + str(path)) from error
     sha = _sha(raw)
     if expected_sha is not None and expected_sha != sha:
         raise HistoryCheckpointError('HISTORY_CHECKPOINT_SHA_DRIFT:' + str(path))
     if dependencies is not None:
-        dependencies[str(path)] = stamp
+        dependencies[str(path)] = (stamp, sha)
+    if attempt:
+        _log_reattest(path, expected_sha, sha)
     return dict(path=str(path), sha256=sha), raw
 
 
@@ -361,7 +387,7 @@ def write_checkpoint(path, cache, *, base_ref=None, base_cache=None, base_depend
             if observe is not None:
                 observe(delta, len(raw), False)
             _publish(delta, raw)
-            dependencies[str(delta)] = _stamp(delta.stat())
+            _read_bytes(delta, sha, dependencies)
             if observe is not None:
                 observe(delta, len(raw), True)
         head_value = dict(storage_schema=HEAD_SCHEMA, asof=day, delta=ref)

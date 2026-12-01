@@ -1,4 +1,5 @@
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -172,7 +173,8 @@ def test_accepted_result_requires_exact_index_identity_and_coverage(tmp_path):
 
 def test_parallel_does_not_publish_a_row_if_history_write_fails(tmp_path, monkeypatch):
     context = SimpleNamespace(target=DAY2, scope=[SYMBOL], engine=lambda: SimpleNamespace(compute=lambda *_: None),
-                              unchanged=lambda: None)
+                              unchanged=lambda: None, generation="fixture-generation",
+                              identity={"input_sha256": "a" * 64})
     parts = tmp_path / 'rows'
     path = tmp_path / 'history' / 'checkpoint.json'
     value = cache(DAY2, {DAY2: 'TRUE'})
@@ -207,7 +209,8 @@ def test_independent_close_reads_original_seed_without_history_write(tmp_path, m
     source_before = {p.relative_to(original): p.read_bytes() for p in original.rglob('*.json')}
     context = SimpleNamespace(root=root, target=DAY2, scope=[SYMBOL],
                               engine=lambda: SimpleNamespace(compute=lambda *_: None),
-                              unchanged=lambda: None)
+                              unchanged=lambda: None, generation="fixture-generation",
+                              identity={"input_sha256": "a" * 64})
     calls = []
 
     def compute(context_arg, symbol, *, history_dates, checkpoint_input):
@@ -311,3 +314,72 @@ def test_write_rechecks_transitive_base_after_precommit_observer(tmp_path):
     assert not (path.parent / f'head-{DAY3}.json').exists()
     with pytest.raises(history.HistoryCheckpointError, match='UNREADABLE'):
         history.write_checkpoint(path, appended, base_ref=base, base_cache=original, expected_ref=first)
+
+
+def test_checkpoint_reattests_new_immutable_delta_when_metadata_moves(tmp_path, caplog):
+    path = tmp_path / 'checkpoint.json'
+    old = cache(DAY1, {DAY1: 'TRUE'})
+    first = history.write_checkpoint(path, old, expected_ref=None)
+    value = cache(DAY2, {DAY1: 'TRUE', DAY2: 'FALSE'})
+
+    def touch_new_delta(destination, size, committed):
+        if committed and destination.name.startswith('delta-'):
+            stat = destination.stat()
+            os.utime(destination, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1000000))
+
+    second = history.write_checkpoint(path, value, base_ref=first, base_cache=old,
+                                      expected_ref=first, observe=touch_new_delta)
+    assert history.read_checkpoint(path) == value
+    assert history.load_checkpoint_ref(first) == old
+    assert f'before_sha256={second["sha256"]} after_sha256={second["sha256"]}' in caplog.text
+
+
+def test_checkpoint_does_not_publish_head_when_delta_bytes_change(tmp_path):
+    path = tmp_path / 'checkpoint.json'
+    old = cache(DAY1, {DAY1: 'TRUE'})
+    first = history.write_checkpoint(path, old, expected_ref=None)
+
+    def mutate_new_delta(destination, size, committed):
+        if committed and destination.name.startswith('delta-'):
+            destination.write_bytes(b'{}')
+
+    with pytest.raises(history.HistoryCheckpointError, match='SHA_DRIFT'):
+        history.write_checkpoint(path, cache(DAY2, {DAY1: 'TRUE', DAY2: 'FALSE'}), base_ref=first,
+                                 base_cache=old, expected_ref=first, observe=mutate_new_delta)
+    assert history.checkpoint_reference(path) == first
+    assert history.read_checkpoint(path) == old
+
+
+def test_checkpoint_attests_new_delta_before_registering_its_stamp(tmp_path, monkeypatch):
+    path = tmp_path / 'checkpoint.json'
+    old = cache(DAY1, {DAY1: 'TRUE'})
+    first = history.write_checkpoint(path, old, expected_ref=None)
+    publish = history._publish
+
+    def mutate_before_first_attestation(destination, raw):
+        publish(destination, raw)
+        if destination.name.startswith('delta-'):
+            destination.write_bytes(b'{}')
+
+    monkeypatch.setattr(history, '_publish', mutate_before_first_attestation)
+    with pytest.raises(history.HistoryCheckpointError, match='SHA_DRIFT'):
+        history.write_checkpoint(path, cache(DAY2, {DAY1: 'TRUE', DAY2: 'FALSE'}), base_ref=first,
+                                 base_cache=old, expected_ref=first)
+    assert history.checkpoint_reference(path) == first
+    assert history.read_checkpoint(path) == old
+
+
+def test_reattest_keeps_legacy_and_different_original_digest_fail_closed(tmp_path):
+    old = cache(DAY1, {DAY1: 'TRUE'})
+    legacy = tmp_path / 'checkpoint.json'
+    ref = owner.save(legacy, old)
+    # A basename that does not match its originally verified SHA cannot authorize a retry.
+    for p in (legacy, tmp_path / ('seed-' + '0' * 64 + '.json')):
+        if p != legacy:
+            p.write_bytes(legacy.read_bytes())
+        dependencies = {}
+        history._read_bytes(p, ref['sha256'], dependencies)
+        stat = p.stat()
+        os.utime(p, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1000000))
+        with pytest.raises(history.HistoryCheckpointError, match='DEPENDENCY_MOVED'):
+            history._assert_dependencies(dependencies)
