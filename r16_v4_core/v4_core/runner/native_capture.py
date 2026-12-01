@@ -1,6 +1,7 @@
 """Bounded acquisition for the existing native workflow owner."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, time, timedelta
 from hashlib import sha256
 import json
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from threading import Event, Lock
 
 from v4_core.config import V4Config, assert_disk_space
 from v4_core.contracts.publication import trade_date
@@ -29,11 +31,12 @@ MEMBER_LIMIT = 8 * 1024 * 1024
 PACKAGE_LIMIT = 64 * 1024 * 1024
 MAX_HK_UNIVERSE = 1800
 MIN_HK_UNIVERSE = 600
-HISTORY_CLOSE_REQUEST_LIMIT = 45
 STAGE_SNAPSHOT_A_LIMIT = 2500
 STAGE_SNAPSHOT_BATCH_SIZE = 200
 HK_CODE = re.compile(r"HK\.[0-9]{5}\Z")
 OWNER = re.compile(r"[A-Za-z0-9._-]{1,80}\Z")
+_FUTU_STAGE_ACTIVE = Event()
+_FUTU_STAGE_LOCK = Lock()
 
 
 def _now() -> datetime:
@@ -185,11 +188,34 @@ def _staged(folder: Path, pin: str, day: str, before: datetime, allowed: frozens
     return members, evidence
 
 
-def _open_futu():
+def futu_stage_socket_allowed() -> bool:
+    return _FUTU_STAGE_ACTIVE.is_set()
+
+
+def _open_futu_stage_snapshot():
+    """The only OpenD SDK entrypoint: intraday stage snapshots, with no K-line access."""
+    if not futu_stage_socket_allowed():
+        raise ValueError("FUTU_OPEND_STAGE_SNAPSHOT_ONLY")
     from futu import OpenQuoteContext, ft_logger
 
     ft_logger.logger.consoleHandler.setLevel(logging.CRITICAL + 1)
     return OpenQuoteContext(host="127.0.0.1", port=11111)
+
+
+@contextmanager
+def _stage_snapshot_access(open_quote):
+    if not _FUTU_STAGE_LOCK.acquire(blocking=False):
+        raise ValueError("FUTU_STAGE_SNAPSHOT_ALREADY_ACTIVE")
+    _FUTU_STAGE_ACTIVE.set()
+    try:
+        ctx = open_quote()
+        try:
+            yield ctx.get_market_snapshot
+        finally:
+            ctx.close()
+    finally:
+        _FUTU_STAGE_ACTIVE.clear()
+        _FUTU_STAGE_LOCK.release()
 
 
 def _futu_time(raw: object, day: str) -> datetime:
@@ -211,9 +237,11 @@ def _futu_number(value: object) -> float:
 def futu_stage_role(start: datetime) -> str | None:
     day = start.date().isoformat()
     for stage in STAGE_CLOCKS:
+        if stage == "STAGE_0925":
+            continue  # The opening auction is outside continuous trading.
         role = f"stage/{stage}"
         cutoff = role_cutoff(day, role)
-        begin = stage.split("_")[-2] if stage.count("_") == 2 else "0915"
+        begin = stage.split("_")[1]
         open_at = timestamp(f"{day}T{begin[:2]}:{begin[2:]}:00+08:00", day)
         if max(open_at, cutoff - timedelta(minutes=15)) <= start <= cutoff:
             return role
@@ -238,7 +266,7 @@ def _futu_stage_row(row: dict, source: dict, market: str, day: str, lower: datet
             "quote_source": "FUTU_OPENAPI_GET_MARKET_SNAPSHOT", "stage_window_complete": False, **SAFE}
 
 
-def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now, open_quote=_open_futu) -> dict:
+def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now, open_quote=_open_futu_stage_snapshot) -> dict:
     """Stage a bounded, unadjusted quote observation for the existing native stage owner."""
     from v4_core.publications import NativePublications
 
@@ -295,15 +323,14 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now, 
         if not any(candidates.values()):
             raise ValueError("FUTU_STAGE_NO_ELIGIBLE_D1_CANDIDATES")
         base["collector_invoked"] = True
-        ctx = open_quote()
         markets, counts, batches = {}, {}, []
-        try:
+        with _stage_snapshot_access(open_quote) as get_market_snapshot:
             for market, wanted in candidates.items():
                 rows, seen, rejected = [], set(), 0
                 codes = list(wanted)
                 for offset in range(0, len(codes), STAGE_SNAPSHOT_BATCH_SIZE):
                     batch = codes[offset:offset + STAGE_SNAPSHOT_BATCH_SIZE]
-                    status, frame = ctx.get_market_snapshot(batch)
+                    status, frame = get_market_snapshot(batch)
                     returned = frame.to_dict(orient="records") if status == 0 else []
                     batch_captured = timestamp(clock().isoformat(), day)
                     added = []
@@ -329,8 +356,6 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now, 
                     if len(rows) != totals[market]:
                         gaps.append(f"FUTU_STAGE_WINDOW_COVERAGE:{len(rows)}/{totals[market]}")
                     markets[market] = {"status": "PARTIAL", "candidate_rows": rows, "gaps": gaps, **SAFE}
-        finally:
-            ctx.close()
         base["capture_performed"] = True
         if not markets:
             return {**base, "status": "CANNOT_CONFIRM", "reason": "FUTU_STAGE_NO_QUALIFIED_WINDOW_QUOTES",
@@ -385,126 +410,8 @@ def _quote_coverage(universe_count: int, times: list[datetime | None], supplemen
     }
 
 
-def _futu_history_close(ctx, day: str, requested: list[str], *, clock) -> tuple[dict, dict]:
-    from futu import AuType, KLType, KL_FIELD
-
-    if not requested:
-        return {}, {"requested": 0, "attested": 0, "cannot_confirm": {}}
-    code, quota = ctx.get_history_kl_quota(get_detail=False)
-    gaps = {}
-    if code != 0 or not isinstance(quota, (tuple, list)) or len(quota) < 2 or type(quota[1]) is not int:
-        return {}, {"requested": 0, "attested": 0, "cannot_confirm": {"FUTU_HISTORY_QUOTA_UNAVAILABLE": len(requested)}}
-    budget = max(0, min(HISTORY_CLOSE_REQUEST_LIMIT, quota[1], len(requested)))
-    if budget < len(requested):
-        gaps["FUTU_HISTORY_QUOTA_OR_RATE_BOUND"] = len(requested) - budget
-    output = {}
-    fields = [KL_FIELD.DATE_TIME, KL_FIELD.CLOSE, KL_FIELD.LAST_CLOSE, KL_FIELD.TRADE_VAL]
-    for ticker in requested[:budget]:
-        code, frame, next_page = ctx.request_history_kline(
-            ticker, start=day, end=day, ktype=KLType.K_DAY, autype=AuType.NONE, fields=fields, max_count=1,
-        )
-        try:
-            if code != 0 or next_page:
-                raise ValueError("FUTU_HISTORY_REQUEST_UNAVAILABLE")
-            records = frame.to_dict(orient="records")
-            if len(records) != 1:
-                raise ValueError("FUTU_HISTORY_DATE_UNAVAILABLE")
-            row = records[0]
-            if row.get("code") != ticker or row.get("time_key") != f"{day} 00:00:00":
-                raise ValueError("FUTU_HISTORY_DATE_OR_SYMBOL_UNVERIFIED")
-            close, prior, amount = (_futu_number(row[key]) for key in ("close", "last_close", "turnover"))
-            if min(close, prior) <= 0 or amount < 0:
-                raise ValueError("FUTU_HISTORY_VALUES_UNVERIFIED")
-        except (KeyError, TypeError, ValueError, OverflowError) as exc:
-            reason = str(exc) if str(exc).startswith("FUTU_") else "FUTU_HISTORY_VALUES_UNVERIFIED"
-            gaps[reason] = gaps.get(reason, 0) + 1
-            continue
-        values = {"code": ticker, "time_key": row["time_key"], "close": close, "pre_close": prior, "amount": amount}
-        output[ticker] = {**values, "retrieved_at": clock().astimezone(ZONE).isoformat(),
-                          "provider": "FUTU_REQUEST_HISTORY_KLINE", "ktype": "K_DAY", "autype": "NONE",
-                          "row_sha256": sha256(json_bytes(values)).hexdigest()}
-    return output, {"requested": budget, "attested": len(output), "cannot_confirm": gaps}
-
-
-def _futu_close(day: str, *, open_quote=_open_futu, clock=_now, history=False) -> tuple[bytes, dict]:
-    started = clock().astimezone(ZONE)
-    if started.date().isoformat() != day or started.time() < CLOSE_CUTOFF:
-        raise ValueError("FUTU_CLOSE_REQUIRES_CURRENT_DAY_AFTER_1610")
-    ctx = open_quote()
-    try:
-        universe, quotes, valid = {}, {}, {}
-        for plate in PLATES:
-            code, frame = ctx.get_plate_stock(plate)
-            if code != 0:
-                raise ValueError("FUTU_HK_CONNECT_UNIVERSE_READ_FAILED")
-            for row in frame.to_dict(orient="records"):
-                ticker = row.get("code")
-                if isinstance(ticker, str) and HK_CODE.fullmatch(ticker):
-                    universe[ticker] = row.get("stock_name")
-            if len(universe) > MAX_HK_UNIVERSE:
-                raise ValueError("FUTU_HK_CONNECT_UNIVERSE_LIMIT")
-        codes = sorted(universe)
-        for start in range(0, len(codes), 200):
-            batch = set(codes[start:start + 200])
-            code, frame = ctx.get_market_snapshot(sorted(batch))
-            if code != 0:
-                raise ValueError("FUTU_HK_CONNECT_QUOTE_READ_FAILED")
-            for row in frame.to_dict(orient="records"):
-                ticker = row.get("code")
-                if ticker in batch:
-                    if ticker in quotes:
-                        raise ValueError("FUTU_HK_CONNECT_DUPLICATE_QUOTE")
-                    quotes[ticker] = row
-        finished_snapshots = clock().astimezone(ZONE)
-        for ticker, row in quotes.items():
-            try:
-                source_time = _futu_time(row.get("update_time"), day)
-                close, previous, amount = (_futu_number(row.get(key))
-                                           for key in ("last_price", "prev_close_price", "turnover"))
-                if source_time <= finished_snapshots and min(close, previous) > 0 and amount >= 0:
-                    valid[ticker] = (source_time, close, previous, amount)
-            except (TypeError, ValueError, OverflowError):
-                continue
-        stale = [ticker for ticker in codes if ticker not in valid or valid[ticker][0].time() < CLOSING_SESSION_START]
-        supplements, history_receipt = _futu_history_close(ctx, day, stale, clock=clock) if history else ({}, None)
-    finally:
-        ctx.close()
-    finished = clock().astimezone(ZONE)
-    timestamp(finished.isoformat(), day)
-    if finished < started:
-        raise ValueError("FUTU_CAPTURE_CLOCK_REVERSED")
-    rows, times, supplemented_early = [], [], 0
-    for ticker in sorted(valid.keys() | supplements.keys()):
-        source_time, close, previous, amount = valid.get(ticker, (None, None, None, None))
-        quote = quotes.get(ticker, {})
-        name = quote.get("name") or universe[ticker]
-        row = {"code": ticker, "name": name.strip() if isinstance(name, str) else None, "trade_date": day,
-               "close": close, "pre_close": previous, "amount": amount,
-               "update_time": quote["update_time"] if source_time else None}
-        if evidence := supplements.get(ticker):
-            row.update({key: evidence[key] for key in ("close", "pre_close", "amount")})
-            row["daily_close_attestation"] = evidence
-            supplemented_early += source_time is not None
-        rows.append(row)
-        times.append(source_time)
-    observed_quote_times = [point for point in times if point is not None]
-    if not observed_quote_times:
-        raise ValueError("FUTU_HK_CONNECT_NO_VALID_SAME_DAY_QUOTES")
-    coverage = _quote_coverage(len(universe), times, len(supplements), supplemented_early)
-    if coverage["pre_closing_session_unattested_count"]:
-        coverage["coverage_gap"] = "FUTU_HK_CLOSE_MEMBER_ATTESTATION_INCOMPLETE"
-    details = {"daily_history_capture": history_receipt} if history else {}
-    payload = {"trade_date": day, "role": "review/close", "observed_at": finished.isoformat(),
-               "source_timestamp": max(observed_quote_times).isoformat(), "capture_mode": REAL_CAPTURE,
-               "hk_close_observation": {"provider": "FUTU_OPENAPI", "market": "HK", "plates": list(PLATES),
-                                        "query_started_at": started.isoformat(), "universe_codes": codes,
-                                        "rows": rows, **coverage, **details}, **SAFE}
-    return json_bytes(payload), {**coverage, "provider": "FUTU_OPENAPI", "observed_at": finished.isoformat(),
-                                 "source_timestamp": max(observed_quote_times).isoformat(), **details}
-
-
 def futu_close_review(day: str, source: dict) -> dict:
-    """Reuse final HK quote evidence without inventing model or stage coverage."""
+    """Validate existing upstream evidence offline; OpenD is never used for closes."""
     close = source["hk_close_observation"]
     if not isinstance(close, dict):
         raise ValueError("FUTU_CLOSE_BINDING_INVALID")
@@ -575,19 +482,23 @@ def futu_close_review(day: str, source: dict) -> dict:
 
 def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=False, futu_history=False, hkex=False,
                           hkex_issuers=(), hkex_max_documents=48, admit=False,
-                          materialize=False, prepare_d1=False, clock=_now, open_quote=_open_futu,
+                          materialize=False, prepare_d1=False, clock=_now, open_quote=None,
                           staged_roles: frozenset | None = None, earliest_staged_at: datetime | None = None) -> dict:
     from v4_core.runner.workflow_owner import _DROP_CONTRACT, _INGRESS_ROLES, WorkflowOwner
 
     day = trade_date(day)
     require_capture_config(cfg, day, roles=_INGRESS_ROLES)
-    acquire = staged_pin or futu or hkex
+    if futu_history:
+        raise ValueError("FUTU_HISTORY_KLINE_DISABLED")
+    if futu or open_quote is not None:
+        raise ValueError("FUTU_OPEND_STAGE_SNAPSHOT_ONLY")
+    acquire = staged_pin or hkex
     if acquire and materialize and not admit:
         raise ValueError("CAPTURE_MATERIALIZE_REQUIRES_ADMISSION")
     if not acquire and (not materialize or admit):
         raise ValueError("CAPTURE_SOURCE_REQUIRED")
     before = aware_timestamp(clock().isoformat())
-    if prepare_d1 and (not staged_pin or futu or hkex or not admit or not materialize or
+    if prepare_d1 and (not staged_pin or hkex or not admit or not materialize or
                        before.date().isoformat() >= day):
         raise ValueError("D1_PREPARATION_REQUIRES_PRIOR_SESSION_STAGED_POOL")
     allowed_roles = frozenset({"pool/d1"}) if prepare_d1 else _INGRESS_ROLES
@@ -602,16 +513,6 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
             raise ValueError("CAPTURE_STAGING_DIGEST_INVALID")
         payloads, evidence = _staged(folder / "staged", staged_pin, day, asof, allowed_roles,
                                      role_filter=staged_roles, earliest=earliest_staged_at)
-    if futu:
-        if "review/close" in payloads:
-            raise ValueError("CAPTURE_CLOSE_SOURCE_AMBIGUOUS")
-        try:
-            raw, receipt = _futu_close(day, open_quote=open_quote, clock=clock, history=futu_history)
-        except (ImportError, OSError, ValueError, RuntimeError) as exc:
-            errors["futu_close"] = str(exc) if str(exc).startswith("FUTU_") else type(exc).__name__
-        else:
-            payloads["review/close"] = raw
-            evidence["review/close"] = {**receipt, "sha256": sha256(raw).hexdigest()}
     if hkex:
         from v4_core.runner.hkex_capture import ROLE, capture_hkex
 

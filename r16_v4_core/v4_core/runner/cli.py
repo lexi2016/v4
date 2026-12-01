@@ -869,9 +869,9 @@ def main(argv: list[str] | None = None) -> int:
     p_collect = sub.add_parser("collect-native-inputs", help="Package bounded actual native workflow observations")
     p_collect.add_argument("--date", required=True)
     p_collect.add_argument("--home", required=True, help="Explicit existing isolated capture home")
-    p_collect.add_argument("--futu-close", action="store_true", help="Read final-close HK Connect quotes from local OpenD")
+    p_collect.add_argument("--futu-close", action="store_true", help="Disabled: OpenD is limited to intraday stage snapshots")
     p_collect.add_argument("--futu-close-history", action="store_true",
-                           help="Use bounded exact-date unadjusted K_DAY for stale HK close members")
+                           help="Disabled: V4 Core cannot request historical K-line data")
     p_collect.add_argument("--hkex-announcements", action="store_true", help="Read official dated HKEX disclosure PDFs")
     p_collect.add_argument("--hkex-issuer", action="append", default=[], help="Optional five-digit issuer scope. Repeatable.")
     p_collect.add_argument("--hkex-max-documents", type=int, default=48, help="Bound the official PDF downloads")
@@ -985,7 +985,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             home = require_capture_home(args.home, args.date, roles=_INGRESS_ROLES)
             cfg = V4Config.from_env(home, api_port=18874, enable_native_workflows=True)
-            if (args.hkex_issuer and not args.hkex_announcements) or (args.futu_close_history and not args.futu_close):
+            if args.hkex_issuer and not args.hkex_announcements:
                 raise ValueError("CAPTURE_SOURCE_SELECTOR_REQUIRED")
             result = collect_native_inputs(cfg, args.date, staged_pin=args.local_drop_sha256,
                                            futu=args.futu_close, futu_history=args.futu_close_history,

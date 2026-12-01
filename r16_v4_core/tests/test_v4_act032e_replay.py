@@ -2,13 +2,11 @@
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
-import sys
-from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import pytest
 
-from test_v4_native_capture import DAY, FakeFutu, Frame, NOW, cfg, member
+from test_v4_native_capture import DAY, NOW, cfg, futu_close_member, member
 from v4_core.api.app import create_app
 from v4_core.contracts.workflows import SAFE
 from v4_core.runner.hkex_capture import ROLE, capture_hkex, validate_hkex_documents
@@ -106,50 +104,28 @@ def test_hkex_source_dates_redirect_scope_and_cross_stock_binding(cfg):
         validate_hkex_documents(DAY, source)
 
 
-@pytest.mark.parametrize("quota", [0, 1])
-def test_futu_close_history_is_exact_date_unadjusted_quoted_scope_only(cfg, monkeypatch, quota):
-    monkeypatch.setitem(sys.modules, "futu", SimpleNamespace(
-        AuType=SimpleNamespace(NONE="NONE"), KLType=SimpleNamespace(K_DAY="K_DAY"),
-        KL_FIELD=SimpleNamespace(DATE_TIME=1, CLOSE=2, LAST_CLOSE=3, TRADE_VAL=4),
-    ))
-
-    class DailyClose(FakeFutu):
-        called = []
-
-        def get_history_kl_quota(self, get_detail):
-            assert not get_detail
-            return 0, (10, quota, [])
-
-        def request_history_kline(self, ticker, **args):
-            self.called.append(ticker)
-            assert args == {"start": DAY, "end": DAY, "ktype": "K_DAY", "autype": "NONE",
-                            "fields": [1, 2, 3, 4], "max_count": 1}
-            return 0, Frame([{"code": ticker, "time_key": f"{DAY} 00:00:00", "close": 500,
-                              "last_close": 20, "turnover": 700}]), None
-
-    provider = DailyClose("stale")
-    result = collect_native_inputs(cfg, DAY, futu=True, futu_history=True, admit=True, materialize=True,
-                                   clock=lambda: NOW, open_quote=lambda: provider)
-    assert provider.called == ([provider.codes[0]] if quota else [])
-    evidence = result["sources"]["review/close"]
-    assert evidence["daily_close_attested_count"] == quota
-    assert evidence["source_timestamp"] == f"{DAY}T16:01:00+08:00"
+@pytest.mark.parametrize("attested", [False, True])
+def test_existing_hk_close_history_attestation_replays_offline(cfg, attested):
+    source = futu_close_member("stale", attested=attested)
+    role = "review/close"
+    _capture(cfg, role, source)
+    result = replay_native_inputs(cfg, DAY, executed_at=NOW, roles=frozenset({role}))
+    assert result["sources"][role]["source_timestamp"] == f"{DAY}T16:01:00+08:00"
     record = WorkflowOwner(cfg).publications.read(DAY, "review", "close")
     close = record["payload"]["market_reviews"]["HK"]["model_selection_review"]
     assert close["close_quote_evidence"]["ranking_evidence_scope"] == "POST_CLOSE_FUTU_SNAPSHOT"
-    assert close["close_quote_evidence"]["daily_close_attested_count"] == quota
-    if quota:
-        assert evidence["coverage_status"] == "READY"
-        assert close["close_top20"][0]["daily_close_attestation"]["autype"] == "NONE"
-        assert close["close_top20"][0]["code"] == provider.codes[0]
-        assert close["close_top20"][0]["update_time"] is None
+    assert close["close_quote_evidence"]["daily_close_attested_count"] == int(attested)
+    if attested:
+        assert close["close_quote_evidence"]["coverage_status"] == "READY"
+        first = close["close_top20"][0]
+        assert first["daily_close_attestation"]["autype"] == "NONE"
+        assert first["code"] == "HK.00001" and first["update_time"] is None
     else:
         assert close["close_top20"] is None
 
 
 def test_hk_close_readback_uses_its_own_time_in_combined_a_and_hk_capture(cfg):
-    acquired = collect_native_inputs(cfg, DAY, futu=True, admit=True,
-                                     clock=lambda: NOW, open_quote=FakeFutu)
+    _capture(cfg, "review/close", futu_close_member())
     owner = WorkflowOwner(cfg)
     role = "review/close"
     body, _ = owner._source(DAY, role, owner._manifest(DAY)[role], NOW)

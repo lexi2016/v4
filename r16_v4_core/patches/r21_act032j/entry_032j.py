@@ -61,15 +61,19 @@ def pin():
 
 def fence(actor, release):
     endpoints = {(HOST, PORT)} if actor in {"dispatch", "observer"} else set()
-    if actor == "dispatch" and release.get("futu_stage_snapshot") is True:
-        endpoints.add(("127.0.0.1", 11111))
+    futu_stage_enabled = actor == "dispatch" and release.get("futu_stage_snapshot") is True
     protected = tuple(Path(path) for path in release["protected_roots"])
     legacy = frozenset(Path(path) for path in release["legacy_paths"])
 
     def check(event, args):
         if event == "socket.connect":
             address = args[1]
-            if not isinstance(address, tuple) or len(address) < 2 or tuple(address[:2]) not in endpoints:
+            endpoint = tuple(address[:2]) if isinstance(address, tuple) and len(address) >= 2 else None
+            if endpoint == ("127.0.0.1", 11111) and futu_stage_enabled:
+                capture = sys.modules.get("v4_core.runner.native_capture")
+                if capture is not None and capture.futu_stage_socket_allowed():
+                    return
+            if endpoint not in endpoints:
                 raise PermissionError("ACT032J_OUTBOUND_SOCKET_DENIED")
         if event == "import" and (args[0].startswith("content_projection")
                                   or args[0] in ("ops","domains","services","scripts","contracts","apps")):
@@ -115,9 +119,10 @@ def safety_canary(release):
     reads = sum(rejected("open", name, "r", 0) for name in release["protected_roots"])
     sockets = sum(rejected("socket.connect", None, address)
                   for address in (("127.0.0.1", 8873), ("::1", 8873, 0, 0)))
+    opend = rejected("socket.connect", None, ("127.0.0.1", 11111))
     projection = rejected("import", "content_projection.synthetic", expected=ImportError)
     return {"root_directory_descriptor_open": True, "legacy_path_guards":legacy,"protected_root_guards":reads,
-            "blocked_8873_socket_canaries":sockets,"projection_import_blocked":projection,
+            "blocked_8873_socket_canaries":sockets,"opend_outside_stage_blocked":opend,"projection_import_blocked":projection,
             "actual_protected_opens":0,"actual_8873_connects":0}
 
 

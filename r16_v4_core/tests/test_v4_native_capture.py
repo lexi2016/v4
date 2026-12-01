@@ -1,9 +1,12 @@
 """Capture and exact stock evidence boundary tests. All sources here are fixtures."""
+import ast
 import base64
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
+import runpy
 import sys
+from threading import Thread
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -281,35 +284,34 @@ class Frame:
         return self.rows
 
 
-class FakeFutu:
-    def __init__(self, mode="complete"):
-        self.mode = mode
-        self.closed = False
-        self.codes = [f"HK.{code:05d}" for code in range(1, 601)]
-
-    def get_plate_stock(self, plate):
-        assert plate in native_capture.PLATES
-        return 0, Frame([{"code": code, "stock_name": code} for code in self.codes])
-
-    def get_market_snapshot(self, batch):
-        assert len(batch) <= 200
-        return 0, Frame([
-            {"code": code, "update_time": self.update_time(code),
-             "last_price": index + 19, "prev_close_price": 20, "turnover": 25}
-            for index, code in enumerate(batch)
-        ])
-
-    def update_time(self, code):
-        if self.mode == "morning":
-            return "2026-11-30 11:01:00"
-        if self.mode == "stale" and code == self.codes[0]:
-            return "2026-11-29 16:01:00"
-        if self.mode == "single_close_update":
-            return "2026-11-30 16:07:00" if code == self.codes[0] else "2026-11-30 09:31:00"
-        return "2026-11-30 16:01:00"
-
-    def close(self):
-        self.closed = True
+def futu_close_member(mode="complete", *, attested=False):
+    """An upstream close evidence fixture; the collector never calls OpenD."""
+    codes = [f"HK.{code:05d}" for code in range(1, 601)]
+    rows = []
+    for index, code in enumerate(codes):
+        stamp = "11:01:00" if mode == "morning" else "16:01:00"
+        if mode == "single_close_update":
+            stamp = "16:07:00" if index == 0 else "09:31:00"
+        if mode == "stale" and index == 0 and not attested:
+            continue
+        row = {"code": code, "name": code, "trade_date": DAY, "close": (index % 200) + 19.0,
+               "pre_close": 20.0, "amount": 25.0, "update_time": f"{DAY} {stamp}"}
+        if mode == "stale" and index == 0:
+            row.update(close=500.0, amount=700.0, update_time=None)
+            values = {"code": code, "time_key": f"{DAY} 00:00:00", "close": row["close"],
+                      "pre_close": row["pre_close"], "amount": row["amount"]}
+            row["daily_close_attestation"] = {
+                **values, "provider": "FUTU_REQUEST_HISTORY_KLINE", "ktype": "K_DAY", "autype": "NONE",
+                "row_sha256": sha256(json_bytes(values)).hexdigest(), "retrieved_at": NOW.isoformat(),
+            }
+        rows.append(row)
+    most_recent = max(row["update_time"].split(" ")[1] for row in rows if row["update_time"])
+    return {"trade_date": DAY, "role": "review/close", "capture_mode": native_capture.REAL_CAPTURE,
+            "observed_at": NOW.isoformat(), "source_timestamp": f"{DAY}T{most_recent}+08:00",
+            "hk_close_observation": {"provider": "FUTU_OPENAPI", "market": "HK", "plates": list(native_capture.PLATES),
+                                     "query_started_at": f"{DAY}T16:10:00+08:00", "universe_codes": codes,
+                                     "universe_count": len(codes), "same_date_row_count": len(rows),
+                                     "rows": rows}, **SAFE}
 
 
 def test_futu_stage_prepares_snapshot_without_history_and_preserves_partial_scope(cfg):
@@ -371,40 +373,131 @@ def test_futu_stage_prepares_snapshot_without_history_and_preserves_partial_scop
     assert markets["HK"]["rows"][0]["current_change_pct"] == pytest.approx(10)
 
 
+def test_futu_stage_snapshot_is_limited_to_continuous_trading(cfg):
+    def point(clock):
+        return datetime.fromisoformat(f"{DAY}T{clock}:00+08:00")
+
+    expected = {
+        "09:15": None, "09:25": None, "09:29": None,
+        "09:30": "stage/STAGE_0930_0935", "13:00": "stage/STAGE_1300_1315",
+        "15:55": "stage/STAGE_1545_1555", "15:56": None, "16:00": None, "21:15": None,
+    }
+    assert {clock: native_capture.futu_stage_role(point(clock)) for clock in expected} == expected
+    fake_open = lambda: pytest.fail("Outside the intraday stage, OpenD must not be opened")
+    auction = native_capture.prepare_futu_stage_snapshot(
+        cfg, point("09:25"), "stage/STAGE_0925", clock=lambda: point("09:25"), open_quote=fake_open,
+    )
+    assert auction["reason"] == "FUTU_STAGE_UNSCHEDULED_SCOPE" and not auction["collector_invoked"]
+    late = native_capture.prepare_futu_stage_snapshot(
+        cfg, point("15:55"), "stage/STAGE_1545_1555", clock=lambda: point("16:00"), open_quote=fake_open,
+    )
+    assert late["reason"] == "FUTU_STAGE_COLLECTION_OUTSIDE_WINDOW" and not late["collector_invoked"]
+
+
 @pytest.mark.parametrize(("mode", "older_count"), [
     ("complete", 0), ("stale", 0), ("morning", 600), ("single_close_update", 599),
 ])
 def test_futu_quote_universe_coverage_without_model_claim(cfg, mode, older_count):
-    provider = FakeFutu(mode)
-    result = native_capture.collect_native_inputs(cfg, DAY, futu=True, admit=True, materialize=True,
-                                                  clock=lambda: NOW, open_quote=lambda: provider)
-    actual = result["sources"]["review/close"]
-    assert provider.closed and actual["universe_count"] == 600
-    assert actual["same_date_row_count"] == (599 if mode == "stale" else 600)
+    body = futu_close_member(mode)
+    source_ref = {"path": "capture.json", "sha256": sha256(json_bytes(body)).hexdigest()}
+    pin, _ = stage(cfg, body, index_change={"sources": {"review/close": source_ref}})
+    result = capture(cfg, pin, admit=True, materialize=True)
+    assert result["sources"]["review/close"]["source_timestamp"] == body["source_timestamp"]
     record = WorkflowOwner(cfg).publications.read(DAY, "review", "close")
     hk = record["payload"]["market_reviews"]["HK"]["model_selection_review"]
     assert hk["status"] == "CANNOT_CONFIRM"
     assert "HK_CLOSE_MODEL_POOL_UNAVAILABLE" in hk["cannot_confirm"]
-    assert actual["same_date_coverage_status"] == ("CANNOT_CONFIRM" if mode == "stale" else "READY")
-    assert actual["pre_closing_session_row_count"] == older_count
     close = hk["close_quote_evidence"]
-    assert close["same_date_coverage_status"] == actual["same_date_coverage_status"]
+    assert close["universe_count"] == 600
+    assert close["same_date_row_count"] == (599 if mode == "stale" else 600)
+    assert close["same_date_coverage_status"] == ("CANNOT_CONFIRM" if mode == "stale" else "READY")
     assert close["pre_closing_session_row_count"] == older_count
     if mode == "complete":
         assert len(hk["close_top20"]) == 20
     else:
         assert hk["close_top20"] is None and close["status"] == "CANNOT_CONFIRM"
     if older_count:
-        assert actual["coverage_status"] == "CANNOT_CONFIRM"
         assert "FUTU_HK_CLOSE_MEMBER_ATTESTATION_INCOMPLETE" in hk["cannot_confirm"]
 
 
-def test_futu_refuses_preclose_and_returns_source_gap(cfg):
-    time = datetime.fromisoformat("2026-11-30T15:00:00+08:00")
-    result = native_capture.collect_native_inputs(cfg, DAY, futu=True, clock=lambda: time,
-                                                  open_quote=lambda: pytest.fail("Must not make a request"))
-    assert result["errors"] == {"futu_close": "FUTU_CLOSE_REQUIRES_CURRENT_DAY_AFTER_1610"}
-    assert result["status"] == "CANNOT_CONFIRM" and "drop_sha256" not in result
+@pytest.mark.parametrize(("futu", "history", "denial"), [
+    (True, False, "FUTU_OPEND_STAGE_SNAPSHOT_ONLY"),
+    (False, True, "FUTU_HISTORY_KLINE_DISABLED"),
+    (True, True, "FUTU_HISTORY_KLINE_DISABLED"),
+])
+def test_native_intake_fails_closed_without_opening_opend(cfg, futu, history, denial):
+    from v4_core.runner.cli import main
+
+    with pytest.raises(ValueError, match=denial):
+        native_capture.collect_native_inputs(cfg, DAY, futu=futu, futu_history=history, clock=lambda: NOW,
+                                              open_quote=lambda: pytest.fail("Must not open OpenD"))
+    args = ["collect-native-inputs", "--home", str(cfg.base_dir), "--date", DAY]
+    if futu:
+        args.append("--futu-close")
+    if history:
+        args.append("--futu-close-history")
+    assert main(args) == 2
+
+
+def test_opend_stage_scope_is_thread_visible_and_cleared_on_failure(monkeypatch):
+    path = Path(__file__).resolve().parents[1] / "patches/r21_act032j/entry_032j.py"
+    entry = runpy.run_path(str(path))
+    hooks = []
+    monkeypatch.setattr(sys, "addaudithook", hooks.append)
+    release = {"legacy_paths": [], "protected_roots": [], "futu_stage_snapshot": True}
+    entry["fence"]("dispatch", release)
+    dispatch_audit = hooks[-1]
+    entry["fence"]("web", release)
+    web_audit = hooks[-1]
+
+    def connect(audit=dispatch_audit):
+        audit("socket.connect", (None, ("127.0.0.1", 11111)))
+
+    class Provider:
+        def get_market_snapshot(self, codes):
+            passed = []
+            worker = Thread(target=lambda: (connect(), passed.append(True)))
+            worker.start()
+            worker.join()
+            assert passed == [True]
+            with pytest.raises(PermissionError, match="OUTBOUND_SOCKET_DENIED"):
+                connect(web_audit)
+            raise RuntimeError("test failure")
+
+        def close(self):
+            connect()
+
+    with pytest.raises(PermissionError, match="OUTBOUND_SOCKET_DENIED"):
+        connect()
+    with pytest.raises(ValueError, match="FUTU_OPEND_STAGE_SNAPSHOT_ONLY"):
+        native_capture._open_futu_stage_snapshot()
+    with pytest.raises(RuntimeError, match="test failure"):
+        with native_capture._stage_snapshot_access(Provider) as snapshot:
+            with pytest.raises(ValueError, match="FUTU_STAGE_SNAPSHOT_ALREADY_ACTIVE"):
+                with native_capture._stage_snapshot_access(Provider):
+                    pytest.fail("OpenD scope reentered")
+            snapshot(["HK.00700"])
+    with pytest.raises(PermissionError, match="OUTBOUND_SOCKET_DENIED"):
+        connect()
+
+
+def test_core_sources_only_import_futu_sdk_at_the_stage_snapshot_entry():
+    source = Path(native_capture.__file__).resolve().parents[1]
+    banned = {"request_history_kline", "get_history_kline", "get_cur_kline", "get_history_kl_quota"}
+    imports = []
+    for path in source.rglob("*.py"):
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                assert getattr(node.func, "attr", None) not in banned
+                assert getattr(node.func, "id", None) not in banned
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                assert node.value not in banned
+            if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "futu":
+                imports.append((path, {name.name for name in node.names}))
+            if isinstance(node, ast.Import):
+                assert all(name.name.split(".")[0] != "futu" for name in node.names)
+    assert imports == [(Path(native_capture.__file__).resolve(), {"OpenQuoteContext", "ft_logger"})]
 
 
 def _artifact(scope, kind="memo"):
