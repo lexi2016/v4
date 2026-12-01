@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from v4_core.api.routes_research import _manager_display_stock
 from v4_core.contracts.workbench import HK_HISTORY_BASIS, HK_TENCENT_HISTORY_BASIS, SAFETY_FLAGS
 from v4_core.publications import NativePublications
 from v4_core.read_models.workbench_native import native_hk_daily_chart
@@ -80,3 +81,23 @@ def test_tencent_forward_adjusted_capture_preserves_one_series_and_anchor():
     assert actual[0]["close"] == 7.6 and actual[0]["volume"] == 400 and not quarantined
     with pytest.raises(ValueError, match="ANCHOR_CLOSE_MISMATCH"):
         native_workbench._hk_checkpoint_rows({**source, "anchor_close": 7.61}, [day])
+
+
+def test_manager_display_preserves_bound_membership_and_labels_us_return():
+    date, cutoff = "20261201", "2026-12-01T15:50:00+08:00"
+    row = {"symbol": "09988.HK", "membership_status": "IN",
+           "membership": {"verification": "VERIFIED", "eligible": True, "sha256": "a" * 64,
+           "owner": "native", "effective_from": date, "effective_through": date, "available_at": cutoff}}
+    assert _manager_display_stock(row, "OVERSOLD", date=date, cutoff=cutoff)["membership_status"] == "IN"
+    stale = _manager_display_stock(row, "OVERSOLD", date="20261202", cutoff=cutoff)
+    assert stale["membership_status"] is None and stale["lane_decisions"]["OVERSOLD"][0]["membership_status"] is None
+    assert _manager_display_stock(row, "OVERSOLD", date=date, cutoff=None)["membership_status"] is None
+    mapping = {**row, "relation_type": "SAME_ISSUER_CROSS_LISTING",
+               "quote": {"trade_date": "2026-11-30", "currency": "USD", "change_pct": -1.84}}
+    display = _manager_display_stock(mapping, "US_MAPPING", date=date, cutoff=cutoff)
+    assert display["changed"] == "美股 2026-11-30 收盘 -1.84%"
+    assert "available_at" not in display
+    for unbound in ("2026-11-31", "2026-12-01", "2026-12-02"):
+        source = {**mapping, "changed": display["changed"], "quote": {**mapping["quote"], "trade_date": unbound}}
+        stale = _manager_display_stock(source, "US_MAPPING", date=date, cutoff=cutoff)
+        assert stale["changed"] is None and stale["lane_decisions"]["US_MAPPING"][0]["changed"] is None

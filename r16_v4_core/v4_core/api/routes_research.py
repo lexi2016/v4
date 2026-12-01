@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date as dt_date
+import math
 import uuid
 from typing import Any
 
@@ -9,6 +10,7 @@ from fastapi import APIRouter, Body, HTTPException, Query
 
 from v4_core.api.workflows import manager_envelope, stock_symbol, workflow_reads
 from v4_core.api.vertical import publication_reads
+from v4_core.strategies.manager_us.common import membership
 from v4_core.storage.db import V4Store, normalize_compact_date, normalize_iso_date, normalize_symbol
 
 
@@ -39,7 +41,7 @@ _MANAGER_DISPLAY_STATES = {"READY", "READY_EMPTY", "PARTIAL", "NOT_RUN", "RUNNIN
 _MANAGER_DISPLAY_DECISIONS = {"SELECTED", "CONDITIONAL_WATCH", "UNASSESSED", "NOT_SELECTED", "OBSERVATION_ONLY"}
 
 
-def _manager_display_stock(row: dict, lane: str) -> dict | None:
+def _manager_display_stock(row: dict, lane: str, *, date: str, cutoff: str | None) -> dict | None:
     code = row["symbol"]
     if not code.endswith(".HK"):
         return None
@@ -48,11 +50,26 @@ def _manager_display_stock(row: dict, lane: str) -> dict | None:
         decision = "OBSERVATION_ONLY" if row.get("recommendation_status") == "WATCH_ONLY" else "UNASSESSED"
     metrics = row.get("metrics") or {}
     reason = row.get("reason")
-    if lane == "OVERSOLD" and all(metrics.get(key) is not None for key in ("close", "max_high_60", "volume_ratio")):
-        reason = (f"{reason} · 收盘 {float(metrics['close']):.3f} HKD / 近60日最高 "
-                  f"{float(metrics['max_high_60']):.3f} HKD · 5日量比 {float(metrics['volume_ratio']):.2f}")
-    return {**row, "market": "HK_CONNECT", "symbol": "HK." + code.removesuffix(".HK"), "decision": decision,
-            "reason": reason, "lane_decisions": {lane: [{**row, "decision": decision, "reason": reason}]},
+    membership_status = row.get("membership_status")
+    changed = row.get("changed")
+    if lane == "OVERSOLD":
+        eligible = membership(row, {"target_date": date, "cutoff": cutoff})
+        membership_status = {True: "IN", False: "OUT"}.get(eligible)
+        if all(metrics.get(key) is not None for key in ("close", "max_high_60", "volume_ratio")):
+            reason = (f"{reason} · 收盘 {float(metrics['close']):.3f} HKD / 近60日最高 "
+                      f"{float(metrics['max_high_60']):.3f} HKD · 5日量比 {float(metrics['volume_ratio']):.2f}")
+    if lane == "US_MAPPING" and row.get("relation_type") == "SAME_ISSUER_CROSS_LISTING":
+        changed = None
+        quote = row.get("quote") or {}
+        quote_date, change_pct = quote.get("trade_date"), quote.get("change_pct")
+        source_day, target_day = _evidence_date(quote_date), _evidence_date(date)
+        if (source_day and target_day and source_day < target_day
+                and quote.get("currency") == "USD" and type(change_pct) in (int, float)
+                and math.isfinite(change_pct)):
+            changed = f"美股 {quote_date} 收盘 {change_pct:+.2f}%"
+    projected = {**row, "decision": decision, "membership_status": membership_status, "changed": changed, "reason": reason}
+    return {**projected, "market": "HK_CONNECT", "symbol": "HK." + code.removesuffix(".HK"),
+            "lane_decisions": {lane: [projected]},
             "reasons": row.get("reasons", []), "conditions": row.get("conditions", []),
             "invalidation_conditions": row.get("invalidation_conditions", []), "risks": row.get("risks", []),
             "evidence_ids": row.get("evidence_ids", [])}
@@ -358,7 +375,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
             term = q.strip().casefold() if q else ""
             rows = [
                 row for raw in group.get("rows", [])
-                if (row := _manager_display_stock(raw, lane.upper()))
+                if (row := _manager_display_stock(raw, lane.upper(), date=item["date"], cutoff=item.get("cutoff_at")))
                 and (not term or term in row["symbol"].casefold() or term in (row.get("name") or "").casefold())
                 and (not decision or row["decision"] == decision)
             ]
@@ -437,7 +454,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
             if len(matches) == 1 and item.get("run_id"):
                 key, row = matches[0]
                 display_lane = _MANAGER_DISPLAY_LANES[key]
-                if stock := _manager_display_stock(row, display_lane):
+                if stock := _manager_display_stock(row, display_lane, date=item["date"], cutoff=item.get("cutoff_at")):
                     details = {"plan_run_id": item["run_id"], "stock": stock,
                                "recommendation_lane": display_lane if display_lane in {"US_MAPPING", "OVERSOLD"} else None,
                                "lane_details": [{"lane": display_lane, "rows": [row], "evidence_refs": []}]}
