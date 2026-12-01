@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date as dt_date, datetime
+import math
 import os
 import uuid
 from typing import Any, Literal
@@ -15,6 +16,54 @@ from v4_core.read_models.workflows import read_sop, schedule_registrations
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.api.routes_workbench import SIX_SLOT_CONTRACT
 from v4_core.storage.db import V4Store, normalize_iso_date
+
+
+def _finite_number(value):
+    if type(value) not in (int, float, str):
+        return None
+    try:
+        result = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _sample_count(value):
+    number = _finite_number(value)
+    return int(number) if number is not None and 0 <= number <= 2**53 - 1 and number.is_integer() else None
+
+
+def _review_slot_metrics(report: dict) -> dict:
+    intraday = report.get("intraday_research")
+    if not isinstance(intraday, dict) or not isinstance(intraday.get("slots"), list):
+        return report
+    settled, unavailable = [], []
+    for row in intraday["slots"]:
+        if not isinstance(row, dict) or not isinstance(row.get("slot"), str):
+            continue
+        sample, expected = _sample_count(row.get("sample")), _sample_count(row.get("expected_sample"))
+        rate = _finite_number(row.get("up_rate"))
+        coverage = sample / expected if expected and sample is not None and sample <= expected else None
+        if not sample or rate is None or not 0 <= rate <= 1:
+            # The frozen screen multiplies up_rate unconditionally; null would appear as a measured 0%.
+            unavailable.append({"slot": row["slot"], "status": "CANNOT_CONFIRM",
+                                "reason": "INTRADAY_RATE_DENOMINATOR_OR_UP_RATE_UNAVAILABLE",
+                                "coverage_rate": coverage, "up_rate": None,
+                                "sample": sample, "expected_sample": expected,
+                                "stage_evidence": {
+                                    **{key: row[key] for key in ("status", "trade_date", "cutoff", "cutoff_at",
+                                       "data_origin", "market_evidence", "cannot_confirm", "summary") if key in row},
+                                    "reported_coverage_rate": _finite_number(row.get("coverage_rate")),
+                                }})
+            continue
+        settled.append({**row, "sample": sample, "expected_sample": expected, "coverage_rate": coverage,
+                        "up_rate": rate, "avg": _finite_number(row.get("avg")),
+                        "median": _finite_number(row.get("median")), "deep_loss_5": _sample_count(row.get("deep_loss_5")),
+                        "drift_minutes": _finite_number(row.get("drift_minutes"))})
+    missing = list(dict.fromkeys([*intraday.get("missing_slots", []), *(row["slot"] for row in unavailable)]))
+    diagnostics = [*intraday.get("read_diagnostics", []), *unavailable]
+    return {**report, "intraday_research": {**intraday, "slots": settled,
+                                            "missing_slots": sorted(missing), "read_diagnostics": diagnostics}}
 
 
 def _catalog_date(raw: str) -> str:
@@ -167,8 +216,8 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         reads = publication_reads(publication_index, target_date, publication_id)
         if native:
             complete = rec["payload"] if rec and rec["status"] == "GENERATED" else None
-            return {**workflow_reads(publication_index, target_date, publication_id).review(complete),
-                    "plan_run_id": rec["plan_run_id"] if rec else None, "slot_executions": slots,
+            report = _review_slot_metrics(workflow_reads(publication_index, target_date, publication_id).review(complete))
+            return {**report, "plan_run_id": rec["plan_run_id"] if rec else None, "slot_executions": slots,
                     "data": rec["payload"] if rec else {}}
         if reads:
             complete = rec["payload"] if rec and rec["status"] == "GENERATED" else None

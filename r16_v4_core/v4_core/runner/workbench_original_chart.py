@@ -1,0 +1,158 @@
+"""Admit original D35C overlays against the exact published chart rows."""
+
+from hashlib import sha256
+import json
+import math
+from pathlib import Path
+import re
+
+from v4_core.contracts.workbench import SAFETY_FLAGS
+from v4_core.contracts.workflows import SHA256
+from v4_core.publications import read_json_file
+
+
+ORIGINAL_MARK_SCHEMA = "V4_WORKBENCH_ORIGINAL_D35C_MARKS_V1"
+ORIGINAL_FORMULA_SHA256 = "d35c9a30d7133420272ee5a2014f67ce64c0c7cd5a5ef9c16b846c025e2a05ac"
+ORIGINAL_ENGINE_SHA256 = "ae4243ec9582055fb6f2ee796978ad20e17f9dee7a56388063cbdbcb56ef0d1c"
+CHART_FIELDS = ("open", "high", "low", "close", "volume")
+LINE_NAMES = {"白线", "黄线"}
+TEXT_STYLES = {"COLORRED", "COLORGREEN", "COLORYELLOW", "COLORFFFFFF", "COLORFF00FF"}
+_DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def _compact_sha(value):
+    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return sha256(raw.encode()).hexdigest()
+
+
+def chart_rows_sha256(bars):
+    return _compact_sha([
+        {"trade_date": bar["trade_date"].replace("-", ""), **{key: float(bar[key]) for key in CHART_FIELDS}}
+        for bar in bars
+    ])
+
+
+def read_original_bundle(data_root, day, digest):
+    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+        raise ValueError("WORKBENCH_D35C_BUNDLE_SHA256_INVALID")
+    relative = Path("native_inputs") / day / "staged" / (digest + ".json")
+    bundle, observed = read_json_file(data_root, relative)
+    if observed != digest:
+        raise ValueError("WORKBENCH_D35C_BUNDLE_SHA256_MISMATCH")
+    return bundle
+
+
+def _decimal(value):
+    if not isinstance(value, str) or len(value) > 64 or not _DECIMAL.fullmatch(value.strip()):
+        return False
+    number = float(value)
+    mantissa = re.split("[eE]", value, maxsplit=1)[0]
+    return math.isfinite(number) and (number != 0 or not re.search("[1-9]", mantissa))
+
+
+def _valid_marks(marks, dates):
+    if not isinstance(marks, list) or len(marks) > len(dates) * 22:
+        return False
+    seen = set()
+    for mark in marks:
+        if not isinstance(mark, dict):
+            return False
+        day, key = mark.get("trade_date"), mark.get("id")
+        kind, text, styles = mark.get("kind"), mark.get("payload"), mark.get("styles")
+        if (not isinstance(day, str) or day not in dates or type(key) is not int or not 1 <= key <= 22
+                or not _decimal(mark.get("y")) or not isinstance(text, str) or not isinstance(styles, list)):
+            return False
+        icon = kind == "DRAWICON" and text in {"1", "2"} and not styles
+        note = (kind == "DRAWTEXT" and 1 <= len(text) <= 24 and len(styles) == 1
+                and isinstance(styles[0], str) and styles[0] in TEXT_STYLES)
+        if not (icon or note) or (day, key) in seen:
+            return False
+        seen.add((day, key))
+    return True
+
+
+def _valid_lines(lines, dates):
+    if not isinstance(lines, dict) or lines.keys() != LINE_NAMES:
+        return False
+    return all(
+        isinstance(points, list) and len(points) == len(dates)
+        and all(isinstance(point, dict) and point.keys() == {"trade_date", "y"}
+                and point["trade_date"] == day and (point["y"] is None or _decimal(point["y"]))
+                for point, day in zip(points, dates))
+        for points in lines.values()
+    )
+
+
+def admit_original_d35c(data_root, day, refs, histories, candidates, price_basis, volume_basis):
+    pin = refs["original_d35c"]["sha256"]
+    bundle = read_original_bundle(data_root, day, pin)
+    evaluation = refs.get("formula_evaluation", {})
+    expected = {
+        "schema": ORIGINAL_MARK_SCHEMA, "formula_sha256": ORIGINAL_FORMULA_SHA256,
+        "engine_sha256": ORIGINAL_ENGINE_SHA256, "source_date": day, "historical_PIT": False,
+        "price_basis": price_basis, "volume_basis": volume_basis, **SAFETY_FLAGS,
+    }
+    for field, key in (("generation", "numeric_generation"), ("input_sha256", "numeric_input_sha256"),
+                       ("formula_group_sha256", "sha256"), ("engine_sha256", "parser_sha256")):
+        value = evaluation.get(key)
+        if not isinstance(value, str) or not SHA256.fullmatch(value) or bundle.get(field) != value:
+            raise ValueError("WORKBENCH_D35C_NUMERIC_IDENTITY_MISMATCH")
+    for field, key in (("numeric_manifest", "numeric_manifest_sha256"), ("selector", "numeric_selector_sha256"),
+                       ("snapshot", "adjusted_history_sha256")):
+        ref, value = bundle.get(field), evaluation.get(key)
+        if (not isinstance(value, str) or not SHA256.fullmatch(value)
+                or not isinstance(ref, dict) or ref.get("sha256") != value):
+            raise ValueError("WORKBENCH_D35C_NUMERIC_IDENTITY_MISMATCH")
+    if (price_basis != f"QFQ_ASOF_{day.replace('-', '')}" or volume_basis != "QFQ_EVENT_VOLUME"
+            or any(bundle.get(key) != value for key, value in expected.items())):
+        raise ValueError("WORKBENCH_D35C_BUNDLE_IDENTITY_MISMATCH")
+    items = bundle.get("items")
+    if (not isinstance(items, dict) or items.keys() != candidates
+            or bundle.get("roster_symbols_sha256") != _compact_sha(sorted(candidates))):
+        raise ValueError("WORKBENCH_D35C_ROSTER_IDENTITY_MISMATCH")
+
+    accepted, gaps = {}, []
+    for symbol, item in items.items():
+        bars = histories.get(symbol, [])[-120:]
+        dates = [bar["trade_date"].replace("-", "") for bar in bars]
+        digest = chart_rows_sha256(bars)
+        status = item.get("status") if isinstance(item, dict) else None
+        unresolved = item.get("unresolved_conditions") if isinstance(item, dict) else None
+        if (not bars or status not in ("READY", "PARTIAL_WITH_UNKNOWN")
+                or type(unresolved) is not int or not 0 <= unresolved <= len(bars) * 22
+                or (status == "READY") != (unresolved == 0)
+                or item.get("source_kind") != "DERIVED_BOUND_SELECTOR_PREFIX"
+                or not SHA256.fullmatch(str(item.get("source_sha256", "")))
+                or item.get("chart_rows_sha256") != digest
+                or not _valid_lines(item.get("lines"), dates)
+                or not _valid_marks(item.get("marks"), set(dates))):
+            gaps.append(f"WORKBENCH_D35C_CHART_UNBOUND:{symbol}")
+        else:
+            accepted[symbol] = digest
+    return {"bundle_sha256": pin, "charts": accepted}, gaps
+
+
+def original_chart_marks(data_root, day, binding, symbol, bars, display_rows):
+    charts = (binding or {}).get("charts", {})
+    if symbol not in charts or not bars or charts[symbol] != chart_rows_sha256(bars):
+        return None
+    pin = binding["bundle_sha256"]
+    try:
+        raw = read_original_bundle(data_root, day, pin)
+        item = raw["items"][symbol]
+    except (OSError, ValueError, KeyError):
+        return None
+    count = len(display_rows)
+    if count != len(bars) and item["status"] != "READY":
+        # A partial item's unresolved count belongs to its exact full chart.
+        return None
+    dates = {bar["trade_date"] for bar in display_rows}
+    return {
+        "schema": ORIGINAL_MARK_SCHEMA, "formula_sha256": ORIGINAL_FORMULA_SHA256,
+        "engine_sha256": ORIGINAL_ENGINE_SHA256, "status": item["status"],
+        "unresolved_conditions": item["unresolved_conditions"],
+        "sidecar": {"path": f"v4_core://native_inputs/{day}/staged/{pin}.json", "sha256": pin},
+        "source_sha256": item["source_sha256"], "chart_rows_sha256": chart_rows_sha256(display_rows),
+        "marks": [mark for mark in item["marks"] if mark["trade_date"] in dates],
+        "lines": {name: points[-count:] for name, points in item["lines"].items()},
+    }

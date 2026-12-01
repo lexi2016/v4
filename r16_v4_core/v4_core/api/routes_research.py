@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Query
 
+from v4_core.api.mapping_catalog import native_mapping_catalog
 from v4_core.api.workflows import manager_envelope, stock_symbol, workflow_reads
 from v4_core.api.vertical import publication_reads
 from v4_core.strategies.manager_us.common import membership
@@ -427,6 +428,11 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         offset: int = Query(default=0),
         limit: int = Query(default=100),
     ):
+        if native:
+            if offset < 0 or not 1 <= limit <= 200 or len(q or "") > 128:
+                raise HTTPException(422, "NATIVE_MAPPING_CATALOG_QUERY_INVALID")
+            publications = publication_index.native if publication_index is not None else None
+            return native_mapping_catalog(publications, q, research_use, offset, limit)
         items = store.query_research_materials(source_type="us_mapping", q=q, limit=limit)
         return {
             "query": {"q": q, "research_use": research_use, "offset": offset, "limit": limit},
@@ -948,6 +954,19 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         cursor: str | None = Query(default=None),
         limit: int = Query(default=50),
     ):
+        if native:
+            # SQLite material summaries do not bind an original mentions.csv archive.
+            return {
+                "schema_version": "v4.wechat_mentions.stage_a.v1", "status": "NOT_INDEXED",
+                "query": {"record_id": None, "date": date, "date_basis": "article",
+                          "market": market, "q": (q or "").strip(), "limit": limit},
+                "date_basis": "article", "article_date": date, "timezone": "Asia/Shanghai",
+                "record_id": None, "record_ids": [], "material": None, "materials": [],
+                "items": [], "rows": [], "total": 0, "returned": 0, "next_cursor": None,
+                "counts": None, "provenance": [], "summary_status": None,
+                "cannot_confirm": ["NATIVE_WECHAT_STAGE_A_ARCHIVE_NOT_BOUND"],
+                "RESEARCH_ONLY": True, "WATCH_ONLY": True, "NO_BUY_GATE": True, **_NO_SIDE_EFFECTS,
+            }
         items = store.query_research_materials(source_type="wechat", trade_date=date, market=market, q=q, limit=limit)
         return {"date": date, "date_basis": date_basis, "status": "READY", "items": items, "cursor": cursor}
 

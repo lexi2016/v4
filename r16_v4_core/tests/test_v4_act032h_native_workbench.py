@@ -203,3 +203,69 @@ def test_rank_keeps_exact_percentage_order_before_turnover(home):
     native = NativePublications(home.data_dir, home.logs_dir).read(DAY, native_workbench.KIND, native_workbench.SLOT)
     assert result["status"] == "READY"
     assert [r["symbol"] for r in native["payload"]["top200"][:3]] == [PEER, "600001.SH", "600000.SH"]
+
+
+def test_original_d35c_overlay_binds_source_roster_chart_identity_and_exact_bars(home):
+    from v4_core.runner.workbench_original_chart import (
+        ORIGINAL_ENGINE_SHA256, ORIGINAL_FORMULA_SHA256, ORIGINAL_MARK_SCHEMA, chart_rows_sha256,
+    )
+
+    payload = _close_input()
+    payload["history_price_basis"] = "QFQ_ASOF_20261130"
+    payload["history_volume_basis"] = "QFQ_EVENT_VOLUME"
+    refs = payload["source_refs"]
+    refs["history"] = {"sha256": "d" * 64, "provenance": "fixture QFQ"}
+    refs["formula_evaluation"].update(numeric_generation="e" * 64, numeric_input_sha256="f" * 64,
+                                      numeric_manifest_sha256="1" * 64, numeric_selector_sha256="2" * 64,
+                                      parser_sha256=ORIGINAL_ENGINE_SHA256)
+    bundle = {
+        "schema": ORIGINAL_MARK_SCHEMA, "formula_sha256": ORIGINAL_FORMULA_SHA256,
+        "engine_sha256": ORIGINAL_ENGINE_SHA256, "source_date": DAY,
+        "generation": "e" * 64, "input_sha256": "f" * 64, "formula_group_sha256": "b" * 64,
+        "numeric_manifest": {"sha256": "1" * 64}, "selector": {"sha256": "2" * 64},
+        "snapshot": {"sha256": "a" * 64}, "price_basis": payload["history_price_basis"],
+        "volume_basis": payload["history_volume_basis"], "historical_PIT": False,
+        "RESEARCH_ONLY": True, "production_allowed": False, "buy_gate_updated": False, "orders_sent": False,
+        "roster_symbols_sha256": sha256(json.dumps(sorted((STOCK, PEER)), separators=(",", ":")).encode()).hexdigest(),
+        "items": {},
+    }
+    compact = DAY.replace("-", "")
+    earlier = {**payload["history"][STOCK][0], "trade_date": "2026-11-27", "volume": 90}
+    payload["history"][STOCK].insert(0, earlier)
+    for symbol in (STOCK, PEER):
+        bars = payload["history"][symbol]
+        dates = [row["trade_date"].replace("-", "") for row in bars]
+        lines = {key: [{"trade_date": day, "y": point} for day in dates]
+                 for key, point in (("白线", "10.1"), ("黄线", "10.2"))}
+        bundle["items"][symbol] = {
+            "status": "READY", "unresolved_conditions": 0, "source_kind": "DERIVED_BOUND_SELECTOR_PREFIX",
+            "source_sha256": "3" * 64, "chart_rows_sha256": chart_rows_sha256(bars),
+            "marks": [{"trade_date": compact, "id": 1, "kind": "DRAWICON", "styles": [], "payload": "1", "y": "9.4"}],
+            "lines": lines,
+        }
+    # A valid original bundle for a viewport with one mismatched series leaves that overlay unavailable.
+    bundle["items"][PEER]["chart_rows_sha256"] = "4" * 64
+    artifact = _stage(home, bundle)
+    refs["original_d35c"] = {"sha256": artifact, "provenance": "fixture original main chart"}
+    digest = _stage(home, payload)
+    result = _materialize(home, digest)
+    assert result["status"] == "PARTIAL"
+    assert result["cannot_confirm"] == [f"WORKBENCH_D35C_CHART_UNBOUND:{PEER}"]
+    with TestClient(create_app(config=home, default_ui_compat=True)) as api:
+        base = f"/api/v4/research/workbench/days/{DAY}/formula-daily-k"
+        full = api.get(f"{base}/{STOCK}").json()
+        cropped = api.get(f"{base}/{STOCK}", params={"limit": 1}).json()
+        peer = api.get(f"{base}/{PEER}").json()
+        marks = full["original_marks"]
+        assert marks["sidecar"]["sha256"] == artifact
+        assert marks["lines"]["白线"][-1] == {"trade_date": compact, "y": "10.1"}
+        assert marks["lines"]["黄线"][-1] == {"trade_date": compact, "y": "10.2"}
+        assert marks["marks"][0]["payload"] == "1"
+        for key in ("symbol", "source_date", "generation", "input_sha256", "numeric_manifest",
+                    "selector", "snapshot", "formula_group_sha256", "price_basis", "volume_basis"):
+            assert marks[key] == full[key]
+        assert len(cropped["original_marks"]["lines"]["白线"]) == len(cropped["rows"]) == 1
+        assert "original_marks" not in peer and peer["status"] == "READY"
+        staged = home.data_dir / "native_inputs" / DAY / "staged" / (artifact + ".json")
+        staged.write_bytes(b"{}")
+        assert "original_marks" not in api.get(f"{base}/{STOCK}").json()

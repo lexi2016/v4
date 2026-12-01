@@ -663,17 +663,11 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         formula_days = list_formula_days(formula_root)
         sqlite_dates = {source_date for source_date in store.list_workbench_dates() if _canonical_source_date(source_date)}
         workbench_days = {}
-        native_days = {}
         if default_ui_compat:
             for day in publication_index.native.dates_for(workbench_native.KIND, workbench_native.SLOT):
                 if record := workbench_native.read_workbench(publication_index, day):
                     workbench_days[day] = workbench_native.day_identity(record)
-            for day in publication_index.native.dates_for("pool", "d1"):
-                if day not in formula_days and day not in sqlite_dates:
-                    record = publication_index.native.read(day, "pool", "d1")
-                    if record is not None:
-                        native_days[day] = record["publication_id"]
-        dates = sorted(sqlite_dates | formula_days.keys() | native_days.keys() | workbench_days.keys(), reverse=True)
+        dates = sorted(sqlite_dates | formula_days.keys() | workbench_days.keys(), reverse=True)
         days = []
         for source_date in dates:
             if native_day := workbench_days.get(source_date):
@@ -696,7 +690,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                 "source_date": source_date,
                 "observation_date": observation_date,
                 "observation_date_basis": "NEXT_WEEKDAY_PROJECTION",
-                "revision": native_days.get(source_date, SQLITE_CURRENT_REVISION),
+                "revision": SQLITE_CURRENT_REVISION,
             })
         return {"dates": dates, "rows": [{"source_date": d} for d in dates], "count": len(dates), "days": days}
 

@@ -185,13 +185,14 @@ def test_prepared_d1_remains_preview_only_and_same_input_can_publish_at_open(cap
             "cannot_confirm": ["NATIVE_D1_OWNER_SOURCE_UNAVAILABLE"],
         }
     history = client.get("/api/v4/research/workbench/history").json()
-    assert history["dates"] == [DAY]
-    revision = history["days"][0]["revision"]
+    assert history["dates"] == history["days"] == []
     route = f"/api/v4/research/workbench/days/{DAY}"
-    loaded = client.get(route, params={"revision": revision})
+    loaded = client.get(route)
     assert loaded.status_code == 200
     day_model = loaded.json()
-    assert day_model["source_date"] == DAY and day_model["generation"] == revision
+    revision = day_model["generation"]
+    assert day_model["source_date"] == DAY
+    assert client.get(route, params={"revision": revision}).status_code == 200
     assert day_model["native_evidence"]["execution_mode"] == PREPARED_MODE
     assert day_model["native_evidence"]["pools"][HK] == {"row_count": 100, "status": "READY"}
     assert day_model["rows"] == [] and day_model["formula_groups"]["group_counts"] == {"b23_entry": None, "pb2_confirm": None}

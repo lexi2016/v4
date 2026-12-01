@@ -138,7 +138,14 @@ def test_native_assembled_workflows_and_aliases(tmp_path):
     assert cards["publication_id"] == lane["publication_id"] and cards["items"][0]["card_id"] == "native-1"
     reviews = [client.get("/api/v4/review", params={"date": value}).json() for value in (day, "20261130")]
     assert reviews[0] == reviews[1]
-    assert len(reviews[0]["intraday_research"]["slots"]) == 6
+    intraday = reviews[0]["intraday_research"]
+    clocks = ["09:25", "09:35", "10:00", "11:30", "14:00", "15:00"]
+    assert intraday["slots"] == [] and intraday["missing_slots"] == clocks
+    assert [row["slot"] for row in intraday["read_diagnostics"]] == clocks
+    assert all(row["status"] == "CANNOT_CONFIRM" and row["up_rate"] is None and row["coverage_rate"] is None
+               and row["stage_evidence"]["status"] == "READY" and row["stage_evidence"]["trade_date"] == day
+               and row["stage_evidence"]["reported_coverage_rate"] == 0.75
+               and row["stage_evidence"]["summary"] == "只读阶段证据" for row in intraday["read_diagnostics"])
     assert reviews[0]["market_reviews"]["A"]["replay_model"]["universe_scope"] == "FORMAL_POOL_PROXY"
     for same_day in (day, "20261130"):
         alias = client.get(f"/api/v4/manager-workbench/reviews/{same_day}").json()

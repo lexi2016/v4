@@ -8,6 +8,7 @@ from v4_core.contracts.workbench import CONTEXT_SLOT, FORMULA_LABELS, KIND, SAFE
 from v4_core.contracts.workflows import ZONE
 from v4_core.publications import read_json_file
 from v4_core.runner.state import json_bytes
+from v4_core.runner.workbench_original_chart import original_chart_marks
 
 
 def read_workbench(index, source_date, revision=None):
@@ -174,12 +175,18 @@ def native_daily_chart(index, record, symbol, limit):
         return result
     if observed != digest or history["symbol"] != symbol:
         return result
-    return {**identity, "schema": "V4_WORKBENCH_DAILY_K_V1", "status": "READY", "symbol": symbol,
-            "selector": day["source_close_reference"]["selector"], "snapshot": day["source_close_reference"]["snapshot"],
-            "formula_group_sha256": day["formula_groups"]["artifact"]["sha256"], "price_basis": basis,
-            "volume_basis": "QFQ_EVENT_VOLUME", "historical_PIT": False,
-            "rows": [{**row, "trade_date": row["trade_date"].replace("-", "")}
-                     for row in history["rows"][-max(1, min(120, limit)):]], **SAFETY_FLAGS}
+    full_rows = history["rows"][-120:]
+    display_rows = [{**row, "trade_date": row["trade_date"].replace("-", "")}
+                    for row in full_rows[-max(1, min(120, limit)):]]
+    chart_bindings = {"symbol": symbol, "selector": day["source_close_reference"]["selector"],
+                      "snapshot": day["source_close_reference"]["snapshot"],
+                      "formula_group_sha256": day["formula_groups"]["artifact"]["sha256"], "price_basis": basis,
+                      "volume_basis": "QFQ_EVENT_VOLUME"}
+    original = original_chart_marks(index.native.root, record["trade_date"], payload.get("original_d35c"),
+                                    symbol, full_rows, display_rows)
+    return {**identity, **chart_bindings, "schema": "V4_WORKBENCH_DAILY_K_V1", "status": "READY",
+            "historical_PIT": False, "rows": display_rows,
+            **({"original_marks": {**identity, **chart_bindings, **original}} if original else {}), **SAFETY_FLAGS}
 
 
 def read_hk_checkpoint(native, record, symbol):

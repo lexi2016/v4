@@ -20,6 +20,7 @@ from v4_core.qfq.engine import ex_rights_reference_close
 from v4_core.runner.native_capture import _read_local
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.state import ConcurrentHistoryChange, file_identity, json_bytes, publish_json, writer_lease
+from v4_core.runner.workbench_original_chart import admit_original_d35c
 from v4_core.strategies.workbench_score import score_symbol_from_bars
 
 INPUT_SCHEMA = "v4.native_workbench_session_input.v1"
@@ -201,6 +202,12 @@ def prepare_workbench_product(cfg, day, value, source_sha):
     observation, refs, rows, counts, top200, names, histories, nominal, eligible, close_reference = _validate_input(value, day)
     if value.get("history_price_basis", "RAW") != "RAW" and "history" not in refs:
         raise ValueError("WORKBENCH_ADJUSTED_HISTORY_SOURCE_UNBOUND")
+    basis = value.get("history_price_basis", "RAW")
+    volume_basis = value.get("history_volume_basis", "SHARES")
+    marks, mark_gaps = None, []
+    if "original_d35c" in refs:
+        marks, mark_gaps = admit_original_d35c(cfg.data_dir, day, refs, histories,
+                                             {row["symbol"] for row in rows}, basis, volume_basis)
     assert_disk_space(cfg.base_dir, cfg.min_free_gib)
     checkpoint_root = cfg.data_dir / "workbench_history"
     lock = checkpoint_root / ".r16-writer.lock"
@@ -214,8 +221,6 @@ def prepare_workbench_product(cfg, day, value, source_sha):
             except HistoryDependencyMoved as exc:
                 history_gaps[symbol] = str(exc)
     group_gaps = [] if all(counts.values()) else ["WORKBENCH_REQUIRED_FORMULA_GROUPS_UNAVAILABLE"]
-    basis = value.get("history_price_basis", "RAW")
-    volume_basis = value.get("history_volume_basis", "SHARES")
     scores = (_materialize_scores(day, rows, histories, outcomes)
               if basis == f"QFQ_ASOF_{day.replace('-', '')}" and volume_basis == "QFQ_EVENT_VOLUME" else {})
     payload = {"schema": "v4.native_workbench_day.v1", "observation_date": observation, "rows": rows,
@@ -224,8 +229,11 @@ def prepare_workbench_product(cfg, day, value, source_sha):
                "history_price_basis": basis, "history_volume_basis": volume_basis,
                "close_reference": close_reference, "daily_scores": scores,
                "directory_count": nominal, "eligible_count": eligible, "source_refs": refs,
-               "status": "PARTIAL" if group_gaps or history_gaps else "READY",
-               "cannot_confirm": group_gaps + list(history_gaps.values()), **SAFETY_FLAGS}
+               "status": "PARTIAL" if group_gaps or history_gaps or mark_gaps else "READY",
+               "cannot_confirm": group_gaps + list(history_gaps.values()) + mark_gaps, **SAFETY_FLAGS}
+    if marks is not None:
+        payload["original_d35c"] = {**marks, "charts": {symbol: digest for symbol, digest in marks["charts"].items()
+                                                       if symbol in outcomes}}
     return payload, {symbol: state for symbol, (state, _) in outcomes.items()}
 
 
