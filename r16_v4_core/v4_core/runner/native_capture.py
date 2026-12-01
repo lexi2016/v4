@@ -16,7 +16,7 @@ from threading import Event, Lock
 from v4_core.config import V4Config, assert_disk_space
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workflows import SAFE, SHA256, STAGE_CLOCKS, ZONE, aware_timestamp, safe_record, timestamp
-from v4_core.runner.native_d1 import PREPARED_MODE, SOURCE_SCHEMA, prior_session
+from v4_core.runner.native_d1 import PREPARED_MODE, SOURCE_SCHEMA, prior_session, stage7_supplement
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.state import WriterBusy, json_bytes, publish_bytes, writer_lease
 
@@ -314,12 +314,8 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now, 
                     source_only.add(code)
                 else:
                     a_scope.setdefault(code, item)
-        supplement = publications.read(day, "pool", "d1_stage7")
-        supplement_body = supplement["payload"] if supplement else {}
-        if (supplement_body.get("schema") == "v4.native_d1_stage7_supplement.v1"
-                and supplement_body.get("trade_date") == day
-                and supplement_body.get("base_publication_id") == pool["publication_id"]):
-            source_only.update(item["symbol"] for item in supplement_body["pool"]["rows"])
+        if supplement := stage7_supplement(pool, publications.read(day, "pool", "d1_stage7")):
+            source_only.update(item["symbol"] for item in supplement["rows"])
         excluded_source_only = len(source_only - a_scope.keys())
         a_rows = list(a_scope.values())[:STAGE_SNAPSHOT_A_LIMIT]
         hk = groups.get("hk_connect_pool") or {}

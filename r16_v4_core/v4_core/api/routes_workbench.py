@@ -384,6 +384,15 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                     pass
             return None
 
+        @router.get("/workbench/perfect-pattern")
+        def get_perfect_pattern_manifest(close_date: str):
+            publication = pattern_publication(close_date)
+            if publication is None:
+                return {"status": "CANNOT_CONFIRM", "reason": "PERFECT_PATTERN_EXACT_ARTIFACT_UNAVAILABLE"}
+            manifest = publication["manifest"]
+            return {**manifest["view"], "files": manifest["files"],
+                    "original_base": f"/api/v4/research/workbench/days/{close_date}/perfect-pattern/original"}
+
         @router.get(pattern_path, response_class=HTMLResponse)
         def get_perfect_pattern(source_date: str, observation_date: str | None = Query(default=None)):
             publication = pattern_publication(source_date, observation_date)

@@ -11,7 +11,7 @@ from v4_core.read_models.manager_evidence import manager_close_review, screen_di
 from v4_core.read_models.vertical import VerticalReads
 from v4_core.read_models.workbench_native import read_workbench
 from v4_core.read_models.review_evidence import bind_hk_close_observation, summarize_hk_review
-from v4_core.runner.native_d1 import POOL_MARKETS, STAGE7_POOL
+from v4_core.runner.native_d1 import POOL_MARKETS, STAGE7_POOL, stage7_supplement
 from v4_core.runner.schedule import MAIN_STAGES
 
 READ_ONLY = {**SAFE, "RESEARCH_ONLY": True, "write_performed": False}
@@ -74,17 +74,12 @@ class WorkflowReads:
         groups = payload["pools"]
         rejected, gaps = payload.get("rejected_pools", {}), payload["cannot_confirm"]
         supplement = owned_pools.get("d1_stage7")
-        supplement_body = supplement["payload"] if supplement else {}
-        attached = (record["execution_mode"] == "NATURAL" and STAGE7_POOL not in groups
-                    and supplement_body.get("schema") == "v4.native_d1_stage7_supplement.v1"
-                    and supplement_body.get("trade_date") == self.day
-                    and supplement_body.get("base_publication_id") == record["publication_id"])
+        attached = stage7_supplement(record, supplement)
         if attached:
-            stage7 = supplement_body["pool"]
-            groups = {**groups, STAGE7_POOL: stage7}
+            groups = {**groups, STAGE7_POOL: attached}
             rejected = {key: value for key, value in rejected.items() if key != STAGE7_POOL}
             gaps = [gap for gap in gaps if gap.partition(":")[0] != STAGE7_POOL]
-            gaps.extend(f"{STAGE7_POOL}:{gap}" for gap in stage7["cannot_confirm"])
+            gaps.extend(f"{STAGE7_POOL}:{gap}" for gap in attached["cannot_confirm"])
         start = offset if offset > 0 else max(0, (page - 1) * limit)
         all_rows, market_rows, pools, pool_pages = [], {"A": {}, "HK": {}}, [], {}
         name_records = {}

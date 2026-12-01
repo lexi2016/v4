@@ -329,6 +329,15 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             return result
         target_date = date or (store.list_run_dates()[0] if store.list_run_dates() else dt_date.today().isoformat())
         iso_date = normalize_iso_date(target_date)
+        if native:
+            from v4_core.runner.preopen_board_gate import read_gate
+
+            facts = getattr(request.app.state, "runtime_identity", None) or {}
+            preopen = read_gate(request.app.state.config.logs_dir, iso_date,
+                                release_seal=facts.get("release_manifest_sha256"),
+                                commit=facts.get("candidate_commit_sha"))
+        else:
+            preopen = None
         runs = store.list_task_runs(iso_date)
         slots = {s["slot_id"]: s for s in store.get_slot_executions(target_date)}
         a_bars = store.get_date_bars("A", iso_date, table="daily_bars")
@@ -394,6 +403,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             },
             "slots": timeline_nodes,
             "task_runs": runs,
+            "preopen_board_gate": preopen,
             "market_evidence": {
                 "A": {"status": "READY" if a_bars else "EMPTY", "bar_count": len(a_bars)},
                 "HK": {"status": "READY" if hk_bars else "CANNOT_CONFIRM", "bar_count": len(hk_bars)},

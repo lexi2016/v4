@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from io import StringIO
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import json
 import math
 
@@ -33,6 +33,7 @@ _V192_SOURCE = "FMLA04_V192_CANONICAL_CANDIDATE"
 _HK_MODEL_SHA = "3b0d5d5239342439cabf25b30012365a64d78839bc3cd4d90bad7be6ff4aaa07"
 SOURCE_SCHEMA = "v4.d1.source_inputs.v1"
 PREPARED_MODE = "PREPARED_D1"
+STAGE7_CARRY_SCHEMA = "v4.native_d1_stage7_carry.v1"
 _FUPAN_COMPONENTS = frozenset({"anchor_role", "theme_stocks", "prior_plan", "intraday_handoff"})
 # Frozen automatic review rule: base 50 + role increment + observation-group increment.
 _FUPAN_ROLE_ADDITIONS = {"leader": 36 + 18, "capacity_anchor": 28 + 18, "rear_row": 12 - 6, "risk_anchor": -18 - 16}
@@ -60,6 +61,71 @@ def prior_session(target: str, calendar: dict) -> str:
     if calendar.get("sessions") != expected:
         raise ValueError("D1_MARKET_CALENDAR_NOT_CONSECUTIVE")
     return prior
+
+
+def next_stage7_calendar(prior: str, path: Path, expected_sha: str) -> dict:
+    """Derive the next A session only from the pinned exchange calendar."""
+    start = date.fromisoformat(prior)
+    if path.resolve() != path or not path.is_file() or path.stat().st_size > 256 * 1024:
+        raise ValueError("D1_STAGE7_CALENDAR_UNAVAILABLE")
+    raw = path.read_bytes()
+    if sha256(raw).hexdigest() != _digest(expected_sha):
+        raise ValueError("D1_STAGE7_CALENDAR_DIGEST_MISMATCH")
+    calendar = json.loads(raw)
+    if (calendar.get("schema_version") != "v3_5.market_calendar_2026.v1"
+            or calendar.get("timezone") != "Asia/Shanghai" or calendar.get("year") != start.year):
+        raise ValueError("D1_STAGE7_CALENDAR_COVERAGE_UNAVAILABLE")
+    holidays = [(date.fromisoformat(period["start"]), date.fromisoformat(period["end"]))
+                for period in calendar["markets"]["a_share"]["holiday_periods"]]
+
+    def is_session(day):
+        return day.weekday() < 5 and not any(left <= day <= right for left, right in holidays)
+
+    if not is_session(start):
+        raise ValueError("D1_STAGE7_SOURCE_DATE_NOT_A_SESSION")
+    sessions = [{"trade_date": prior, "is_session": True}]
+    for offset in range(1, 11):
+        current = start + timedelta(days=offset)
+        if current.year != start.year:
+            break
+        target = current.isoformat()
+        available = is_session(current)
+        sessions.append({"trade_date": target, "is_session": available})
+        if available:
+            return {"prior_session": prior, "target_date": target, "source_sha256": expected_sha, "sessions": sessions}
+    raise ValueError("D1_STAGE7_NEXT_SESSION_UNAVAILABLE")
+
+
+def stage7_supplement(base: dict, supplement: dict | None) -> dict | None:
+    """Attach a narrow Stage7 publication without updating the base D-1 pointer."""
+    if supplement is None or STAGE7_POOL in base["payload"]["pools"]:
+        return None
+    body = supplement["payload"]
+    day = base["trade_date"]
+    if supplement["trade_date"] != day or body.get("trade_date") != day:
+        return None
+    pool = body.get("pool")
+    if not isinstance(pool, dict) or pool.get("market") != "A" or not pool.get("rows"):
+        return None
+    if (body.get("schema") == "v4.native_d1_stage7_supplement.v1" and base["execution_mode"] == "NATURAL"
+            and body.get("base_publication_id") == base["publication_id"]):
+        return pool
+    if body.get("schema") != STAGE7_CARRY_SCHEMA or supplement["execution_mode"] != PREPARED_MODE:
+        return None
+    signal = body.get("signal_date")
+    binding = pool.get("source_binding", {})
+    if (not isinstance(signal, str) or signal >= day or binding.get("role") != STAGE7_ROLE
+            or binding.get("target_date") != day or binding.get("signal_date") != signal
+            or binding.get("source_sha256") != body.get("stage7_source_sha256")
+            or not SHA256.fullmatch(str(binding.get("raw_receipt_sha256", "")))
+            or not isinstance(binding.get("raw_run_id"), str) or not binding["raw_run_id"]
+            or not all(SHA256.fullmatch(str(body.get(key, "")))
+                       for key in ("stage7_source_sha256", "stage_publication_id"))
+            or any(row.get("market") != "A" or row.get("signal_date") != signal
+                   or row.get("target_date") != day or row.get("stage_selection_eligible") is not False
+                   for row in pool["rows"])):
+        return None
+    return pool
 
 
 def _bytes(group: dict, field: str, digest_field: str) -> bytes:
@@ -338,7 +404,8 @@ def stage7_review_pool(day: str, prior: str, source: dict, source_sha: str, cale
     artifact_sha = evidence["artifact_ref"]["sha256"]
     manifest_sha = evidence["manifest_ref"]["sha256"]
     candidates = group["candidate_rows"]
-    if (source.get("role") != "stage/STAGE_1445_1500" or aware_timestamp(group["cutoff_at"]) != end
+    if (prior_session(day, calendar) != prior or source.get("trade_date") != prior
+            or source.get("role") != "stage/STAGE_1445_1500" or aware_timestamp(group["cutoff_at"]) != end
             or group["status"] not in {"READY", "PARTIAL"} or not safe_record(group)
             or not all(SHA256.fullmatch(value) for value in (source_sha, artifact_sha, manifest_sha))
             or not isinstance(candidates, list) or not candidates or len(candidates) != evidence["eligible"]
@@ -349,6 +416,7 @@ def stage7_review_pool(day: str, prior: str, source: dict, source_sha: str, cale
         code = symbol(item["symbol"], "A")
         captured = aware_timestamp(item["available_at"])
         if (code in seen or item.get("trade_date") != prior or item.get("market") != "A"
+                or item.get("stage_window_complete") is False
                 or not start <= captured <= end or item.get("raw_artifact_sha256") != artifact_sha
                 or item.get("raw_manifest_sha256") != manifest_sha):
             raise ValueError("D1_STAGE7_ROW_BINDING_INVALID")

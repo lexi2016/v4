@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta
 from hashlib import sha256
+import os
 from pathlib import Path
 
 from v4_core.config import V4Config, assert_disk_space
@@ -21,9 +22,13 @@ from v4_core.contracts.workflows import (
 from v4_core.publications import NativePublications, read_json_file
 from v4_core.read_models.manager_evidence import workbench_oversold_inputs, workbench_us_issuer_lane
 from v4_core.runner.evidence import DatedInputs, EvidenceError, FileEvidence, symbol
-from v4_core.runner.native_d1 import POOL_MARKETS as _POOL_MARKETS, PREPARED_MODE, STAGE7_POOL, build_d1, prior_session, stage7_review_pool
+from v4_core.runner.main_windows import verify_native_stage7_minutes
+from v4_core.runner.native_d1 import (
+    POOL_MARKETS as _POOL_MARKETS, PREPARED_MODE, STAGE7_CARRY_SCHEMA, STAGE7_POOL, build_d1,
+    next_stage7_calendar, prior_session, stage7_review_pool,
+)
 from v4_core.runner.native_capture import (
-    REAL_CAPTURE, futu_close_review, replay_asof, role_cutoff, validate_capture_member,
+    REAL_CAPTURE, bounded_error_reason, futu_close_review, replay_asof, role_cutoff, validate_capture_member,
 )
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.native_workbench import ROLE as WORKBENCH_ROLE, build_hk_workbench, prepare_workbench_product
@@ -429,7 +434,8 @@ class WorkflowOwner:
         payload["workbench_source_sha256s"] = {k: record["input_sha256"] for k, record in dependencies.items()}
         return payload
 
-    def _project(self, day: str, role: str, binding: dict, asof: datetime) -> tuple[str, str, dict, str]:
+    def _project(self, day: str, role: str, binding: dict, asof: datetime, *,
+                 require_stage7_raw: bool = False) -> tuple[str, str, dict, str]:
         kind, slot = role.split("/", 1)
         source, digest = self._source(day, role, binding, asof)
         if role == WORKBENCH_ROLE:
@@ -452,9 +458,12 @@ class WorkflowOwner:
                     prior = prior_session(day, calendar)
                     stage_role = "stage/STAGE_1445_1500"
                     prior_source, prior_sha = self._source(prior, stage_role, self._manifest(prior)[stage_role], asof)
-                    pools[STAGE7_POOL] = stage7_review_pool(day, prior, prior_source, prior_sha, calendar)
+                    lane = stage7_review_pool(day, prior, prior_source, prior_sha, calendar)
+                    proof = verify_native_stage7_minutes(self.inputs / prior, prior, prior_source) if require_stage7_raw else {}
+                    lane["source_binding"].update(proof)
+                    pools[STAGE7_POOL] = lane
                     rejected.pop(STAGE7_POOL, None)
-                    digest = sha256(json_bytes({"source": digest, "stage7": prior_sha})).hexdigest()
+                    digest = sha256(json_bytes({"source": digest, "stage7": prior_sha, **proof})).hexdigest()
                 except (EvidenceError, OSError, TypeError, ValueError, KeyError) as exc:
                     rejected[STAGE7_POOL] = (str(exc) if isinstance(exc, (ValueError, EvidenceError))
                                              else "D1_STAGE7_PRIOR_SESSION_SOURCE_UNAVAILABLE")
@@ -797,7 +806,7 @@ class WorkflowOwner:
         source, _ = self._source(day, role, binding, asof)
         if source.get("d1_preparation") is not True or not source.get("native_d1_inputs"):
             raise ValueError("D1_PREPARATION_SOURCE_NOT_ATTESTED")
-        kind, slot, payload, digest = self._project(day, role, binding, asof)
+        kind, slot, payload, digest = self._project(day, role, binding, asof, require_stage7_raw=True)
         payload["target_date"] = day
         payload["prepared_evidence_asof"] = asof.isoformat()
         record = self.publications.publish(day, kind, slot, payload, input_sha256=digest,
@@ -819,6 +828,32 @@ class WorkflowOwner:
         return self.publications.publish(record["trade_date"], "pool", "d1_stage7", body, input_sha256=digest,
             observed_at=asof.isoformat(), mode="BACKFILL", run_id=f"d1-stage7-{digest[:16]}",
             executed_at=executed_at.isoformat() if executed_at else None)
+
+    def _prepare_next_stage7(self, record, binding, asof):
+        day = record["trade_date"]
+        role = "stage/STAGE_1445_1500"
+        source, source_sha = self._source(day, role, binding, asof)
+        if record["input_sha256"] != source_sha or not source.get("upstream_evidence", {}).get("A"):
+            raise ValueError("D1_STAGE7_EXACT_A_MINUTE_SOURCE_UNAVAILABLE")
+        proof = verify_native_stage7_minutes(self.inputs / day, day, source)
+        calendar_path = os.getenv("V4_NATIVE_STAGE7_CALENDAR")
+        calendar_sha = os.getenv("V4_NATIVE_STAGE7_CALENDAR_SHA256")
+        if not calendar_path or not calendar_sha:
+            raise ValueError("D1_STAGE7_CALENDAR_UNAVAILABLE")
+        calendar = next_stage7_calendar(day, Path(calendar_path), calendar_sha)
+        target = calendar["target_date"]
+        require_capture_config(self.config, target, roles=frozenset({"pool/d1_stage7"}))
+        lane = stage7_review_pool(target, day, source, source_sha, calendar)
+        lane["source_binding"].update(proof)
+        observed_at = record["observed_at"]
+        carry = {
+            "schema": STAGE7_CARRY_SCHEMA, "trade_date": target, "target_date": target,
+            "signal_date": day, "stage7_source_sha256": source_sha, "stage_publication_id": record["publication_id"],
+            "prepared_evidence_asof": observed_at, "pool": lane, **SAFE,
+        }
+        digest = sha256(json_bytes(carry)).hexdigest()
+        return self.publications.publish(target, "pool", "d1_stage7", carry, input_sha256=digest,
+            observed_at=observed_at, mode=PREPARED_MODE, run_id=f"d1-stage7-{digest[:16]}")
 
     @staticmethod
     def product_status(record: dict | None) -> str:
@@ -891,7 +926,7 @@ class WorkflowOwner:
             if clock.isdecimal() and clock > bounded_clock and not standalone_disclosure:
                 continue
             try:
-                kind, slot, payload, digest = (self._project(day, role, sources[role], asof) if role in sources
+                kind, slot, payload, digest = (self._project(day, role, sources[role], asof, require_stage7_raw=mode == "NATURAL") if role in sources
                                                else self._derive_stage_role(day, role, asof, mode))
                 if kind == "observation" and mode == "NATURAL":
                     gaps[role] = "AFTERFACT_OBSERVATION_REQUIRES_EXPLICIT_BACKFILL"
@@ -905,6 +940,13 @@ class WorkflowOwner:
                     gaps[role] = "CURRENT_WINDOW_PUBLICATION_NOT_BOUND"
                     continue
                 published.append({key: record[key] for key in ("kind", "slot", "run_id", "publication_id", "input_sha256")})
+                if mode == "NATURAL" and role == "stage/STAGE_1445_1500":
+                    try:
+                        carry = self._prepare_next_stage7(record, sources[role], asof)
+                        published.append({key: carry[key] for key in
+                                          ("kind", "slot", "run_id", "publication_id", "input_sha256", "trade_date")})
+                    except (EvidenceError, OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+                        gaps["pool/d1-stage7-next"] = bounded_error_reason(exc)
                 if role == "pool/d1" and mode == "BACKFILL":
                     if supplement := self._supplement_stage7(record, payload, asof, executed_at):
                         published.append({key: supplement[key] for key in

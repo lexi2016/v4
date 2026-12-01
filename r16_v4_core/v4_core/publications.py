@@ -6,7 +6,7 @@ import re
 
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workflows import EXECUTION_MODES, NATIVE_OWNER, PRODUCTS, SAFE, SHA256, aware_timestamp, timestamp
-from v4_core.runner.native_d1 import PREPARED_MODE
+from v4_core.runner.native_d1 import PREPARED_MODE, STAGE7_CARRY_SCHEMA
 from v4_core.runner.state import json_bytes, publish_json, writer_lease
 
 _KEY = re.compile(r"[a-zA-Z0-9_-]{1,80}")
@@ -20,7 +20,11 @@ class PublicationUnavailable(ValueError):
 def _publication_instant(value, day, kind, slot, mode, payload):
     if mode == PREPARED_MODE:
         observed = aware_timestamp(value)
-        if ((kind, slot) != ("pool", "d1") or observed.date().isoformat() >= day
+        targets = (kind, slot) == ("pool", "d1") or (
+            (kind, slot) == ("pool", "d1_stage7") and payload.get("schema") == STAGE7_CARRY_SCHEMA
+            and payload.get("signal_date") == observed.date().isoformat()
+        )
+        if (not targets or observed.date().isoformat() >= day
                 or payload.get("target_date") != day
                 or aware_timestamp(payload.get("prepared_evidence_asof")) != observed):
             raise ValueError("NATIVE_D1_PREPARED_PUBLICATION_SCOPE_INVALID")

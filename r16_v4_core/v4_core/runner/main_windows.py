@@ -248,6 +248,51 @@ def _raw_cutoff_verified(rows: list[dict], source: dict, day: str, stage: str, m
     return bool(rows) and source["temporal_cutoff_safe"]
 
 
+def verify_native_stage7_minutes(root: Path, day: str, member: dict) -> dict:
+    """Reopen only this isolated session's raw owner files before a future carry."""
+    stage = "STAGE_1445_1500"
+    evidence = member["upstream_evidence"]["A"]
+    group = member["markets"]["A"]
+    artifact = evidence["artifact_ref"]
+    manifest = evidence["manifest_ref"]
+    rows, raw = _read_raw(root, day, stage, "A", artifact["sha256"])
+    require(all(ref["sha256"] == raw[name]["sha256"] and ref.get("path") == raw[name]["path"]
+                for name, ref in (("artifact", artifact), ("manifest", manifest))),
+            "D1_STAGE7_RAW_REFERENCE_MISMATCH")
+    require(raw["cutoff_at"] == "15:00:00" and raw["status"] in {"READY", "PARTIAL"}
+            and _raw_cutoff_verified(rows, raw, day, stage, "A"),
+            "D1_STAGE7_RAW_CUTOFF_UNVERIFIED")
+    raw_by_code = {_stage_symbol(row["code"], "A"): row for row in rows}
+    candidates = group["candidate_rows"]
+    require(len(raw_by_code) == len(rows) and type(raw["requested_rows"]) is int
+            and raw["requested_rows"] == evidence["requested"]
+            and len(candidates) == len(rows) == evidence["eligible"],
+            "D1_STAGE7_RAW_COVERAGE_MISMATCH")
+    for item in candidates:
+        row = raw_by_code.get(symbol(item["symbol"], "A"))
+        require(row is not None, "D1_STAGE7_RAW_SYMBOL_UNBOUND")
+        clock = aware_time(item["available_at"])
+        source_clock = aware_time(row["update_time"])
+        raw_count = row.get("source_bar_count", "")
+        require(row.get("window_start") == "14:45:00" and row.get("window_end") in {"14:59:00", "15:00:00"}
+                and row["bar_time"] == row["window_end"] and raw_count in {"15", "16"}
+                and item.get("stage_window_complete") is True and type(item.get("source_bar_count")) is int
+                and item["source_bar_count"] == int(raw_count) and clock == source_clock,
+                "D1_STAGE7_RAW_MINUTE_COVERAGE_UNVERIFIED")
+        last = _price(row.get("last_price"))
+        require(last is not None and last == _price(item.get("last_price")), "D1_STAGE7_RAW_PRICE_MISMATCH")
+        for field in ("open_price", "high_price", "low_price", "volume", "stage_window_change_pct", "stage_close_position"):
+            if item.get(field) is not None:
+                try:
+                    number, claimed = float(row.get(field)), float(item[field])
+                except (TypeError, ValueError) as exc:
+                    raise EvidenceError("D1_STAGE7_RAW_NUMERIC_MISMATCH") from exc
+                require(math.isfinite(number) and math.isclose(number, claimed, rel_tol=1e-10, abs_tol=1e-10),
+                        "D1_STAGE7_RAW_NUMERIC_MISMATCH")
+        require(not item.get("name") or item["name"] == row.get("name"), "D1_STAGE7_RAW_NAME_MISMATCH")
+    return {"raw_receipt_sha256": raw["receipt"]["sha256"], "raw_run_id": raw["run_id"]}
+
+
 def _materialize_market(
     root: Path, day: str, stage: str, market: str, owner: dict, *, isolated: set[str] | None = None,
 ) -> dict:

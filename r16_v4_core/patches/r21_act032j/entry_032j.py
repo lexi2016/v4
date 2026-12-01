@@ -189,6 +189,7 @@ def web_app(seal, release):
         "process_status": "RUNNING",
         "pid": os.getpid(),
         "candidate_commit_sha": release["candidate_commit_sha"],
+        "release_manifest_sha256": seal,
         "started_at": STARTED_AT,
     }
     app = create_app(
@@ -245,6 +246,13 @@ def observe(seal,release,local):
     folder.mkdir(mode=0o700,parents=True,exist_ok=True)
     with (folder/f"{local:%Y%m%dT%H%M%S%f}.json").open("x") as f:
         json.dump({"observed_at":local.isoformat(),"web":result,**SAFE},f,ensure_ascii=False)
+    start = local.replace(hour=7, minute=0, second=0, microsecond=0)
+    if 0 <= (local - start).total_seconds() <= 119:
+        from v4_core.runner.preopen_board_gate import run_gate
+
+        run_gate(HOME / "logs", release["trade_date"], release.get("preopen_browser", {}),
+                 release_seal=seal, commit=release["candidate_commit_sha"],
+                 protected_roots=release["protected_roots"])
 
 
 def main():
@@ -266,8 +274,16 @@ def main():
     os.environ.pop("V4_NATIVE_ZSXQ_CONFIG_SHA256", None)
     os.environ.pop("V4_NATIVE_FUTU_STAGE_SNAPSHOT", None)
     os.environ.pop("V4_SHARED_PERFECT_PATTERN_ROOT", None)
+    os.environ.pop("V4_NATIVE_STAGE7_CALENDAR", None)
+    os.environ.pop("V4_NATIVE_STAGE7_CALENDAR_SHA256", None)
     if actor == "dispatch" and release.get("futu_stage_snapshot") is True:
         os.environ["V4_NATIVE_FUTU_STAGE_SNAPSHOT"] = "1"
+    if actor == "dispatch" and release.get("stage7_calendar"):
+        calendar = "rollout/stage7-a-calendar.json"
+        if release["files"].get(calendar) != release["stage7_calendar"]:
+            raise SystemExit("ACT032J_STAGE7_CALENDAR_UNSEALED")
+        os.environ["V4_NATIVE_STAGE7_CALENDAR"] = str(ROOT / calendar)
+        os.environ["V4_NATIVE_STAGE7_CALENDAR_SHA256"] = release["stage7_calendar"]
     if actor == "dispatch" and release.get("zsxq_config_sha256"):
         config = "release_home/data/native_inputs/zsxq-collector.json"
         if release["files"].get(config) != release["zsxq_config_sha256"]:
