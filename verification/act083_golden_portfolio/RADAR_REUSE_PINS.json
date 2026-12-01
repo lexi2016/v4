@@ -1,0 +1,10 @@
+{
+  "predecessor": {
+    "today.py": "62fc9557774894bb87c55d9753af897ae8123fd7b8a650829491824a0a9cd7eb",
+    "run_today.py": "15c9ec12465d7894a4e3b571ea331af445dad662bf289b8e1d2bc4efae709018",
+    "rules.py": "06b7186eb985b70addf829744de281fe6d274b9b95fc1a823798917f1449f6e1"
+  },
+  "current": {
+    "golden.py": "832768d8af40f65941c4fb95bda29d4fc878d9b60a2dd6ae2776b8d33e273b0a"
+  }
+}
