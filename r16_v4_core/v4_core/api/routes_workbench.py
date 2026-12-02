@@ -553,11 +553,11 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                 except PublicationUnavailable as exc:
                     raise revision_unavailable(source_date) from exc
             if binding := composite_binding(source_date, revision):
-                return workbench_native.native_daily_chart(publication_index, daily_product(binding, source_date),
+                return workbench_native.native_daily_chart(publication_index.native.root, daily_product(binding, source_date),
                                                           canon, limit, binding)
             record = workbench_native.read_workbench(publication_index, source_date, revision)
             if record is not None:
-                return workbench_native.native_daily_chart(publication_index, record, canon, limit)
+                return workbench_native.native_daily_chart(publication_index.native.root, record, canon, limit)
         payload = _build_chart_response(store, symbol, market, source_date, limit)
         payload["revision"] = revision
         return payload

@@ -23,6 +23,7 @@ from v4_core.contracts.workflows import (
     EXECUTION_MODES, HOURLY_RESEARCH_SLOTS, SAFE, SHA256, STAGE_CLOCKS, ZONE, aware_timestamp, safe_record, timestamp,
 )
 from v4_core.publications import NativePublications, PublicationUnavailable, read_json_file
+from v4_core.read_models.workbench_native import DisplayReadbackFailure, verify_staged_display
 from v4_core.read_models.manager_evidence import workbench_oversold_inputs, workbench_us_issuer_lane
 from v4_core.runner.evidence import DatedInputs, EvidenceError, FileEvidence, symbol
 from v4_core.runner.main_windows import verify_native_stage7_minutes
@@ -1327,6 +1328,9 @@ class WorkflowOwner:
                                         roles=roles, executed_at=executed_at, derive_missing=derive_missing,
                                         defer_stage7_carry=defer_stage7_carry, a_daily_primary=a_daily_primary,
                                         calendar=calendar)
+        except DisplayReadbackFailure as exc:
+            return {"trade_date": day, "status": "CANNOT_CONFIRM", "publications": [],
+                    "cannot_confirm": {WORKBENCH_ROLE: bounded_error_reason(exc)}, **SAFE}
         except (PublicationUnavailable, ConcurrentHistoryChange, WriterBusy, OSError) as exc:
             return {"trade_date": day, "status": "CANNOT_CONFIRM", "publications": [],
                     "cannot_confirm": {"commit": bounded_error_reason(exc)}, **SAFE}
@@ -1394,6 +1398,18 @@ class WorkflowOwner:
                 record = self.publications.publish(day, kind, slot, payload, input_sha256=digest,
                     observed_at=asof.isoformat(), mode=mode, run_id=run_id or f"backfill-{digest[:16]}",
                     executed_at=executed_at.isoformat() if executed_at else None)
+                if role == WORKBENCH_ROLE and calendar is not None:
+                    # This read resolves the transaction's candidate record,
+                    # not the committed pointer still visible to the web.
+                    try:
+                        candidate = self.publications.read(day, kind, slot, publication_id=record["publication_id"])
+                        if not candidate or candidate["input_sha256"] != digest or candidate["payload"] != payload:
+                            raise DisplayReadbackFailure("WORKBENCH_DISPLAY_CANDIDATE_NOT_BOUND")
+                        verify_staged_display(self.publications.root, candidate)
+                    except DisplayReadbackFailure:
+                        raise
+                    except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
+                        raise DisplayReadbackFailure("WORKBENCH_DISPLAY_PROJECTION_UNAVAILABLE") from exc
                 if scheduled and (record["execution_mode"] != mode
                                   or not scheduled <= timestamp(record["observed_at"], day) <= asof
                                   or record["input_sha256"] != digest):
@@ -1413,6 +1429,9 @@ class WorkflowOwner:
                                           ("kind", "slot", "run_id", "publication_id", "input_sha256")})
                 if role == WORKBENCH_ROLE and record["payload"]["status"] == "PARTIAL":
                     gaps[role] = ",".join(record["payload"]["cannot_confirm"]) or "WORKBENCH_PARTIAL"
+            except DisplayReadbackFailure:
+                # Abort the transaction, including its staged pointer update.
+                raise
             except (EvidenceError, OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
                 gaps[role] = str(exc)
         return {"trade_date": day, "status": "PARTIAL" if published and gaps else "READY" if published else "CANNOT_CONFIRM",

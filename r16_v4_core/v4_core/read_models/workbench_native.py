@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
+from math import isfinite
 from pathlib import Path
 
 from v4_core.composite_manifest import CompositeSnapshot, PublicationUnavailable
@@ -10,7 +11,10 @@ from v4_core.contracts.workbench import CONTEXT_SLOT, FORMULA_LABELS, HK_DAILY_S
 from v4_core.contracts.workflows import ZONE
 from v4_core.publications import NativePublications, read_json_file
 from v4_core.runner.state import json_bytes
-from v4_core.runner.workbench_original_chart import original_chart_marks
+from v4_core.runner.workbench_original_chart import (
+    chart_checkpoint_path, chart_rows_sha256, drawable_chart_lines, original_chart_marks,
+    project_chart_marks, read_chart_checkpoint, valid_chart_lines,
+)
 
 
 def read_workbench(index, source_date, revision=None):
@@ -107,6 +111,8 @@ def day_view(record, binding=None):
                if coverage is not None else {}),
             "workflow": [], "materials": [], "reference_links": [],
             "source_close_reference": close_reference,
+            **({"status": payload["status"], "cannot_confirm": payload["cannot_confirm"],
+                "display_readiness": payload["display_readiness"]} if "display_readiness" in payload else {}),
             "native_evidence": {"input_refs": refs, "execution_mode": record["execution_mode"]}, **SAFETY_FLAGS}
 
 
@@ -226,7 +232,7 @@ def single_research_view(record, symbol, binding=None):
             "score_row_sha256": sha256(json_bytes(row)).hexdigest()}
 
 
-def native_daily_chart(index, record, symbol, limit, binding=None):
+def native_daily_chart(data_root, record, symbol, limit, binding=None):
     payload = record["payload"]
     day = day_view(record, binding)
     identity = day_identity(record, binding)
@@ -245,12 +251,11 @@ def native_daily_chart(index, record, symbol, limit, binding=None):
             or ("d35c_coverage" in payload and symbol not in payload["d35c_coverage"]["symbols"])
             or payload["history_volume_basis"] != "QFQ_EVENT_VOLUME"):
         return result
-    filename = f"{record['trade_date']}-{record['input_sha256']}.json"
+    display = "display_readiness" in payload
     try:
-        history, observed = read_json_file(index.native.root, Path("workbench_history") / symbol / filename)
-    except (OSError, ValueError):
-        return result
-    if observed != digest or history["symbol"] != symbol:
+        history = read_chart_checkpoint(data_root, record["trade_date"], symbol, record["input_sha256"],
+                                        digest, display=display)
+    except (OSError, ValueError, KeyError, IndexError):
         return result
     full_rows = history["rows"][-120:]
     display_rows = [{**row, "trade_date": row["trade_date"].replace("-", "")}
@@ -259,8 +264,15 @@ def native_daily_chart(index, record, symbol, limit, binding=None):
                       "snapshot": day["source_close_reference"]["snapshot"],
                       "formula_group_sha256": evaluation["sha256"], "price_basis": basis,
                       "volume_basis": "QFQ_EVENT_VOLUME"}
-    original = original_chart_marks(index.native.root, record["trade_date"], payload.get("original_d35c"),
-                                    symbol, full_rows, display_rows)
+    original = None
+    if display:
+        item = history.get("original_d35c")
+        if item and item["chart_rows_sha256"] == chart_rows_sha256(full_rows):
+            path = chart_checkpoint_path(record["trade_date"], symbol, record["input_sha256"], display=True)
+            original = project_chart_marks({"path": f"v4_core://{path}", "sha256": digest}, item, display_rows)
+    else:
+        original = original_chart_marks(data_root, record["trade_date"], payload.get("original_d35c"),
+                                        symbol, full_rows, display_rows)
     if original is not None:
         coverage = {**coverage, "status": original["status"], "chart_rows_sha256": original["chart_rows_sha256"],
                     "reason": None if original["status"] == "READY" else "WORKBENCH_D35C_UNRESOLVED_CONDITIONS"}
@@ -270,6 +282,61 @@ def native_daily_chart(index, record, symbol, limit, binding=None):
             "d35c_coverage": coverage,
             "historical_PIT": False, "rows": display_rows,
             **({"original_marks": {**identity, **chart_bindings, **original}} if original else {}), **SAFETY_FLAGS}
+
+
+class DisplayReadbackFailure(PublicationUnavailable):
+    """The staged record failed the projections shared with the default UI routes."""
+
+
+def verify_staged_display(data_root, record):
+    """Check the candidate's actual page reads while its composite commit is still private."""
+    payload = record["payload"]
+    identity = day_identity(record)
+    day = day_view(record)
+    top = top200_view(record)
+    quotes = day["source_close_reference"]
+    marks_date = record["trade_date"].replace("-", "")
+
+    def bound(value):
+        return all(value.get(key) == expected for key, expected in identity.items())
+
+    if (not bound(day) or not bound(quotes) or not bound(top)
+            or day["schema"] != "RESEARCH_SYSTEM_DAY_V1"
+            or day["formula_groups"]["status"] not in {"READY", "READY_EMPTY"}
+            or day["formula_groups"]["group_counts"] != payload["group_counts"]
+            or quotes["status"] != "BOUND_SOURCE_CLOSE" or top["status"] != "READY"
+            or top["top200_count"] != 200 or len(top["top200"]) != 200
+            or len({row["symbol"] for row in top["top200"]}) != 200):
+        raise DisplayReadbackFailure("WORKBENCH_DISPLAY_DAY_READBACK_INVALID")
+
+    canaries = payload["display_readiness"]["canary_symbols"]
+    if len(set(canaries)) != len(canaries) or len(canaries) < min(3, payload["display_readiness"]["required_count"]):
+        raise DisplayReadbackFailure("WORKBENCH_DISPLAY_CANARIES_UNBOUND")
+    for symbol in canaries:
+        quote = quotes["rows"].get(symbol, {})
+        values = tuple(quote.get(field) for field in ("price", "change_percent_source", "amount_source"))
+        if (quote.get("symbol") != symbol or any(type(val) not in (int, float) or not isfinite(val) for val in values)
+                or values[0] <= 0 or values[2] < 0):
+            raise DisplayReadbackFailure(f"WORKBENCH_DISPLAY_QUOTE_READBACK_INVALID:{symbol}")
+        for limit in (60, 120):
+            chart = native_daily_chart(data_root, record, symbol, limit)
+            rows = chart["rows"]
+            dates = [row["trade_date"] for row in rows]
+            original = chart.get("original_marks", {})
+            lines = original.get("lines")
+            if (not bound(chart) or not bound(original) or chart.get("schema") != "V4_WORKBENCH_DAILY_K_V1"
+                    or chart["status"] != "READY" or chart["symbol"] != symbol or len(rows) != limit
+                    or dates != sorted(set(dates)) or dates[-1] != marks_date
+                    or rows[-1]["close"] != values[0] or rows[-1]["amount_cny"] != values[2]
+                    or original.get("status") != "READY" or not valid_chart_lines(lines, dates)
+                    or not drawable_chart_lines(lines)):
+                raise DisplayReadbackFailure(f"WORKBENCH_DISPLAY_CHART_READBACK_INVALID:{symbol}:{limit}")
+        research = single_research_view(record, symbol)
+        hold = (research["row"] or {}).get("hold_score", {})
+        value = hold.get("kb_hold_score")
+        if (not bound(research) or research["status"] != "MATERIALIZED" or research["symbol"] != symbol
+                or hold.get("kb_hold_score_status") != "COMPLETE" or type(value) is not int or not 0 <= value <= 5):
+            raise DisplayReadbackFailure(f"WORKBENCH_DISPLAY_SCORE_READBACK_INVALID:{symbol}")
 
 
 def read_hk_checkpoint(native, record, symbol):

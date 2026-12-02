@@ -1,28 +1,36 @@
 """Scheduled exact-source bindings against an isolated synthetic evidence home."""
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from hashlib import sha256
+import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from fastapi.testclient import TestClient
 import pytest
 
-from test_v4_act032h_native_workbench import DAY as CLOSE_DAY, _close_input
+from test_v4_act032h_native_workbench import DAY as CLOSE_DAY, PEER, STOCK, _close_input
 from test_v4_act032m_natural_chain import membership_payload, pool_publication
 from test_v4_act032p_d1_chain import stage_drop
 from test_v4_act032p_session_calendar import pinned_calendar
 from v4_core.config import V4Config
-from v4_core.contracts.workbench import CONTEXT_ROLE, ROLE as WORKBENCH_ROLE
+from v4_core.api.app import create_app
+from v4_core.contracts.workbench import CONTEXT_ROLE, ROLE as WORKBENCH_ROLE, SAFETY_FLAGS
 from v4_core.contracts.workflows import SAFE
 from v4_core.publications import read_json_file
+from v4_core.read_models import workbench_native
 from v4_core.runner.native_capture import collect_native_inputs
 from v4_core.runner.native_source_capture import _SSE_PAGE, _SZSE_PAGE
+from v4_core.runner.native_workbench import _display_readiness
 from v4_core.runner.plan import plan_for_date
 from v4_core.runner.plan_dispatch import PlanDispatcher
 from v4_core.runner.plan_ledger import PlanLedger
 from v4_core.runner.plan_native_owner import NativePlanOwners
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workflow_owner import WorkflowOwner
+from v4_core.runner.workbench_original_chart import (
+    ORIGINAL_ENGINE_SHA256, ORIGINAL_FORMULA_SHA256, ORIGINAL_MARK_SCHEMA, chart_rows_sha256,
+)
 
 
 def _at(day, clock):
@@ -32,6 +40,60 @@ def _at(day, clock):
 def _stage(owner, day, role, time, payload):
     observed = _at(day, time).isoformat()
     return stage_drop(owner, day, role, {**payload, "observed_at": observed, "source_timestamp": observed})
+
+
+def _display_close_input(owner, *, empty_groups=False):
+    product = _close_input()
+    target = date.fromisoformat(CLOSE_DAY)
+    dates = []
+    while len(dates) < 120:
+        if target.weekday() < 5:
+            dates.append(target.isoformat())
+        target -= timedelta(days=1)
+    dates.reverse()
+    basis, volume = "QFQ_ASOF_20261130", "QFQ_EVENT_VOLUME"
+    product.update(history_price_basis=basis, history_volume_basis=volume)
+    refs = product["source_refs"]
+    refs["history"] = {"sha256": "a" * 64, "provenance": "verified fixture adjusted history"}
+    refs["formula_evaluation"].update(
+        numeric_generation="e" * 64, numeric_input_sha256="f" * 64, numeric_manifest_sha256="1" * 64,
+        numeric_selector_sha256="2" * 64, parser_sha256=ORIGINAL_ENGINE_SHA256,
+        group_counts={"b23_entry": 0 if empty_groups else 1, "pb2_confirm": 0 if empty_groups else 1},
+    )
+    items = {}
+    for row in product["rows"]:
+        symbol, close = row["symbol"], row["close"]
+        if empty_groups:
+            row["group_states"] = {"b23_entry": "FALSE", "pb2_confirm": "FALSE"}
+        bars = []
+        for index, trading_day in enumerate(dates):
+            price = close + (index % 6 - 5) / 10
+            bars.append({"trade_date": trading_day, "open": price, "high": price + 0.02, "low": price - 0.02,
+                         "close": price, "volume": 1000, "amount_cny": row["amount_cny"]})
+        product["history"][symbol] = bars
+        items[symbol] = {
+            "status": "READY", "unresolved_conditions": 0, "source_kind": "DERIVED_BOUND_SELECTOR_PREFIX",
+            "source_sha256": "3" * 64, "chart_rows_sha256": chart_rows_sha256(bars), "marks": [],
+            "lines": {name: [{"trade_date": bar["trade_date"].replace("-", ""),
+                              "y": str(bar["close"] + offset)} for bar in bars]
+                      for name, offset in (("白线", 0.01), ("黄线", 0.02))},
+        }
+    bundle = {
+        "schema": ORIGINAL_MARK_SCHEMA, "formula_sha256": ORIGINAL_FORMULA_SHA256,
+        "engine_sha256": ORIGINAL_ENGINE_SHA256, "source_date": CLOSE_DAY, "historical_PIT": False,
+        "generation": "e" * 64, "input_sha256": "f" * 64, "formula_group_sha256": "b" * 64,
+        "numeric_manifest": {"sha256": "1" * 64}, "selector": {"sha256": "2" * 64},
+        "snapshot": {"sha256": "a" * 64}, "price_basis": basis, "volume_basis": volume,
+        "roster_symbols_sha256": sha256(json.dumps(sorted(items), separators=(",", ":")).encode()).hexdigest(),
+        "items": items, **SAFETY_FLAGS,
+    }
+    blob = json_bytes(bundle)
+    digest = sha256(blob).hexdigest()
+    path = owner.inputs / CLOSE_DAY / "staged" / f"{digest}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(blob)
+    refs["original_d35c"] = {"sha256": digest, "provenance": "bound fixture canonical original formula output"}
+    return product
 
 
 class Run:
@@ -107,11 +169,180 @@ def test_preflight_does_not_follow_a_runtime_member_symlink(capture_home, pinned
     assert run.owner.publications.manifests.active() is None
 
 
+@pytest.mark.parametrize("empty_groups", [False, True])
+def test_scheduled_display_commit_reads_exact_final_artifacts(capture_home, pinned_calendar, empty_groups):
+    run = Run(capture_home, pinned_calendar, _at(CLOSE_DAY, "15:39:59"))
+    product = _display_close_input(run.owner, empty_groups=empty_groups)
+    pin = _stage(run.owner, CLOSE_DAY, WORKBENCH_ROLE, "15:39:55", product)
+    admitted = collect_native_inputs(run.cfg, CLOSE_DAY, staged_pin=pin, admit=True, clock=lambda: run.now)
+    input_sha = admitted["sources"][WORKBENCH_ROLE]["sha256"]
+    run.tick("15:40:00", "a_daily_primary")
+    daily = run.owner.publications.read(CLOSE_DAY, "workbench", "daily")
+    assert daily["payload"]["status"] == "READY"
+    readiness = daily["payload"]["display_readiness"]
+    assert readiness["status"] == "READY"
+    groups = {"top200": min(row["symbol"] for row in daily["payload"]["top200"])}
+    if not empty_groups:
+        groups.update(b23_entry=STOCK, pb2_confirm=PEER)
+    assert readiness["canaries_by_group"] == groups
+    assert set(groups.values()) <= set(readiness["canary_symbols"])
+    assert len(readiness["canary_symbols"]) >= 3
+    original = product["source_refs"]["original_d35c"]["sha256"]
+    for relative in (f"staged/{original}.json", f"inbox/payloads/{input_sha}.json"):
+        (run.owner.inputs / CLOSE_DAY / relative).unlink()
+    with TestClient(create_app(config=run.cfg, default_ui_compat=True)) as api:
+        base = f"/api/v4/research/workbench/days/{CLOSE_DAY}"
+        day = api.get(base).json()
+        label = "READY_EMPTY" if empty_groups else "READY"
+        assert day["status"] == "READY" and day["formula_groups"]["status"] == label
+        assert day["formula_groups"]["group_counts"] == product["source_refs"]["formula_evaluation"]["group_counts"]
+        params = {"revision": day["revision"]}
+        assert api.get(base, params=params).json() == day
+        top200 = api.get(base + "/top200", params=params).json()
+        assert top200["top200_count"] == 200
+        top_only = next(row["symbol"] for row in top200["top200"] if row["symbol"] not in {STOCK, PEER})
+        for symbol in (STOCK, PEER, top_only):
+            if empty_groups and symbol not in {row["symbol"] for row in top200["top200"]}:
+                continue
+            price = day["source_close_reference"]["rows"][symbol]
+            assert price["price"] > 0 and price["amount_source"] == 100_000
+            assert price["change_percent_source"] > 0
+            chart = api.get(base + f"/formula-daily-k/{symbol}", params=params)
+            assert chart.status_code == 200
+            bars = chart.json()
+            assert bars["status"] == "READY" and len(bars["rows"]) == 120
+            assert bars["rows"][-1]["trade_date"] == CLOSE_DAY.replace("-", "")
+            assert bars["rows"][-1]["close"] == price["price"]
+            assert bars["original_marks"]["status"] == "READY"
+            assert set(bars["original_marks"]["lines"]) == {"白线", "黄线"}
+            assert bars["original_marks"]["sidecar"]["path"].endswith(f"/{symbol}/{CLOSE_DAY}-{input_sha}-display.json")
+            short = api.get(base + f"/formula-daily-k/{symbol}", params={**params, "limit": 60}).json()
+            assert len(short["rows"]) == 60
+            assert all(len(points) == 60 and all(point["y"] is not None for point in points)
+                       for points in short["original_marks"]["lines"].values())
+            research = api.get(base + f"/single-research/{symbol}", params=params).json()
+            assert research["status"] == "MATERIALIZED"
+            assert research["row"]["hold_score"]["kb_hold_score_status"] == "COMPLETE"
+            for body in (bars, research, top200):
+                assert all(body[key] == day[key] for key in ("generation", "input_sha256", "numeric_manifest"))
+
+
+@pytest.mark.parametrize("broken", [
+    "quote_only", "list_without_history", "shared_formula_drift", "systemic_single_survivor", "private_stock_gap",
+])
+def test_scheduled_display_gate_isolates_private_gaps_and_preserves_prior_pointer(capture_home, pinned_calendar, broken):
+    run = Run(capture_home, pinned_calendar, _at(CLOSE_DAY, "15:39:59"))
+    earlier = run.owner.publications.publish(
+        CLOSE_DAY, "workbench", "daily", {"status": "PARTIAL", "observation_date": "2026-12-01"},
+        input_sha256="1" * 64, observed_at=_at(CLOSE_DAY, "15:20:00").isoformat(),
+        mode="BACKFILL", run_id="previous-workbench",
+    )
+    if broken == "quote_only":
+        product = _close_input(include_formula=False)
+        reason = "WORKBENCH_REQUIRED_FORMULA_GROUPS_UNAVAILABLE"
+    elif broken == "list_without_history":
+        product = _close_input()
+        del product["history"]
+        reason = "WORKBENCH_REQUIRED_DISPLAY_ARTIFACTS_UNAVAILABLE:daily_k"
+    else:
+        product = _display_close_input(run.owner)
+        if broken == "shared_formula_drift":
+            pin = product["source_refs"]["original_d35c"]["sha256"]
+            (run.owner.inputs / CLOSE_DAY / "staged" / f"{pin}.json").write_bytes(b"{}")
+            reason = "WORKBENCH_D35C_BUNDLE_SHA256_MISMATCH"
+        elif broken == "systemic_single_survivor":
+            product["history"] = {PEER: product["history"][PEER]}
+            reason = "WORKBENCH_DISPLAY_COVERAGE_BELOW_MINIMUM:1/200"
+        else:
+            del product["history"][STOCK]
+    staged = _stage(run.owner, CLOSE_DAY, WORKBENCH_ROLE, "15:39:55", product)
+    collect_native_inputs(run.cfg, CLOSE_DAY, staged_pin=staged, admit=True, clock=lambda: run.now)
+    stage = run.tick("15:40:00", "a_daily_primary")
+    result = run.owner.publications.read(CLOSE_DAY, "workbench", "daily")
+    if broken != "private_stock_gap":
+        assert result == earlier
+        assert reason in stage["reason"]
+        return
+    assert result["publication_id"] != earlier["publication_id"]
+    body = result["payload"]
+    assert len(body["top200"]) == 200
+    assert body["status"] == "PARTIAL"
+    assert body["display_readiness"]["complete_count"] == body["display_readiness"]["required_count"] - 1
+    assert body["display_readiness"]["missing_by_symbol"] == {STOCK: ["daily_k", "original_d35c", "five_score"]}
+    with TestClient(create_app(config=run.cfg, default_ui_compat=True)) as api:
+        base = f"/api/v4/research/workbench/days/{CLOSE_DAY}"
+        day = api.get(base).json()
+        assert day["status"] == "PARTIAL"
+        params = {"revision": day["revision"]}
+        bad = api.get(base + f"/formula-daily-k/{STOCK}", params=params).json()
+        good = api.get(base + f"/formula-daily-k/{PEER}", params=params).json()
+        assert bad["status"] == "CANNOT_CONFIRM" and not bad["rows"]
+        assert good["status"] == "READY" and good["original_marks"]["status"] == "READY"
+
+
+@pytest.mark.parametrize("size", [1, 2])
+def test_display_canary_minimum_supports_naturally_small_complete_rosters(size):
+    codes = [STOCK, PEER][:size]
+    scope = {symbol: ["b23_entry", "top200"] for symbol in codes}
+    evidence = dict.fromkeys(codes, {"change_percent_source": 0.0})
+    ready = _display_readiness({"symbols": scope}, evidence, evidence, evidence,
+                              {"chart_states": dict.fromkeys(codes, "READY")}, evidence)
+    assert ready["status"] == "READY"
+    assert ready["canary_symbols"] == sorted(codes)
+    assert ready["complete_count"] == ready["required_count"] == size
+
+
+@pytest.mark.parametrize("broken", ["quote", "chart_identity", "score"])
+def test_display_consumer_failure_aborts_the_staged_commit(capture_home, pinned_calendar, monkeypatch, broken):
+    run = Run(capture_home, pinned_calendar, _at(CLOSE_DAY, "15:39:59"))
+    previous = run.owner.publications.publish(
+        CLOSE_DAY, "workbench", "daily", {"status": "PARTIAL", "observation_date": "2026-12-01"},
+        input_sha256="1" * 64, observed_at=_at(CLOSE_DAY, "15:20:00").isoformat(),
+        mode="BACKFILL", run_id="previous-workbench",
+    )
+    prior_commit = run.owner.publications.manifests.active().publication_id
+    source = _display_close_input(run.owner)
+    pin = _stage(run.owner, CLOSE_DAY, WORKBENCH_ROLE, "15:39:55", source)
+    admitted = collect_native_inputs(run.cfg, CLOSE_DAY, staged_pin=pin, admit=True, clock=lambda: run.now)
+    input_sha = admitted["sources"][WORKBENCH_ROLE]["sha256"]
+
+    projection = {"quote": "day_view", "chart_identity": "native_daily_chart", "score": "single_research_view"}[broken]
+    original = getattr(workbench_native, projection)
+    checked = []
+
+    def corrupt(*args, **kwargs):
+        record = args[1] if broken == "chart_identity" else args[0]
+        staged = run.owner.publications.read(CLOSE_DAY, "workbench", "daily")
+        assert run.owner.publications.manifests.active().publication_id == prior_commit
+        assert staged == record and staged["publication_id"] != previous["publication_id"]
+        assert record["input_sha256"] == input_sha
+        checked.append(record["publication_id"])
+        result = original(*args, **kwargs)
+        if broken == "quote":
+            prices = result["source_close_reference"]
+            result["source_close_reference"] = {
+                **prices, "rows": {code: {**row, "price": float("nan")} for code, row in prices["rows"].items()},
+            }
+        elif broken == "chart_identity":
+            result["generation"] = previous["publication_id"]
+        else:
+            result["status"] = "CANNOT_CONFIRM"
+        return result
+
+    monkeypatch.setattr(workbench_native, projection, corrupt)
+    report = run.tick("15:40:00", "a_daily_primary")
+    reason = {"quote": "QUOTE", "chart_identity": "CHART", "score": "SCORE"}[broken]
+    assert checked and len(set(checked)) == 1
+    assert f"WORKBENCH_DISPLAY_{reason}_READBACK_INVALID" in report["reason"]
+    assert run.owner.publications.manifests.active().publication_id == prior_commit
+    assert run.owner.publications.read(CLOSE_DAY, "workbench", "daily") == previous
+
+
 @pytest.mark.parametrize("early", [True, False])
 def test_1540_primary_and_1610_only_retry_of_exact_close(capture_home, pinned_calendar, early):
     run = Run(capture_home, pinned_calendar, _at(CLOSE_DAY, "15:39:59"))
     if early:
-        pin = _stage(run.owner, CLOSE_DAY, WORKBENCH_ROLE, "15:39:55", _close_input())
+        pin = _stage(run.owner, CLOSE_DAY, WORKBENCH_ROLE, "15:39:55", _display_close_input(run.owner))
         admitted = collect_native_inputs(run.cfg, CLOSE_DAY, staged_pin=pin, admit=True, clock=lambda: run.now)
         assert admitted["admission"] != "NOT_RUN"
     first = run.tick("15:40:00", "a_daily_primary")
@@ -129,7 +360,7 @@ def test_1540_primary_and_1610_only_retry_of_exact_close(capture_home, pinned_ca
     else:
         assert first["status"] == "WAITING_INPUT"
         assert initial is None
-        _stage(run.owner, CLOSE_DAY, WORKBENCH_ROLE, "16:09:59", _close_input())
+        _stage(run.owner, CLOSE_DAY, WORKBENCH_ROLE, "16:09:59", _display_close_input(run.owner))
     reports = run.tick("16:10:00")
     retry = reports[f"{CLOSE_DAY}/fixed:1610:a_daily_retry"]
     manager = reports[f"{CLOSE_DAY}/fixed:1610:manager_workbench"]
@@ -152,7 +383,7 @@ def test_1540_primary_and_1610_only_retry_of_exact_close(capture_home, pinned_ca
 @pytest.mark.parametrize("old_state", ["wrong_observation", "partial_history", "changed_close_authority"])
 def test_1610_accepts_fresh_sealed_successor_after_bad_or_partial_primary(capture_home, pinned_calendar, old_state):
     run = Run(capture_home, pinned_calendar, _at(CLOSE_DAY, "15:29:59"))
-    old = _close_input()
+    old = _display_close_input(run.owner)
     if old_state == "wrong_observation":
         old["observation_date"] = "2026-12-02"
     else:
@@ -169,7 +400,7 @@ def test_1610_accepts_fresh_sealed_successor_after_bad_or_partial_primary(captur
     else:
         assert first["status"] == "PARTIAL" and previous["payload"]["status"] == "PARTIAL"
 
-    successor = _close_input()
+    successor = _display_close_input(run.owner)
     if old_state == "changed_close_authority":
         successor["rows"][0]["close"] = 99.0
     new_pin = _stage(run.owner, CLOSE_DAY, WORKBENCH_ROLE, "16:09:59", successor)
@@ -202,7 +433,7 @@ def test_1610_accepts_fresh_sealed_successor_after_bad_or_partial_primary(captur
 @pytest.mark.parametrize("guard", ["sealed_unpublished", "missing_sealed_receipt", "published_partial"])
 def test_1610_quarantines_only_a_proven_unpublished_bad_member(capture_home, pinned_calendar, guard):
     run = Run(capture_home, pinned_calendar, _at(CLOSE_DAY, "15:29:59"))
-    old = _close_input()
+    old = _display_close_input(run.owner)
     if guard == "published_partial":
         old["history"]["600173.SH"][0]["close"] = 15.0
     old_pin = _stage(run.owner, CLOSE_DAY, WORKBENCH_ROLE, "15:29:55", old)
@@ -227,7 +458,7 @@ def test_1610_quarantines_only_a_proven_unpublished_bad_member(capture_home, pin
         assert preflight["status"] == "PARTIAL" and preflight["reason"] == "CAPTURE_MEMBER_DIGEST_MISMATCH"
         assert first["status"] == "WAITING_INPUT" and old_record is None
 
-    _stage(run.owner, CLOSE_DAY, WORKBENCH_ROLE, "16:09:59", _close_input())
+    _stage(run.owner, CLOSE_DAY, WORKBENCH_ROLE, "16:09:59", _display_close_input(run.owner))
     retry = run.tick("16:10:00", "a_daily_retry")
     assert old_member.read_bytes() == b"{}"
     latest = run.owner.publications.read(CLOSE_DAY, "workbench", "daily")

@@ -75,7 +75,7 @@ def _valid_marks(marks, dates):
     return True
 
 
-def _valid_lines(lines, dates):
+def valid_chart_lines(lines, dates):
     if not isinstance(lines, dict) or lines.keys() != LINE_NAMES:
         return False
     return all(
@@ -85,6 +85,15 @@ def _valid_lines(lines, dates):
                 for point, day in zip(points, dates))
         for points in lines.values()
     )
+
+
+def drawable_chart_lines(lines):
+    """The default 60-bar view needs a segment for both original lines."""
+    for points in lines.values():
+        recent = points[-60:]
+        if not any(a["y"] is not None and b["y"] is not None for a, b in zip(recent, recent[1:])):
+            return False
+    return True
 
 
 def _perfect_chart_group(day, observation, ref):
@@ -181,7 +190,7 @@ def admit_original_d35c(data_root, day, refs, histories, chart_symbols, price_ba
             or bundle.get("roster_symbols_sha256") != _compact_sha(sorted(items))):
         raise ValueError("WORKBENCH_D35C_ROSTER_IDENTITY_MISMATCH")
 
-    accepted, chart_states, gaps = {}, {}, []
+    accepted, chart_states, accepted_items, gaps = {}, {}, {}, []
     for symbol, item in items.items():
         if symbol not in chart_symbols:
             continue
@@ -196,13 +205,30 @@ def admit_original_d35c(data_root, day, refs, histories, chart_symbols, price_ba
                 or item.get("source_kind") != "DERIVED_BOUND_SELECTOR_PREFIX"
                 or not SHA256.fullmatch(str(item.get("source_sha256", "")))
                 or item.get("chart_rows_sha256") != digest
-                or not _valid_lines(item.get("lines"), dates)
+                or not valid_chart_lines(item.get("lines"), dates)
                 or not _valid_marks(item.get("marks"), set(dates))):
             gaps.append(f"WORKBENCH_D35C_CHART_UNBOUND:{symbol}")
         else:
             accepted[symbol] = digest
             chart_states[symbol] = status
-    return {"bundle_sha256": pin, "charts": accepted, "chart_states": chart_states}, gaps
+            accepted_items[symbol] = item
+    return {"bundle_sha256": pin, "charts": accepted, "chart_states": chart_states}, gaps, accepted_items
+
+
+def chart_checkpoint_path(day, symbol, source_sha, *, display=False):
+    suffix = "-display" if display else ""
+    return Path("workbench_history") / symbol / f"{day}-{source_sha}{suffix}.json"
+
+
+def read_chart_checkpoint(data_root, day, symbol, source_sha, expected, *, display=False):
+    path = chart_checkpoint_path(day, symbol, source_sha, display=display)
+    history, observed = read_json_file(data_root, path)
+    if observed != expected or history["symbol"] != symbol:
+        raise ValueError("WORKBENCH_HISTORY_CHECKPOINT_IDENTITY_MISMATCH")
+    if display and (history["source_date"] != day or history["source_input_sha256"] != source_sha
+                    or history["rows"][-1]["trade_date"] != day):
+        raise ValueError("WORKBENCH_HISTORY_CHECKPOINT_IDENTITY_MISMATCH")
+    return history
 
 
 def original_chart_marks(data_root, day, binding, symbol, bars, display_rows):
@@ -215,8 +241,14 @@ def original_chart_marks(data_root, day, binding, symbol, bars, display_rows):
         item = raw["items"][symbol]
     except (OSError, ValueError, KeyError):
         return None
+    sidecar = {"path": f"v4_core://native_inputs/{day}/staged/{pin}.json", "sha256": pin}
+    return project_chart_marks(sidecar, item, display_rows)
+
+
+def project_chart_marks(sidecar, item, display_rows):
+    """Shape an already admitted original formula result for the exact visible rows."""
     count = len(display_rows)
-    if count != len(bars) and item["status"] != "READY":
+    if count != len(item["lines"]["白线"]) and item["status"] != "READY":
         # A partial item's unresolved count belongs to its exact full chart.
         return None
     dates = {bar["trade_date"] for bar in display_rows}
@@ -224,7 +256,7 @@ def original_chart_marks(data_root, day, binding, symbol, bars, display_rows):
         "schema": ORIGINAL_MARK_SCHEMA, "formula_sha256": ORIGINAL_FORMULA_SHA256,
         "engine_sha256": ORIGINAL_ENGINE_SHA256, "status": item["status"],
         "unresolved_conditions": item["unresolved_conditions"],
-        "sidecar": {"path": f"v4_core://native_inputs/{day}/staged/{pin}.json", "sha256": pin},
+        "sidecar": sidecar,
         "source_sha256": item["source_sha256"], "chart_rows_sha256": chart_rows_sha256(display_rows),
         "marks": [mark for mark in item["marks"] if mark["trade_date"] in dates],
         "lines": {name: points[-count:] for name, points in item["lines"].items()},
