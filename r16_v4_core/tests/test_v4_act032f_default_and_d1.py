@@ -41,7 +41,7 @@ def csv_bytes(records):
     return out.getvalue().encode("utf-8")
 
 
-def source_lane(lane):
+def source_lane(lane, *, fupan_symbol="600000.SH"):
     is_hk = lane == HK
     is_fupan = lane == FUPAN
     compact, signal = DAY.replace("-", ""), PRIOR.replace("-", "")
@@ -60,7 +60,7 @@ def source_lane(lane):
         provenance.update(model_bundle_sha256=model, source_contract="tdx_vipdoc_71_day_prob_active",
                           security_master_trade_date=signal)
     elif is_fupan:
-        records = [{**row, "ts_code": "600000.SH", "name": "股票甲", "pool_rank": "1", "pool_score": "104",
+        records = [{**row, "ts_code": fupan_symbol, "name": "股票甲", "pool_rank": "1", "pool_score": "104",
                     "stage_id": "D_MINUS_1_FUPAN", "pool_type": "D_MINUS_1_FUPAN_OBSERVATION_POOL",
                     "source_tag": "D1_FUPAN", "role": "leader", "theme": "主题", "trigger_condition": "观察承接",
                     "fail_condition": "分歧降级"}]
@@ -79,7 +79,8 @@ def source_lane(lane):
     if is_fupan:
         parts = {
             "anchor_role": csv_bytes([{"stock": "股票甲", "theme": "主题", "role_type": "leader", "tomorrow_if_weak": "分歧降级"}]),
-            "theme_stocks": csv_bytes([{"target_trade_date": signal, "name": "股票甲", "code": "600000"}]),
+            "theme_stocks": csv_bytes([{"target_trade_date": signal, "name": "股票甲",
+                                       "code": fupan_symbol.split(".")[0]}]),
             "prior_plan": csv_bytes([{"mapped_theme": "主题", "tomorrow_scenario": "观察承接"}]),
             "intraday_handoff": csv_bytes([{"theme": "主题", "close_role": "延续"}]),
         }
@@ -141,6 +142,17 @@ def test_fupan_rejects_rehashed_aggregate_that_disagrees_with_receipt_bound_comp
     pools, rejected = build_d1(DAY, source, NOW)
     assert set(pools) == {MAIN, HK}
     assert rejected[FUPAN] == "D1_FUPAN_AGGREGATE_DIFFERS_FROM_ORIGINAL_COMPONENTS"
+
+
+def test_fupan_reconstructs_receipt_bound_bse_920_symbol():
+    source = binding()
+    source["lanes"][FUPAN] = source_lane(FUPAN, fupan_symbol="920564.BJ")
+
+    pools, rejected = build_d1(DAY, source, NOW)
+
+    assert not rejected
+    assert pools[FUPAN]["status"] == "PARTIAL_WITH_ROWS"
+    assert [row["symbol"] for row in pools[FUPAN]["rows"]] == ["920564.BJ"]
 
 
 def test_prepared_d1_remains_preview_only_and_same_input_can_publish_at_open(capture_home):

@@ -220,10 +220,13 @@ def _fupan_components(group: dict, receipt: dict, prior: str) -> list[dict]:
         name = row["name"].strip()
         stock = row.get("code", "").strip()
         if name and stock:
-            # Match the frozen upstream's code dictionary, including historical suffixes.
-            market = {"6": "SH", "9": "SH", "0": "SZ", "2": "SZ", "3": "SZ", "4": "BJ", "8": "BJ"}.get(stock[0])
+            # Preserve the upstream's historical suffixes and recognize the 920 BSE family.
+            code = stock.zfill(6)
+            market = "BJ" if code.startswith("920") else {
+                "6": "SH", "9": "SH", "0": "SZ", "2": "SZ", "3": "SZ", "4": "BJ", "8": "BJ",
+            }.get(stock[0])
             if market:
-                symbols[name] = symbol(f"{stock.zfill(6)}.{market}", "A")
+                symbols[name] = symbol(f"{code}.{market}", "A")
     plans = {row.get("mapped_theme") or row.get("planned_anchor") or "": row for row in parts["prior_plan"]}
     handoffs = {row.get("theme") or "": row for row in parts["intraday_handoff"]}
     selected = {}
