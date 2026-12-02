@@ -125,9 +125,38 @@ def test_latest_security_names_order_mixed_dates_and_preserve_fallback_priority(
     assert store.resolve_security_name(None, ranked_only) == "新排行"
     assert store.resolve_security_name("2026-12-01", SYMBOL) == "旧证券主表"
     assert store.resolve_security_name("2026-12-01", ranked_only) == "旧排行"
-    assert store.resolve_security_name("2026-11-30", SYMBOL) == "新证券主表"
+    assert store.resolve_security_name("2026-11-30", SYMBOL) is None
+    assert store.resolve_security_name("2026-12-04", SYMBOL) is None
 
     store.upsert_security_master([
         {"trade_date": COMPACT, "symbol": SYMBOL, "display_name": "同日紧凑格式"},
     ])
     assert store.resolve_security_name(None, SYMBOL) == "新证券主表"
+
+
+
+def test_explicit_stage_day_does_not_borrow_a_name_from_another_session(tmp_path):
+    historical, selection_named = "20261130", "600004.SH"
+    app = create_app(V4Config.from_env(tmp_path))
+    store = app.state.store
+    store.upsert_security_master([
+        {"trade_date": ISO, "symbol": SYMBOL, "display_name": "未来证券名"},
+        {"trade_date": ISO, "symbol": selection_named, "display_name": "未来主表名"},
+        {"trade_date": "2026-02-30", "symbol": SYMBOL, "display_name": "无效日期主表名"},
+    ])
+    store.upsert_workbench_selections([
+        {"trade_date": historical, "symbol": selection_named, "selection_group": "192", "display_name": "同日工作台名"},
+    ])
+    store.upsert_stage_selections([
+        {"trade_date": historical, "stage": STAGE, "symbol": SYMBOL, "rank": 1},
+        {"trade_date": historical, "stage": STAGE, "symbol": selection_named, "rank": 2},
+    ])
+    with TestClient(app) as client:
+        result = client.get("/api/v4/workbench/stage", params={"date": historical, "stage": STAGE})
+        assert result.status_code == 200
+        assert [(row["symbol"], row["display_name"]) for row in result.json()["rows"]] == [
+            (SYMBOL, None), (selection_named, "同日工作台名"),
+        ]
+
+    assert store.resolve_security_name("2026-02-30", SYMBOL) is None
+    assert store.resolve_security_name("", SYMBOL) is None

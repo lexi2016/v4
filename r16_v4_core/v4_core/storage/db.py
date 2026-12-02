@@ -9,6 +9,8 @@ import re
 import sqlite3
 from typing import Any, Iterator
 
+from v4_core.contracts.publication import trade_date as canonical_trade_date
+
 QFQ_KB_COLUMNS = ("pre_close", "pct_chg", "user_v1_sell_signal_daily")
 QFQ_BAR_COLUMNS = ("open", "high", "low", "close", "volume", "amount", "adj_factor")
 
@@ -705,8 +707,13 @@ class V4Store:
         canon = normalize_symbol(symbol)
         if not canon:
             return None
+        if trade_date is not None:
+            try:
+                trade_date = canonical_trade_date(trade_date)
+            except ValueError:
+                return None
         with self.connect() as conn:
-            if trade_date:
+            if trade_date is not None:
                 variants = date_variants(trade_date)
                 ph = ",".join("?" for _ in variants)
                 row = conn.execute(
@@ -727,6 +734,8 @@ class V4Store:
                 ).fetchone()
                 if row:
                     return str(row["display_name"])
+                # A name outside the requested session has no exact attribution.
+                return None
             # Compare both stored date forms by the same key; prefer ISO for a same-day tie.
             row = conn.execute(
                 "SELECT display_name FROM security_master WHERE symbol=? AND display_name != '' "
