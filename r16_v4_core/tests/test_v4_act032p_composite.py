@@ -432,3 +432,135 @@ def test_legacy_sse_async_handoff_enqueues_while_replay_is_suspended():
             await stream.aclose()
 
     asyncio.run(exercise())
+
+
+def test_bootstrap_pin_survives_a_multidomain_commit_between_default_reads(exact_app):
+    from copy import deepcopy
+
+    from test_v4_native_workflows import seed_workflows
+
+    cfg, store = exact_app
+    seed_workflows(cfg.base_dir, DAY)
+    workbench(store, name="榜单 A", hour=17)
+    app = create_app(config=cfg, default_ui_compat=True)
+    current = store.manifests.active()
+    read_specs = {
+        "day": (f"/api/v4/research/workbench/days/{DAY}/top200", {}, "revision"),
+        "stage": ("/api/v4/workbench/stage", {"date": DAY, "stage": "STAGE_0935_0940"}, "publication_id"),
+        "pools": ("/api/v4/preselection-pools", {"date": DAY}, "publication_id"),
+        "research": ("/api/v4/research/lane", {"research_date": DAY}, "publication_id"),
+        "research_archive": ("/api/v4/research/day", {"archive_date": DAY.replace("-", "")}, "publication_id"),
+        "manager": (f"/api/v4/manager-workbench/days/{DAY}/recommendations/US_MAPPING", {}, "publication_id"),
+        "review": ("/api/v4/review", {"date": DAY}, "publication_id"),
+        "preopen": ("/api/v4/research/preopen-slot", {"date": DAY}, "publication_id"),
+    }
+    catalog = "/api/v1/runs/date-list"
+
+    def capture(client, pin=None):
+        bodies = {}
+        for key, (url, query, selector) in read_specs.items():
+            params = query if pin is None else {**query, selector: pin}
+            response = client.get(url, params=params)
+            assert response.status_code == 200, (key, response.text)
+            bodies[key] = response.json()
+        return bodies
+
+    def change(kind, slot, transform, day=DAY):
+        rec = store.read_pinned(current, day, kind, slot)
+        body = deepcopy(rec["payload"])
+        transform(body)
+        return store.publish(day, kind, slot, body, input_sha256="b" * 64, mode="NATURAL",
+                             observed_at=f"{day}T22:00:01+08:00", run_id=f"second-{kind}")
+
+    with TestClient(app) as api:
+        found = api.get(catalog).json()
+        first_pin = found["publication_id"]
+        assert first_pin == current.publication_id
+        a = capture(api, first_pin)
+        assert a["day"]["top200"][0]["name"] == "榜单 A"
+        day_archive = a["research_archive"]
+        assert day_archive["schema_version"] == day_archive["contract_id"] == "v3_5.research_day_product.v1"
+        assert day_archive["workflow_name"] == "V4_DAILY_RESEARCH_AUTHORITY_V1"
+        assert day_archive["pass_signal"] == "V4_DAILY_RESEARCH_AUTHORITY_PASS_V1"
+        assert day_archive["endpoint_mode"] == day_archive["date_mode"] == "EXACT"
+        assert day_archive["timezone"] == "Asia/Shanghai"
+        assert day_archive["archive_date"] == day_archive["requested_date"] == DAY.replace("-", "")
+        assert day_archive["status"] == "NOT_MATERIALIZED" and day_archive["authoritative"] is False
+        assert day_archive["resolved_date"] is None and day_archive["evidence_rows"] == []
+        assert day_archive["cannot_confirm"] == ["BOUND_RESEARCH_DAY_ARCHIVE_UNAVAILABLE"]
+        assert "execution_origin" not in day_archive
+        a_plan = a["manager"]["run_id"]
+        sqlite = app.state.store
+        sqlite.record_slot_execution(DAY, "slot_1_preopen_research", "未发布", "07:00", "DONE", "poison-run")
+        sqlite.upsert_stage_selections([{"trade_date": DAY, "stage": "STAGE_0935_0940",
+                                         "market": "A", "symbol": "600999.SH", "name": "未发布", "status": "READY"}])
+        sqlite.upsert_research_materials([{"record_id": "poison-day", "trade_date": "2026-11-24",
+                                          "title": "未发布", "source_type": "article"}])
+        assert "20261124" not in api.get(catalog).json()["dates"]
+        assert api.get(catalog, params={"publication_id": first_pin}).json() == found
+        assert api.get(read_specs["preopen"][0], params={"date": DAY, "publication_id": first_pin}).json() == a["preopen"]
+        assert a["preopen"]["execution_ref"] is None
+        for bad in ({"backfill_run_id": "poison-run"}, {"source_date": NEXT}):
+            assert api.get(read_specs["stage"][0], params={**read_specs["stage"][1], **bad}).status_code == 404
+
+        with store.transaction() as staged:
+            workbench(store, name="榜单 B", hour=22)
+            change("stage", "STAGE_0935_0940", lambda data: data["markets"]["A"]["rows"][1].update(last_price=90.0))
+            change("pool", "d1", lambda data: data["pools"]["a_share_main_pool"]["rows"][0].update(name="候选 B"))
+            change("research", "1000", lambda data: data["articles"][0].update(source_title="研报 B"))
+            change("manager", "0940", lambda data: data["lanes"]["us_mapping"]["rows"][0].update(name="映射 B"))
+            change("review", "close", lambda data: data.update(evidence_label="复盘 B"))
+            # Normal HTTP requests only see the pointer. The writer has
+            # complete immutable files staged, but has not committed.
+            assert capture(api, first_pin) == a
+        second_pin = staged.publication_id
+        assert second_pin and second_pin != first_pin
+        assert capture(api, first_pin) == a
+        b = capture(api, second_pin)
+        assert b == capture(api)
+        assert b["day"]["top200"][0]["name"] == "榜单 B"
+        assert any(row.get("last_price") == 90.0 for row in b["stage"]["unified_rows"])
+        assert any(row.get("name") == "候选 B" for row in b["pools"]["rows"])
+        assert b["research"]["stock_research_timeline"][0]["source_title"] == "研报 B"
+        assert b["manager"]["data"]["stocks"][0]["name"] == "映射 B"
+        assert b["review"]["data"]["evidence_label"] == "复盘 B"
+        assert {body.get("publication_id", body.get("composite_publication_id")) for body in b.values()} == {second_pin}
+        # Old manager owner-only link chooses one ancestral composite before
+        # selecting the plan or its companions. An explicit new pin refuses it.
+        path, query, _ = read_specs["manager"]
+        assert api.get(path, params={**query, "run_id": a_plan}).json()["publication_id"] == first_pin
+        assert api.get(path, params={**query, "run_id": a_plan, "publication_id": second_pin}).json()["state"] == "CANNOT_CONFIRM"
+        manager_selector = {"date": DAY.replace("-", ""), "manager_run_id": a_plan}
+        assert api.get(catalog, params=manager_selector).json()["publication_id"] == first_pin
+        assert api.get(catalog, params={**manager_selector, "publication_id": second_pin}).status_code == 404
+        assert api.get(catalog, params={**manager_selector, "manager_run_id": "0" * 64}).status_code == 404
+        assert api.get(catalog, params={"manager_run_id": a_plan}).status_code == 422
+        for url, query, selector in read_specs.values():
+            assert api.get(url, params={**query, selector: "0" * 64}).status_code == 404
+        assert api.get(catalog, params={"publication_id": "0" * 64}).status_code == 404
+        stream = f"/api/v4/research/workbench/days/{DAY}/events"
+        replay = frames(api.get(stream, params={"once": True}, headers={"Last-Event-ID": f"{first_pin}:{DAY}"}))
+        assert [event["composite_publication_id"] for event in replay] == [second_pin]
+
+
+def test_stage_backfill_reads_only_its_manifest_bound_owner(exact_app):
+    cfg, store = exact_app
+    stage = "STAGE_0935_0940"
+    empty = {"markets": {"A": {"rows": [], "data_completeness": "READY_EMPTY",
+                                "cutoff_at": f"{DAY}T09:40:05+08:00", "gaps": []}}}
+    record = store.publish(DAY, "stage", stage, empty, input_sha256="c" * 64, mode="BACKFILL",
+                           observed_at=f"{DAY}T09:40:05+08:00", run_id="actual-backfill")
+    prior = store.manifests.active().publication_id
+    store.publish(DAY, "stage", stage, empty, input_sha256="d" * 64, mode="NATURAL",
+                  observed_at=f"{DAY}T09:40:05+08:00", run_id="subsequent-natural")
+    with TestClient(create_app(cfg, default_ui_compat=True)) as api:
+        url = "/api/v4/workbench/stage"
+        query = {"date": DAY, "stage": stage, "market": "A", "backfill_run_id": "actual-backfill"}
+        assert api.get(url, params=query).status_code == 404
+        pinned = api.get(url, params={**query, "publication_id": prior})
+        assert pinned.status_code == 200
+        body = pinned.json()
+        assert body["status"] == "READY_EMPTY" and body["publication_id"] == prior
+        assert body["backfill_run_id"] == "actual-backfill" and body["markets"]["A"]["execution_mode"] == "BACKFILL"
+        by_owner = api.get(url, params={**query, "publication_id": prior, "backfill_run_id": record["publication_id"]})
+        assert by_owner.status_code == 200 and by_owner.json()["publication_id"] == prior

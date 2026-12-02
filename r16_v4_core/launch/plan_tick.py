@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from collections.abc import Callable
 from datetime import datetime
 from hashlib import file_digest, sha256
@@ -40,6 +41,10 @@ _PREOPEN_BROWSER_GAPS = (
 _SHA = re.compile(r"[a-f0-9]{64}")
 _LEGACY_IMPORTS = {"content_projection", "ops", "domains", "services", "scripts", "contracts", "apps"}
 _RUNTIME_PACKAGES = frozenset({"numpy", "pandas", "dateutil", "six"})
+_API_RUNTIME_PACKAGES = _RUNTIME_PACKAGES | {
+    "annotated_doc", "annotated_types", "anyio", "click", "fastapi", "h11", "idna", "pydantic",
+    "pydantic_core", "starlette", "typing_extensions", "typing_inspection", "uvicorn",
+}
 _RUNTIME_SCOPE_LIMIT = 192 * 1024 * 1024
 _SAFE = {"RESEARCH_ONLY": True, "production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
 
@@ -99,7 +104,7 @@ def pin_release(root: Path, seal: str, commit: str) -> dict:
             raise ValueError("PLAN_RELEASE_MEMBER_OUT_OF_SCOPE")
         _content(path, digest)
     for role in ("scenario", "session_calendar", "operation_policy", "dependency_manifest",
-                 "runtime_dependency_manifest"):
+                 "runtime_dependency_manifest", "scratch_api", "api_runtime_dependency_manifest"):
         if release.get(role) is not None and release[role] not in files:
             raise ValueError("PLAN_RELEASE_CONFIG_NOT_PINNED")
     # A controlled capability cannot be incorporated into a natural attempt.
@@ -140,13 +145,14 @@ def _file_sha(path: Path) -> str:
         return file_digest(handle, "sha256").hexdigest()
 
 
-def _runtime_pins(root: Path, release: dict) -> tuple[Path, dict] | tuple[None, dict]:
-    role = release.get("runtime_dependency_manifest")
+def _runtime_pins(root: Path, release: dict, *, api: bool = False) -> tuple[Path, dict] | tuple[None, dict]:
+    role = release.get("api_runtime_dependency_manifest" if api else "runtime_dependency_manifest")
+    packages = _API_RUNTIME_PACKAGES if api else _RUNTIME_PACKAGES
     if role is None:
         return None, {}
     packet = json.loads(_content(_bound_member(root, role), release["files"][role]))
     if (not isinstance(packet, dict) or packet.get("schema") != "v4.plan_runtime_dependencies.v1"
-            or packet.get("packages") != sorted(_RUNTIME_PACKAGES)
+            or packet.get("packages") != sorted(packages)
             or packet.get("python_version") != list(sys.version_info[:3])
             or packet.get("python_sha256") != _file_sha(Path(sys.executable).resolve())
             or not isinstance(packet.get("files"), dict) or not packet["files"]):
@@ -179,8 +185,8 @@ class _PinnedLoader(importlib.machinery.SourceFileLoader):
 
 
 class _PinnedFinder(importlib.abc.MetaPathFinder):
-    def __init__(self, root: Path, files: dict, runtime: tuple[Path | None, dict]):
-        self.root, self.files, self.runtime = root, files, runtime
+    def __init__(self, root: Path, files: dict, runtime: tuple[Path | None, dict], packages: frozenset):
+        self.root, self.files, self.runtime, self.packages = root, files, runtime, packages
 
     def find_spec(self, fullname, path=None, target=None):
         top = fullname.split(".", 1)[0]
@@ -192,7 +198,7 @@ class _PinnedFinder(importlib.abc.MetaPathFinder):
             return virtual
         if top == "v4_core":
             root, files = self.root, self.files
-        elif top in _RUNTIME_PACKAGES and self.runtime[0] is not None:
+        elif top in self.packages and self.runtime[0] is not None:
             root, files = self.runtime
         else:
             return None
@@ -217,14 +223,28 @@ class _PinnedFinder(importlib.abc.MetaPathFinder):
         raise ImportError("PLAN_UNSEALED_MODULE")
 
 
+def _connection_class(args: tuple) -> str:
+    address = args[1] if len(args) == 2 else None
+    if (isinstance(address, tuple) and len(address) >= 2 and isinstance(address[0], str)
+            and type(address[1]) is int and address[0] in {"127.0.0.1", "::1"}):
+        return {8873: "LOOPBACK_8873", 11111: "LOOPBACK_DEFAULT_OPEND_PORT", 18874: "LOOPBACK_18874"}.get(
+            address[1], "OTHER_LOOPBACK_PORT",
+        )
+    return "OTHER_OR_UNPARSEABLE"
+
+
 def install_fence(root: Path, release: dict, *, writable_state: Path | None = None,
-                  runtime: tuple[Path | None, dict] = (None, {})) -> Callable[[], int]:
+                  runtime: tuple[Path | None, dict] = (None, {}), api_db: Path | None = None) -> Callable[[], dict]:
     state = writable_state if writable_state is not None else root / STATE_DIR
     legacy = frozenset(Path(value) for value in release["legacy_paths"])
     protected = frozenset(Path(value) for value in release["protected_roots"])
+    packages = _API_RUNTIME_PACKAGES if api_db is not None else _RUNTIME_PACKAGES
     write_flags = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
     audit_lock = Lock()
-    denied_events = 0
+    denials_by_event = Counter()
+    connect_denials_by_target = Counter()
+    marker = object()
+    installed = False
 
     def bound_path(value, *, write=False):
         if not isinstance(value, (str, bytes)):
@@ -238,19 +258,35 @@ def install_fence(root: Path, release: dict, *, writable_state: Path | None = No
                 raise PermissionError("PLAN_WRITE_OUTSIDE_CANDIDATE_STATE")
 
     def check(event, args):
-        nonlocal denied_events
+        nonlocal installed
+        if event == "v4.plan.audit_fence_probe" and args == (marker,):
+            installed = True
+        if api_db is not None:
+            # Native file/network restrictions are already installed by this listener role.
+            if event == "sqlite3.connect" and args in {(str(api_db),), (api_db,)}:
+                return
+            if event == "sqlite3.connect/handle":
+                # CPython emits this only after the separate path-bound connect event.
+                return
+            if event == "socket.__new__" and args[1:3] in {(1, 1), (2, 1)}:
+                return
         if (event.startswith(("socket.", "subprocess.", "ctypes.", "sqlite3.connect", "os.exec"))
                 or event in {"os.system", "os.posix_spawn", "os.fork", "os.forkpty", "os.kill", "os.killpg"}):
             with audit_lock:
-                denied_events += 1
+                denials_by_event[event] += 1
+                if event == "socket.connect":
+                    connect_denials_by_target[_connection_class(args)] += 1
             raise PermissionError("PLAN_DRY_RUN_EXTERNAL_IO_DENIED")
         if event == "import":
             package = args[0].split(".", 1)[0]
             if package in _LEGACY_IMPORTS:
                 raise ImportError("PLAN_LEGACY_IMPORT_DENIED")
-            local_packages = _RUNTIME_PACKAGES if runtime[0] is not None else frozenset()
+            local_packages = packages if runtime[0] is not None else frozenset()
             if (writable_state is not None and package != "v4_core"
                     and package not in sys.stdlib_module_names and package not in local_packages):
+                if api_db is not None:
+                    # Missing optional ASGI extras must stay missing even if installed ambiently.
+                    raise ModuleNotFoundError(f"PLAN_UNVERIFIED_RUNTIME_DEPENDENCY:{package}", name=args[0])
                 raise ImportError("PLAN_UNVERIFIED_RUNTIME_DEPENDENCY")
         if event == "open":
             bound_path(args[0], write=bool(args[2] & write_flags))
@@ -262,22 +298,31 @@ def install_fence(root: Path, release: dict, *, writable_state: Path | None = No
             bound_path(args[0], write=True)
             bound_path(args[1], write=True)
 
-    def audit_denials() -> int:
+    def audit_snapshot() -> dict:
         with audit_lock:
-            return denied_events
+            return {"status": "OBSERVED", "boundary": "CPYTHON_PRE_SYSCALL_AUDIT_ONLY",
+                    "denied_attempts": sum(denials_by_event.values()), "denials_by_method": dict(denials_by_event),
+                    "connect_denials_by_target": dict(connect_denials_by_target),
+                    "completions_of_denied_attempts": 0}
 
     sys.addaudithook(check)
-    sys.meta_path.insert(0, _PinnedFinder(root, release["files"], runtime))
-    return audit_denials
+    sys.audit("v4.plan.audit_fence_probe", marker)
+    if not installed:
+        raise PermissionError("PLAN_EXTERNAL_IO_AUDIT_NOT_OBSERVED")
+    sys.meta_path.insert(0, _PinnedFinder(root, release["files"], runtime, packages))
+    return audit_snapshot
 
 
-def _io_report(audit_denials: int | None) -> dict:
+def _io_report(audit: dict | None) -> dict:
     return {
         "history_calls": 0,
         "history_calls_basis": "DENY_POLICY_NOT_A_RUNTIME_COUNT",
         "external_io_evidence": {
             "policy": {"network": "DENY", "external_process": "DENY", "futu_history": "DENY"},
-            "launcher_python_audit_denials": audit_denials,
+            "launcher_python_audit_denials": audit["denied_attempts"] if audit is not None else None,
+            "launcher_python_method_evidence": audit,
+            "whole_tree_coverage": "UNKNOWN",
+            "admitted_executable_descendants": [],
             "runtime_telemetry": {
                 "status": "UNAVAILABLE",
                 "futu_history_calls": None,
@@ -367,16 +412,94 @@ def _inventory(root: Path, calendar, release: dict) -> dict:
             **_io_report(None), **_SAFE}
 
 
+def serve_scratch_api(root: Path, release: dict, home: Path, runtime: tuple, seal: str, commit: str) -> None:
+    """Rehearse the read-only API on an explicitly sealed high loopback port."""
+    if sys.platform != "darwin" or not runtime[0] or not release.get("scratch_api"):
+        raise ValueError("PLAN_SCRATCH_API_CAPABILITY_UNBOUND")
+    api_role = release["scratch_api"]
+    spec = json.loads(_content(_bound_member(root, api_role), release["files"][api_role]))
+    if (set(spec) != {"schema", "port", "home", "frontend_script"}
+            or spec["schema"] != "v4.plan_scratch_api.v1" or spec["home"] != str(home)
+            or type(spec["port"]) is not int or not 49152 <= spec["port"] <= 65535
+            or not isinstance(spec["frontend_script"], str)
+            or not re.fullmatch(r"/assets/[A-Za-z0-9_.-]+[.]js", spec["frontend_script"])):
+        raise ValueError("PLAN_SCRATCH_API_POLICY_INVALID")
+    dist, panel = root / "rollout" / "dist", root / "rollout" / "research-panel"
+    script = (dist / spec["frontend_script"].lstrip("/")).relative_to(root).as_posix()
+    required = {script, "rollout/dist/index.html", "rollout/research-panel/workbench.html"}
+    if not required <= release["files"].keys():
+        raise ValueError("PLAN_SCRATCH_API_STATIC_UNSEALED")
+    data, logs = home / "data", home / "logs"
+    bars = data / "bars"
+    db = data / "v4_state.sqlite3"
+    db_family = (db, *(db.with_name(db.name + suffix) for suffix in ("-wal", "-shm", "-journal")))
+    folders = (home, data, logs, bars)
+    if (any(path.resolve() != path for path in (*folders, *db_family))
+            or not all(path.is_dir() for path in folders) or any(path.exists() for path in db_family)):
+        raise ValueError("PLAN_SCRATCH_API_REQUIRES_FRESH_JOB_DB")
+    import ctypes
+    import socket
+
+    # Apply a kernel profile only to this process before admitting socket/SQLite methods.
+    literal = lambda path: f"(literal {json.dumps(str(path), ensure_ascii=False)})"
+    writes = " ".join(literal(path) for path in db_family)
+    directory_checks = " ".join(literal(path) for path in folders)
+    protected = " ".join(f"(subpath {json.dumps(path, ensure_ascii=False)})" for path in release["protected_roots"])
+    legacy = " ".join(literal(path) for path in release["legacy_paths"])
+    profile = (f'(version 1)(allow default)(deny network*)(deny process-exec)(deny file-write*)'
+               f'(allow network-bind network-inbound (local ip "localhost:{spec["port"]}"))'
+               f'(allow file-write* {writes})(allow file-write-create {directory_checks})'
+               f'(deny file-read* file-write* {protected} {legacy})')
+    sandbox = ctypes.CDLL("/usr/lib/libsandbox.1.dylib")
+    sandbox.sandbox_init.argtypes = [ctypes.c_char_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_char_p)]
+    error = ctypes.c_char_p()
+    if sandbox.sandbox_init(profile.encode(), 0, ctypes.byref(error)) != 0:
+        raise PermissionError("PLAN_SCRATCH_API_OS_PROFILE_REJECTED")
+    os.environ.clear()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.bind(("127.0.0.1", spec["port"]))
+        listener.listen(32)
+        install_fence(root, release, writable_state=home, runtime=runtime, api_db=db)
+        import uvicorn
+        from v4_core.api.app import create_app
+        from v4_core.config import V4Config
+
+        cfg = V4Config(home, data, db, bars, logs, api_port=18874, enable_native_workflows=True)
+        identity = {"status": "MANIFEST_EXECUTION_FILES_VERIFIED", "pid": os.getpid(),
+                    "script_path": spec["frontend_script"], "bundle_sha256": release["files"][script],
+                    "release_manifest_sha256": seal, "candidate_commit_sha": commit}
+        app = create_app(config=cfg, default_ui_compat=True, web_dist=dist, research_panel_root=panel,
+                         runtime_identity=identity)
+
+        async def readonly(scope, receive, send):
+            if scope["type"] != "http" or scope["method"] not in {"GET", "HEAD"}:
+                await send({"type": "http.response.start", "status": 405, "headers": []})
+                await send({"type": "http.response.body", "body": b""})
+                return
+            await app(scope, receive, send)
+
+        print(json.dumps({"scope": "CONTROLLED_SCRATCH_API", "native_home": str(home), "pid": os.getpid(),
+                          "listener": ["127.0.0.1", spec["port"]], "release_manifest_sha256": seal,
+                          "sandbox_profile_sha256": sha256(profile.encode()).hexdigest(), **_SAFE}), flush=True)
+        server = uvicorn.Server(uvicorn.Config(readonly, loop="asyncio", http="h11", ws="none", lifespan="off",
+                                              log_config=None, access_log=False, proxy_headers=False,
+                                              timeout_graceful_shutdown=1))
+        server.run(sockets=[listener])
+    finally:
+        listener.close()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["tick", "daemon", "render-plist", "inventory", "verify-preopen"])
+    parser.add_argument("action", choices=["tick", "daemon", "render-plist", "inventory", "verify-preopen", "scratch-api"])
     parser.add_argument("--observation-date", help="Exact date for a sealed controlled browser rehearsal")
     parser.add_argument("--at", help="A timezone-bearing clock for a candidate dry-run")
     parser.add_argument("--owner-mode", choices=["synthetic", "admitted", "natural"], default="synthetic")
     args = parser.parse_args()
     if args.at and args.action != "tick":
         parser.error("--at is only available for a controlled tick")
-    if args.owner_mode == "admitted" and args.action not in {"tick", "verify-preopen"}:
+    if args.owner_mode == "admitted" and args.action not in {"tick", "verify-preopen", "scratch-api"}:
         parser.error("controlled admitted owners require a one-shot action")
     if args.owner_mode == "natural" and args.action == "tick":
         parser.error("native natural owner is not available for controlled ticks")
@@ -389,6 +512,9 @@ def main() -> None:
                           "observation_date": args.observation_date, "origin": "CONTROLLED_REHEARSAL_REJECTED",
                           "seal_verified": False, "browser_started": False, **_SAFE}, sort_keys=True))
         raise SystemExit(1)
+    scratch_api = args.action == "scratch-api"
+    if scratch_api and args.owner_mode != "admitted":
+        parser.error("scratch-api requires controlled admitted mode")
     root = Path(__file__).absolute().parent.parent
     seal, commit = os.environ[SEAL_ENV], os.environ[COMMIT_ENV]
     release = pin_release(root, seal, commit)
@@ -406,10 +532,13 @@ def main() -> None:
                             or os.environ.get("V4_PLAN_NATIVE_LAUNCH_LABEL") != NATIVE_LABEL):
                 raise ValueError("PLAN_NATURAL_OWNER_SUPERVISOR_UNBOUND")
             home = _admitted_home(root, release, natural=natural)
-    runtime = _runtime_pins(root, release)
+    runtime = _runtime_pins(root, release, api=scratch_api)
+    if scratch_api:
+        serve_scratch_api(root, release, home, runtime, seal, commit)
+        return
     if release["schema"] == BUNDLE_SCHEMA and runtime[0] is None:
         raise ValueError("PLAN_RUNTIME_DEPENDENCIES_PIN_REQUIRED")
-    audit_denials = install_fence(root, release, writable_state=home, runtime=runtime)
+    audit_snapshot = install_fence(root, release, writable_state=home, runtime=runtime)
     from v4_core.runner.plan import beijing_time, fixed_windows
     from v4_core.runner.plan_dispatch import PlanDispatcher, PlanWorkers, SourceDecision, TaskResult
     from v4_core.runner.plan_dynamic_events import CalendarPlanEvents
@@ -461,7 +590,7 @@ def main() -> None:
     )
     def report(outcome):
         print(json.dumps({**outcome, **_SAFE, "origin": origin,
-                          "production_switch": "NO_GO", **_io_report(audit_denials())}, sort_keys=True), flush=True)
+                          "production_switch": "NO_GO", **_io_report(audit_snapshot())}, sort_keys=True), flush=True)
 
     if args.action == "tick":
         report(dispatch.tick())

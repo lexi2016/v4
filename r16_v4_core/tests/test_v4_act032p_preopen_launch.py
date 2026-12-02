@@ -1,6 +1,7 @@
 from datetime import datetime
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -116,17 +117,18 @@ def test_exact_unconfigured_native_owner_persists_blocked_for_the_claimed_attemp
 def test_launcher_keeps_deny_all_external_audit_fence(tmp_path, monkeypatch):
     captured = []
     monkeypatch.setattr(sys, "addaudithook", lambda check: captured.append(check))
+    monkeypatch.setattr(sys, "audit", lambda event, *args: [hook(event, args) for hook in captured])
     monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
     root = tmp_path.resolve() / "bundle"
     release, _ = _manifest(root)
-    audit_denials = LAUNCH["install_fence"](root, release)
+    audit_snapshot = LAUNCH["install_fence"](root, release)
     inventory = LAUNCH["_io_report"](None)["external_io_evidence"]
     assert inventory["launcher_python_audit_denials"] is None
-    assert audit_denials() == 0
+    assert audit_snapshot()["denied_attempts"] == 0
     for event in ("subprocess.Popen", "os.posix_spawn", "os.killpg", "socket.__new__", "socket.connect"):
         with pytest.raises(PermissionError, match="PLAN_DRY_RUN_EXTERNAL_IO_DENIED"):
             captured[0](event, ())
-    report = LAUNCH["_io_report"](audit_denials())
+    report = LAUNCH["_io_report"](audit_snapshot())
     assert report["history_calls"] == 0
     assert report["history_calls_basis"] == "DENY_POLICY_NOT_A_RUNTIME_COUNT"
     evidence = report["external_io_evidence"]
@@ -162,3 +164,68 @@ def test_controlled_browser_cli_stops_before_loading_release_or_runtime():
     receipt = json.loads(result.stdout)
     assert (receipt["status"], receipt["reason"]) == ("BLOCKED", "PREOPEN_CHROME_CRASHPAD_PROCESS_UNADMITTED")
     assert receipt["seal_verified"] is False and receipt["browser_started"] is False
+
+
+def test_runtime_fence_reports_real_scratch_denial_and_synthetic_targets(tmp_path):
+    root = tmp_path.resolve() / "bundle"
+    release, _ = _manifest(root)
+    script = '''
+import json, runpy, select, socket, subprocess, sys
+from pathlib import Path
+entry, root, release = sys.argv[1:]
+launch = runpy.run_path(entry)
+listener = socket.socket()
+client = socket.socket()
+listener.bind(("127.0.0.1", 0))
+listener.listen(1)
+address = listener.getsockname()
+assert address[1] not in {8873, 11111, 18874}
+snapshot = launch["install_fence"](Path(root), json.loads(release))
+try:
+    client.connect(address)
+except PermissionError as exc:
+    assert str(exc) == "PLAN_DRY_RUN_EXTERNAL_IO_DENIED"
+else:
+    raise AssertionError("scratch connection escaped the audit fence")
+assert not select.select([listener], [], [], 0.05)[0]
+for port in (8873, 11111):
+    try:
+        sys.audit("socket.connect", object(), ("127.0.0.1", port))
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("synthetic connect method was admitted")
+try:
+    subprocess.Popen(["/usr/bin/true"])
+except PermissionError:
+    pass
+else:
+    raise AssertionError("unexpected executable was admitted")
+print(json.dumps(snapshot(), sort_keys=True))
+'''
+    result = subprocess.run([sys.executable, "-IBS", "-c", script, LAUNCH["__file__"], str(root), json.dumps(release)],
+                            capture_output=True, text=True, env={}, timeout=5)
+    assert result.returncode == 0, result.stderr
+    evidence = json.loads(result.stdout)
+    assert evidence["denials_by_method"] == {"socket.connect": 3, "subprocess.Popen": 1}
+    assert evidence["connect_denials_by_target"] == {
+        "LOOPBACK_8873": 1, "LOOPBACK_DEFAULT_OPEND_PORT": 1, "OTHER_LOOPBACK_PORT": 1,
+    }
+    assert evidence["completions_of_denied_attempts"] == 0
+    report = LAUNCH["_io_report"](evidence)["external_io_evidence"]
+    assert report["whole_tree_coverage"] == "UNKNOWN" and report["admitted_executable_descendants"] == []
+    assert report["runtime_telemetry"]["futu_history_calls"] is None
+    if location := os.environ.get("V4_G11_FENCE_EVIDENCE"):
+        with Path(location).open("x") as handle:
+            json.dump({"scope": "CONTROLLED_CPYTHON_AUDIT_PROBE", "evidence": report,
+                       "live_8873_opend_targets": "SYNTHETIC_AUDIT_ONLY",
+                       "real_scratch_listener_readable_after_attempt": False,
+                       "execution_probe": "UNAPPROVED_EXEC_DENIED_BEFORE_SPAWN"}, handle, sort_keys=True)
+
+
+def test_runtime_fence_refuses_to_continue_if_registration_is_silenced(tmp_path, monkeypatch):
+    root = tmp_path.resolve() / "bundle"
+    release, _ = _manifest(root)
+    monkeypatch.setattr(sys, "addaudithook", lambda _check: None)
+    with pytest.raises(PermissionError, match="PLAN_EXTERNAL_IO_AUDIT_NOT_OBSERVED"):
+        LAUNCH["install_fence"](root, release)

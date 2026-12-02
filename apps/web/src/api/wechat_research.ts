@@ -100,11 +100,17 @@ export function safeArticleUrl(value: unknown): string {
       !url.username && !url.password ? value : '';
   } catch { return ''; }
 }
-export function wechatArtifactUrl(recordId: string, artifactId: string): string {
-  if (!SHA.test(recordId) || !/^(report|coverage|mentions|unmapped|summary|source_[A-Z0-9_]+)$/.test(artifactId)) fail();
-  return `${BASE}/${recordId}/artifacts/${encodeURIComponent(artifactId)}`;
+function exactPublicationUrl(url: string, pin?: string | null): string {
+  if (pin === null) return fail();
+  return pin === undefined ? url : `${url}${url.includes('?') ? '&' : '?'}publication_id=${encodeURIComponent(pin)}`;
 }
-async function fetchJson(url: string, signal?: AbortSignal): Promise<unknown> {
+
+export function wechatArtifactUrl(recordId: string, artifactId: string, pin?: string | null): string {
+  if (!SHA.test(recordId) || !/^(report|coverage|mentions|unmapped|summary|source_[A-Z0-9_]+)$/.test(artifactId)) fail();
+  return exactPublicationUrl(`${BASE}/${recordId}/artifacts/${encodeURIComponent(artifactId)}`, pin);
+}
+async function fetchJson(url: string, signal?: AbortSignal, pin?: string | null): Promise<unknown> {
+  url = exactPublicationUrl(url, pin);
   const controller = new AbortController();
   const abort = () => controller.abort();
   if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
@@ -121,19 +127,20 @@ async function fetchJson(url: string, signal?: AbortSignal): Promise<unknown> {
       const code = detail && typeof detail === 'object' ? (detail as Record<string, unknown>).code : null;
       throw new Error(`公众号读取失败：${typeof code === 'string' ? code : `HTTP ${response.status}`}；未回退其他版本。`);
     }
+    if (pin !== undefined && object(body).publication_id !== pin) fail();
     return body;
   } finally {
     clearTimeout(timeout);
     signal?.removeEventListener('abort', abort);
   }
 }
-export async function loadWechatMaterials(query: MaterialQuery, signal?: AbortSignal): Promise<WechatList> {
+export async function loadWechatMaterials(query: MaterialQuery, signal?: AbortSignal, pin?: string | null): Promise<WechatList> {
   const expected = { date: query.date || null, date_basis: query.date_basis || 'article',
     q: (query.q || '').trim(), limit: query.limit ?? 20 };
   const params = new URLSearchParams({ date_basis: expected.date_basis, q: expected.q, limit: String(expected.limit) });
   if (expected.date) params.set('date', expected.date);
   if (query.cursor) params.set('cursor', query.cursor);
-  const body = object(await fetchJson(`${BASE}?${params}`, signal)); checkSafety(body);
+  const body = object(await fetchJson(`${BASE}?${params}`, signal, pin)); checkSafety(body);
   const actual = object(body.query);
   if (body.schema_version !== SCHEMA || !['READY','NOT_CONFIGURED','NOT_INDEXED'].includes(String(body.status)) ||
     body.timezone !== 'Asia/Shanghai' || Object.entries(expected).some(([k,v]) => actual[k] !== v) ||
@@ -144,9 +151,9 @@ export async function loadWechatMaterials(query: MaterialQuery, signal?: AbortSi
   if (new Set(items.map(x => x.record_id)).size !== items.length) fail();
   return body as unknown as WechatList;
 }
-export async function loadWechatMaterial(recordId: string, signal?: AbortSignal): Promise<WechatDetail> {
+export async function loadWechatMaterial(recordId: string, signal?: AbortSignal, pin?: string | null): Promise<WechatDetail> {
   if (!SHA.test(recordId)) fail();
-  const body = object(await fetchJson(`${BASE}/${recordId}`, signal)); checkSafety(body);
+  const body = object(await fetchJson(`${BASE}/${recordId}`, signal, pin)); checkSafety(body);
   const material = checkMaterial(body.material), report = object(body.report);
   if (body.schema_version !== SCHEMA || !['READY','PARTIAL','QUARANTINED'].includes(String(body.status)) ||
     material.record_id !== recordId || typeof report.status !== 'string' || !nullable(report.content) || !Array.isArray(body.artifacts)) fail();
@@ -202,14 +209,14 @@ function checkMentionProvenance(value: unknown): WechatMentionProvenance {
 
 export type MentionQuery = { date: string; market?: MentionMarket | null; q?: string;
   cursor?: string | null; limit?: number };
-export async function loadWechatMentions(query: MentionQuery, signal?: AbortSignal): Promise<WechatMentionList> {
+export async function loadWechatMentions(query: MentionQuery, signal?: AbortSignal, pin?: string | null): Promise<WechatMentionList> {
   const expected = { record_id: null, date: query.date, date_basis: 'article' as const,
     market: query.market || null, q: (query.q || '').trim(), limit: query.limit ?? 50 };
   const params = new URLSearchParams({ date: expected.date, date_basis: expected.date_basis,
     q: expected.q, limit: String(expected.limit) });
   if (expected.market) params.set('market', expected.market);
   if (query.cursor) params.set('cursor', query.cursor);
-  const body = object(await fetchJson(`${BASE}/mentions?${params}`, signal)); checkSafety(body);
+  const body = object(await fetchJson(`${BASE}/mentions?${params}`, signal, pin)); checkSafety(body);
   const actual = object(body.query);
   if (body.schema_version !== MENTIONS_SCHEMA ||
     !['READY', 'MISSING', 'NOT_CONFIGURED', 'NOT_INDEXED'].includes(String(body.status)) ||

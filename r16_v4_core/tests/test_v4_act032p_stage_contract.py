@@ -121,10 +121,14 @@ function load(path, resolve) {
   new Function("require", "module", "exports", js)(resolve, mod, mod.exports);
   return mod.exports;
 }
-const formatters = load("src/app_shell/formatters.ts", () => { throw Error("Unexpected dependency"); });
+const noDependency = (name) => { throw Error("Unexpected dependency: " + name); };
+const dependencies = new Map([
+  ["../app_shell/formatters", load("src/app_shell/formatters.ts", noDependency)],
+  ["./publicationPin", load("src/api/publicationPin.ts", noDependency)],
+]);
 const api = load("src/api/pool_stage.ts", (name) => {
-  assert.equal(name, "../app_shell/formatters");
-  return formatters;
+  assert.ok(dependencies.has(name), "Unexpected dependency: " + name);
+  return dependencies.get(name);
 });
 function response(body) {
   return Promise.resolve({ok: true, json: async () => body});

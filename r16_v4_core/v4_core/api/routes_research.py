@@ -344,7 +344,8 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         publication_id: str | None = None,
     ):
         if native:
-            item = workflow_reads(publication_index, date, publication_id).manager(run_id=run_id, phase=phase, lane=lane)
+            reads = workflow_reads(publication_index, date, publication_id).manager_snapshot(run_id)
+            item = reads.manager(run_id=run_id, phase=phase, lane=lane)
             term = q.strip().casefold() if q else ""
             rows = [row for group in item["lanes"].values() for row in group["rows"]
                     if _manager_match(row, term, decision)]
@@ -383,7 +384,8 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         if native:
             if lane.upper() not in {"US_MAPPING", "OVERSOLD"}:
                 raise HTTPException(422, "INVALID_MANAGER_RECOMMENDATION_LANE")
-            item = workflow_reads(publication_index, date, publication_id).manager(run_id=run_id, phase=phase)
+            reads = workflow_reads(publication_index, date, publication_id).manager_snapshot(run_id)
+            item = reads.manager(run_id=run_id, phase=phase)
             group = item["lanes"].get(lane.lower(), {})
             term = q.strip().casefold() if q else ""
             target = stock_symbol(symbol) if symbol else None
@@ -533,7 +535,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         if publication_id is not None and date is None:
             raise HTTPException(422, "MANAGER_EXACT_DATE_REQUIRED")
         if native:
-            reads = workflow_reads(publication_index, date, publication_id)
+            reads = workflow_reads(publication_index, date, publication_id).manager_snapshot(run_id)
             item = reads.manager(run_id=run_id, lane=lane)
             canon = stock_symbol(symbol)
             matches = []
@@ -852,12 +854,27 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         if reads := exact_research(archive_date, publication_id):
             # An hourly lane or unrelated mutable score rows cannot establish an
             # authoritative full-day archive under this schema.
-            return {**reads.metadata, "schema_version": "v3_5.research_day_product.v1",
+            schema = "v3_5.research_day_product.v1"
+            slots = [f"{hour:02d}00" for hour in range(10, 18)]
+            gap = "BOUND_RESEARCH_DAY_ARCHIVE_UNAVAILABLE"
+            return {**reads.metadata, "schema_version": schema, "contract_id": schema,
+                    "workflow_name": "V4_DAILY_RESEARCH_AUTHORITY_V1",
+                    "pass_signal": "V4_DAILY_RESEARCH_AUTHORITY_PASS_V1",
+                    "date_mode": "EXACT", "timezone": "Asia/Shanghai",
                     "status": "NOT_MATERIALIZED", "authoritative": False, "endpoint_mode": endpoint_mode,
                     "archive_date": reads.compact, "requested_date": reads.compact, "resolved_date": None,
-                    "is_full_day": True, "evidence_rows": [], "slot_matrix": [], "stock_rollups": [],
-                    "mention_pairs": [], "high_priority": [], "lineage": None,
-                    "cannot_confirm": ["BOUND_RESEARCH_DAY_ARCHIVE_UNAVAILABLE"],
+                    "is_full_day": True, "expected_slots": slots,
+                    "coverage": {"complete": False, "expected_slots": len(slots), "ready_slots": 0,
+                                 "missing_slots": slots, "slot_matrix": []},
+                    "counts": {"raw_rows": 0, "evidence_rows": 0, "excluded_rows": 0, "mention_pairs": 0,
+                               "urls": 0, "stock_rollups": 0, "high_priority": 0, "duplicate_pairs": 0},
+                    "excluded_by_date": {}, "evidence_rows": [], "slot_matrix": [], "stock_rollups": [],
+                    "mention_pairs": [], "high_priority": [],
+                    "high_priority_status": {"status": "CANNOT_CONFIRM", "rule_id": None,
+                                             "registry": "CANNOT_CONFIRM", "cannot_confirm": gap},
+                    "jyg_coverage": {"status": "CANNOT_CONFIRM", "articles": None, "expected_articles": None,
+                                     "stock_mentions": None, "registry": "MISSING", "gap": gap},
+                    "lineage": None, "cannot_confirm": [gap],
                     "write_policy": "read_only", "recommendation_status": "RESEARCH_ONLY"}
         raw_date = archive_date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
         compact_date = normalize_compact_date(raw_date)
@@ -992,6 +1009,14 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
     ):
         endpoint_mode = "EXACT" if (research_date or date) else "LATEST"
         if native and publication_index.native.manifests.claimed():
+            if endpoint_mode == "LATEST" and publication_id is not None:
+                snapshot = snapshot_for_read(publication_id)
+                dates = available_research_dates(snapshot, through=None)
+                if not dates:
+                    return {**material_gap(snapshot, "RESEARCH_OWNER_PUBLICATION_UNAVAILABLE"),
+                            "schema_version": "v3_5.research_lane.v1", "endpoint_mode": "LATEST",
+                            "research_date": "", "recommendation_status": "RESEARCH_ONLY"}
+                return workflow_reads(publication_index, dates[0], snapshot.publication_id).research(endpoint_mode)
             return exact_research(research_date or date, publication_id).research(endpoint_mode)
         raw_date = research_date or date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
         if not (research_date or date) and publication_index is not None:
@@ -1202,11 +1227,18 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         q: str | None = Query(default=None),
         cursor: str | None = Query(default=None),
         limit: int = Query(default=50),
+        publication_id: str | None = None,
     ):
+        snapshot = snapshot_for_read(publication_id)
+        if snapshot and (cursor or date_basis not in {None, "article"} or not 1 <= limit <= 200):
+            raise HTTPException(422, "WECHAT_MENTIONS_STAGE_A_QUERY_UNAVAILABLE")
+        if snapshot and date is not None:
+            request_day(date)
         if native:
             # SQLite material summaries do not bind an original mentions.csv archive.
             return {
                 "schema_version": "v4.wechat_mentions.stage_a.v1", "status": "NOT_INDEXED",
+                **({"publication_id": snapshot.publication_id} if snapshot else {}),
                 "query": {"record_id": None, "date": date, "date_basis": "article",
                           "market": market, "q": (q or "").strip(), "limit": limit},
                 "date_basis": "article", "article_date": date, "timezone": "Asia/Shanghai",

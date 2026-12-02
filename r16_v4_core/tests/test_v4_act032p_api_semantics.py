@@ -49,7 +49,7 @@ SEMANTICS = {
         ("test_asset_bytes_require_exact_route_selectors", "CS06"),
     f"{WB}/days/{{source_date}}/skill-r2/assets/{{symbol}}/{{kind}}":
         ("test_asset_bytes_require_exact_route_selectors", "CS06"),
-    f"{RESEARCH}/zero-to-history-high-position": ("test_position_requires_same_asof_and_symbol", "CS06"),
+    f"{RESEARCH}/zero-to-history-high-position": ("test_position_retains_exact_pin_and_frozen_card_contract", "CS06"),
     f"{RESEARCH}/lane": ("test_native_research_projection_contracts", "API04/API08/CS01"),
     f"{RESEARCH}/machine-cards": ("test_native_research_projection_contracts", "API05/CS01"),
     f"{RESEARCH}/stock-clues": ("test_native_research_projection_contracts", "API05/CS01"),
@@ -141,6 +141,7 @@ SEMANTICS.update({
 BOUNDED_MISSING_OWNER = {
     f"{RESEARCH}/pdf-relations": "Native PDF relationship corpus and exact identity index unavailable",
     f"{RESEARCH}/us-market": "Official dated US sector-board archive and owner source date unavailable",
+    f"{RESEARCH}/zero-to-history-high-position": "Frozen 25-stock CSV and same-generation owner binding unavailable",
     f"{RESEARCH}/wechat/materials": "Original WeChat Stage A archive/index and cursor unavailable",
     f"{RESEARCH}/wechat/materials/{{record_id}}": "Original WeChat Stage A archive unavailable",
     f"{RESEARCH}/wechat/materials/{{record_id}}/artifacts/{{artifact_id}}": "Original WeChat Stage A artifact unavailable",
@@ -151,6 +152,7 @@ BOUNDED_MISSING_OWNER = {
 
 QUERY = {
     f"{RESEARCH}/events": {"once": "true"},
+    f"{RESEARCH}/zero-to-history-high-position": {"asof": "20261023", "ts_code": "000156.SZ"},
     f"{WB}/days/{{source_date}}/events": {"once": "true"},
     f"{AS}/history": {"ts_code": "600001.SH", "start_date": DAY, "end_date": DAY, "formula_version": FORMULA},
     f"{RESEARCH}/day": {"archive_date": COMPACT},
@@ -878,3 +880,34 @@ def test_manager_announcement_review_matches_frozen_date_and_owner(exact_app, mo
         """
         subprocess.run(["node", "--input-type=module", "-e", script, bundled.as_uri()],
                        input=json.dumps([selected, posted, unknown_scope, missing]), text=True, check=True, timeout=10)
+
+
+def test_shell_latest_research_and_wechat_mentions_share_exact_bootstrap_pin(exact_app):
+    cfg, native = exact_app
+    workbench(native)
+    prior = native.manifests.active().publication_id
+
+    def publish(day, title):
+        native.publish(day, "research", "1000", {"articles": [{"article_id": title, "source_title": title}],
+                       "stock_pool": [], "market_articles": [], "machine_cards": [],
+                       "cannot_confirm": [], "status": "READY"}, input_sha256=sha256(title.encode()).hexdigest(),
+                       observed_at=f"{day}T10:00:05+08:00", mode="NATURAL", run_id="retained")
+        return native.manifests.active().publication_id
+
+    pin_a = publish(DAY, "旧版")
+    pin_b = publish(NEXT, "新版")
+    lane = "/api/v4/research/lane"
+    mentions = "/api/v4/research/wechat/materials/mentions"
+    with TestClient(create_app(config=cfg, default_ui_compat=True)) as client:
+        for pin, day in ((pin_a, COMPACT), (pin_b, NEXT.replace("-", ""))):
+            catalog = client.get("/api/v1/runs/date-list", params={"publication_id": pin}).json()
+            assert catalog["publication_id"] == pin
+            body = client.get(lane, params={"publication_id": pin}).json()
+            assert body["publication_id"] == pin and body["research_date"] == day and body["endpoint_mode"] == "LATEST"
+            wechat = client.get(mentions, params={"date": day, "publication_id": pin}).json()
+            assert wechat["publication_id"] == pin and wechat["query"]["date"] == day and wechat["status"] == "NOT_INDEXED"
+        absent = client.get(lane, params={"publication_id": prior}).json()
+        assert absent["status"] == "NOT_MATERIALIZED" and absent["publication_id"] == prior and absent["research_date"] == ""
+        assert client.get(lane, params={"publication_id": "0" * 64}).status_code == 404
+        assert client.get(mentions, params={"publication_id": "0" * 64}).status_code == 404
+        assert client.get(mentions, params={"date": COMPACT, "publication_id": pin_a, "cursor": "bad"}).status_code == 422

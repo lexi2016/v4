@@ -907,6 +907,161 @@ class WorkflowOwner:
                 "publication_id": carry["publication_id"], "composite_publication_id": commit.publication_id,
                 "stage_publication_id": stage_publication_id, **SAFE}
 
+    def _available_overnight_product(self, day, kind, slot, cutoff):
+        record = self.publications.read(day, kind, slot)
+        if (record and record["execution_mode"] != "RECOVERY"
+                and aware_timestamp(record.get("executed_at") or record["observed_at"]) <= cutoff):
+            return record
+        return None
+
+    def _overnight_materials(self, active, day, cutoff):
+        # Inspect only the preceding market sessions and intervening natural days.
+        start = date.fromisoformat(min(active.values()))
+        days = (start + timedelta(days=i) for i in range((date.fromisoformat(day) - start).days + 1))
+        by_identity, gaps = {}, []
+        empty_digest = sha256(b"").hexdigest()
+        for archive in days:
+            source_day = archive.isoformat()
+            for slot in self.publications.slots(source_day, "research"):
+                record = self._available_overnight_product(source_day, "research", slot, cutoff)
+                if not record:
+                    continue
+                body = record["payload"]
+                publication_id, input_sha = record.get("publication_id"), record.get("input_sha256")
+                owner = f"{source_day}/{slot}"
+                if (not all(isinstance(value, str) and SHA256.fullmatch(value) and value != empty_digest
+                            for value in (publication_id, input_sha)) or body.get("raw_collector_sha256") != input_sha):
+                    gaps.append(f"OVERNIGHT_RESEARCH_INPUT_UNBOUND:{owner}")
+                    continue
+                for status in dict.fromkeys(str(body.get(field) or "CANNOT_CONFIRM") for field in ("status", "source_status")):
+                    if status not in {"READY", "READY_EMPTY"}:
+                        gaps.append(f"OVERNIGHT_RESEARCH_STATUS:{owner}:{status[:40]}")
+                for issue in body.get("cannot_confirm", ()):
+                    reason = issue.get("reason") if isinstance(issue, dict) else issue
+                    if isinstance(reason, str) and reason.strip() and reason.strip() != "RESEARCH_ONLY_NO_BUY_GATE":
+                        gaps.append(f"OVERNIGHT_RESEARCH_GAP:{owner}:{reason.strip()[:120]}")
+                rejected = 0
+                for item in body.get("articles", ()):
+                    try:
+                        published = aware_timestamp(item["published_at"])
+                        seen = aware_timestamp(item["first_seen_at"])
+                        article_id = item["article_id"]
+                        code = symbol(item["stock_code"], "A")
+                        sentence = item.get("evidence_sentence")
+                        if (not published <= seen <= cutoff or not SHA256.fullmatch(article_id)
+                                or not isinstance(sentence, str) or not sentence.strip()):
+                            raise ValueError("OVERNIGHT_MATERIAL_IDENTITY_OR_EVIDENCE_INVALID")
+                    except (EvidenceError, TypeError, ValueError, KeyError):
+                        rejected += 1
+                        continue
+                    path_sha = item.get("source_path_sha256")
+                    by_identity[article_id, code] = {
+                        "article_id": article_id, "symbol": code, "research_date": source_day,
+                        "publication_id": publication_id, "source_input_sha256": input_sha,
+                        "source_path_sha256": (path_sha if isinstance(path_sha, str) and path_sha != empty_digest
+                                               and SHA256.fullmatch(path_sha) else None),
+                        "published_at": published.isoformat(), "first_seen_at": seen.isoformat(),
+                    }
+                if rejected:
+                    gaps.append(f"OVERNIGHT_RESEARCH_REJECTED_ROWS:{owner}:{rejected}")
+        return list(by_identity.values()), list(dict.fromkeys(gaps))
+
+    def _overnight_mapping(self, active, day, cutoff, calendar):
+        if "HK_CONNECT" not in active:
+            return None, []
+        session = calendar.latest_completed("US", cutoff)
+        for source_day in sorted({day, *active.values()}, reverse=True):
+            record = self._available_overnight_product(source_day, WORKBENCH_KIND, CONTEXT_SLOT, cutoff)
+            if not record:
+                continue
+            body = record["payload"]
+            issuers = body.get("us_issuer_observations") or {}
+            if (body.get("observation_date") != source_day
+                    or issuers.get("schema") != "v4.native_workbench_us_issuer_observations.v1"
+                    or issuers.get("session_date") != session.date):
+                continue
+            try:
+                if not session.close_at <= aware_timestamp(issuers.get("captured_at")) <= cutoff:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            rows = []
+            for item in issuers.get("rows", ()):
+                try:
+                    relation, quote = item["relation_source"], item["quote_source"]
+                    if (item["relation_type"] == "SAME_ISSUER_CROSS_LISTING"
+                            and trade_date(relation["published_date"]) <= session.date
+                            and SHA256.fullmatch(relation["sha256"]) and SHA256.fullmatch(quote["sha256"])):
+                        rows.append({key: item[key] for key in
+                                     ("us_symbol", "hk_symbol", "name", "relation_type", "relation_source")})
+                except (TypeError, ValueError, KeyError):
+                    continue
+            if rows:
+                return record["publication_id"], rows
+        return None, []
+
+    def publish_overnight_checkpoint(self, day, slot, *, asof, scheduled_for, run_id, calendar, verified_us=()):
+        """Publish cutoff-bound references to native evidence already produced by its owner."""
+        day = trade_date(day)
+        moment, cutoff = timestamp(asof.isoformat(), day), timestamp(scheduled_for.isoformat(), day)
+        if (slot not in {"0100", "0200", "0630"} or cutoff.strftime("%H%M") != slot
+                or not cutoff <= moment < cutoff + timedelta(minutes=2)):
+            raise ValueError("NATIVE_OVERNIGHT_CHECKPOINT_WINDOW_INVALID")
+        require_capture_config(self.config, day, roles=frozenset({"pool/d1", f"preopen/{slot}"}))
+        active = {market: calendar.previous_session(market, day).date for market in ("A", "HK_CONNECT")
+                  if calendar.session(market, day) is not None}
+        if not active:
+            raise ValueError("NATIVE_OVERNIGHT_MARKETS_CLOSED")
+
+        with self.publications.transaction() as commit:
+            refs, gaps, evidence = {}, [], {}
+            base = self._available_overnight_product(day, "pool", "d1", cutoff)
+            if (base and base["execution_mode"] == PREPARED_MODE and base["payload"].get("target_date") == day
+                    and base["payload"].get("calendar_sha256") == calendar.sha256):
+                refs["d1"] = base["publication_id"]
+            else:
+                gaps.append("OVERNIGHT_T1_PREPARED_D1_UNBOUND")
+
+            if slot == "0100":
+                evidence["materials"], research_gaps = self._overnight_materials(active, day, cutoff)
+                gaps.extend(research_gaps)
+                if not evidence["materials"]:
+                    gaps.append("OVERNIGHT_MATERIAL_IDENTITY_AND_LOGIC_UNBOUND")
+            else:
+                for previous in (("0100",) if slot == "0200" else ("0100", "0200")):
+                    prior = self._available_overnight_product(day, "preopen", previous, cutoff)
+                    body = prior["payload"] if prior else {}
+                    if (body.get("schema") == "v4.native_overnight_checkpoint.v1"
+                            and body.get("source_sessions") == active and body.get("refs", {}).get("d1") == refs.get("d1")):
+                        refs[previous] = prior["publication_id"]
+                        gaps.extend(f"{previous}:{gap}" for gap in body["cannot_confirm"])
+                    else:
+                        gaps.append(f"OVERNIGHT_{previous}_CHECKPOINT_UNBOUND")
+                if slot == "0200":
+                    mapping, evidence["issuer_relationships"] = self._overnight_mapping(active, day, cutoff, calendar)
+                    if mapping:
+                        refs["issuer_relationships"] = mapping
+                        gaps.append("OVERNIGHT_INDUSTRY_SCOPE_SAME_ISSUER_ONLY")
+                    else:
+                        gaps.append("OVERNIGHT_ATTRIBUTED_BUSINESS_MAPPING_UNBOUND")
+                elif verified_us:
+                    refs["verified_us"] = list(verified_us)
+                else:
+                    gaps.append("OVERNIGHT_COMPLETED_US_SESSION_CONTEXT_UNBOUND")
+
+            if not refs and not any(evidence.values()):
+                raise ValueError("NATIVE_OVERNIGHT_NO_VERIFIED_EVIDENCE:" + "|".join(gaps))
+            payload = {"schema": "v4.native_overnight_checkpoint.v1", "checkpoint": slot, "trade_date": day,
+                       "calendar_sha256": calendar.sha256, "cutoff_at": cutoff.isoformat(), "source_sessions": active,
+                       "refs": refs, "status": "PARTIAL" if gaps else "READY", "cannot_confirm": gaps, **evidence, **SAFE}
+            digest = sha256(json_bytes(payload)).hexdigest()
+            record = self.publications.publish(day, "preopen", slot, payload, input_sha256=digest,
+                observed_at=moment.isoformat(), mode="NATURAL", run_id=run_id)
+            if record["input_sha256"] != digest or record["run_id"] != run_id:
+                raise ValueError("NATIVE_OVERNIGHT_CHECKPOINT_PUBLICATION_UNBOUND")
+        return {"status": payload["status"], "execution_mode": "NATURAL", "publication_id": record["publication_id"],
+                "composite_publication_id": commit.publication_id, "cannot_confirm": gaps, **SAFE}
+
     def publish_preopen_checkpoint(self, day: str, slot: str, *, asof: datetime, scheduled_for: datetime,
                                   run_id: str, calendar: SessionCalendar) -> dict:
         """Publish an exact formal delivery or freeze using durable owner references."""
@@ -947,8 +1102,9 @@ class WorkflowOwner:
             for name, lane in base["payload"]["pools"].items():
                 market = "HK_CONNECT" if lane.get("market") == "HK" else lane.get("market")
                 source = lane.get("source_binding") or {}
+                source_calendar = source.get("calendar_sha256")
                 if (market in active and source.get("signal_date") == active[market]
-                        and source.get("calendar_sha256") == calendar.sha256):
+                        and isinstance(source_calendar, str) and SHA256.fullmatch(source_calendar)):
                     counts[name] = len(lane["rows"])
             if carry_id := base["payload"].get("stage7_carry_publication_id"):
                 carry = self.publications.read(day, "pool", "d1_stage7", publication_id=carry_id)
@@ -966,6 +1122,15 @@ class WorkflowOwner:
                 if market in active and lane not in counts:
                     gaps.append(f"PREOPEN_D1_PRIMARY_LANE_MISSING:{market}")
             gaps.extend(base["payload"]["cannot_confirm"])
+            overnight = self._available_overnight_product(day, "preopen", "0630", scheduled)
+            summary = overnight["payload"] if overnight else {}
+            if (summary.get("schema") == "v4.native_overnight_checkpoint.v1"
+                    and summary.get("source_sessions") == active
+                    and summary.get("refs", {}).get("d1") == base["publication_id"]):
+                refs["overnight_0630"] = overnight["publication_id"]
+                gaps.extend(f"0630:{gap}" for gap in summary["cannot_confirm"])
+            else:
+                gaps.append("PREOPEN_OVERNIGHT_0630_UNBOUND")
             for prior in sorted(set(active.values())):
                 review = self.publications.read(prior, "review", "close")
                 if review and review["execution_mode"] == "NATURAL" and self.product_status(review) in {"READY", "READY_EMPTY"}:

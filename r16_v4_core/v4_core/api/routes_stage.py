@@ -395,12 +395,30 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
         source_date: str | None = Query(default=None),
         publication_id: str | None = Query(default=None),
     ):
-        target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
-        if native and not backfill_run_id and (source_date is None or request_day(source_date) == request_day(target_date)):
+        composite = native and publication_index.native.manifests.claimed()
+        if date is not None:
+            target_date = date
+        elif composite:
+            target_date = shanghai_request_date().isoformat()
+        else:
+            dates = store.list_run_dates()
+            target_date = normalize_compact_date(dates[0]) if dates else shanghai_request_date().strftime("%Y%m%d")
+        same_scope = source_date is None or request_day(source_date) == request_day(target_date)
+        if composite or (native and not backfill_run_id and same_scope):
+            if not same_scope:
+                raise HTTPException(404, "PUBLICATION_STAGE_SCOPE_MISMATCH")
             if stage is not None and stage not in STAGE_CLOCKS:
                 raise HTTPException(422, "UNKNOWN_STAGE")
-            return workflow_reads(publication_index, target_date, publication_id).stage(
-                stage, market.upper() if market else None, limit)
+            reads = workflow_reads(publication_index, target_date, publication_id)
+            if backfill_run_id is not None:
+                record = reads.publication.owned.get("stage", {}).get(stage)
+                if (not record or record["execution_mode"] != "BACKFILL"
+                        or backfill_run_id not in {record["run_id"], record["publication_id"]}):
+                    raise HTTPException(404, "PUBLICATION_STAGE_BACKFILL_UNAVAILABLE")
+            result = reads.stage(stage, market.upper() if market else None, limit)
+            if backfill_run_id is not None:
+                result["backfill_run_id"] = backfill_run_id
+            return result
         if stage == SLICE_STAGE and not backfill_run_id and (
             source_date is None or request_day(source_date) == request_day(target_date)
         ):

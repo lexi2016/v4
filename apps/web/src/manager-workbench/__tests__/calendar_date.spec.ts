@@ -17,6 +17,7 @@ function transport(announcement?: unknown) {
   const calls: { url: string; method: string; body: unknown }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
     const url = String(input), method = init.method || "GET";
+    if (method === "GET" && url.startsWith("/api/v1/runs/date-list")) return response({ dates: ["20261013"] });
     calls.push({ url, method, body: init.body ? JSON.parse(String(init.body)) : null });
     if (method === "GET" && url.includes("/recommendations/")) return response(envelope(day));
     if (method === "GET" && url.includes("/announcement-flash")) return response(announcement);
@@ -75,6 +76,7 @@ describe("workbench native target-day calendar", () => {
 
   it("retains phase/version selection and historical route readback after a calendar change", async () => {
     const calls = transport(); render(Workbench);
+    await waitFor(() => expect(calls).toHaveLength(1));
     const input = await mountedCalendar();
     await fireEvent.change(input, { target: { value: "2026-10-20" } });
     await waitFor(() => expect(calls).toHaveLength(2));

@@ -381,7 +381,8 @@ function revisionAssessments(value: unknown): [string, unknown][] {
         @click="vm.showPanel(tab.key)">{{ tab.label }}</button>
     </nav>
 
-    <AnnouncementCandidates v-if="vm.panel === 'announcements'" :target-date="vm.route.date" />
+    <AnnouncementCandidates v-if="vm.panel === 'announcements'" :target-date="vm.route.date"
+      :publication-id="vm.viewPublicationId" :publication-ready="vm.viewPublicationReady" />
 
     <section v-if="vm.panel === 'stocks'" class="mwb-panel" aria-label="今日研究名单">
       <div class="mwb-heading">

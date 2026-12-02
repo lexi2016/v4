@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from "vue";
+import { assertPublicationPin, pinnedUrl } from "../../api/publicationPin";
 
 type Pool = { pool_id: string; display_name?: string; materialized?: boolean; partial?: boolean; selected_count?: number | null; hit_count?: number | null; top200_coverage_pct?: number | null; selection_hit_rate_pct?: number | null };
 type Stage = { execution_status?: string; research_evidence_status?: string; errors?: string[]; error_counts?: Record<string, number>; status?: string; row_count?: number | null; unique_codes?: number | null; hit_count?: number | null };
@@ -7,7 +8,7 @@ type Stock = { rank: number; code: string; name?: string | null; change_pct?: nu
 type ComparisonRow = { group_id: string; status?: string; signal_date?: string | null; target_date?: string; selected_count?: number | null; hit_count?: number | null; top200_coverage_pct?: number | null; selection_hit_rate_pct?: number | null };
 type Entry = { formula_comparison?: { status?: string; signal_date?: string; target_date?: string; historical_PIT?: boolean | null; rows?: ComparisonRow[] }; date: string; status?: string; a_pool?: { selected_count?: number | null; hit_count?: number | null; top200_coverage_pct?: number | null; selection_hit_rate_pct?: number | null; materialized_pool_count?: number | null; pool_count?: number | null; missing_pool_ids?: string[]; partial_pool_ids?: string[]; pools?: Pool[] }; seven_stage?: { selected_count?: number | null; hit_count?: number | null; top200_coverage_pct?: number | null; selection_hit_rate_pct?: number | null; stages?: Record<string, Stage> }; stage_coverage?: { available?: number | null; total?: number | null; missing_stages?: string[] }; top200?: { top_count?: number | null; min_change_pct?: number | null }; stocks?: Stock[]; detail_status?: string; detail_gap?: string };
 type Payload = { requested_date?: string; archive_source?: unknown; selected_source_status?: string; schema_version?: string; generated_at?: string; latest_available_date?: string; dates: Entry[]; detail_projection?: unknown; safety_flags?: unknown };
-const props = defineProps<{ date: string }>();
+const props = defineProps<{ date: string; publicationId?: string | null }>();
 const emit = defineEmits<{ close: []; selectDate: [date: string] }>();
 const payload = ref<Payload | null>(null);
 const loading = ref(true);
@@ -54,20 +55,21 @@ function stageReason(stage?: Stage) {
 watch([() => props.date, filter], () => { page.value = 0; });
 let requestSerial=0, disposed=false, events: EventSource | null=null, lastEvent="", foregroundQueued=false;
 async function refresh() {
-  const date=props.date, mine=++requestSerial;
+  const date=props.date, pin=props.publicationId, mine=++requestSerial;
   loading.value=true; error.value=""; payload.value=null;
   try {
-    const response=await fetch(`/api/v4/research/a-share/top200-hit?date=${encodeURIComponent(date)}`,{cache:"no-store"});
+    const response=await fetch(pinnedUrl(`/api/v4/research/a-share/top200-hit?date=${encodeURIComponent(date)}`,pin),{cache:"no-store"});
     if(!response.ok)throw new Error(`收盘复盘来源待核（HTTP ${response.status}）`);
     const body:unknown=await response.json();
-    if(disposed||mine!==requestSerial||props.date!==date)return;
+    if(disposed||mine!==requestSerial||props.date!==date||props.publicationId!==pin)return;
+    assertPublicationPin(body,pin);
     const value=body as Payload;
     if(!value||value.schema_version!=="v4.research.a_share_pool_top200.v1"||value.requested_date!==date||!Array.isArray(value.dates))throw new Error("收盘复盘日期或来源不可确认");
     payload.value=value;
   } catch(reason) {
-    if(!disposed&&mine===requestSerial&&props.date===date)error.value=reason instanceof Error?reason.message:"收盘复盘读取失败";
+    if(!disposed&&mine===requestSerial&&props.date===date&&props.publicationId===pin)error.value=reason instanceof Error?reason.message:"收盘复盘读取失败";
   } finally {
-    if(!disposed&&mine===requestSerial&&props.date===date){loading.value=false;await nextTick();heading.value?.scrollIntoView?.({block:"start",behavior:"instant"});}
+    if(!disposed&&mine===requestSerial&&props.date===date&&props.publicationId===pin){loading.value=false;await nextTick();heading.value?.scrollIntoView?.({block:"start",behavior:"instant"});}
   }
 }
 function bindEvents(date:string) {
@@ -76,14 +78,15 @@ function bindEvents(date:string) {
   const sourceDate=date.replace(/^(\d{4})(\d{2})(\d{2})$/,"$1-$2-$3"),stream=new EventSource(`/api/v4/research/workbench/days/${sourceDate}/events`);events=stream;
   stream.addEventListener("workbench_completed",event=>{
     if(disposed||events!==stream||props.date!==date)return;
-    try{const value=JSON.parse((event as MessageEvent).data);if(value.source_date!==sourceDate||!value.event_id||value.event_id===lastEvent)return;lastEvent=value.event_id;void refresh();}catch{/* Ignore an unbound event; next entry/focus reads saved sources. */}
+    try{const value=JSON.parse((event as MessageEvent).data);if(value.source_date!==sourceDate||!value.event_id||value.event_id===lastEvent||
+      (props.publicationId!==undefined&&value.composite_publication_id!==props.publicationId))return;lastEvent=value.event_id;void refresh();}catch{/* Ignore an unbound event; next entry/focus reads saved sources. */}
   });
 }
 function foreground() {
   if(disposed||document.visibilityState==="hidden"||foregroundQueued)return;
   foregroundQueued=true;void Promise.resolve().then(()=>{foregroundQueued=false;if(!disposed)void refresh();});
 }
-watch(()=>props.date,date=>{bindEvents(date);void refresh();},{immediate:true});
+watch([()=>props.date,()=>props.publicationId],([date])=>{bindEvents(date);void refresh();},{immediate:true});
 onMounted(()=>{window.addEventListener("focus",foreground);document.addEventListener("visibilitychange",foreground);});
 onBeforeUnmount(()=>{disposed=true;++requestSerial;events?.close();window.removeEventListener("focus",foreground);document.removeEventListener("visibilitychange",foreground);});
 

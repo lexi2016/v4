@@ -1,6 +1,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { ApiError, createWorkbenchApi } from "./api";
 import { researchCutoff } from "./display";
+import type { PublicationPin } from "../api/publicationPin";
 import type { DayQuery, WorkbenchApi } from "./api";
 import type {
   DayData, Decision, Envelope, HistoryData, JobRecord, Lane, Phase,
@@ -32,6 +33,42 @@ function keyForQuery(q: DayQuery): string {
 export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
   const route = ref<WorkbenchRoute>(parseWorkbenchRoute(window.location.search));
   const panel = ref<Panel>("stocks");
+  const viewPublicationId = ref<PublicationPin>();
+  const viewPublicationReady = ref(false);
+  let captureController: AbortController | null = null;
+  let capture: Promise<PublicationPin> | null = null;
+  let sawComposite = false;
+
+  function resetPublication(): void {
+    captureController?.abort();
+    captureController = null;
+    capture = null;
+    viewPublicationReady.value = false;
+  }
+  async function viewPin(signal: AbortSignal): Promise<PublicationPin> {
+    if (capture === null) {
+      const controller = new AbortController();
+      captureController = controller;
+      const { date, runId } = route.value;
+      capture = api.getPublicationPin(date, runId || "", controller.signal).then((pin) => {
+        if (controller.signal.aborted) throw new DOMException("发布版本读取已取消", "AbortError");
+        if (pin === undefined && sawComposite) pin = null;
+        sawComposite = sawComposite || pin !== undefined;
+        viewPublicationId.value = pin;
+        viewPublicationReady.value = true;
+        return pin;
+      }, (error) => {
+        if (!controller.signal.aborted) {
+          viewPublicationId.value = null;
+          viewPublicationReady.value = true;
+        }
+        throw error;
+      });
+    }
+    const pin = await capture;
+    if (signal.aborted) throw new DOMException("页面读取已取消", "AbortError");
+    return pin;
+  }
   const singleDayVersion = ref<{
     run_id: string; phase: Phase; cutoff: string | null; sourceSession: string | null;
   } | null>(null);
@@ -129,6 +166,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     usMappingDiagnosticsOffset.value = 0;
   }
   function abortAll(): void {
+    resetPublication();
     daySeq++; detailSeq++; historySeq++; reviewSeq++; catalogSeq++;
     dayAbort?.abort(); detailAbort?.abort(); historyAbort?.abort(); reviewAbort?.abort(); catalogAbort?.abort();
     clearUSMappingDiagnostics();
@@ -184,7 +222,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
   }
   // Discovery only: never replace the selected run with another version's rows.
   async function findSingleDayVersion(response: Envelope<DayData>, query: DayQuery,
-    seq: number, signal: AbortSignal): Promise<void> {
+    seq: number, signal: AbortSignal, pin: PublicationPin): Promise<void> {
     singleDayVersion.value = null; singleDayVersionError.value = "";
     if (query.lane !== "US_MAPPING" || !response.data?.snapshot || response.data.us_mapping_selection
       || response.data.us_mapping_summary?.factor_summary?.single_day_mapping) return;
@@ -199,7 +237,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
         if (seq !== daySeq || signal.aborted) return;
         try {
           const candidate = await api.getRecommendations({ date: query.date, phase: version.phase,
-            run_id: version.run_id, lane: "US_MAPPING", offset: 0, limit: 1 }, signal);
+            run_id: version.run_id, lane: "US_MAPPING", offset: 0, limit: 1 }, signal, pin);
           if (seq !== daySeq || signal.aborted) return;
           const snap = candidate.data?.snapshot;
           const summary = candidate.data?.us_mapping_summary?.factor_summary?.single_day_mapping;
@@ -228,7 +266,8 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     const previousRunId = snapshot.value?.run_id;
     const samePinnedPageContext = Boolean(query.run_id && query.run_id === previousRunId
       && lastSuccessfulPageContext === pageContext);
-    const old = preserve && (lastSuccessfulKey.value === key || samePinnedPageContext) ? day.value : null;
+    let old = preserve && (lastSuccessfulKey.value === key || samePinnedPageContext) ? day.value : null;
+    const previouslyShownPin = viewPublicationId.value;
     const seq = ++daySeq;
     dayAbort?.abort(); const ctrl = new AbortController(); dayAbort = ctrl;
     if (!old) day.value = null;
@@ -236,7 +275,9 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     singleDayVersion.value = null; singleDayVersionLoading.value = false; singleDayVersionError.value = "";
     stale.value = false; dayLoading.value = true; dayError.value = "";
     try {
-      const response = await api.getRecommendations(query, ctrl.signal);
+      const pin = await viewPin(ctrl.signal);
+      if (pin !== previouslyShownPin) { old = null; day.value = null; }
+      const response = await api.getRecommendations(query, ctrl.signal, pin);
       if (seq !== daySeq || ctrl.signal.aborted) return;
       if (response.data?.snapshot) {
         const snap = response.data.snapshot;
@@ -258,7 +299,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
         review.value = null; reviewLoading.value = false; reviewError.value = "";
       }
       day.value = response;
-      void findSingleDayVersion(response, query, seq, ctrl.signal);
+      void findSingleDayVersion(response, query, seq, ctrl.signal, pin);
       if (response.data?.snapshot) {
         lastSuccessfulKey.value = key;
         lastSuccessfulPageContext = pageContext;
@@ -269,6 +310,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     } catch (error) {
       if (seq !== daySeq || isAbort(error)) return;
       dayError.value = errorMessage(error);
+      if (viewPublicationId.value !== previouslyShownPin) old = null;
       day.value = old;
       stale.value = !!old;
       if (old?.data?.pagination) offset.value = old.data.pagination.offset;
@@ -313,7 +355,20 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
   }
   function refreshDay(): void {
     if (laneFilter.value === "US_MAPPING" && !route.value.runId) usMappingRunPin.value = "";
-    void loadDay(true);
+    resetPublication();
+    detailSeq++; historySeq++; reviewSeq++; catalogSeq++;
+    detailAbort?.abort(); historyAbort?.abort(); reviewAbort?.abort(); catalogAbort?.abort();
+    clearCatalogRelationDetails();
+    detail.value = null; history.value = null; review.value = null; catalog.value = null;
+    detailLoading.value = false; historyLoading.value = false; reviewLoading.value = false; catalogLoading.value = false;
+    const reloaded = loadDay(true);
+    if (panel.value === "history") void loadHistory();
+    if (panel.value === "catalog") void loadCatalog();
+    if (panel.value === "reviews") {
+      void reloaded.then(() => {
+        if (panel.value === "reviews" && !dayError.value) void loadReview();
+      });
+    }
   }
   function showPanel(next: Panel): void {
     panel.value = next;
@@ -331,7 +386,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     catalogAbort?.abort(); const ctrl = new AbortController(); catalogAbort = ctrl;
     catalogOffset.value = offset; catalog.value = null; catalogError.value = ""; catalogLoading.value = true;
     try {
-      const result = await api.getUsMappingCatalog(query, offset, catalogLimit, ctrl.signal, catalogResearchUse.value);
+      const result = await api.getUsMappingCatalog(query, offset, catalogLimit, ctrl.signal, catalogResearchUse.value, await viewPin(ctrl.signal));
       if (seq !== catalogSeq || ctrl.signal.aborted) return;
       if (!result.data || result.data.catalog_state !== "STRUCTURE_VALID_ONLY" ||
           result.data.query !== query || result.data.offset !== offset ||
@@ -363,7 +418,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     const ctrl = new AbortController(); catalogRelationAborts.set(rid, ctrl);
     catalogRelationDetails.value[rid] = { loading: true, error: "", data: null };
     try {
-      const result = await api.getUsMappingCatalog(rid, 0, 1, ctrl.signal);
+      const result = await api.getUsMappingCatalog(rid, 0, 1, ctrl.signal, "", await viewPin(ctrl.signal));
       if (seq !== catalogSeq || ctrl.signal.aborted || catalogRelationAborts.get(rid) !== ctrl) return;
       const data = result.data;
       const rows = data?.items.flatMap(item => item.relations) || [];
@@ -421,7 +476,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     detailLoading.value = true;
     try {
       const result = await api.getStock(stock.symbol, route.value.date, runId, ctrl.signal,
-        { lane: recommendationLane, row_id: rowId });
+        { lane: recommendationLane, row_id: rowId }, await viewPin(ctrl.signal));
       if (seq !== detailSeq || ctrl.signal.aborted) return;
       if (result.data?.plan_run_id !== runId || result.data.stock?.symbol !== stock.symbol) {
         throw new ApiError("个股详情与请求的计划 run_id 不一致", 502);
@@ -461,7 +516,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
       const result = await api.getUSMappingDiagnostics({
         date: requestedDate, phase: requestedPhase, run_id: runId, symbol,
         relationship_offset: relationshipOffset, relationship_limit: 50
-      }, ctrl.signal);
+      }, ctrl.signal, await viewPin(ctrl.signal));
       if (seq !== usMappingDiagnosticsSeq || requestedDaySeq !== daySeq || ctrl.signal.aborted
         || requestedDate !== route.value.date || runId !== selectedRunId.value || laneFilter.value !== "US_MAPPING") return;
       const responseSnapshot = result.data?.snapshot;
@@ -509,7 +564,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     historyAbort?.abort(); const ctrl = new AbortController(); historyAbort = ctrl;
     history.value = null; historyLoading.value = true; historyError.value = "";
     try {
-      const result = await api.getHistory(route.value.date, ctrl.signal);
+      const result = await api.getHistory(route.value.date, ctrl.signal, await viewPin(ctrl.signal));
       if (seq === historySeq && !ctrl.signal.aborted) {
         if (result.data && result.data.date !== route.value.date) throw new ApiError("历史目标日不一致", 502);
         history.value = result;
@@ -529,7 +584,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     reviewAbort?.abort(); const ctrl = new AbortController(); reviewAbort = ctrl;
     reviewLoading.value = true;
     try {
-      const result = await api.getReview(route.value.date, runId, ctrl.signal);
+      const result = await api.getReview(route.value.date, runId, ctrl.signal, await viewPin(ctrl.signal));
       if (seq === reviewSeq && !ctrl.signal.aborted) {
         if (result.data && (result.data.plan_run_id !== runId || result.data.target_date !== route.value.date)) {
           throw new ApiError("复盘日期或计划版本不一致", 502);
@@ -618,7 +673,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
   onBeforeUnmount(() => { operationSeq++; window.removeEventListener("popstate", onPopState); abortAll(); });
 
   return {
-    route, panel, selectDate, singleDayVersion, singleDayVersionLoading, singleDayVersionError,
+    route, panel, viewPublicationId, viewPublicationReady, selectDate, singleDayVersion, singleDayVersionLoading, singleDayVersionError,
     usMappingDiagnostics, usMappingDiagnosticsSymbol, usMappingDiagnosticsLoading,
     usMappingDiagnosticsError, usMappingDiagnosticsOffset, toggleUSMappingDiagnostics,
     pageUSMappingDiagnostics,

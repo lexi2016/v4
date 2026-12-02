@@ -233,7 +233,9 @@ describe("DailyResearchCommandView", () => {
 
     expect(await screen.findByText("READY_WITH_DECLARED_GAPS")).toBeTruthy();
     expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/day?archive_date=20260824");
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/v1/runs/date-list", "/api/v4/research/day?archive_date=20260824",
+    ]);
     expect(fetchMock.mock.calls.flat().join(" ")).not.toContain("/articles");
     expect(fetchMock.mock.calls.flat().join(" ")).not.toContain("hourly");
     expect(screen.getByText("requested 20260824")).toBeTruthy();
@@ -290,7 +292,7 @@ describe("DailyResearchCommandView", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(DailyResearchCommandView);
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => url.includes("archive_date=20260824"))).toBe(true));
     const dateInput = screen.getByLabelText("研究日期") as HTMLInputElement;
     await fireEvent.update(dateInput, "2026-08-25");
     expect(await screen.findByText("resolved 20260825")).toBeTruthy();
@@ -298,6 +300,52 @@ describe("DailyResearchCommandView", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(screen.getByText("resolved 20260825")).toBeTruthy();
     expect(screen.queryByText("resolved 20260824")).toBeNull();
+  });
+
+  it("keeps an exact archive read on the captured publication and rejects another generation", async () => {
+    window.history.replaceState({}, "", "/daily-research-command/?date=20260824");
+    const captured = "a".repeat(64);
+    const newer = "b".repeat(64);
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === "/api/v1/runs/date-list") {
+        return response({ publication_id: captured, source_scope: "COMMITTED_PUBLICATION_REFERENCES" });
+      }
+      return response({ ...readyWithGap, publication_id: newer });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(DailyResearchCommandView);
+    expect(await screen.findByText("REJECTED")).toBeTruthy();
+    expect(screen.queryByText("READY_WITH_DECLARED_GAPS")).toBeNull();
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/v1/runs/date-list", "/api/v4/research/day?archive_date=20260824&publication_id=" + captured,
+    ]);
+  });
+
+  it("renders the pinned native missing archive as a declared gap", async () => {
+    window.history.replaceState({}, "", "/daily-research-command/?date=20261201");
+    const publication_id = "a".repeat(64);
+    const fetchMock = vi.fn(async (url: string) => url === "/api/v1/runs/date-list"
+      ? response({ publication_id })
+      : response({
+        publication_id, schema_version: "v3_5.research_day_product.v1", contract_id: "v3_5.research_day_product.v1",
+        workflow_name: "V4_DAILY_RESEARCH_AUTHORITY_V1", pass_signal: "V4_DAILY_RESEARCH_AUTHORITY_PASS_V1",
+        endpoint_mode: "EXACT", date_mode: "EXACT", timezone: "Asia/Shanghai", status: "NOT_MATERIALIZED",
+        archive_date: "20261201", requested_date: "20261201", resolved_date: null, authoritative: false,
+        is_full_day: true, expected_slots: slots, coverage: notMaterialized.coverage,
+        counts: notMaterialized.counts, excluded_by_date: {}, evidence_rows: [], slot_matrix: [],
+        stock_rollups: [], mention_pairs: [], high_priority: [],
+        high_priority_status: { status: "CANNOT_CONFIRM", rule_id: null, registry: "CANNOT_CONFIRM" },
+        jyg_coverage: { status: "CANNOT_CONFIRM", articles: null, stock_mentions: null, registry: "MISSING" },
+        lineage: null, cannot_confirm: ["BOUND_RESEARCH_DAY_ARCHIVE_UNAVAILABLE"],
+        write_policy: "read_only", recommendation_status: "RESEARCH_ONLY", RESEARCH_ONLY: true,
+        production_allowed: false, buy_gate_updated: false, orders_sent: false,
+      }));
+    vi.stubGlobal("fetch", fetchMock);
+    render(DailyResearchCommandView);
+    expect(await screen.findByText("BOUND_RESEARCH_DAY_ARCHIVE_UNAVAILABLE")).toBeTruthy();
+    expect(screen.queryByText("STALE")).toBeNull();
+    expect(screen.queryByText("REJECTED")).toBeNull();
+    expect(fetchMock.mock.calls[1][0]).toContain("publication_id=" + publication_id);
   });
 
   it("shows NOT_MATERIALIZED without carrying rows from another date", async () => {

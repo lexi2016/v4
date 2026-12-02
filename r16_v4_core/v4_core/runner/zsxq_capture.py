@@ -15,17 +15,11 @@ from v4_core.runner.native_capture import REAL_CAPTURE, STAGING_SCHEMA, ZSXQ_CAP
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.state import WriterBusy, json_bytes, publish_bytes, writer_lease
 
-def _fetch_topics(executable, group_id):
-    result = subprocess.run([executable, "group", "+topics", "--group-id", group_id, "--limit", "8", "--json"],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=18, check=True)
-    if len(result.stdout) > 2 * 1024 * 1024:
-        raise ValueError("NATIVE_ZSXQ_RESPONSE_TOO_LARGE")
-    captured = datetime.now(ZONE)
-    raw = _object(result.stdout)
-    topics = raw.get("topics_brief")
-    if raw.get("success") is not True or not isinstance(topics, list) or len(topics) > 8:
-        raise ValueError("NATIVE_ZSXQ_PROVIDER_RESPONSE_INVALID")
-    return topics, captured, sha256(result.stdout).hexdigest()
+_PROVIDER_BLOCKED = "NATIVE_ZSXQ_PROVIDER_CAPABILITY_UNBOUND"
+
+
+def _fetch_topics(_executable, _group_id):
+    raise PermissionError(_PROVIDER_BLOCKED)
 
 
 def capture_for_next_research_window(cfg, start, *, config_sha=None, fetch_topics=_fetch_topics):
@@ -38,6 +32,8 @@ def capture_for_next_research_window(cfg, start, *, config_sha=None, fetch_topic
     next_at = start.replace(hour=int(following[:2]), minute=int(following[2:]))
     base = {"role": role, "collector_invoked": False, "capture_performed": False,
             "new_capture_verified": False, "strategy": "NEXT_REGISTERED_RESEARCH_WINDOW", **SAFE}
+    if fetch_topics is _fetch_topics:
+        return {**base, "status": "CANNOT_CONFIRM", "reason": _PROVIDER_BLOCKED}
     try:
         from v4_core.runner.workflow_owner import WorkflowOwner
 

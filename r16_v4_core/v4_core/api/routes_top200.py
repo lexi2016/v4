@@ -49,6 +49,8 @@ def build_top200_router(store: V4Store, publication_index=None) -> APIRouter:
                 return {"source_date": source_date, "status": "CANNOT_CONFIRM_NOT_MATERIALIZED",
                         "top200": [], "RESEARCH_ONLY": True, "production_allowed": False,
                         "buy_gate_updated": False, "orders_sent": False}
+        if revision is not None and revision != "sqlite-current":
+            raise HTTPException(404, f"TOP200_REVISION_NOT_MATERIALIZED:{source_date}")
         rows = store.get_top200(source_date)
         if not rows:
             raise HTTPException(status_code=404, detail=f"TOP200_NOT_PUBLISHED:{source_date}")

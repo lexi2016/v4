@@ -10,7 +10,7 @@ from test_v4_act032p_session_calendar import pinned_calendar
 from v4_core.config import V4Config
 from v4_core.contracts.workflows import SAFE
 from v4_core.runner.native_capture import REAL_CAPTURE, STAGING_SCHEMA
-from v4_core.runner.native_d1 import PREPARED_MODE, next_market_session_binding
+from v4_core.runner.native_d1 import PREPARED_MODE, authority_bound_prior, next_market_session_binding
 from v4_core.runner.plan import plan_for_date
 from v4_core.runner.plan_dispatch import PlanDispatcher
 from v4_core.runner.plan_ledger import CaptureEvidence, PlanLedger, RecoveryInput
@@ -73,6 +73,8 @@ def test_actual_owner_evening_review_formal_delivery_freeze(capture_home, pinned
         "A": next_market_session_binding(PRIOR, "A", pinned_calendar),
         "HK": next_market_session_binding(PRIOR, "HK_CONNECT", pinned_calendar),
     }
+    authority["calendars"]["A"]["source_sha256"] = "8" * 64
+    authority["calendars"]["HK"]["source_sha256"] = "9" * 64
     assert admit_d1(owner, TARGET, asof[0], authority)["status"] == "ADMITTED"
     bindings = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: asof[0], ledger=ledger)
     dispatch = PlanDispatcher(ledger, clock=lambda: asof[0], release_sha256=RELEASE,
@@ -82,6 +84,8 @@ def test_actual_owner_evening_review_formal_delivery_freeze(capture_home, pinned
     assert initial["status"] == "PARTIAL"
     assert base["execution_mode"] == PREPARED_MODE and base["payload"]["calendar_sha256"] == pinned_calendar.sha256
     assert set(base["payload"]["pools"]) >= {"a_share_main_pool", "hk_connect_pool"}
+    for name, expected in (("a_share_main_pool", "8"), ("hk_connect_pool", "9")):
+        assert base["payload"]["pools"][name]["source_binding"]["calendar_sha256"] == expected * 64
     assert f"native:pool/d1:{TARGET}:{base['publication_id']}" in initial["refs"]
 
     asof[0] = at(PRIOR, "21:15")
@@ -103,6 +107,7 @@ def test_actual_owner_evening_review_formal_delivery_freeze(capture_home, pinned
     formal = owner.publications.read(TARGET, "preopen", "0810")
     assert formal["payload"]["refs"]["d1"] == base["publication_id"]
     assert formal["payload"]["refs"][f"review/{PRIOR}"] == review["publication_id"]
+    assert set(formal["payload"]["lane_counts"]) >= {"a_share_main_pool", "hk_connect_pool"}
     assert "PREOPEN_MARKET_CONTEXT_UNBOUND" in formal["payload"]["cannot_confirm"]
     assert owner.product_status(formal) == "PARTIAL"
 
@@ -113,6 +118,15 @@ def test_actual_owner_evening_review_formal_delivery_freeze(capture_home, pinned
     assert frozen["payload"]["refs"]["d1"] == base["publication_id"]
     assert frozen["payload"]["refs"]["formal_delivery"] == formal["publication_id"]
     assert frozen["publication_id"] != formal["publication_id"]
+
+
+def test_archived_calendar_pin_does_not_override_a_real_intervening_session(pinned_calendar):
+    claimed = {"prior_session": "2026-11-30", "target_date": "2026-12-02", "source_sha256": "8" * 64,
+               "sessions": [{"trade_date": "2026-11-30", "is_session": True},
+                            {"trade_date": "2026-12-01", "is_session": False},
+                            {"trade_date": "2026-12-02", "is_session": True}]}
+    with pytest.raises(ValueError, match="D1_MARKET_CALENDAR_SESSION_MISMATCH"):
+        authority_bound_prior("2026-12-02", "A", claimed, pinned_calendar)
 
 
 def test_holiday_split_and_unbound_pool_is_not_manufactured(capture_home, pinned_calendar):

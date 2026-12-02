@@ -93,8 +93,9 @@ def authority_bound_prior(day: str, market: str, binding: dict, calendar: Sessio
     prior = prior_session(day, binding)
     if calendar is not None:
         authority_market = "HK_CONNECT" if market == "HK" else market
-        if next_market_session_binding(prior, authority_market, calendar) != binding:
-            raise ValueError("D1_MARKET_CALENDAR_SEAL_OR_SESSION_MISMATCH")
+        sessions = next_market_session_binding(prior, authority_market, calendar)
+        if sessions["target_date"] != day or sessions["sessions"] != binding["sessions"]:
+            raise ValueError("D1_MARKET_CALENDAR_SESSION_MISMATCH")
     return prior
 
 

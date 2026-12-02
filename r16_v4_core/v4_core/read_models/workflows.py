@@ -6,7 +6,7 @@ import re
 
 from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.contracts.native_stock_evidence import native_stock_evidence, post_close_quote
-from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SAFE, STAGE_CLOCKS, WORKFLOWS, ZONE, timestamp
+from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SAFE, SHA256, STAGE_CLOCKS, WORKFLOWS, ZONE, timestamp
 from v4_core.read_models.a_close_review import a_close_intersections
 from v4_core.read_models.manager_evidence import manager_close_review, screen_disclosures
 from v4_core.read_models.research_projections import machine_cards_v1, unavailable_stock_clues_v1
@@ -44,6 +44,16 @@ def _page(n: int, start: int, size: int) -> dict:
             "next_offset": start + size if has_more else None}
 
 
+def snapshot_for_manager_run(native, head, day, run_id, *, exact=False):
+    if not SHA256.fullmatch(run_id):
+        return None
+    prefix = f"{day}/manager/"
+    ancestors = (head,) if exact else native.manifests.history(head)
+    return next((version for version in ancestors if any(
+        key.startswith(prefix) and digest == run_id for key, digest in version.references.items()
+    )), None)
+
+
 class WorkflowReads:
     def __init__(self, index, day: str, *, publication_id=None):
         self.index = index
@@ -63,13 +73,20 @@ class WorkflowReads:
         try:
             if publication_id is None or self.snapshot.references.get(key) == publication_id:
                 return native.read_pinned(self.snapshot, day, kind, slot)
-            if self.requested_pin is None:
-                for version in native.manifests.history(self.snapshot):
-                    if version.references.get(key) == publication_id:
-                        return native.read_pinned(version, day, kind, slot)
         except PublicationUnavailable:
             return None
         return None
+
+    def manager_snapshot(self, run_id):
+        if not run_id or self.snapshot is None or self.requested_pin is not None:
+            return self
+        try:
+            bound = snapshot_for_manager_run(self.index.native, self.snapshot, self.day, run_id)
+            if bound is not None and bound.publication_id != self.snapshot.publication_id:
+                return WorkflowReads(self.index, self.day, publication_id=bound.publication_id)
+        except (KeyError, PublicationUnavailable):
+            pass
+        return self
 
     def stage(self, stage: str | None, market=None, limit=50):
         stage = stage or (max(self.publication.owned_stages, key=STAGE_CLOCKS.get)

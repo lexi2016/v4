@@ -230,6 +230,7 @@ export type ResearchLaneErrorKind =
 
 export type ResearchLaneRequestOptions = Readonly<{
   signal?: AbortSignal;
+  publicationId?: string | null;
 }>;
 
 export class ResearchLaneRequestError extends Error {
@@ -865,6 +866,9 @@ async function requestJson(
   options?: ResearchLaneRequestOptions,
   legacyLane = false,
 ): Promise<unknown> {
+  const pin = options?.publicationId;
+  if (pin === null) throw new ResearchLaneRequestError("INVALID_RESPONSE", "数据发布版本 CANNOT_CONFIRM");
+  if (pin !== undefined) url += `${url.includes("?") ? "&" : "?"}publication_id=${encodeURIComponent(pin)}`;
   let response: Response;
   try {
     response = options
@@ -888,8 +892,13 @@ async function requestJson(
     );
   }
   try {
-    return await response.json();
+    const body: unknown = await response.json();
+    if (pin !== undefined && (!isRecord(body) || body.publication_id !== pin)) {
+      throw new ResearchLaneRequestError("INVALID_RESPONSE", "数据发布版本不一致，未展示该响应。");
+    }
+    return body;
   } catch (reason) {
+    if (reason instanceof ResearchLaneRequestError) throw reason;
     if (legacyLane) throw reason;
     throw new ResearchLaneRequestError(
       "INVALID_RESPONSE",
@@ -937,16 +946,18 @@ export function loadResearchLane(
     : loadLegacy(url);
 }
 
-export function loadResearchLaneLatest(): Promise<ResearchLane> {
-  return loadLegacy("/api/v4/research/lane");
+export function loadResearchLaneLatest(options?: ResearchLaneRequestOptions): Promise<ResearchLane> {
+  const url = "/api/v4/research/lane";
+  return options ? load(url, "LATEST", undefined, options) : loadLegacy(url);
 }
 
 export async function loadResearchPdfDocumentDetail(
   documentId: string,
   researchDate: string,
+  publicationId?: string | null,
 ): Promise<ResearchPdfDocumentDetail> {
   const url = `/api/v4/research/pdf-documents/${encodeURIComponent(documentId)}?research_date=${encodeURIComponent(researchDate)}`;
-  const payload = await requestJson(url, "research PDF document", { });
+  const payload = await requestJson(url, "research PDF document", { publicationId });
   if (!isRecord(payload)
       || payload.schema_version !== "v4.zsxq_pdf_document_detail.v1"
       || payload.document_id !== documentId
@@ -961,9 +972,9 @@ export async function loadResearchPdfDocumentDetail(
   return payload as ResearchPdfDocumentDetail;
 }
 
-export async function fetchMachineCards(researchDate: string): Promise<MachineCardsPayload> {
+export async function fetchMachineCards(researchDate: string, publicationId?: string | null): Promise<MachineCardsPayload> {
   const url = `/api/v4/research/machine-cards?research_date=${encodeURIComponent(researchDate)}`;
-  const payload = await requestJson(url, "research machine cards", {});
+  const payload = await requestJson(url, "research machine cards", { publicationId });
   try {
     return validateMachineCardsResponse(payload, researchDate);
   } catch (reason) {
@@ -977,9 +988,9 @@ export async function fetchMachineCards(researchDate: string): Promise<MachineCa
 }
 
 /** Read-only stock clue aggregation; independent of the machine-card renderer. */
-export async function fetchStockClues(researchDate: string, limit = 50): Promise<StockCluesPayload> {
+export async function fetchStockClues(researchDate: string, limit = 50, publicationId?: string | null): Promise<StockCluesPayload> {
   const url = `/api/v4/research/stock-clues?research_date=${encodeURIComponent(researchDate)}&limit=${encodeURIComponent(String(limit))}`;
-  const payload = await requestJson(url, "research stock clues", {});
+  const payload = await requestJson(url, "research stock clues", { publicationId });
   try {
     return validateStockCluesResponse(payload, researchDate);
   } catch (reason) {

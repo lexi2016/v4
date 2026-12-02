@@ -19,7 +19,7 @@ from v4_core.runner.native_market_context import _us_benchmarks
 from v4_core.runner.plan import CLAIM_WINDOW, SessionScope, beijing_time
 from v4_core.runner.plan_dispatch import SourceDecision, TaskContext, TaskResult
 from v4_core.runner.plan_dynamic_events import US_CLOSE_BUFFER
-from v4_core.runner.plan_ledger import CaptureEvidence, PlanLedger
+from v4_core.runner.plan_ledger import CaptureEvidence, PlanConflict, PlanLedger
 from v4_core.runner.schedule import MAIN_STAGES
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workflow_owner import WorkflowOwner
@@ -27,6 +27,7 @@ from v4_core.runner.workflow_owner import WorkflowOwner
 
 _PRIMARY_KEY = "fixed:1540:a_daily_primary"
 _MANAGER_WORKBENCH = "manager/workbench-research"
+_OVERNIGHT_SLOTS = {"overnight_materials": "0100", "overnight_industry_mapping": "0200", "preopen_cross_check": "0630"}
 _MEMBERSHIP = "announcements/connect-membership"
 _LATE_MEMBERSHIP = "announcements/connect-membership-late"
 _DOMAIN_PRODUCTS = {
@@ -71,6 +72,7 @@ class NativePlanOwners:
             "main_stage7": self.execute,
             "opening_visibility": self.verify_opening_visibility,
             "us_close_verification": self.verify_us_close,
+            **dict.fromkeys(_OVERNIGHT_SLOTS, self.overnight_checkpoint),
             "evening": self.prepare_evening,
             "review": self.prepare_evening,
             "formal_preopen_publish": self.preopen_checkpoint,
@@ -119,7 +121,7 @@ class NativePlanOwners:
                            for market in markets if self.calendar.session(market, day) is not None)
             return (SourceDecision("READY", "NATIVE_D1_FUTURE_SESSION_SCOPED", scopes) if scopes
                     else SourceDecision("BLOCKED", "NATIVE_D1_SOURCE_MARKETS_CLOSED"))
-        if task in {"formal_preopen_publish", "preopen_pool_freeze"}:
+        if task in {"formal_preopen_publish", "preopen_pool_freeze"} or task in _OVERNIGHT_SLOTS:
             if mode != "NATURAL":
                 return SourceDecision("BLOCKED", "NATIVE_PREOPEN_RECOVERY_CANNOT_BACKDATE")
             scopes = tuple(SessionScope(market, self.calendar.previous_session(market, day).date, day)
@@ -587,6 +589,55 @@ class NativePlanOwners:
         except (OSError, ValueError, TypeError, KeyError) as exc:
             return TaskResult("FAILED", reason=bounded_error_reason(exc))
         return TaskResult("DONE" if outcome["status"] == "READY" else "PARTIAL", refs)
+
+    def _overnight_us_refs(self, cutoff, publications):
+        if self.ledger is None:
+            return ()
+        session = self.calendar.latest_completed("US", cutoff)
+        due = beijing_time(session.close_at + US_CLOSE_BUFFER)
+        if due > cutoff:
+            return ()
+        day = due.date().isoformat()
+        key = f"dynamic:us_close_verification:nyse-{session.date}"
+        try:
+            row = self.ledger.read(day)["events"][key]
+        except (PlanConflict, KeyError):
+            return ()
+        if row["state"] != "DONE" or not row["attempts"]:
+            return ()
+        attempt = row["attempts"][-1]
+        scope = [{"market": "US", "source_session": session.date, "observation_date": session.date}]
+        if (attempt.get("status") != "DONE" or attempt.get("session_scopes") != scope
+                or aware_timestamp(attempt["completed_at"]) > cutoff
+                or row["spec"].get("condition_ref") != f"nyse-calendar:{self.calendar.sha256}:{session.date}"):
+            return ()
+        refs = tuple(attempt["refs"])
+        prefixes = (f"native:workbench/{CONTEXT_SLOT}:{day}:", "native:composite:")
+        if len(refs) != len(prefixes) or not all(ref.startswith(prefix)
+                and SHA256.fullmatch(ref.removeprefix(prefix)) for ref, prefix in zip(refs, prefixes)):
+            return ()
+        try:
+            snapshot = publications.manifests.resolve(refs[1].removeprefix(prefixes[1]))
+            source = publications.read_pinned(snapshot, day, KIND, CONTEXT_SLOT)
+        except (OSError, ValueError):
+            return ()
+        return refs if source and source["publication_id"] == refs[0].removeprefix(prefixes[0]) else ()
+
+    def overnight_checkpoint(self, context: TaskContext) -> TaskResult:
+        slot = _OVERNIGHT_SLOTS.get(context.task)
+        if context.execution_mode != "NATURAL" or slot is None:
+            return TaskResult("FAILED", reason="NATIVE_OVERNIGHT_CHECKPOINT_PROVENANCE_INVALID")
+        try:
+            owner = self.owner_factory(self.config)
+            verified = self._overnight_us_refs(context.scheduled_for, owner.publications) if slot == "0630" else ()
+            outcome = owner.publish_overnight_checkpoint(context.execution_date, slot, asof=self.clock(),
+                scheduled_for=context.scheduled_for, run_id=context.attempt_id, calendar=self.calendar,
+                verified_us=verified)
+            refs = self._refs(outcome, f"preopen/{slot}:{context.execution_date}", mode="NATURAL")
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            return TaskResult("FAILED", reason=bounded_error_reason(exc))
+        return TaskResult("DONE" if outcome["status"] == "READY" else "PARTIAL", refs,
+                          "|".join(outcome["cannot_confirm"])[:500])
 
     def carry_stage7(self, context: TaskContext) -> TaskResult:
         if self.ledger is None or context.scheduled_for.strftime("%H%M") != "1502":

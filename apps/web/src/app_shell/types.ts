@@ -11,6 +11,7 @@ import type {
 export type StageDefinition = { id: string; label: string; timeline: string };
 
 export type DateResponse = {
+  publication_id?: string; source_scope?: string;
   default_date: string; stage_dates: string[]; review_dates?: string[]; research_dates?: string[]; future_target_dates: string[];
   dates?: string[]; system_date?: string; navigation_date?: string; navigation_timezone?: string;
   hk_observation_only_dates?: string[];
@@ -39,6 +40,7 @@ export type PoolPagination = {
   pools?: Record<string, PoolPageEntry>;
 };
 export type PoolResponse = {
+  publication_id?: string;
   input_fingerprint?: string;
   trade_date?: string; requested_date?: string; selected_date?: string;
   data_status: string; rows: PoolRow[]; a_all_pool_rows?: PoolRow[];
@@ -134,6 +136,7 @@ export type StageExecutionEvidence = {
   cannot_confirm?: string[];
 };
 export type StageWorkbench = {
+  publication_id?: string;
   ok?: boolean; trade_date?: string; status?: string;
   selection_markets?: StageSelectionMarkets;
   execution_evidence?: StageExecutionEvidence;

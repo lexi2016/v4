@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { StageSummary } from "../components/review/StageSummaryPanel.vue";
 import { loadReview } from "../api/review";
+import { assertPublicationPin, pinnedUrl, publicationPin, type PublicationPin } from "../api/publicationPin";
 import { loadPoolSnapshot, loadStageSnapshot, loadStageTimelineBatch, projectSummaryPoolPage, POOL_PAGE_SIZE } from "../api/pool_stage";
 import type { ReviewEnvelope } from "../contracts/review";
 import type { DateResponse, ModelSelectionReview, NavigationUrlState, PoolGroup, PoolResponse, StageRow, StageTimelineSnapshot, StageWorkbench } from "./types";
@@ -45,12 +46,14 @@ export function useAppShell() {
 const fixedDate = ref(/^\d{8}$/.test(new URLSearchParams(window.location.search).get("date") || ""));
 const selectedDate = ref("");
 const dateData = ref<DateResponse>({ default_date: "", stage_dates: [], future_target_dates: [] });
+const viewPublicationId = computed(() => publicationPin(dateData.value));
 const pool = ref<PoolResponse | null>(null);
 const loading = ref(false);
 const loadError = ref("");
 let requestVersion = 0;
 let poolRequestController: AbortController | null = null;
 let loadedPoolDate = "";
+let loadedPoolPin: PublicationPin;
 const poolPageOffset = ref(0);
 let firstPoolPage: PoolResponse | null = null;
 watch(selectedDate, (date, previousDate) => {
@@ -449,10 +452,14 @@ function scrollToPool() {
 
 async function loadPool(date = selectedDate.value, offset?: number) {
   if (!date) return;
-  const requestedOffset = date === loadedPoolDate ? offset ?? poolPageOffset.value : 0;
-  if (date !== loadedPoolDate) { poolPageOffset.value = 0; firstPoolPage = null; }
+  const pin = viewPublicationId.value;
+  const samePool = date === loadedPoolDate && pin === loadedPoolPin;
+  const requestedOffset = samePool ? offset ?? poolPageOffset.value : 0;
+  if (!samePool) { poolPageOffset.value = 0; firstPoolPage = null; }
   const version = ++requestVersion;
   const requestedDate = date;
+  const current = () => version === requestVersion && requestedDate === selectedDate.value
+    && pin === viewPublicationId.value;
   poolRequestController?.abort();
   const controller = new AbortController();
   poolRequestController = controller;
@@ -460,30 +467,31 @@ async function loadPool(date = selectedDate.value, offset?: number) {
   pool.value = null;
   loadError.value = "";
   try {
-    let payload = await loadPoolSnapshot(requestedDate, requestedOffset, controller.signal);
-    if (version !== requestVersion || requestedDate !== selectedDate.value) return;
+    let payload = await loadPoolSnapshot(requestedDate, requestedOffset, controller.signal, pin);
+    if (!current()) return;
     let settledOffset = requestedOffset;
     if (requestedOffset > 0) {
       const projected = projectSummaryPoolPage(firstPoolPage, payload);
       if (projected) payload = projected;
       else {
         firstPoolPage = null;
-        payload = await loadPoolSnapshot(requestedDate, 0, controller.signal);
+        payload = await loadPoolSnapshot(requestedDate, 0, controller.signal, pin);
         settledOffset = 0;
       }
     }
-    if (version === requestVersion && requestedDate === selectedDate.value) {
+    if (current()) {
       if (settledOffset === 0) firstPoolPage = payload;
       pool.value = payload;
       poolPageOffset.value = settledOffset;
       loadedPoolDate = requestedDate;
+      loadedPoolPin = pin;
     }
   } catch (reason) {
-    if (version === requestVersion && requestedDate === selectedDate.value) {
+    if (current()) {
       loadError.value = reason instanceof Error ? reason.message : "D-1 预选池读取失败，请重新选择交易日。";
     }
   } finally {
-    if (version === requestVersion && requestedDate === selectedDate.value) loading.value = false;
+    if (current()) loading.value = false;
     if (poolRequestController === controller) poolRequestController = null;
   }
 }
@@ -522,14 +530,16 @@ function hasStageTimelineForDate(date: string) {
   return stageDefinitions.every((stage) => stageSnapshots.value[stage.id]?.date === date);
 }
 
-async function loadStageTimeline(date: string, currentStage: string, currentPayload: StageWorkbench | null) {
-  if (!date || date !== selectedDate.value) return;
+async function loadStageTimeline(
+  date: string, currentStage: string, currentPayload: StageWorkbench | null, pin: PublicationPin,
+) {
+  if (!date || date !== selectedDate.value || pin !== viewPublicationId.value) return;
   stageTimelineRequestController?.abort();
   const controller = new AbortController();
   stageTimelineRequestController = controller;
   const version = ++stageTimelineRequestVersion;
   const currentPayloadMatches = currentPayload?.trade_date === date
-    && currentPayload.stage?.stage_id === currentStage;
+    && currentPayload.stage?.stage_id === currentStage && (pin === undefined || currentPayload.publication_id === pin);
   const initialSnapshots: Record<string, StageTimelineSnapshot> = {};
   for (const stage of stageDefinitions) {
     if (stage.id === currentStage && currentPayloadMatches) {
@@ -545,8 +555,9 @@ async function loadStageTimeline(date: string, currentStage: string, currentPayl
       date,
       stageDefinitions.map((stage) => stage.id),
       controller.signal,
+      pin,
     );
-    if (version === stageTimelineRequestVersion && date === selectedDate.value) {
+    if (version === stageTimelineRequestVersion && date === selectedDate.value && pin === viewPublicationId.value) {
       const next: Record<string, StageTimelineSnapshot> = { ...initialSnapshots };
       for (const stage of stageDefinitions) {
         if (stage.id === currentStage && currentPayloadMatches) continue;
@@ -558,7 +569,7 @@ async function loadStageTimeline(date: string, currentStage: string, currentPayl
       stageSnapshots.value = next;
     }
   } catch (reason) {
-    if (version === stageTimelineRequestVersion && date === selectedDate.value) {
+    if (version === stageTimelineRequestVersion && date === selectedDate.value && pin === viewPublicationId.value) {
       const message = reason instanceof Error && reason.message.includes("超时")
         ? "阶段时间轴读取超时"
         : "阶段时间轴读取失败";
@@ -630,6 +641,7 @@ async function loadStage(stage = selectedStage.value, preserveRunStatus = false,
     return;
   }
   const requestedDate = selectedDate.value;
+  const pin = viewPublicationId.value;
   stageRequestController?.abort();
   stageTimelineRequestController?.abort();
   stageTimelineRequestVersion += 1;
@@ -641,14 +653,14 @@ async function loadStage(stage = selectedStage.value, preserveRunStatus = false,
   stageWorkbench.value = null;
   setStageTimelineSnapshot(stage, { date: requestedDate, loading: true });
   try {
-    const payload = await loadStageSnapshot(requestedDate, stage, controller.signal);
-    if (version === stageRequestVersion && requestedDate === selectedDate.value) {
+    const payload = await loadStageSnapshot(requestedDate, stage, controller.signal, pin);
+    if (version === stageRequestVersion && requestedDate === selectedDate.value && pin === viewPublicationId.value) {
       stageWorkbench.value = payload;
       setStageTimelineSnapshot(stage, { date: requestedDate, loading: false, payload });
-      void loadStageTimeline(requestedDate, stage, payload);
+      void loadStageTimeline(requestedDate, stage, payload, pin);
     }
   } catch (reason) {
-    if (version === stageRequestVersion && requestedDate === selectedDate.value) {
+    if (version === stageRequestVersion && requestedDate === selectedDate.value && pin === viewPublicationId.value) {
       stageError.value = reason instanceof Error && reason.message.includes("超时")
         ? "阶段工作台读取超时。"
         : "阶段工作台读取失败。";
@@ -663,7 +675,7 @@ async function loadStage(stage = selectedStage.value, preserveRunStatus = false,
       stageSnapshots.value = settled;
     }
   } finally {
-    if (version === stageRequestVersion && requestedDate === selectedDate.value) stageLoading.value = false;
+    if (version === stageRequestVersion && requestedDate === selectedDate.value && pin === viewPublicationId.value) stageLoading.value = false;
     if (stageRequestController === controller) stageRequestController = null;
   }
 }
@@ -690,11 +702,13 @@ async function loadCloseReview(
   }
   else if (tradingDate) selectedDate.value = tradingDate;
   if (!selectedDate.value) return;
+  const pin = viewPublicationId.value;
   sopActive.value = false;
   closeReviewActive.value = true;
   // Both views read the same exact envelope, but focus different preserved
   // sections. Switching labels is not a second fetch/generation operation.
-  if (!refresh && closeReviewPayload.value?.trade_date === selectedDate.value) return;
+  if (!refresh && closeReviewPayload.value?.trade_date === selectedDate.value
+      && (pin === undefined || closeReviewPayload.value.publication_id === pin)) return;
   closeReviewLoading.value = true;
   closeReviewError.value = "";
   closeReviewPayload.value = null;
@@ -703,17 +717,17 @@ async function loadCloseReview(
   const requestedDate = selectedDate.value;
   const requestedLabel = reviewTitle.value;
   try {
-    const payload = await loadReview(requestedDate);
+    const payload = await loadReview(requestedDate, undefined, pin);
     assertExactResponseDate(payload, requestedDate, ["trade_date"], requestedLabel);
-    if (version === closeReviewRequestVersion && requestedDate === selectedDate.value) {
+    if (version === closeReviewRequestVersion && requestedDate === selectedDate.value && pin === viewPublicationId.value) {
       closeReviewPayload.value = payload;
     }
   } catch (reason) {
-    if (version === closeReviewRequestVersion && requestedDate === selectedDate.value) {
+    if (version === closeReviewRequestVersion && requestedDate === selectedDate.value && pin === viewPublicationId.value) {
       closeReviewError.value = reason instanceof Error ? reason.message : `${requestedLabel}读取失败。`;
     }
   } finally {
-    if (version === closeReviewRequestVersion && requestedDate === selectedDate.value) closeReviewLoading.value = false;
+    if (version === closeReviewRequestVersion && requestedDate === selectedDate.value && pin === viewPublicationId.value) closeReviewLoading.value = false;
   }
 }
 
@@ -721,15 +735,23 @@ async function ensureStage(force = false) {
   if (!selectedDate.value) return;
   stageLoading.value = true;
   stageError.value = "";
+  const requestedDate = selectedDate.value;
+  const stage = selectedStage.value;
+  const pin = viewPublicationId.value;
+  const current = () => requestedDate === selectedDate.value && stage === selectedStage.value
+    && pin === viewPublicationId.value;
   try {
-    const query = new URLSearchParams({ date: selectedDate.value, stage: selectedStage.value });
+    const query = new URLSearchParams({ date: requestedDate, stage });
     if (force) query.set("force", "true");
-    const response = await fetch(`/api/v4/workbench/stage/ensure?${query.toString()}`, { method: "POST" });
+    const response = await fetch(pinnedUrl(`/api/v4/workbench/stage/ensure?${query.toString()}`, pin), { method: "POST" });
     if (!response.ok) throw new Error("request failed");
     const payload = await response.json();
+    assertPublicationPin(payload, pin);
+    if (!current()) return;
     stageRunStatus.value = payload.ensure_status || "CANNOT_CONFIRM";
     await loadStage(selectedStage.value, true);
   } catch {
+    if (!current()) return;
     stageError.value = "阶段运行失败，请查看失败 receipt。";
     stageLoading.value = false;
   }
@@ -878,10 +900,15 @@ async function refreshNavigationDate(force = false) {
     if (!response.ok) return;
     const result: DateResponse = await response.json();
     if (version !== navigationRequestVersion || intent !== userDateIntentVersion || fixedDate.value) return;
-    dateData.value = { ...result, research_dates: [...new Set([...(result.research_dates ?? []), ...(dateData.value.research_dates ?? [])])] };
+    const previousPin = viewPublicationId.value;
+    const nextPin = publicationPin(result);
+    if (previousPin !== undefined && nextPin === undefined) return;
+    dateData.value = nextPin === undefined
+      ? { ...result, research_dates: [...new Set([...(result.research_dates ?? []), ...(dateData.value.research_dates ?? [])])] }
+      : result;
     const date = todayDate.value;
     if (!/^\d{8}$/.test(date)) return;
-    const changed = selectedDate.value !== date;
+    const changed = selectedDate.value !== date || previousPin !== nextPin;
     selectedDate.value = date;
     writeSelectedDateToUrl(date);
     if (changed || force) await onDateChange();
@@ -900,19 +927,19 @@ onMounted(async () => {
   window.addEventListener("pageshow", onPageRestore);
   document.addEventListener("visibilitychange", onPageRestore);
   try {
-    const [dateList, laneDates] = await Promise.all([
-      fetch("/api/v1/runs/date-list").then((r) => (r.ok ? r.json() : Promise.reject(new Error("request failed")))),
-      fetch("/api/v4/research/dates")
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null),
-    ]);
-    dateData.value = {
-      ...dateList,
-      // Merge the V3 research-module dates so the date picker can switch to
-      // any available research lane date even when the local stage calendar
-      // only covers the current day (e.g. a fresh V4 data root).
-      research_dates: [...new Set([...(dateList.research_dates ?? []), ...((laneDates?.research_dates as string[] | undefined) ?? [])])].sort(),
-    };
+    const catalog = await fetch("/api/v1/runs/date-list");
+    if (!catalog.ok) throw new Error("request failed");
+    const dateList: DateResponse = await catalog.json();
+    if (publicationPin(dateList) === undefined) {
+      // The pre-composite service can maintain a separate legacy date index.
+      const legacyDates = await fetch("/api/v4/research/dates")
+        .then((r) => (r.ok ? r.json() : null)).catch(() => null);
+      dateData.value = { ...dateList, research_dates: [...new Set([
+        ...(dateList.research_dates ?? []), ...((legacyDates?.research_dates as string[] | undefined) ?? []),
+      ])].sort() };
+    } else {
+      dateData.value = dateList;
+    }
     const requestedDate = initialParams.get("date");
     const requestedStage = initialParams.get("stage");
     const requestedView = initialParams.get("view");
@@ -1017,6 +1044,7 @@ onBeforeUnmount(() => {
     hitTop20,
     reviewClassification,
     selectedDate,
+    viewPublicationId,
     goToday,
     selectDate,
     todayDate,

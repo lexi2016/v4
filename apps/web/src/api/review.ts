@@ -1,10 +1,13 @@
 import type { ReviewEnvelope, ManualReviewResult } from "../contracts/review";
+import { assertPublicationPin, pinnedUrl, type PublicationPin } from "./publicationPin";
 
-export async function loadReview(date: string, signal?: AbortSignal): Promise<ReviewEnvelope> {
-  const url = `/api/v4/review?date=${encodeURIComponent(date)}`;
+export async function loadReview(date: string, signal?: AbortSignal, pin?: PublicationPin): Promise<ReviewEnvelope> {
+  const url = pinnedUrl(`/api/v4/review?date=${encodeURIComponent(date)}`, pin);
   const response = signal ? await fetch(url, { signal }) : await fetch(url);
   if (!response.ok) throw new Error("review request failed");
-  return response.json() as Promise<ReviewEnvelope>;
+  const payload: ReviewEnvelope = await response.json();
+  assertPublicationPin(payload, pin);
+  return payload;
 }
 
 

@@ -14,7 +14,7 @@ from v4_core.api.workflows import manager_envelope, workflow_reads
 from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.contracts.http_v1 import review_v1
 from v4_core.contracts.workflows import aware_timestamp, safe_record, shanghai_request_date
-from v4_core.read_models.workflows import read_sop, schedule_registrations
+from v4_core.read_models.workflows import read_sop, schedule_registrations, snapshot_for_manager_run
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.api.routes_workbench import SIX_SLOT_CONTRACT
 from v4_core.storage.db import V4Store, normalize_iso_date
@@ -120,40 +120,58 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         return {"status": "ready", "mode": "v4_core_single_root", "version": "4.0.0"}
 
     @router.get("/api/v1/runs/date-list")
-    def get_v1_runs_date_list(request: Request, date: str | None = None):
+    def get_v1_runs_date_list(request: Request, date: str | None = None, publication_id: str | None = None,
+                              manager_run_id: str | None = None):
         if date is not None and (not date or _catalog_date(date) != date):
             raise HTTPException(422, "date must be a real calendar date in YYYYMMDD format")
+        if manager_run_id is not None and date is None:
+            raise HTTPException(422, "MANAGER_BOOTSTRAP_EXACT_DATE_REQUIRED")
         timezone = "Asia/Shanghai"
         today = shanghai_request_date().strftime("%Y%m%d")
         days: dict[str, set[str]] = {key: set() for key in ("run", "market", "stage", "pool", "review", "research")}
-        with store.connect() as conn:
-            for lane, raw in conn.execute("""
-                SELECT 'market', trade_date FROM workbench_scores
-                UNION SELECT 'market', trade_date FROM daily_bars
-                UNION SELECT 'run', trade_date FROM slot_executions
-                UNION SELECT 'run', trade_date FROM task_runs
-                UNION SELECT CASE WHEN status IN ('READY', 'PARTIAL') THEN 'stage' ELSE 'run' END,
-                    trade_date FROM stage_selections
-                UNION SELECT CASE WHEN status IN ('READY', 'PARTIAL') THEN 'pool' ELSE 'run' END,
-                    trade_date FROM preselection_pools
-                UNION SELECT 'review', trade_date FROM review_records
-                UNION SELECT 'research', trade_date FROM research_materials
-            """):
-                if normalized := _catalog_date(raw):
-                    days[lane].add(normalized)
-        if default_ui_compat:
-            for day in publication_index.native.dates_for("pool", "d1"):
-                publication = publication_index.resolve(day)
-                if "d1" not in publication.owned["pool"]:
-                    continue
-                compact = _catalog_date(day)
-                days["pool"].add(compact)
-                if publication.owned_stages:
-                    days["stage"].add(compact)
-                if publication.research is not None:
-                    days["research"].add(compact)
-                if publication.owned["review"]:
-                    days["review"].add(compact)
+        snapshot = None
+        if native and publication_index.native.manifests.claimed():
+            manifests = publication_index.native.manifests
+            try:
+                snapshot = manifests.resolve(publication_id) if publication_id is not None else manifests.active()
+                if snapshot is None:
+                    raise PublicationUnavailable("NATIVE_COMPOSITE_HEAD_UNAVAILABLE")
+                if manager_run_id is not None:
+                    chosen = snapshot_for_manager_run(publication_index.native, snapshot, request_day(date),
+                                                      manager_run_id, exact=publication_id is not None)
+                    if chosen is None:
+                        raise PublicationUnavailable("MANAGER_RUN_PUBLICATION_UNAVAILABLE")
+                    snapshot = chosen
+            except PublicationUnavailable as exc:
+                raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE") from exc
+            for key in snapshot.references:
+                day, kind, slot = key.split("/")
+                if (kind, slot) == ("workbench", "daily"):
+                    days["market"].add(_catalog_date(day))
+                elif (kind, slot) == ("pool", "d1"):
+                    days["pool"].add(_catalog_date(day))
+                elif kind in {"stage", "review", "research"}:
+                    days[kind].add(_catalog_date(day))
+        elif publication_id is not None:
+            raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
+        else:
+            with store.connect() as conn:
+                for lane, raw in conn.execute(
+                    """
+                    SELECT 'market', trade_date FROM workbench_scores
+                    UNION SELECT 'market', trade_date FROM daily_bars
+                    UNION SELECT 'run', trade_date FROM slot_executions
+                    UNION SELECT 'run', trade_date FROM task_runs
+                    UNION SELECT CASE WHEN status IN ('READY', 'PARTIAL') THEN 'stage' ELSE 'run' END,
+                        trade_date FROM stage_selections
+                    UNION SELECT CASE WHEN status IN ('READY', 'PARTIAL') THEN 'pool' ELSE 'run' END,
+                        trade_date FROM preselection_pools
+                    UNION SELECT 'review', trade_date FROM review_records
+                    UNION SELECT 'research', trade_date FROM research_materials
+                    """
+                ):
+                    if normalized := _catalog_date(raw):
+                        days[lane].add(normalized)
         stage_dates = sorted(day for day in days["stage"] if day <= today)
         trading_days = days["market"] | set(stage_dates) | days["pool"] | days["review"]
         evidence_days = trading_days | days["research"]
@@ -176,7 +194,10 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             "future_target_dates": sorted(day for day in days["pool"] if day > today),
             "review_dates": sorted(days["review"]),
             "research_dates": sorted(days["research"]),
-            "research_source": {"table": "research_materials", "status": "AVAILABLE" if days["research"] else "EMPTY"},
+            **({"publication_id": snapshot.publication_id, "source_scope": "COMMITTED_PUBLICATION_REFERENCES"}
+               if snapshot else {}),
+            "research_source": {"table": "native_publications" if snapshot else "research_materials",
+                                "status": "AVAILABLE" if days["research"] else "EMPTY"},
             # SQLite rows do not prove a market calendar or independently verified stage artifacts.
             "hk_observation_only_dates": [],
             "materialized": [],
@@ -299,7 +320,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
                      "publication_id": report["publication_id"], "status": report["status"]},
                     report,
                 )
-            reads = workflow_reads(publication_index, date, publication_id)
+            reads = workflow_reads(publication_index, date, publication_id).manager_snapshot(plan_run_id)
             plan = reads.manager(run_id=plan_run_id)
             if not plan.get("run_id"):
                 return manager_envelope(plan, None)

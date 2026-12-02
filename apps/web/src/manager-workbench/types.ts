@@ -19,6 +19,7 @@ export interface SafetyFlags {
 }
 export interface Envelope<T> extends SafetyFlags {
   schema_version: typeof SCHEMA_VERSION;
+  publication_id?: string | null;
   state: string;
   data: T | null;
   gaps: Gap[] | null;

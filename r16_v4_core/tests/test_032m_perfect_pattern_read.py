@@ -135,3 +135,55 @@ def test_missing_or_outdated_configuration_is_fail_closed(client, monkeypatch):
     with client() as api:
         assert api.get(ROUTE).json()["materials"] == []
         assert "CANNOT_CONFIRM" in api.get(f"{ROUTE}/perfect-pattern").text
+
+
+def test_adjacent_pattern_attestation_is_bound_to_exact_composite_and_daily_owner(shared, tmp_path):
+    from test_v4_act032p_composite import workbench
+    from v4_core.api.app import create_app
+    from v4_core.config import V4Config
+    from v4_core.publications import NativePublications
+
+    root, publish = shared
+    _, refs, original = publish()
+    proof = perfect_pattern.read(root, CLOSE, OBSERVATION)
+    ref = {"publication_version": proof["manifest"]["version"], "sha256": refs["result"]["sha256"]}
+    attestation = perfect_pattern.attest(proof, ref)
+    cfg = V4Config.from_env(tmp_path / "isolated", api_port=18874, enable_native_workflows=True)
+    native = NativePublications(cfg.data_dir, cfg.logs_dir)
+    daily = workbench(native)
+    old = native.manifests.active().publication_id
+    immutable = native.root / "publications" / CLOSE / "workbench/daily" / f"{daily['publication_id']}.json"
+    original_daily_bytes = immutable.read_bytes()
+    adjoin = {"schema": perfect_pattern.ATTESTATION_SCHEMA, "source_date": CLOSE, "observation_date": OBSERVATION,
+              "workbench_publication_id": daily["publication_id"], "workbench_input_sha256": daily["input_sha256"],
+              "source_ref": ref, "perfect_pattern_binding": attestation}
+    app = create_app(cfg, default_ui_compat=True)
+    meta_url = "/api/v4/research/workbench/perfect-pattern"
+    query = {"close_date": CLOSE, "observation_date": OBSERVATION}
+    with TestClient(app) as api:
+        assert api.get(meta_url, params={**query, "revision": old}).json()["status"] == "CANNOT_CONFIRM"
+        for invalid, hour in (({**adjoin, "workbench_input_sha256": "0" * 64}, 18), (adjoin, 19)):
+            native.publish(CLOSE, "workbench", perfect_pattern.ATTESTATION_SLOT, invalid,
+                           input_sha256=ref["sha256"], observed_at=f"{CLOSE}T{hour}:00:00+08:00",
+                           mode="BACKFILL", run_id=f"proof-{hour}")
+            if hour == 18:
+                assert api.get(meta_url, params=query).json()["status"] == "CANNOT_CONFIRM"
+        healthy = native.manifests.active().publication_id
+        assert api.get(meta_url, params=query).json()["revision"] == healthy
+        assert api.get(meta_url, params={**query, "revision": old}).json()["status"] == "CANNOT_CONFIRM"
+        assert api.get(meta_url, params={**query, "revision": daily["publication_id"]}).json()["status"] == "CANNOT_CONFIRM"
+        assert api.get(meta_url, params={**query, "revision": "0" * 64}).status_code == 404
+        (root / DAY / "latest.json").write_text("{}", encoding="utf-8")
+        for kind, raw in original.items():
+            path = ROUTE + f"/perfect-pattern/original/{kind}"
+            assert api.get(path, params={"sha256": refs[kind]["sha256"], "revision": healthy}).content == raw
+            assert api.get(path, params={"sha256": "0" * 64, "revision": healthy}).status_code == 412
+        workbench(native, name="replacement day", hour=20)
+        assert api.get(meta_url, params=query).json()["status"] == "CANNOT_CONFIRM"
+        assert api.get(meta_url, params={**query, "revision": healthy}).json()["revision"] == healthy
+        assert immutable.read_bytes() == original_daily_bytes
+        snapshot = native.manifests.resolve(healthy)
+        key = f"{CLOSE}/workbench/{perfect_pattern.ATTESTATION_SLOT}"
+        attachment_path = native.root / "publications" / key / f"{snapshot.references[key]}.json"
+        attachment_path.write_bytes(attachment_path.read_bytes() + b"\n")
+        assert api.get(meta_url, params={**query, "revision": healthy}).json()["status"] == "CANNOT_CONFIRM"

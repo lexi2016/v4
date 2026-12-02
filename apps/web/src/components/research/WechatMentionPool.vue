@@ -6,7 +6,7 @@ import {
   type WechatMentionList,
 } from '../../api/wechat_research';
 
-const props = defineProps<{ articleDate: string }>();
+const props = defineProps<{ articleDate: string; publicationId?: string | null }>();
 const emit = defineEmits<{ (event: 'open-report'): void }>();
 
 const markets: Array<{ id: MentionMarket; label: string }> = [
@@ -47,7 +47,7 @@ async function loadPage(cursor?: string | null) {
       q: searchText.value,
       cursor,
       limit: 50,
-    }, controller.signal);
+    }, controller.signal, props.publicationId);
     if (version === requestVersion) response.value = result;
   } catch (reason) {
     if (version === requestVersion) {
@@ -74,7 +74,7 @@ function nextPage() {
   if (response.value?.next_cursor) void loadPage(response.value.next_cursor);
 }
 
-watch(() => props.articleDate, () => {
+watch([() => props.articleDate, () => props.publicationId], () => {
   market.value = 'A';
   searchText.value = '';
   void loadPage();

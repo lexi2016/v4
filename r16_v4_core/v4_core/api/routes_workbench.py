@@ -32,6 +32,13 @@ _ORIGINAL_HISTORY_PROFILE = "ACTIVE_MA_USER_20261021_V1"
 _SINGLE_STOCK_SOP_PATH = (
     "/Users/lexi/Desktop/学习/因子工厂/research/a_share_local_panel_completion_20261024/SOP_SINGLE_STOCK_REPAIR.md"
 )
+_POSITION25_EXPECTED_SOURCE = {
+    "artifact": "25_ZERO_FLOOR_HIGH_POSITION.csv",
+    "sha256": "d8d61cc9583eea726c4c2f3b4d0705b2caf4af62d74ffa59eebec243688944b7",
+    "binding_sha256": "a5e48f4d933b9ba43b1b33834be08c64c6e49bada24df1efea479b9e1ca273ed",
+    "generation": "f3c4ce582565e4fb431766fd51c02233654e7d384240b7279154ea32691d7104",
+    "asof": "20261023",
+}
 
 
 def _stable_hash(payload: Any) -> str:
@@ -445,11 +452,26 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                 if (binding.record["kind"] != workbench_native.KIND or not expected_observation
                         or (observation_date is not None and observation_date != expected_observation)):
                     return None
-                return perfect_pattern.read_bound(shared_pattern_root, source_date, expected_observation,
-                    payload.get("perfect_pattern_binding"), payload.get("source_refs", {}).get("perfect_pattern"))
+                manifest = payload.get("perfect_pattern_binding")
+                ref = payload.get("source_refs", {}).get("perfect_pattern")
+                if manifest is None and binding.requested_owner_id is None:
+                    native = publication_index.native
+                    attachment = native.read_pinned(binding.snapshot, source_date, workbench_native.KIND,
+                                                    perfect_pattern.ATTESTATION_SLOT)
+                    companion = attachment["payload"] if attachment else {}
+                    if (companion.get("schema") == perfect_pattern.ATTESTATION_SCHEMA
+                            and companion.get("source_date") == source_date
+                            and companion.get("observation_date") == expected_observation
+                            and companion.get("workbench_publication_id") == binding.record["publication_id"]
+                            and companion.get("workbench_input_sha256") == binding.record["input_sha256"]):
+                        source_ref = companion.get("source_ref")
+                        if (isinstance(source_ref, dict) and source_ref.get("sha256") == attachment["input_sha256"]
+                                and (ref is None or ref == source_ref)):
+                            manifest, ref = companion.get("perfect_pattern_binding"), source_ref
+                return perfect_pattern.read_bound(shared_pattern_root, source_date, expected_observation, manifest, ref)
             if revision is None:
                 return perfect_pattern.read(shared_pattern_root, source_date, observation_date)
-        except perfect_pattern.Unavailable:
+        except (perfect_pattern.Unavailable, PublicationUnavailable):
             pass
         return None
 
@@ -1102,7 +1124,10 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
 
     @router.get("/zero-to-history-high-position")
     def get_zero_to_history_high_position(date: str | None = Query(default=None),
-                                          asof: str | None = Query(None), ts_code: str | None = Query(None)):
+                                          asof: str | None = Query(None), ts_code: str | None = Query(None),
+                                          publication_id: str | None = None):
+        if publication_id is not None and not native:
+            raise revision_unavailable(asof or date)
         if native or asof is not None or ts_code is not None:
             try:
                 requested_date = trade_date(asof or date) if (asof or date) else None
@@ -1111,16 +1136,43 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             except ValueError as exc:
                 raise HTTPException(422, "INVALID_ASOF_DATE") from exc
             symbol = stock_symbol(ts_code) if ts_code is not None else None
+            if publication_id is not None and (requested_date is None or symbol is None):
+                raise HTTPException(422, "POSITION_EXACT_DATE_AND_SYMBOL_REQUIRED")
+            unavailable = {"status": "CANNOT_CONFIRM", "date": requested_date, "symbol": symbol,
+                           "rows": [], "count": 0, "cannot_confirm": ["BOUND_POSITION_EVIDENCE_NOT_MATERIALIZED"]}
+            if requested_date and symbol and not symbol.endswith(".HK"):
+                # The frozen card's fixed archive date can be absent from a valid page generation.
+                # A generic per-stock history entry cannot attest its frozen CSV and bindings.
+                snapshot = None
+                if native:
+                    manifests = publication_index.native.manifests
+                    try:
+                        snapshot = manifests.resolve(publication_id) if publication_id is not None else manifests.active()
+                    except PublicationUnavailable as exc:
+                        raise revision_unavailable(requested_date) from exc
+                lineage = {"publication_id": snapshot.publication_id} if snapshot else {}
+                return {**unavailable, **lineage, "schema_version": "v4.research.zero_to_history_high_position.v1",
+                        "ts_code": symbol, "asof": requested_date.replace("-", ""),
+                        "source_asof": _POSITION25_EXPECTED_SOURCE["asof"],
+                        "field": "zero_to_history_high_position_pct", "zero_to_history_high_position_pct": None,
+                        "basis": None, "formula": "100 * close_D / max(high_t for t<=D)",
+                        "metric_kind": "PRICE_INTERVAL_ZERO_TO_HISTORY_PCT; not empirical CDF",
+                        "history_scope": "FULL_AVAILABLE_ACCEPTED_SAME_VINTAGE_PREFIX; NOT_CERTIFIED_LISTING_HISTORY",
+                        "summary": "冻结来源未获核验。",
+                        "source": dict(_POSITION25_EXPECTED_SOURCE), "source_attested": False,
+                        "cannot_confirm": ["BOUND_POSITION25_FROZEN_ARTIFACT_UNAVAILABLE"],
+                        "write_policy": "read_only", **workbench_native.SAFETY_FLAGS}
             if native and requested_date and symbol:
+                reader = workflow_reads(publication_index, requested_date, publication_id)
+                unavailable.update(reader.metadata)
                 try:
-                    lineage, _, position = workflow_reads(publication_index, requested_date).stock_evidence(symbol)
+                    lineage, _, position = reader.stock_evidence(symbol)
                 except (ValueError, KeyError, TypeError):
                     position = None
                 if position:
                     return {**position, **lineage, "status": "READY", "date": requested_date, "symbol": symbol,
                             "rows": [position], "count": 1}
-            return {"status": "CANNOT_CONFIRM", "date": requested_date, "symbol": symbol,
-                    "rows": [], "count": 0, "cannot_confirm": ["BOUND_POSITION_EVIDENCE_NOT_MATERIALIZED"]}
+            return unavailable
         target_date = date or (store.list_workbench_dates()[0] if store.list_workbench_dates() else "")
         rows = store.get_workbench_scores(target_date) if target_date else []
         return {"status": "READY" if rows else "EMPTY", "date": target_date, "rows": rows, "count": len(rows)}

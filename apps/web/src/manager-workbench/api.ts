@@ -1,3 +1,4 @@
+import { assertPublicationPin, loadPublicationCatalog, pinnedUrl, publicationPin, type PublicationPin } from "../api/publicationPin";
 import { SCHEMA_VERSION } from "./types";
 import type {
   AnnouncementFlashData, AnnouncementFlashResumeAccepted, AnnouncementFlashResumeEligibility,
@@ -284,8 +285,18 @@ async function request<T>(
   return envelope as Envelope<T>;
 }
 export function createWorkbenchApi(transport: FetchLike = fetch) {
+  async function readPinned<T>(path: string, signal: AbortSignal | undefined, pin: PublicationPin) {
+    const result = await request<T>(transport, pinnedUrl(path, pin), { signal });
+    assertPublicationPin(result, pin);
+    return result;
+  }
   return {
-    async getRecommendations(query: DayQuery, signal?: AbortSignal) {
+    async getPublicationPin(date: string, runId: string, signal?: AbortSignal) {
+      exactDate(date);
+      if (runId) assertRunId(runId);
+      return publicationPin(await loadPublicationCatalog(transport, signal, runId ? { date, runId } : undefined));
+    },
+    async getRecommendations(query: DayQuery, signal?: AbortSignal, pin?: PublicationPin) {
       exactDate(query.date);
       if (query.lane !== 'US_MAPPING' && query.lane !== 'OVERSOLD') throw new ApiError('推荐来源无效', 422);
       const params = new URLSearchParams();
@@ -303,12 +314,12 @@ export function createWorkbenchApi(transport: FetchLike = fetch) {
         params.set("view", "compact");
         params.set("projection", query.projection || "focus");
       }
-      const result = await request<unknown>(transport,
-        `/days/${query.date}/recommendations/${query.lane}?${params}`, { signal });
+      const result = await readPinned<unknown>(
+        `/days/${query.date}/recommendations/${query.lane}?${params}`, signal, pin);
       if (query.lane !== "US_MAPPING") return result as Envelope<DayData>;
       return { ...result, data: normalizeCompactSelection(result.data, query.projection || "focus") } as Envelope<DayData>;
     },
-    async getUSMappingDiagnostics(query: USMappingDiagnosticsQuery, signal?: AbortSignal) {
+    async getUSMappingDiagnostics(query: USMappingDiagnosticsQuery, signal?: AbortSignal, pin?: PublicationPin) {
       exactDate(query.date); assertRunId(query.run_id);
       if (!/^HK\.[0-9]{5}$/.test(query.symbol)) throw new ApiError("非港股规范代码", 422);
       const relationshipOffset = query.relationship_offset ?? 0;
@@ -323,10 +334,10 @@ export function createWorkbenchApi(transport: FetchLike = fetch) {
         view: "diagnostics"
       });
       if (query.phase) params.set("phase", query.phase);
-      return request<USMappingDiagnosticsData>(transport,
-        `/days/${query.date}/recommendations/US_MAPPING?${params}`, { signal });
+      return readPinned<USMappingDiagnosticsData>(
+        `/days/${query.date}/recommendations/US_MAPPING?${params}`, signal, pin);
     },
-    async getDay(query: DayQuery, signal?: AbortSignal) {
+    async getDay(query: DayQuery, signal?: AbortSignal, pin?: PublicationPin) {
       exactDate(query.date);
       const params = new URLSearchParams();
       if (query.phase) params.set("phase", query.phase);
@@ -339,26 +350,27 @@ export function createWorkbenchApi(transport: FetchLike = fetch) {
       if (query.decision) params.set("decision", query.decision);
       if (query.lane) params.set("lane", query.lane);
       if (query.q?.trim()) params.set("q", query.q.trim());
-      return request<DayData>(transport, "/days/" + query.date + "?" + params.toString(), { signal });
+      return readPinned<DayData>("/days/" + query.date + "?" + params.toString(), signal, pin);
     },
     async getStock(symbol: string, date: string, runId: string, signal?: AbortSignal,
-      recommendation?: { lane: RecommendationLane; row_id: string }) {
+      recommendation?: { lane: RecommendationLane; row_id: string }, pin?: PublicationPin) {
       exactDate(date); assertRunId(runId);
       if (!/^HK\.[0-9]{5}$/.test(symbol)) throw new ApiError("非港股规范代码", 422);
       const params = new URLSearchParams({ date, run_id: runId });
       if (recommendation) { params.set('lane', recommendation.lane); params.set('row_id', recommendation.row_id); }
-      return request<StockDetails>(transport, "/stocks/" + encodeURIComponent(symbol) + "?" + params, { signal });
+      return readPinned<StockDetails>("/stocks/" + encodeURIComponent(symbol) + "?" + params, signal, pin);
     },
-    async getHistory(date: string, signal?: AbortSignal) {
+    async getHistory(date: string, signal?: AbortSignal, pin?: PublicationPin) {
       exactDate(date);
-      return request<HistoryData>(transport, "/history?date=" + date, { signal });
+      return readPinned<HistoryData>("/history?date=" + date, signal, pin);
     },
-    async getReview(date: string, runId: string, signal?: AbortSignal) {
+    async getReview(date: string, runId: string, signal?: AbortSignal, pin?: PublicationPin) {
       exactDate(date); assertRunId(runId);
-      return request<ReviewSummary>(transport,
-        "/reviews/" + date + "?plan_run_id=" + encodeURIComponent(runId), { signal });
+      return readPinned<ReviewSummary>(
+        "/reviews/" + date + "?plan_run_id=" + encodeURIComponent(runId), signal, pin);
     },
-    async getUsMappingCatalog(query: string, offset = 0, limit = 25, signal?: AbortSignal, researchUse = "") {
+    async getUsMappingCatalog(query: string, offset = 0, limit = 25, signal?: AbortSignal, researchUse = "",
+                              pin?: PublicationPin) {
       if (query.length > 128) throw new ApiError("映射资料查询不能超过 128 个字符", 422);
       if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 200) {
         throw new ApiError("资料分页参数无效", 422);
@@ -366,14 +378,14 @@ export function createWorkbenchApi(transport: FetchLike = fetch) {
       const params = new URLSearchParams({ offset: String(offset), limit: String(limit) });
       if (query.trim()) params.set("q", query.trim());
       if (researchUse) params.set("research_use", researchUse);
-      return request<USMappingCatalogData>(transport, "/mapping-catalog?" + params.toString(), { signal });
+      return readPinned<USMappingCatalogData>("/mapping-catalog?" + params.toString(), signal, pin);
     },
-    async getAnnouncementFlash(targetDate?: string, signal?: AbortSignal) {
+    async getAnnouncementFlash(targetDate?: string, signal?: AbortSignal, pin?: PublicationPin) {
       const params = new URLSearchParams();
       if (targetDate) { exactDate(targetDate); params.set("target_date", targetDate); }
       const suffix = params.toString();
-      return request<AnnouncementFlashData>(transport,
-        "/announcement-flash" + (suffix ? "?" + suffix : ""), { signal });
+      return readPinned<AnnouncementFlashData>(
+        "/announcement-flash" + (suffix ? "?" + suffix : ""), signal, pin);
     },
     async startAnnouncementFlashUpdate(targetDate: string) {
       exactDate(targetDate);

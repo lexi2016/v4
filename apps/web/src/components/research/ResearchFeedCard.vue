@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, inject, ref, watch } from "vue";
 
 import { loadResearchPdfDocumentDetail, type ResearchPdfDocumentDetail } from "../../api/research_lane";
 import { feedCardPresentation, financeOriginalUrl, formatFeedTimestamp, safeExternalUrl, text } from "../../composables/researchFeedPresentation";
-import { chipList } from "../../composables/useResearchLane";
+import { chipList, researchPublicationKey } from "../../composables/useResearchLane";
 
 const props = defineProps<{ card: Record<string, unknown> }>();
+const researchPin = inject(researchPublicationKey);
 const presentation = computed(() => feedCardPresentation(props.card));
 const isPdf = computed(() => text(props.card.kind) === "pdf");
 function formatPdfTopicTimestamp(value: unknown): string {
@@ -26,7 +27,7 @@ const pdfError = ref("");
 const pdfIdentity = computed(() => `${text(props.card.research_date)}:${text(props.card.document_id)}`);
 let pdfRequestVersion = 0;
 
-watch(pdfIdentity, () => {
+watch([pdfIdentity, () => researchPin?.value], () => {
   pdfRequestVersion += 1;
   pdfDetail.value = null;
   pdfOpen.value = false;
@@ -68,7 +69,7 @@ async function togglePdfDetail() {
   pdfLoading.value = true;
   pdfError.value = "";
   try {
-    const detail = await loadResearchPdfDocumentDetail(documentId, researchDate);
+    const detail = await loadResearchPdfDocumentDetail(documentId, researchDate, researchPin?.value);
     if (requestVersion !== pdfRequestVersion || requestIdentity !== pdfIdentity.value) return;
     pdfDetail.value = detail;
     pdfOpen.value = true;

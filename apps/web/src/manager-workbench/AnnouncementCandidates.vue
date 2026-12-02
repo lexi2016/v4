@@ -4,7 +4,9 @@ import { ApiError, createWorkbenchApi } from "./api";
 import type { AnnouncementArticle, AnnouncementFlashData, AnnouncementFlashResumeEligibility,
   AnnouncementPending, AnnouncementStock, Envelope } from "./types";
 
-const props = defineProps<{ targetDate: string }>();
+const props = withDefaults(defineProps<{
+  targetDate: string; publicationId?: string | null; publicationReady?: boolean;
+}>(), { publicationReady: true });
 const api = createWorkbenchApi();
 const view = ref<Envelope<AnnouncementFlashData> | null>(null);
 const mode = ref<"latest" | "history">("latest");
@@ -178,6 +180,7 @@ function schedulePoll(): void {
   timer = setTimeout(() => { void load(true); }, 1800);
 }
 async function load(preserve = true, targetDate = requestDate()): Promise<void> {
+  if (!props.publicationReady) return;
   const ticket = ++sequence;
   controller?.abort();
   const requestController = new AbortController();
@@ -185,7 +188,7 @@ async function load(preserve = true, targetDate = requestDate()): Promise<void> 
   loading.value = true;
   error.value = "";
   try {
-    const result = await api.getAnnouncementFlash(targetDate, requestController.signal);
+    const result = await api.getAnnouncementFlash(targetDate, requestController.signal, props.publicationId);
     if (disposed || ticket !== sequence || requestController.signal.aborted) return;
     if (!result.data) throw new ApiError("公告选股响应缺少数据", 502, result.gaps);
     view.value = result;
@@ -330,12 +333,18 @@ function longBodySynthesisPendingCount(): number {
   return typeof count === "number" ? count : data.value?.pending.filter(item =>
     item.queue_reason?.includes("SYNTHESIS")).length || 0;
 }
-watch(() => props.targetDate, () => {
-  if (mode.value === "latest") {
-    historyDate.value = toDateInput(props.targetDate);
+watch([() => props.targetDate, () => props.publicationId, () => props.publicationReady],
+  ([targetDate], [previousDate]) => {
+    if (targetDate !== previousDate && mode.value === "latest") historyDate.value = toDateInput(targetDate);
+    if (!props.publicationReady) {
+      sequence += 1;
+      controller?.abort();
+      view.value = null;
+      loading.value = false;
+      return;
+    }
     void load(false);
-  }
-});
+  });
 onMounted(() => {
   window.addEventListener("focus", onWindowFocus);
   void load(false);

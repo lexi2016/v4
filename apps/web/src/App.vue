@@ -90,6 +90,7 @@ const {
   hitTop20,
   reviewClassification,
   selectedDate,
+  viewPublicationId,
   goToday,
   selectDate,
   pool,
@@ -330,14 +331,15 @@ const aEmptyStateDetails = computed(() => {
     <ResearchView
       v-else-if="researchActive"
       :archive-date="selectedDate"
+      :publication-id="viewPublicationId"
       :initial-feed-filter="researchArchiveEntry ? 'wechat' : 'latest'"
     />
-    <AShareTop200Panel v-else-if="aTop200Active" :date="selectedDate" @close="closeAShareTop200" @select-date="selectDate" />
+    <AShareTop200Panel v-else-if="aTop200Active" :date="selectedDate" :publication-id="viewPublicationId" @close="closeAShareTop200" @select-date="selectDate" />
     <template v-else>
 
     <details v-if="!closeReviewActive" class="panel" :open="globalIndustryMapOpen" @toggle="onGlobalIndustryMapToggle">
       <summary>全球行业参考地图</summary>
-      <GlobalIndustryMap v-if="globalIndustryMapOpen" :target-date="selectedDate" />
+      <GlobalIndustryMap v-if="globalIndustryMapOpen" :target-date="selectedDate" :publication-id="viewPublicationId" />
     </details>
 
     <section v-if="!closeReviewActive" class="panel timeline-panel" aria-label="阶段上下文">
@@ -697,6 +699,7 @@ const aEmptyStateDetails = computed(() => {
           <WechatMentionPool
             v-if="isWechatPool(group) && canLoadWechatMentions && !collapsedPools[group.pool_id]"
             :article-date="selectedDate"
+            :publication-id="viewPublicationId"
             @open-report="openResearch(true)"
           />
           <p v-if="!collapsedPools[group.pool_id] && !isCompactResearchPool(group)" class="review-table-scroll-hint">

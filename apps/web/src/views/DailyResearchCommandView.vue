@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onBeforeUnmount, ref } from "vue";
+import { assertPublicationPin, loadPublicationCatalog, pinnedUrl, publicationPin, type PublicationCatalog } from "../api/publicationPin";
 
 import DailyResearchAlertPanel from "../components/daily-research-command/DailyResearchAlertPanel.vue";
 import DailyResearchHourlyDiagnostic from "../components/daily-research-command/DailyResearchHourlyDiagnostic.vue";
@@ -32,6 +33,7 @@ const payload = ref<DailyResearchPayload | null>(null);
 const safetyFlags = ref<DailyResearchSafetyValues | null>(null);
 const errorMessage = ref<string | null>(null);
 const requestSequence = ref(0);
+let sawComposite = false;
 
 function isCalendarDate(value: string): boolean {
   if (!/^\d{8}$/.test(value)) return false;
@@ -129,7 +131,7 @@ function strictWireIssues(body: Partial<DailyResearchPayload>, date: string): st
   return [...issues, ...safetyIssues(body), ...executionOriginIssues(body).issues];
 }
 
-async function loadDate(date: string) {
+async function loadDate(date: string, captured?: PublicationCatalog) {
   const requestId = ++requestSequence.value;
   requestedDate.value = date;
   payload.value = null;
@@ -138,12 +140,25 @@ async function loadDate(date: string) {
   state.value = "LOADING";
 
   try {
-    const response = await fetch(`/api/v4/research/day?archive_date=${date}`);
+    const catalog = captured ?? await loadPublicationCatalog();
+    if (requestId !== requestSequence.value) return;
+    const capturedPin = publicationPin(catalog);
+    const pin = capturedPin === undefined && sawComposite ? null : capturedPin;
+    sawComposite = sawComposite || pin !== undefined;
+    const response = await fetch(pinnedUrl(`/api/v4/research/day?archive_date=${date}`, pin));
     if (requestId !== requestSequence.value) return;
     if (!response.ok) {
       throw new Error(`strict day request failed (${response.status})`);
     }
     const rawBody = await response.json();
+    if (requestId !== requestSequence.value) return;
+    try {
+      assertPublicationPin(rawBody, pin);
+    } catch (error) {
+      state.value = "REJECTED";
+      errorMessage.value = error instanceof Error ? error.message : String(error);
+      return;
+    }
     if (!rawBody || typeof rawBody !== "object") {
       payload.value = null;
       safetyFlags.value = null;
@@ -221,10 +236,10 @@ async function loadDefaultDate(): Promise<void> {
   // Without an explicit date the page follows the same canonical default the
   // rest of the app uses (newest verified evidence date); the strict day API
   // still receives exactly that one date — no latest substitution happens.
+  const initialRequest = requestSequence.value;
   try {
-    const response = await fetch("/api/v1/runs/date-list");
-    if (!response.ok) throw new Error("date-list request failed");
-    const catalog = (await response.json()) as { default_date?: unknown; dates?: unknown };
+    const catalog = await loadPublicationCatalog();
+    if (initialRequest !== requestSequence.value) return;
     const candidate =
       typeof catalog?.default_date === "string" && catalog.default_date
         ? catalog.default_date
@@ -236,9 +251,9 @@ async function loadDefaultDate(): Promise<void> {
       return;
     }
     setBrowserDate(candidate);
-    void loadDate(candidate);
+    void loadDate(candidate, catalog);
   } catch {
-    state.value = "NO_DATE_SELECTED";
+    if (initialRequest === requestSequence.value) state.value = "NO_DATE_SELECTED";
   }
 }
 

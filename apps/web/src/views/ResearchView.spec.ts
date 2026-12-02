@@ -3,6 +3,35 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import ResearchView from "./ResearchView.vue";
 
+const frozenPosition = {
+  schema_version: "v4.research.zero_to_history_high_position.v1",
+  status: "READY",
+  ts_code: "000156.SZ",
+  stock_name: "华数传媒",
+  asof: "20261023",
+  source_asof: "20261023",
+  field: "zero_to_history_high_position_pct",
+  zero_to_history_high_position_pct: 12.644526445264452,
+  basis: "QFQ_ASOF",
+  formula: "100 * close_D / max(high_t for t<=D)",
+  metric_kind: "PRICE_INTERVAL_ZERO_TO_HISTORY_PCT; not empirical CDF",
+  history_scope: "FULL_AVAILABLE_ACCEPTED_SAME_VINTAGE_PREFIX; NOT_CERTIFIED_LISTING_HISTORY",
+  summary: "不是经验分位；未认证为上市全历史。",
+  source: {
+    artifact: "25_ZERO_FLOOR_HIGH_POSITION.csv",
+    sha256: "d8d61cc9583eea726c4c2f3b4d0705b2caf4af62d74ffa59eebec243688944b7",
+    binding_sha256: "a5e48f4d933b9ba43b1b33834be08c64c6e49bada24df1efea479b9e1ca273ed",
+    generation: "f3c4ce582565e4fb431766fd51c02233654e7d384240b7279154ea32691d7104",
+    asof: "20261023",
+  },
+  cannot_confirm: [],
+  write_policy: "read_only",
+  RESEARCH_ONLY: true,
+  production_allowed: false,
+  buy_gate_updated: false,
+  orders_sent: false,
+};
+
 const lane = (researchDate = "20260804") => ({
   schema_version: "v3_5.research_lane.v1",
   status: "READY",
@@ -270,40 +299,12 @@ describe("ResearchView (research lane)", () => {
       evidence_level: "L2_MEDIUM",
       themes: ["测试"],
     }));
-    const position = {
-      schema_version: "v4.research.zero_to_history_high_position.v1",
-      status: "READY",
-      ts_code: "000156.SZ",
-      stock_name: "华数传媒",
-      asof: "20261023",
-      source_asof: "20261023",
-      field: "zero_to_history_high_position_pct",
-      zero_to_history_high_position_pct: 12.644526445264452,
-      basis: "QFQ_ASOF",
-      formula: "100 * close_D / max(high_t for t<=D)",
-      metric_kind: "PRICE_INTERVAL_ZERO_TO_HISTORY_PCT; not empirical CDF",
-      history_scope: "FULL_AVAILABLE_ACCEPTED_SAME_VINTAGE_PREFIX; NOT_CERTIFIED_LISTING_HISTORY",
-      summary: "不是经验分位；未认证为上市全历史。",
-      source: {
-        artifact: "25_ZERO_FLOOR_HIGH_POSITION.csv",
-        sha256: "d8d61cc9583eea726c4c2f3b4d0705b2caf4af62d74ffa59eebec243688944b7",
-        binding_sha256: "a5e48f4d933b9ba43b1b33834be08c64c6e49bada24df1efea479b9e1ca273ed",
-        generation: "f3c4ce582565e4fb431766fd51c02233654e7d384240b7279154ea32691d7104",
-        asof: "20261023",
-      },
-      cannot_confirm: [],
-      write_policy: "read_only",
-      RESEARCH_ONLY: true,
-      production_allowed: false,
-      buy_gate_updated: false,
-      orders_sent: false,
-    };
     const lanePayload = {
       ...lane("20261027"),
       stock_research_daily: rows,
     };
     const fetchMock = vi.fn(async (url: string) => (
-      response(url.includes("zero-to-history-high-position") ? position : {
+      response(url.includes("zero-to-history-high-position") ? frozenPosition : {
         ...lanePayload,
       })
     ));
@@ -326,6 +327,46 @@ describe("ResearchView (research lane)", () => {
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/v4/research/zero-to-history-high-position?ts_code=000156.SZ&asof=20261023",
     );
+  });
+
+  it("pins the live frozen-position card and discards an earlier publication response", async () => {
+    const pinA = "a".repeat(64), pinB = "b".repeat(64);
+    const positionPaths: URL[] = [];
+    let finishA!: (value: ReturnType<typeof response>) => void;
+    const pendingA = new Promise<ReturnType<typeof response>>((resolve) => { finishA = resolve; });
+    const unavailable = { ...frozenPosition, publication_id: pinB, status: "CANNOT_CONFIRM",
+      zero_to_history_high_position_pct: null, basis: null, cannot_confirm: ["BOUND_POSITION25_FROZEN_ARTIFACT_UNAVAILABLE"] };
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      const url = new URL(input, window.location.origin);
+      const pin = url.searchParams.get("publication_id");
+      if (url.pathname.endsWith("/zero-to-history-high-position")) {
+        positionPaths.push(url);
+        if (positionPaths.length === 1) return pendingA;
+        return response(positionPaths.length === 2 ? unavailable : { ...frozenPosition, publication_id: pinA });
+      }
+      if (url.pathname.endsWith("/lane")) {
+        return response({ ...lane(), publication_id: pin, lane_status: "READY",
+          daily_archive_status: "NOT_MATERIALIZED", research_pool_bridge: [], hourly_research: {} });
+      }
+      return { ok: false, status: 404 };
+    }));
+    const view = render(ResearchView, { props: { archiveDate: "20260804", publicationId: pinA } });
+    const click = () => fireEvent.click(screen.getByRole("button", { name: "读取冻结值" }));
+    await click();
+    expect(positionPaths.map((url) => url.searchParams.get("publication_id"))).toEqual([pinA]);
+    await view.rerender({ publicationId: pinB });
+    await click();
+    expect(await screen.findByText(/BOUND_POSITION25_FROZEN_ARTIFACT_UNAVAILABLE/)).toBeTruthy();
+    finishA(response({ ...frozenPosition, publication_id: pinA }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(screen.queryByText("12.644526445264452%")).toBeNull();
+    expect(screen.getByText(/BOUND_POSITION25_FROZEN_ARTIFACT_UNAVAILABLE/)).toBeTruthy();
+    await click();
+    expect(await screen.findByText(/数据发布版本不一致/)).toBeTruthy();
+    expect(positionPaths.map((url) => url.searchParams.get("publication_id"))).toEqual([pinA, pinB, pinB]);
+    await view.rerender({ publicationId: null });
+    await click();
+    expect(positionPaths).toHaveLength(3);
   });
 
   it("shows the one repair SOP as uncached escaped text at the top-level control", async () => {
@@ -367,4 +408,33 @@ describe("ResearchView (research lane)", () => {
       { cache: "no-store" },
     );
   });
+});
+
+it("keeps the exact and latest research lane and its projections on the captured view pin", async () => {
+  const pin = "a".repeat(64);
+  const researchDate = "20260804";
+  const pinnedLane = { ...lane(researchDate), publication_id: pin, lane_status: "READY",
+    daily_archive_status: "NOT_MATERIALIZED", research_pool_bridge: [], hourly_research: {} };
+  const requests: URL[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    const url = new URL(input, window.location.origin);
+    requests.push(url);
+    if (url.pathname.endsWith("/lane")) {
+      return response({ ...pinnedLane, endpoint_mode: url.searchParams.has("research_date") ? "EXACT" : "LATEST" });
+    }
+    return { ok: false, status: 404 };
+  }));
+  try {
+    render(ResearchView, { props: { archiveDate: researchDate, publicationId: pin } });
+    await waitFor(() => expect(requests.some((url) => url.pathname.endsWith("/machine-cards"))).toBe(true));
+    await fireEvent.click(screen.getByRole("button", { name: "查看 latest" }));
+    await waitFor(() => expect(requests.filter((url) => url.pathname.endsWith("/lane"))).toHaveLength(2));
+    expect(requests.some((url) => url.pathname.endsWith("/stock-clues"))).toBe(true);
+    expect(requests.every((url) => url.searchParams.get("publication_id") === pin)).toBe(true);
+    const latest = requests.filter((url) => url.pathname.endsWith("/lane"))[1];
+    expect(latest.searchParams.has("research_date")).toBe(false);
+  } finally {
+    cleanup();
+    vi.unstubAllGlobals();
+  }
 });

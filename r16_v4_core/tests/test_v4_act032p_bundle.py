@@ -38,7 +38,12 @@ def bundle_input(tmp_path):
         shutil.copytree(ROOT / subtree, repo / "r16_v4_core" / subtree,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     overlays = {}
-    originals = {f"rollout/dist/file-{i}.js": f"frozen-{i}".encode() for i in range(46)}
+    originals = {f"rollout/dist/file-{i}.js": f"frozen-{i}".encode() for i in range(43)}
+    originals.update({
+        "rollout/dist/index.html": b'<html><script type="module" src="/assets/plan-fixture.js"></script></html>',
+        "rollout/dist/assets/plan-fixture.js": b"const fixture = true;",
+        "rollout/research-panel/workbench.html": b"<html>scratch panel</html>",
+    })
     for index, (name, git_path) in enumerate(BUILDER["REPLACEMENTS"].items()):
         originals[name] = f"old-{index}".encode()
         raw = f"reviewed-{index}".encode()
@@ -152,8 +157,7 @@ def test_bundle_recurring_plist_and_controlled_admitted_owner(tmp_path, bundle_i
     assert capability["fixed_clock_count"] == 38 and len(capability["dynamic_event_families"]) == 4
     owners = {(row["time"], row["task"]): row for row in capability["fixed_owner_rows"]}
     unbound = {
-        ("01:00", "overnight_materials"), ("02:00", "overnight_industry_mapping"),
-        ("06:30", "preopen_cross_check"), ("17:20", "hk_ingest"),
+        ("17:20", "hk_ingest"),
         ("17:30", "hk_cache_write"), ("18:00", "hk_cache_read"),
     }
     for key in unbound:
@@ -166,7 +170,8 @@ def test_bundle_recurring_plist_and_controlled_admitted_owner(tmp_path, bundle_i
     assert capability["network"] == capability["external_process"] == "DENY"
     assert "DESCENDANT_NEGATIVE_EGRESS_AND_HTTP_GET_ONLY_UNATTESTED" in capability["preopen_browser_capability_gaps"]
     admitted = {
-        ("08:00", "preopen_market_inputs"), ("08:30", "preopen_market_context"),
+        ("01:00", "overnight_materials"), ("02:00", "overnight_industry_mapping"),
+        ("06:30", "preopen_cross_check"), ("08:00", "preopen_market_inputs"), ("08:30", "preopen_market_context"),
         ("11:30", "native_workflow"), ("15:40", "a_daily_primary"),
         ("16:10", "a_daily_retry"), ("16:10", "manager_workbench"), ("16:30", "native_workflow"),
     }
@@ -217,3 +222,100 @@ def test_bundle_refuses_direct_browser_opt_in_before_reading_the_pin(tmp_path, b
         BUILDER["build_bundle"](output=output, browser_runtime_manifest=tmp_path / "missing-browser.json",
                                   browser_runtime_sha256="b" * 64, **bundle_input)
     assert not output.exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Requires isolated macOS Seatbelt")
+def test_sealed_scratch_api_reads_publication_from_the_plan_home(tmp_path, bundle_input):
+    from http.client import HTTPConnection
+    import os
+    import select
+    import socket
+
+    workspace = tmp_path / "fake-home" / ".codex" / "isolated-runs" / "fixture"
+    rollout = workspace / "rollout"
+    rollout.mkdir(parents=True)
+    home = workspace / "plan_candidate_home"
+    home.mkdir(mode=0o700)
+    marker = home / ".v4-native-capture-scope.json"
+    wire(marker, {"schema": "v4.native_capture_scope.v1", "purpose": "ISOLATED_NATIVE_CAPTURE",
+                  "workspace": str(workspace), "home": str(home), "production_allowed": False})
+    marker.chmod(0o600)
+    (home / "logs").mkdir()
+    (home / "data" / "bars").mkdir(parents=True)
+    day, at, role = "2026-12-01", "2026-12-01T22:00:00+08:00", "research/2200"
+    stage = home / "data" / "native_inputs" / day / "staged"
+    source = wire(stage / "scratch_research.json", {
+        "trade_date": day, "role": role, "capture_mode": REAL_CAPTURE, "status": "READY",
+        "observed_at": at, "source_timestamp": at, "source_rows": [], "stock_master": {}, **SAFE,
+    })
+    raw = json.dumps({"schema": STAGING_SCHEMA, "trade_date": day, "capture_mode": REAL_CAPTURE,
+                      "capture_owner": "controlled-owner-shared-home",
+                      "sources": {role: {"path": "scratch_research.json", "sha256": source}}, **SAFE},
+                     ensure_ascii=False, sort_keys=True).encode()
+    (stage / f"{sha256(raw).hexdigest()}.json").write_bytes(raw)
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        port = reserve.getsockname()[1]
+    assert port >= 49152
+    api_spec = tmp_path / "api.json"
+    api_pin = wire(api_spec, {"schema": "v4.plan_scratch_api.v1", "home": str(home), "port": port,
+                             "frontend_script": "/assets/plan-fixture.js"})
+    api_deps = tmp_path / "api-dependencies.json"
+    pin_dependencies = runpy.run_path(str(ROOT / "launch" / "pin_runtime_dependencies.py"))
+    api_dep_pin = wire(api_deps, pin_dependencies["runtime_pins"](api=True))
+    output = rollout / "runtime_source"
+    release = BUILDER["build_bundle"](output=output, scratch_api_manifest=api_spec, scratch_api_sha256=api_pin,
+                                      api_runtime_dependency_manifest=api_deps, api_runtime_dependency_sha256=api_dep_pin,
+                                      **bundle_input)
+    entry = output / "launch" / "plan_tick.py"
+    env = {"V4_RELEASE_MANIFEST_SHA256": release["release_manifest_sha256"],
+           "V4_CANDIDATE_COMMIT_SHA": bundle_input["commit"], "HOME": str(workspace.parent.parent.parent)}
+    command = [sys.executable, "-IBS", str(entry), "--owner-mode", "admitted"]
+    tick = subprocess.run([*command, "tick", "--at", at], env=env, cwd=output, capture_output=True,
+                          text=True, timeout=12)
+    assert tick.returncode == 0, tick.stderr
+    row = json.loads(tick.stdout)["events"][f"{day}/fixed:2200:hourly_research"]
+    assert row["status"] == "DONE" and row["refs"][0].startswith("native:research/2200:")
+
+    def request(method, path):
+        connection = HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            connection.request(method, path)
+            response = connection.getresponse()
+            return response.status, response.read()
+        finally:
+            connection.close()
+
+    with subprocess.Popen([*command, "scratch-api"], cwd=output, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as api:
+        try:
+            assert select.select([api.stdout], [], [], 10)[0], "scratch API readiness timeout"
+            line = api.stdout.readline()
+            if not line:
+                _, errors = api.communicate(timeout=4)
+                pytest.fail(errors[-4200:])
+            identity = json.loads(line)
+            assert identity["listener"] == ["127.0.0.1", port] and identity["native_home"] == str(home)
+            status, result = request("GET", f"/api/v4/research/hourly?archive_date={day}&slot=2200")
+            assert status == 200, result[:300]
+            hourly = json.loads(result)
+            assert hourly["source_publication_id"] == row["refs"][0].rsplit(":", 1)[1]
+            assert hourly["archive_date"] == day and hourly["slot"] == "2200"
+            status, result = request("GET", "/api/v4/runtime-graph/frontend-build")
+            assert status == 200, result[:300]
+            frontend = json.loads(result)
+            assert frontend["status"] == "VERIFIED" and frontend["api_manifest_sha256"] == release["release_manifest_sha256"]
+            assert frontend["bundle_sha256"] == sha256(b"const fixture = true;").hexdigest()
+            assert request("POST", "/api/v4/runtime-graph/frontend-build")[0] == 405
+        finally:
+            if api.poll() is None:
+                api.terminate()
+            _, errors = api.communicate(timeout=5)
+        assert api.returncode in {0, -15}, errors[-2000:]
+    if location := os.environ.get("V4_G11_SCRATCH_API_EVIDENCE"):
+        with Path(location).open("x") as evidence:
+            json.dump({"scope": "CONTROLLED_SEALED_SAME_HOME_SCRATCH", "startup": identity,
+                       "verified_frontend_build": frontend, "same_home_research_publication_ref": row["refs"][0],
+                       "source_publication_id": hourly["source_publication_id"], "post_status": 405,
+                       "api_distribution_count": len(pin_dependencies["API_DISTRIBUTIONS"]),
+                       "api_process_exit": api.returncode, "live_change": False}, evidence, sort_keys=True)

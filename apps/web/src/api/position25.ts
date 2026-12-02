@@ -1,3 +1,5 @@
+import { assertPublicationPin, pinnedUrl, type PublicationPin } from "./publicationPin";
+
 export const POSITION25_ASOF = "20261023";
 export const POSITION25_CODES = [
   "000156.SZ",
@@ -38,6 +40,7 @@ export interface Position25Source {
 export interface Position25Result {
   schema_version: "v4.research.zero_to_history_high_position.v1";
   status: "READY" | "CANNOT_CONFIRM";
+  publication_id?: string;
   ts_code: string;
   stock_name?: string;
   asof: string;
@@ -114,11 +117,15 @@ export function validatePosition25Response(
   return value as unknown as Position25Result;
 }
 
-export async function loadPosition25Exact(tsCode: string, asof = POSITION25_ASOF): Promise<Position25Result> {
+export async function loadPosition25Exact(
+  tsCode: string, asof = POSITION25_ASOF, pin?: PublicationPin,
+): Promise<Position25Result> {
   const query = new URLSearchParams({ ts_code: tsCode, asof });
-  const response = await fetch(`/api/v4/research/zero-to-history-high-position?${query.toString()}`);
+  const response = await fetch(pinnedUrl(`/api/v4/research/zero-to-history-high-position?${query.toString()}`, pin));
   if (!response.ok) {
     throw new Error(`25股位置字段读取失败：HTTP ${response.status}`);
   }
-  return validatePosition25Response(await response.json(), tsCode, asof);
+  const body = await response.json();
+  assertPublicationPin(body, pin);
+  return validatePosition25Response(body, tsCode, asof);
 }

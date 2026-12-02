@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, provide, ref, watch } from "vue";
 
 import { loadResearchLane, loadResearchLaneLatest, type ResearchLane } from "../api/research_lane";
 import {
@@ -12,7 +12,7 @@ import {
   loadSingleStockRepairSop,
   type SingleStockRepairSopResult,
 } from "../api/singleStockRepairSop";
-import { useMachineCards, useResearchState, useStockClues } from "../composables/useResearchLane";
+import { researchPublicationKey, useMachineCards, useResearchState, useStockClues } from "../composables/useResearchLane";
 import ResearchStatusStrip from "../components/research/ResearchStatusStrip.vue";
 import ResearchImpactList from "../components/research/ResearchImpactList.vue";
 import ResearchFeedPane from "../components/research/ResearchFeedPane.vue";
@@ -21,7 +21,9 @@ import ResearchContextPane from "../components/research/ResearchContextPane.vue"
 import ResearchAppendix from "../components/research/ResearchAppendix.vue";
 import "../styles/v3-research-lane.css";
 
-const props = defineProps<{ archiveDate: string }>();
+const props = defineProps<{ archiveDate: string; publicationId?: string | null }>();
+const pin = computed(() => props.publicationId);
+provide(researchPublicationKey, pin);
 
 const payload = ref<ResearchLane | null>(null);
 const loading = ref(false);
@@ -33,21 +35,24 @@ const position25Symbol = ref<string>(POSITION25_CODES[0]);
 const position25Loading = ref(false);
 const position25Error = ref("");
 const position25Result = ref<Position25Result | null>(null);
+let position25Request = 0;
 const repairSopOpen = ref(false);
 const repairSopLoading = ref(false);
 const repairSopError = ref("");
 const repairSopResult = ref<SingleStockRepairSopResult | null>(null);
 
-const actualResearchDate = computed(() => payload.value?.research_date || "");
+const actualResearchDate = computed(() =>
+  pin.value === undefined || payload.value?.publication_id === pin.value ? payload.value?.research_date || "" : "",
+);
 
 const {
   machineCards,
   machineCardsLoading,
   machineCardsError,
   machineCardItems,
-} = useMachineCards(actualResearchDate);
+} = useMachineCards(actualResearchDate, pin);
 
-const { stockClues, stockCluesLoading, stockCluesError } = useStockClues(actualResearchDate);
+const { stockClues, stockCluesLoading, stockCluesError } = useStockClues(actualResearchDate, pin);
 
 const machineCardCountLabel = computed(() => {
   if (machineCardsLoading.value) return "读取中";
@@ -97,6 +102,7 @@ const wechatArticleCount = computed(() => {
 
 function validateResearchDate(result: ResearchLane, expectedDate?: string) {
   const actualDate = result?.research_date;
+  if (!expectedDate && pin.value !== undefined && result.status === "NOT_MATERIALIZED" && actualDate === "") return;
   if (typeof actualDate !== "string" || !actualDate) {
     throw new Error("研报决策台日期证据错误：响应缺少 research_date，未展示该响应。");
   }
@@ -125,29 +131,45 @@ async function run(loader: () => Promise<ResearchLane>, expectedDate?: string) {
 
 function loadExact() {
   if (!props.archiveDate) return;
-  void run(() => loadResearchLane(props.archiveDate), props.archiveDate);
+  const date = props.archiveDate;
+  const options = pin.value === undefined ? undefined : { publicationId: pin.value };
+  void run(() => loadResearchLane(date, options), date);
 }
 
 function loadLatest() {
-  void run(loadResearchLaneLatest);
+  const options = pin.value === undefined ? undefined : { publicationId: pin.value };
+  void run(() => loadResearchLaneLatest(options));
 }
 
 function scrollToWechat() {
   document.querySelector("#researchWechatSource")?.scrollIntoView({ behavior: "smooth" });
 }
 
-async function loadPosition25() {
-  position25Loading.value = true;
+function clearPosition25() {
+  position25Request++;
+  position25Loading.value = false;
   position25Error.value = "";
   position25Result.value = null;
+}
+
+async function loadPosition25() {
+  clearPosition25();
+  const request = position25Request;
+  const capturedPin = pin.value;
+  const symbol = position25Symbol.value;
+  const isCurrent = () => request === position25Request && capturedPin === pin.value && symbol === position25Symbol.value;
+  position25Loading.value = true;
   try {
-    position25Result.value = await loadPosition25Exact(position25Symbol.value, POSITION25_ASOF);
+    const result = await loadPosition25Exact(symbol, POSITION25_ASOF, capturedPin);
+    if (isCurrent()) position25Result.value = result;
   } catch (reason) {
-    position25Error.value = reason instanceof Error
-      ? reason.message
-      : "CANNOT_CONFIRM：冻结位置字段读取失败；没有使用其他日期或数据源。";
+    if (isCurrent()) {
+      position25Error.value = reason instanceof Error
+        ? reason.message
+        : "CANNOT_CONFIRM：冻结位置字段读取失败；没有使用其他日期或数据源。";
+    }
   } finally {
-    position25Loading.value = false;
+    if (isCurrent()) position25Loading.value = false;
   }
 }
 
@@ -169,7 +191,8 @@ async function toggleRepairSop() {
   }
 }
 
-watch(() => props.archiveDate, loadExact, { immediate: true });
+watch([() => props.archiveDate, pin], loadExact, { immediate: true });
+watch([pin, position25Symbol], clearPosition25, { flush: "sync" });
 </script>
 
 <template>

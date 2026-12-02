@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue';
+import { inject, onBeforeUnmount, ref, watch } from 'vue';
+import { researchPublicationKey } from '../../composables/useResearchLane';
 import {
   loadWechatMaterial, loadWechatMaterials, safeArticleUrl, wechatArtifactUrl,
   type DateBasis, type WechatDetail, type WechatList,
 } from '../../api/wechat_research';
 
 const props = defineProps<{ archiveDate: string }>();
+const pin = inject(researchPublicationKey);
 const dateBasis = ref<DateBasis>('article');
 const allDates = ref(false);
 const searchText = ref('');
@@ -44,7 +46,7 @@ async function loadPage(cursor?: string | null) {
     const response = await loadWechatMaterials({
       date: allDates.value ? null : props.archiveDate,
       date_basis: dateBasis.value, q: searchText.value, cursor,
-    }, controller.signal);
+    }, controller.signal, pin?.value);
     if (version === listVersion) list.value = response;
   } catch (reason) {
     if (version === listVersion) {
@@ -65,7 +67,7 @@ async function selectRecord(recordId: string) {
   detailError.value = '';
   detailLoading.value = true;
   try {
-    const response = await loadWechatMaterial(recordId, controller.signal);
+    const response = await loadWechatMaterial(recordId, controller.signal, pin?.value);
     if (version === detailVersion) detail.value = response;
   } catch (reason) {
     if (version === detailVersion) {
@@ -77,7 +79,7 @@ async function selectRecord(recordId: string) {
     if (version === detailVersion) detailLoading.value = false;
   }
 }
-watch(() => [props.archiveDate, dateBasis.value, allDates.value], () => void loadPage(), { immediate: true });
+watch(() => [props.archiveDate, dateBasis.value, allDates.value, pin?.value], () => void loadPage(), { immediate: true });
 onBeforeUnmount(() => {
   listVersion += 1;
   detailVersion += 1;
@@ -183,7 +185,7 @@ onBeforeUnmount(() => {
                 <li v-for="artifact in detail.artifacts" :key="artifact.artifact_id">
                   <strong>{{ artifact.filename }}</strong> · {{ artifact.kind }} · {{ artifact.status }} · {{ artifact.bytes }} bytes<br>
                   <code>{{ artifact.sha256 }}</code><br>
-                  <a v-if="['HASH_MATCH','NOT_RECHECKED'].includes(artifact.status)" :href="wechatArtifactUrl(detail.material.record_id, artifact.artifact_id)" download>读取原字节附件</a>
+                  <a v-if="['HASH_MATCH','NOT_RECHECKED'].includes(artifact.status)" :href="wechatArtifactUrl(detail.material.record_id, artifact.artifact_id, pin)" download>读取原字节附件</a>
                 </li>
               </ul>
             </details>

@@ -61,7 +61,8 @@ def build_workflow_router(index, store):
     @router.get("/research/preopen-slot")
     def get_preopen_slot(date: str | None = None, publication_id: str | None = None):
         reads = workflow_reads(index, date, publication_id)
-        return reads.preopen(store.get_slot_executions(reads.day))
+        executions = store.get_slot_executions(reads.day) if reads.snapshot is None else ()
+        return reads.preopen(executions)
 
     @router.get("/workflows/stock/{symbol}")
     def get_stock(symbol: str, date: str | None = None, stage: str | None = None,

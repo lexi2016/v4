@@ -36,7 +36,7 @@ type MarketViewResponse = GlobalIndustryResponse & {
   market_source?: { source_root?: string };
 };
 
-const props = defineProps<{ targetDate: string }>();
+const props = defineProps<{ targetDate: string; publicationId?: string | null }>();
 
 const mappings = GLOBAL_INDUSTRY_MAPPINGS;
 const clockDiagnostic = ref<{ shanghai_time?: string; new_york_time?: string; clock_phase?: string; state?: string } | null>(null);
@@ -515,6 +515,7 @@ async function refresh() {
   controller?.abort();
   controller = new AbortController();
   const version = ++requestVersion;
+  const pin = props.publicationId;
   payload.value = null;
   validated.value = false;
   error.value = "";
@@ -527,7 +528,7 @@ async function refresh() {
     return;
   }
   try {
-    const dates = await loadGlobalIndustryDates(controller.signal) as Record<string, unknown>;
+    const dates = await loadGlobalIndustryDates(controller.signal, pin) as Record<string, unknown>;
     if (version !== requestVersion) return;
     clockDiagnostic.value = (dates.us_close_availability as typeof clockDiagnostic.value) ?? null;
     const selectedSourceDate = selectResearchDate(dates);
@@ -536,7 +537,7 @@ async function refresh() {
       error.value = "没有可用的最新美股市场快照日期。";
       return;
     }
-    const result = await loadGlobalIndustries(selectedSourceDate, controller.signal);
+    const result = await loadGlobalIndustries(selectedSourceDate, controller.signal, pin);
     validateResponse(result, selectedSourceDate);
     // The stage target may be the next local-market day after the latest
     // completed US session.  Keep both identities visible instead of
@@ -562,7 +563,7 @@ async function refresh() {
   }
 }
 
-watch(() => props.targetDate, refresh, { immediate: true });
+watch([() => props.targetDate, () => props.publicationId], refresh, { immediate: true });
 onBeforeUnmount(() => controller?.abort());
 </script>
 

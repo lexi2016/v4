@@ -287,6 +287,7 @@ export type DailyResearchReview = {
 };
 
 export type ReviewEnvelope = {
+  publication_id?: string;
   intraday_research?: IntradayResearchReview;
   schema_version?: string;
   trade_date: string;

@@ -1,5 +1,5 @@
 // Shared derivation helpers for the research decision-desk components.
-import { computed, ref, watch, type ComputedRef, type Ref, type WatchSource } from "vue";
+import { computed, ref, watch, type ComputedRef, type InjectionKey, type Ref, type WatchSource } from "vue";
 
 import { fetchMachineCards, fetchStockClues, type MachineCardsPayload, type ResearchLane, type StockCluesPayload } from "../api/research_lane";
 
@@ -410,6 +410,8 @@ export function useResearchState(
   };
 }
 
+export const researchPublicationKey: InjectionKey<ComputedRef<string | null | undefined>> = Symbol("researchPublication");
+
 export interface MachineCardsState {
   machineCards: Ref<MachineCardsPayload | null>;
   machineCardsLoading: Ref<boolean>;
@@ -418,13 +420,15 @@ export interface MachineCardsState {
 }
 
 /** Independent read-only loader; a NOT_MATERIALIZED lane must not hide machine cards. */
-export function useMachineCards(researchDate: WatchSource<string>): MachineCardsState {
+export function useMachineCards(
+  researchDate: WatchSource<string>, publicationId: WatchSource<string | null | undefined> = () => undefined,
+): MachineCardsState {
   const machineCards = ref<MachineCardsPayload | null>(null);
   const machineCardsLoading = ref(false);
   const machineCardsError = ref("");
   let requestVersion = 0;
 
-  watch(researchDate, async (selected) => {
+  watch([researchDate, publicationId], async ([selected, pin]) => {
     const version = ++requestVersion;
     machineCards.value = null;
     machineCardsError.value = "";
@@ -434,7 +438,7 @@ export function useMachineCards(researchDate: WatchSource<string>): MachineCards
     }
     machineCardsLoading.value = true;
     try {
-      const result = await fetchMachineCards(selected);
+      const result = await fetchMachineCards(selected, pin);
       if (version === requestVersion) machineCards.value = result;
     } catch (reason) {
       if (version === requestVersion) {
@@ -458,13 +462,15 @@ export interface StockCluesState {
 }
 
 /** Independent read-only clue loader; no machine-card payload is required to render it. */
-export function useStockClues(researchDate: WatchSource<string>): StockCluesState {
+export function useStockClues(
+  researchDate: WatchSource<string>, publicationId: WatchSource<string | null | undefined> = () => undefined,
+): StockCluesState {
   const stockClues = ref<StockCluesPayload | null>(null);
   const stockCluesLoading = ref(false);
   const stockCluesError = ref("");
   let requestVersion = 0;
 
-  watch(researchDate, async (selected) => {
+  watch([researchDate, publicationId], async ([selected, pin]) => {
     const version = ++requestVersion;
     stockClues.value = null;
     stockCluesError.value = "";
@@ -474,7 +480,7 @@ export function useStockClues(researchDate: WatchSource<string>): StockCluesStat
     }
     stockCluesLoading.value = true;
     try {
-      const result = await fetchStockClues(selected);
+      const result = await fetchStockClues(selected, 50, pin);
       if (version === requestVersion) stockClues.value = result;
     } catch (reason) {
       if (version === requestVersion) {

@@ -146,7 +146,9 @@ def build_bundle(repo: Path, commit: str, output: Path, *, archived_static: tupl
                  overlay_pins: dict[str, str], frozen_sha256: str = BASELINE_SHA256,
                  frozen_count: int = BASELINE_COUNT, runtime_dependency_manifest: Path | None = None,
                  runtime_dependency_sha256: str | None = None, browser_runtime_manifest: Path | None = None,
-                 browser_runtime_sha256: str | None = None) -> dict:
+                 browser_runtime_sha256: str | None = None, scratch_api_manifest: Path | None = None,
+                 scratch_api_sha256: str | None = None, api_runtime_dependency_manifest: Path | None = None,
+                 api_runtime_dependency_sha256: str | None = None) -> dict:
     """Verify everything before creating a fresh candidate output directory."""
     if browser_runtime_manifest is not None or browser_runtime_sha256 is not None:
         raise ValueError("PREOPEN_CHROME_CRASHPAD_PROCESS_UNADMITTED")
@@ -216,6 +218,20 @@ def build_bundle(repo: Path, commit: str, output: Path, *, archived_static: tupl
         if json.loads(runtime).get("schema") != "v4.plan_runtime_dependencies.v1":
             raise ValueError("CANDIDATE_RUNTIME_DEPENDENCIES_MANIFEST_INVALID")
         files[runtime_role] = runtime
+    api_role = "pins/scratch-api.json"
+    api_deps_role = "pins/scratch-api-dependencies.json"
+    api_inputs = (scratch_api_manifest, scratch_api_sha256, api_runtime_dependency_manifest,
+                  api_runtime_dependency_sha256)
+    if any(value is not None for value in api_inputs):
+        if any(value is None for value in api_inputs):
+            raise ValueError("CANDIDATE_SCRATCH_API_PINS_REQUIRED")
+        api_spec = pinned(scratch_api_manifest, scratch_api_sha256)
+        api_deps = pinned(api_runtime_dependency_manifest, api_runtime_dependency_sha256)
+        if (json.loads(api_spec).get("schema") != "v4.plan_scratch_api.v1"
+                or json.loads(api_deps).get("schema") != "v4.plan_runtime_dependencies.v1"):
+            raise ValueError("CANDIDATE_SCRATCH_API_PINS_INVALID")
+        files[api_role] = api_spec
+        files[api_deps_role] = api_deps
     runtime_gaps = ["NO_LAUNCHD_REGISTRATION", "NO_LIVE_SDK_OR_EXTERNAL_EGRESS",
                     "ACTUAL_ORIGINAL_OWNER_INPUTS_REQUIRE_SEPARATE_ADMISSION",
                     "DEPENDENCY_PROVENANCE_PIN_NOT_LIVE_RUNTIME_ATTESTATION",
@@ -236,6 +252,9 @@ def build_bundle(repo: Path, commit: str, output: Path, *, archived_static: tupl
                "worker_capacity": ops["worker_capacity"], "files": {name: sha(raw) for name, raw in files.items()}, **SAFE}
     if runtime_role in files:
         release["runtime_dependency_manifest"] = runtime_role
+    if api_role in files:
+        release["scratch_api"] = api_role
+        release["api_runtime_dependency_manifest"] = api_deps_role
     release_raw = json_bytes(release)
     output.mkdir(mode=0o700)
     for name, raw in sorted(files.items()):
@@ -262,6 +281,10 @@ def main():
     parser.add_argument("--runtime-dependency-sha256")
     parser.add_argument("--browser-runtime-manifest", type=Path)
     parser.add_argument("--browser-runtime-sha256")
+    parser.add_argument("--scratch-api-manifest", type=Path)
+    parser.add_argument("--scratch-api-sha256")
+    parser.add_argument("--api-runtime-dependency-manifest", type=Path)
+    parser.add_argument("--api-runtime-dependency-sha256")
     raw = vars(parser.parse_args())
     overlay = json.loads(member(raw.pop("overlay_pins").absolute()))
     roots = tuple((prefix, Path(root).absolute()) for prefix, root in

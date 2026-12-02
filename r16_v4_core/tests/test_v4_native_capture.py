@@ -3,8 +3,11 @@ import ast
 import base64
 from datetime import datetime
 from hashlib import sha256
+import json
+import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 from threading import Thread
 from types import SimpleNamespace
@@ -560,6 +563,81 @@ def test_position_requires_same_asof_and_symbol(workbench):
     assert workbench.get(url, params={"asof": "2026-12-01", "ts_code": SYMBOL}).json()["status"] == "CANNOT_CONFIRM"
     assert workbench.get(url, params={"asof": DAY, "ts_code": "HK.00700"}).json()["status"] == "CANNOT_CONFIRM"
     assert workbench.get(url, params={"asof": DAY, "date": "2026-11-29", "ts_code": SYMBOL}).status_code == 422
+
+
+def test_position_retains_exact_pin_and_frozen_card_contract(workbench, tmp_path):
+    url = "/api/v4/research/zero-to-history-high-position"
+    native = workbench.app.state.publication_index.native
+    first = native.manifests.active()
+    assert first is not None
+    generic_query = {"asof": "20261130", "ts_code": "HK.07688"}
+    old = workbench.get(url, params={**generic_query, "publication_id": first.publication_id}).json()
+    assert old["publication_id"] == first.publication_id and old["position_pct"] == 50
+    unknown = workbench.get(url, params={**generic_query, "publication_id": "0" * 64})
+    assert unknown.status_code == 404
+    assert workbench.get(url, params={"publication_id": first.publication_id}).status_code == 422
+
+    key = next(key for key in first.references if key.startswith(f"{DAY}/stocks/"))
+    day, kind, slot = key.split("/")
+    record = native.read_pinned(first, day, kind, slot)
+    payload = record["payload"]
+    position = next(row["zero_to_history_high"] for row in payload["rows"] if row["symbol"] == SYMBOL)
+    position.update(close=12, position_pct=60)
+    native.publish(day, kind, slot, payload, input_sha256="5" * 64, mode="BACKFILL",
+                   observed_at="2026-11-30T22:05:00+08:00", run_id="position-update")
+    latest = workbench.get(url, params=generic_query).json()
+    assert latest["position_pct"] == 60 and latest["publication_id"] != first.publication_id
+    assert workbench.get(url, params={**generic_query, "publication_id": first.publication_id}).json() == old
+
+    frozen_day, frozen_symbol = "2026-10-23", "000156.SZ"
+    frozen_query = {"asof": "20261023", "ts_code": frozen_symbol}
+    absent = workbench.get(url, params={**frozen_query, "publication_id": first.publication_id})
+    assert absent.status_code == 200
+    assert absent.json()["publication_id"] == first.publication_id
+    assert absent.json()["status"] == "CANNOT_CONFIRM" and absent.json()["source_attested"] is False
+    observed = f"{frozen_day}T20:00:00+08:00"
+    generic_position = {**_position(), "trade_date": frozen_day, "asof": frozen_day,
+                        "symbol": frozen_symbol, "observed_at": observed}
+    native.publish(frozen_day, "stocks", slot, {"rows": [{"symbol": frozen_symbol, "market": "A",
+                   "zero_to_history_high": generic_position}]}, input_sha256="6" * 64,
+                   mode="BACKFILL", observed_at=observed, run_id="frozen-date-generic-stock")
+    frozen_pin = native.manifests.active().publication_id
+    response = workbench.get(url, params={**frozen_query, "publication_id": frozen_pin})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["publication_id"] == frozen_pin
+    assert workbench.get(url, params=frozen_query).json() == body
+    assert body["schema_version"] == "v4.research.zero_to_history_high_position.v1"
+    assert body["ts_code"] == "000156.SZ" and body["asof"] == "20261023"
+    assert body["status"] == "CANNOT_CONFIRM" and body["source_attested"] is False
+    assert body["zero_to_history_high_position_pct"] is None and body["cannot_confirm"]
+    assert workbench.get(url, params={**frozen_query, "publication_id": "0" * 64}).status_code == 404
+
+    if os.environ.get("V4_R9_VALIDATE_BROWSER_DTOS"):
+        web = Path(__file__).resolve().parents[2] / "apps/web"
+        module = tmp_path / "position25.mjs"
+        subprocess.run([str(web / "node_modules/.bin/esbuild"), str(web / "src/api/position25.ts"),
+                        "--bundle", "--format=esm", f"--outfile={module}"],
+                       capture_output=True, text=True, check=True, timeout=10)
+        script = """
+            import assert from 'node:assert/strict';
+            import fs from 'node:fs';
+            const {loadPosition25Exact} = await import(process.argv[1]);
+            for (const body of JSON.parse(fs.readFileSync(0, 'utf8'))) {
+                globalThis.fetch = async (route) => {
+                    const url = new URL(route, "http://localhost");
+                    assert.equal(url.searchParams.get("publication_id"), body.publication_id);
+                    assert.equal(url.searchParams.get("ts_code"), "000156.SZ");
+                    assert.equal(url.searchParams.get("asof"), "20261023");
+                    return {ok: true, json: async () => body};
+                };
+                const result = await loadPosition25Exact('000156.SZ', '20261023', body.publication_id);
+                assert.equal(result.status, 'CANNOT_CONFIRM');
+                assert.equal(result.zero_to_history_high_position_pct, null);
+            }
+        """
+        subprocess.run(["node", "--input-type=module", "-e", script, module.as_uri()],
+                       input=json.dumps([absent.json(), body]), text=True, check=True, timeout=10)
 
 
 @pytest.mark.parametrize(("update", "error"), [
