@@ -262,3 +262,34 @@ def test_formal_schedule_rejects_pre_admitted_and_retry_legacy_v1(capture_home, 
     assert run.owner._manifest(DAY)[ROLE]["sha256"] == old_input
     assert run.owner.publications.manifests.active().publication_id == pointer
     assert run.owner.publications.read(DAY, "workbench", "daily") == prior
+
+
+def test_managed_official_gain_ties_follow_symbol_and_exclude_source_flagged_rows(pinned_calendar):
+    from v4_core.runner.native_workbench import validate_workbench_input
+    from v4_core.runner.workbench_authority import OFFICIAL_CLOSE_RANK_BASIS
+
+    source = _close_input()
+    source.update(schema=MANAGED_SCHEMA, source_timestamp=_at(DAY, "15:39:55").isoformat())
+    source["source_refs"]["top200_owner"] = {
+        "sha256": "e" * 64, "provenance": "verified owner original",
+        "source_date": DAY, "rank_basis": OFFICIAL_CLOSE_RANK_BASIS,
+        "directory_count": len(source["rows"]) + 2, "missing_quote_count": 2,
+        "eligible_count": len(source["rows"]) - 1,
+    }
+    for row in source["rows"]:
+        row["official_close_rank_eligible"] = True
+    lowest, higher, loaned = source["rows"][:3]
+    higher["amount_cny"] = lowest["amount_cny"] * 100
+    loaned.update(close=1000, official_close_rank_eligible=False)
+    _, _, _, _, _, top200, _, _, nominal, eligible, quotes, _ = validate_workbench_input(
+        source, DAY, calendar=pinned_calendar
+    )
+    assert top200[1]["symbol"] == lowest["symbol"]
+    assert top200[2]["symbol"] == higher["symbol"]
+    assert all(row["symbol"] != loaned["symbol"] for row in top200)
+    assert quotes[loaned["symbol"]]["price"] == 1000
+    assert nominal == len(source["rows"]) + 2
+    assert eligible == len(source["rows"]) - 1
+    higher.pop("official_close_rank_eligible")
+    with pytest.raises(ValueError, match="WORKBENCH_OFFICIAL_CLOSE_RANK_ELIGIBILITY_UNKNOWN"):
+        validate_workbench_input(source, DAY, calendar=pinned_calendar)

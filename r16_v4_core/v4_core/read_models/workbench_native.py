@@ -246,11 +246,21 @@ def observations_view(day, requested=None, *, index=None, binding=None):
 
 def top200_view(record, binding=None):
     payload = record["payload"]
+    rank_ref = payload.get("source_refs", {}).get("top200_owner")
+    directory_count, eligible_count = payload["directory_count"], payload["eligible_count"]
+    counts = {"valid_quote_count": eligible_count, "missing_quote_count": directory_count - eligible_count}
+    if rank_ref:
+        missing = rank_ref["missing_quote_count"]
+        positive = directory_count - missing
+        counts = {
+            "valid_quote_count": positive, "positive_price_record_count": positive, "missing_quote_count": missing,
+            "valid_daily_gain_rank_record_count": eligible_count,
+            "excluded_nontrading_or_invalid_bar_count": positive - eligible_count,
+            "rank_basis": rank_ref["rank_basis"], "rank_owner_sha256": rank_ref["sha256"],
+        }
     return {**day_identity(record, binding), "status": "READY", "data_date": record["trade_date"].replace("-", ""),
             "source_generation": record["publication_id"], "top200": payload["top200"],
-            "top200_count": len(payload["top200"]), "directory_count": payload["directory_count"],
-            "valid_quote_count": payload["eligible_count"],
-            "missing_quote_count": payload["directory_count"] - payload["eligible_count"],
+            "top200_count": len(payload["top200"]), "directory_count": directory_count, **counts,
             "historical_PIT": False, **SAFETY_FLAGS}
 
 

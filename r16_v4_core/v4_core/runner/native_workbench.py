@@ -24,7 +24,7 @@ from v4_core.runner.native_capture import _read_local, bounded_error_reason
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.state import ConcurrentHistoryChange, file_identity, json_bytes, publish_json, writer_lease
 from v4_core.runner.workbench_authority import (
-    MANAGED_SCHEMA, compute_original_marks, formula_engine, read_authority_manifest,
+    MANAGED_SCHEMA, OFFICIAL_CLOSE_RANK_BASIS, compute_original_marks, formula_engine, read_authority_manifest,
     read_authority_prefix, validate_authority_rosters,
 )
 from v4_core.runner.workbench_original_chart import (
@@ -114,6 +114,10 @@ def validate_workbench_source_header(value, day, *, calendar=None):
 def validate_workbench_input(value, day, *, calendar=None):
     observation, refs = validate_workbench_source_header(value, day, calendar=calendar)
     evaluator = refs.get("formula_evaluation")
+    rank_ref = refs.get("top200_owner")
+    if rank_ref is not None and (value["schema"] != MANAGED_SCHEMA or rank_ref.get("source_date") != day
+                                 or rank_ref.get("rank_basis") != OFFICIAL_CLOSE_RANK_BASIS):
+        raise ValueError("WORKBENCH_OFFICIAL_CLOSE_RANK_SOURCE_UNBOUND")
     session_rows, candidates, quote_rows, names, close_reference = {}, [], [], {}, {}
     for row in value["rows"]:
         symbol = _code(row["symbol"])
@@ -136,7 +140,12 @@ def validate_workbench_input(value, day, *, calendar=None):
             candidates.append({"symbol": symbol, "enriched_display_name": name or symbol,
                                "group_states": states, "eligible_candidate": True,
                                "source_close": close, "amount_cny": amount})
+        rank_eligible = row.get("official_close_rank_eligible") if rank_ref else True
+        if type(rank_eligible) is not bool:
+            raise ValueError(f"WORKBENCH_OFFICIAL_CLOSE_RANK_ELIGIBILITY_UNKNOWN:{symbol}")
         reference = row.get("reference_pre_close")
+        if rank_ref and rank_eligible and reference is None:
+            raise ValueError(f"WORKBENCH_OFFICIAL_CLOSE_RANK_REFERENCE_MISSING:{symbol}")
         if reference is None and all(k in row for k in ("prior_close", "prior_factor", "target_factor")):
             reference = ex_rights_reference_close(row["prior_close"], row["prior_factor"], row["target_factor"])
         change = None
@@ -145,8 +154,9 @@ def validate_workbench_input(value, day, *, calendar=None):
             candidate_change = (close / reference - 1) * 100
             if math.isfinite(candidate_change):
                 change = candidate_change
-                quote_rows.append({"symbol": symbol, "name": name or symbol, "close": close, "amount_cny": amount,
-                                   "change_pct": change, "reference_pre_close": reference})
+                if rank_eligible:
+                    quote_rows.append({"symbol": symbol, "name": name or symbol, "close": close, "amount_cny": amount,
+                                       "change_pct": change, "reference_pre_close": reference})
         close_reference[symbol] = {"symbol": symbol, "price": close, "amount_source": amount,
                                    "change_percent_source": change}
         session_rows[symbol] = {"close": close, "amount_cny": amount, "group_states": states}
@@ -164,9 +174,20 @@ def validate_workbench_input(value, day, *, calendar=None):
         if count > 0 or (declared is not None and any(row["group_states"][group] == "FALSE"
                                                     for row in session_rows.values()))
     }
+    nominal_count = len(session_rows)
+    if rank_ref:
+        counts_source = {field: rank_ref.get(field) for field in ("directory_count", "missing_quote_count", "eligible_count")}
+        if (any(type(count) is not int or count < 0 for count in counts_source.values())
+                or counts_source["directory_count"] != nominal_count + counts_source["missing_quote_count"]
+                or counts_source["eligible_count"] != len(quote_rows)):
+            raise ValueError("WORKBENCH_OFFICIAL_CLOSE_RANK_COUNTS_UNBOUND")
+        nominal_count = counts_source["directory_count"]
     if len(quote_rows) < 200:
         raise ValueError("WORKBENCH_FULL_TOP200_UNAVAILABLE")
-    quote_rows.sort(key=lambda row: (-row["change_pct"], -row["amount_cny"], row["symbol"]))
+    if rank_ref:
+        quote_rows.sort(key=lambda row: (-row["change_pct"], row["symbol"]))
+    else:
+        quote_rows.sort(key=lambda row: (-row["change_pct"], -row["amount_cny"], row["symbol"]))
     candidates.sort(key=lambda row: row["symbol"])
     top200 = [{"rank": rank, "daily_gain_rank_eligibility": True, "source_date": day, **row}
               for rank, row in enumerate(quote_rows[:200], 1)]
@@ -190,7 +211,7 @@ def validate_workbench_input(value, day, *, calendar=None):
                 else f"WORKBENCH_HISTORY_BAR_INVALID:{symbol}"
             )
     return (observation, refs, candidates, counts, ready_groups, top200, names, histories,
-            len(session_rows), len(quote_rows), close_reference, history_gaps)
+            nominal_count, len(quote_rows), close_reference, history_gaps)
 
 
 class HistoryDependencyMoved(ValueError):

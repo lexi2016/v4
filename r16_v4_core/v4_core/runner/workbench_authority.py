@@ -20,6 +20,7 @@ MANAGED_SCHEMA = "v4.native_workbench_session_input.v2"
 AUTHORITY_SCHEMA = "v4.native_a_panel_workbench_export.v1"
 PREFIX_SCHEMA = "v4.native_a_panel_workbench_prefix.v1"
 ROSTER_SCHEMA = "V4_WORKBENCH_FORMULA_GROUP_OVERRIDE_V1"
+OFFICIAL_CLOSE_RANK_BASIS = "CLOSE_GAIN_DESC_SYMBOL_ASC"
 ASSETS = Path(__file__).resolve().with_name("authority_assets")
 FORMULA_ASSET = "USER_MAIN_CHART_FORMULA_MESSAGE_EXACT_UTF8.txt"
 MAX_PREFIX_ROWS = 16_384
@@ -144,7 +145,11 @@ def validate_authority_rosters(data_root, manifest, rows, top200, coverage, refs
         raise ValueError("WORKBENCH_CURRENT_AUTHORITY_FORMULA_COUNTS_UNBOUND")
     top = [row["symbol"] for row in top200]
     perfect = sorted(symbol for symbol, groups in coverage["symbols"].items() if "perfect_pattern" in groups)
-    expected["top200"] = {"count": len(top), "symbols_sha256": _digest(top), "source_sha256": manifest["selector_sha256"]}
+    rank_ref = refs.get("top200_owner")
+    expected["top200"] = {
+        "count": len(top), "symbols_sha256": _digest(top),
+        "source_sha256": rank_ref["sha256"] if rank_ref else manifest["selector_sha256"],
+    }
     expected["perfect_pattern"] = {
         "count": len(perfect), "symbols_sha256": _digest(perfect),
         "source_sha256": binding["files"]["result"]["sha256"], "version": binding["version"],
