@@ -37,7 +37,7 @@ _PREOPEN_OWNER_TASKS = {
     (8, 0): "preopen_market_inputs",
     (8, 30): "preopen_market_context",
 }
-_PLANNED_PHASES = {(15, 40): "a_daily_primary", (16, 10): "a_daily_retry"}
+_PLANNED_PHASES = {(15, 30): "a_daily_preflight", (15, 40): "a_daily_primary", (16, 10): "a_daily_retry"}
 
 # A dynamic family is an independent trigger, even when it shares a display slot.
 DYNAMIC_EVENT_TYPES = {

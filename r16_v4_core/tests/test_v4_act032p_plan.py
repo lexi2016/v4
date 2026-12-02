@@ -49,6 +49,7 @@ def test_fixed_registry_retains_existing_31_and_adds_exactly_required_seven():
     assert {event.key for event in events} >= {
         "fixed:0800:preopen_market_inputs", "fixed:0810:formal_preopen_publish",
         "fixed:0830:preopen_market_context", "fixed:0850:preopen_pool_freeze",
+        "fixed:1530:a_daily_preflight", "fixed:1530:hourly_research",
         "fixed:1540:a_daily_primary", "fixed:1610:a_daily_retry", "fixed:1610:manager_workbench",
         "fixed:1900:evening", "fixed:1900:hourly_research",
     }

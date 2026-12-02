@@ -17,6 +17,8 @@ from time import monotonic
 
 from v4_core.config import V4Config, assert_disk_space
 from v4_core.contracts.publication import trade_date
+from v4_core.contracts.session_calendar import SessionCalendar
+from v4_core.contracts.workbench import ROLE as WORKBENCH_ROLE
 from v4_core.contracts.workflows import SAFE, SHA256, STAGE_CLOCKS, ZONE, aware_timestamp, safe_record, timestamp
 from v4_core.runner.native_d1 import PREPARED_MODE, SOURCE_SCHEMA, prior_session, stage7_supplement
 from v4_core.runner.native_capture_scope import require_capture_config
@@ -561,7 +563,8 @@ def futu_close_review(day: str, source: dict) -> dict:
 def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=False, futu_history=False, hkex=False,
                           hkex_issuers=(), hkex_max_documents=48, admit=False,
                           materialize=False, prepare_d1=False, clock=_now, open_quote=None,
-                          staged_roles: frozenset | None = None, earliest_staged_at: datetime | None = None) -> dict:
+                          staged_roles: frozenset | None = None, earliest_staged_at: datetime | None = None,
+                          a_daily_retry: tuple[datetime, SessionCalendar] | None = None) -> dict:
     from v4_core.runner.workflow_owner import _DROP_CONTRACT, _INGRESS_ROLES, WorkflowOwner
 
     day = trade_date(day)
@@ -576,6 +579,9 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     if not acquire and (not materialize or admit):
         raise ValueError("CAPTURE_SOURCE_REQUIRED")
     before = aware_timestamp(clock().isoformat())
+    if a_daily_retry is not None and (not staged_pin or not admit or materialize or hkex or prepare_d1
+                                      or staged_roles != {WORKBENCH_ROLE}):
+        raise ValueError("A_DAILY_RETRY_CAPTURE_SCOPE_INVALID")
     if prepare_d1 and (not staged_pin or hkex or not admit or not materialize or
                        before.date().isoformat() >= day):
         raise ValueError("D1_PREPARATION_REQUIRES_PRIOR_SESSION_STAGED_POOL")
@@ -650,7 +656,8 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     result["drop_sha256"] = digest
     result["exported_at"] = export_time.isoformat()
     if admit:
-        result["admission"] = owner.admit_input_drop(day, digest, asof=export_time, prepare_d1=prepare_d1)
+        result["admission"] = owner.admit_input_drop(day, digest, asof=export_time, prepare_d1=prepare_d1,
+                                                     a_daily_retry=a_daily_retry)
     if prepare_d1:
         result["materialization"] = owner.prepare_d1(day, asof=export_time)
         result["status"] = result["materialization"]["status"]
@@ -673,12 +680,15 @@ def _native_window_roles(start: datetime) -> frozenset[str]:
 
 
 def window_staged_pin(cfg: V4Config, start: datetime, *, roles: frozenset[str] | None = None,
-                      exclude: str | None = None) -> str | None:
+                      exclude: str | None = None, a_daily_retry_asof: datetime | None = None,
+                      a_daily_admitted_sha256: str | None = None) -> str | None:
     """Read only the exact isolated staged index; never acquire or admit here."""
     allowed = _native_window_roles(start)
     roles = allowed if roles is None else roles
     if not roles or not roles <= allowed:
         raise ValueError("CAPTURE_WINDOW_ROLES_OUTSIDE_SCOPE")
+    if a_daily_retry_asof is not None and (start.strftime("%H%M") != "1610" or roles != {WORKBENCH_ROLE}):
+        raise ValueError("A_DAILY_RETRY_CAPTURE_SCOPE_INVALID")
     day = start.date().isoformat()
     require_capture_config(cfg, day, roles=roles)
     folder = cfg.data_dir / "native_inputs" / day / "staged"
@@ -696,6 +706,18 @@ def window_staged_pin(cfg: V4Config, start: datetime, *, roles: frozenset[str] |
                 continue
             if (index.get("schema") == STAGING_SCHEMA and isinstance(index.get("sources"), dict)
                     and roles.intersection(index["sources"])):
+                if a_daily_retry_asof is not None:
+                    ref = index["sources"][WORKBENCH_ROLE]
+                    if (a_daily_admitted_sha256 is not None and isinstance(ref, dict)
+                            and ref.get("sha256") == a_daily_admitted_sha256):
+                        continue
+                    try:
+                        _staged(folder, path.stem, day, a_daily_retry_asof, allowed, role_filter=roles,
+                                earliest=start - timedelta(minutes=15))
+                    except ValueError as exc:
+                        if str(exc) == "CAPTURE_MEMBER_PRECEDES_WINDOW":
+                            continue
+                        raise
                 pins.append(path.stem)
     if len(pins) > 1:
         raise ValueError("CAPTURE_WINDOW_STAGED_SOURCE_AMBIGUOUS")
@@ -703,7 +725,8 @@ def window_staged_pin(cfg: V4Config, start: datetime, *, roles: frozenset[str] |
 
 
 def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *, staged_pin: str | None = None,
-                          requested_roles: frozenset[str] | None = None) -> dict:
+                          requested_roles: frozenset[str] | None = None,
+                          a_daily_retry_calendar: SessionCalendar | None = None) -> dict:
     """Admit already collected, exact-window evidence from the existing staged intake."""
     day, window = start.date().isoformat(), start.strftime("%H%M")
     allowed = _native_window_roles(start)
@@ -715,13 +738,17 @@ def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *,
     try:
         if not roles <= allowed:
             raise ValueError("CAPTURE_WINDOW_ROLES_OUTSIDE_SCOPE")
+        retry = (start, a_daily_retry_calendar) if a_daily_retry_calendar is not None else None
+        if retry is not None and (start.strftime("%H%M") != "1610" or roles != {WORKBENCH_ROLE}):
+            raise ValueError("A_DAILY_RETRY_CAPTURE_SCOPE_INVALID")
         require_capture_config(cfg, day, roles=roles)
         if staged_pin is None:
-            staged_pin = window_staged_pin(cfg, start, roles=roles)
+            staged_pin = window_staged_pin(cfg, start, roles=roles, a_daily_retry_asof=observed if retry else None)
         if staged_pin is None:
             return {**base, "status": "CANNOT_CONFIRM", "reason": "CAPTURE_WINDOW_OWNER_DROP_UNAVAILABLE"}
         intake = collect_native_inputs(cfg, day, staged_pin=staged_pin, staged_roles=roles, admit=True,
-                                       earliest_staged_at=start - timedelta(minutes=15), clock=lambda: observed)
+                                       earliest_staged_at=start - timedelta(minutes=15), clock=lambda: observed,
+                                       a_daily_retry=retry)
     except (OSError, ValueError, WriterBusy) as exc:
         return {**base, "status": "CANNOT_CONFIRM", "reason": bounded_error_reason(exc)}
     if intake["admission"] == "NOT_RUN":

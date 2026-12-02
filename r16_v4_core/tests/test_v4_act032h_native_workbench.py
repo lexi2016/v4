@@ -106,6 +106,32 @@ def test_forever_drifting_history_does_not_abort_good_peer(home, monkeypatch):
     assert result["history_checkpoints"] == {PEER: "CREATED"}
 
 
+def test_malformed_history_isolated_from_peer_and_close_roster(home):
+    raw = _close_input()
+    raw["history"][STOCK][-1]["close"] = 13.0
+    result = _materialize(home, _stage(home, raw))
+    assert result["status"] == "PARTIAL"
+    assert result["cannot_confirm"] == [f"WORKBENCH_HISTORY_OHLC_INVALID:{STOCK}"]
+    assert result["history_checkpoints"] == {PEER: "CREATED"}
+    record = NativePublications(home.data_dir, home.logs_dir).read(DAY, "workbench", "daily")
+    assert record["payload"]["close_reference"][STOCK]["price"] == 11.0
+    assert set(record["payload"]["history_sha256"]) == {PEER}
+
+
+def test_bad_history_index_key_is_quarantined_without_reranking_the_close(home):
+    raw = _close_input()
+    opaque_key = "../../bad-key"
+    raw["history"][opaque_key] = raw["history"][STOCK]
+    result = _materialize(home, _stage(home, raw))
+    assert result["status"] == "PARTIAL"
+    invalid_key_digest = sha256(json_bytes(opaque_key)).hexdigest()
+    assert result["cannot_confirm"] == [f"WORKBENCH_HISTORY_SYMBOL_INVALID:{invalid_key_digest}"]
+    assert result["history_checkpoints"] == {STOCK: "CREATED", PEER: "CREATED"}
+    record = NativePublications(home.data_dir, home.logs_dir).read(DAY, "workbench", "daily")
+    assert record["payload"]["top200"][0]["symbol"] == PEER
+    assert record["payload"]["eligible_count"] == len(raw["rows"])
+
+
 def test_required_groups_exact_revision_and_d1_name_api(home):
     digest = _stage(home, _close_input())
     published = _materialize(home, digest)

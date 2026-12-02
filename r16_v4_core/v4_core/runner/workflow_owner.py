@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 
@@ -30,13 +31,17 @@ from v4_core.runner.native_d1 import (
     next_market_session_binding, next_stage7_calendar, stage7_review_pool, stage7_supplement,
 )
 from v4_core.runner.native_capture import (
-    REAL_CAPTURE, bounded_error_reason, futu_close_review, replay_asof, role_cutoff, validate_capture_member,
+    REAL_CAPTURE, _read_local, bounded_error_reason, futu_close_review, replay_asof, role_cutoff, validate_capture_member,
 )
 from v4_core.runner.native_capture_scope import require_capture_config
-from v4_core.runner.native_workbench import ROLE as WORKBENCH_ROLE, build_hk_workbench, prepare_workbench_product
+from v4_core.runner.native_workbench import (
+    ROLE as WORKBENCH_ROLE, build_hk_workbench, prepare_workbench_product,
+    validate_workbench_input, validate_workbench_source_header,
+)
 from v4_core.runner.native_research import build_hk_close, build_hourly_archive
 from v4_core.runner.hourly_transform import build_research_lane_snapshot
 from v4_core.runner.replay_transform import FORMAL_POOL_PROXY_SCOPE, build_daily_replay_payload
+from v4_core.runner.plan import CLAIM_WINDOW
 from v4_core.runner.state import ConcurrentHistoryChange, WriterBusy, json_bytes, publish_json, writer_lease
 from v4_core.strategies.manager_oversold import run_oversold
 from v4_core.strategies.manager_us.common import validate_context
@@ -267,7 +272,8 @@ class WorkflowOwner:
             raise ValueError("NATIVE_INPUT_ROOT_MUST_BE_LOCAL")
         self.publications = NativePublications(cfg.data_dir, cfg.logs_dir)
 
-    def admit_input_drop(self, day: str, expected_sha256: str, *, asof: datetime, prepare_d1: bool = False) -> dict:
+    def admit_input_drop(self, day: str, expected_sha256: str, *, asof: datetime, prepare_d1: bool = False,
+                         a_daily_retry: tuple[datetime, SessionCalendar] | None = None) -> dict:
         """Admit a date-bound collector drop identified by an independently supplied digest."""
         if not self.config.enable_native_workflows or self.config.api_host != "127.0.0.1" or self.config.api_port != 18874:
             raise ValueError("NATIVE_WORKFLOW_INGRESS_REQUIRES_ISOLATED_18874")
@@ -277,6 +283,12 @@ class WorkflowOwner:
         if prepare_d1 and not acquired_asof.date().isoformat() < day:
             raise ValueError("D1_PREPARATION_TARGET_NOT_FUTURE")
         asof = acquired_asof if prepare_d1 else replay_asof(day, acquired_asof)
+        if a_daily_retry is not None:
+            scheduled, calendar = a_daily_retry
+            scheduled = timestamp(scheduled.isoformat(), day)
+            if (prepare_d1 or scheduled.time() != time(16, 10)
+                    or not scheduled <= acquired_asof < scheduled + CLAIM_WINDOW):
+                raise ValueError("A_DAILY_RETRY_ADMISSION_SCOPE_INVALID")
         if not SHA256.fullmatch(expected_sha256):
             raise ValueError("NATIVE_WORKFLOW_DROP_DIGEST_UNPINNED")
         folder = self.inputs / day
@@ -294,17 +306,23 @@ class WorkflowOwner:
             raise ValueError("NATIVE_WORKFLOW_DROP_ROLES_INVALID")
         if prepare_d1 and set(sources) != {"pool/d1"}:
             raise ValueError("D1_PREPARATION_REQUIRES_POOL_ONLY")
+        if a_daily_retry is not None and set(sources) != {WORKBENCH_ROLE}:
+            raise ValueError("A_DAILY_RETRY_ADMISSION_SCOPE_INVALID")
         for role, ref in sources.items():
             ref = _object(ref, "NATIVE_WORKFLOW_DROP_REFERENCE_INVALID")
             digest = ref.get("sha256")
             if (not isinstance(digest, str) or not SHA256.fullmatch(digest)
                     or ref.get("path") != f"inbox/payloads/{digest}.json"):
                 raise ValueError("NATIVE_WORKFLOW_DROP_PAYLOAD_NOT_CONTENT_ADDRESSED")
-            data, _ = self._source(day, role, ref, asof)
+            data, _ = self._source(day, role, ref, asof, workbench_runtime=a_daily_retry is not None)
             if aware_timestamp(data["observed_at"]) > exported or (
                 prepare_d1 and data.get("d1_preparation") is not True
             ):
                 raise ValueError("NATIVE_WORKFLOW_DROP_CONTAINS_LATER_DATA")
+            if a_daily_retry is not None:
+                if aware_timestamp(data["observed_at"]) < scheduled - timedelta(minutes=15):
+                    raise ValueError("A_DAILY_RETRY_INPUT_PRECEDES_WINDOW")
+                validate_workbench_input(data, day, calendar=calendar)
         assert_disk_space(self.config.base_dir, self.config.min_free_gib)
         current_path = folder / "manifest.json"
         lock_path = folder / ".r16-writer.lock"
@@ -313,16 +331,92 @@ class WorkflowOwner:
         with writer_lease(folder, self.config.logs_dir, f"native-workflow-ingress-{day}"):
             current, _ = read_json_file(folder, Path("manifest.json")) if current_path.exists() else ({}, "")
             installed = self._manifest(day) if current else {}
-            if any(role in installed and installed[role] != ref for role, ref in sources.items()):
-                raise ValueError("NATIVE_WORKFLOW_DROP_ROLE_ALREADY_ADMITTED")
+            conflicts = {role for role, ref in sources.items() if role in installed and installed[role] != ref}
             ledger = _object(current.get("collector_drops", {}), "NATIVE_WORKFLOW_DROP_LEDGER_INVALID")
             receipt = {"capture_owner": drop["capture_owner"], "exported_at": drop["exported_at"],
                        "sha256": actual, "roles": sorted(sources)}
+            if a_daily_retry is not None:
+                previous = installed.get(WORKBENCH_ROLE)
+                if actual in ledger and not conflicts and previous is not None:
+                    return {"status": "ADMITTED", "trade_date": day, **ledger[actual], **SAFE}
+                if previous != sources[WORKBENCH_ROLE]:
+                    quarantined = self._verify_a_daily_retry(day, data, previous, asof, calendar, ledger)
+                    if quarantined is not None:
+                        receipt.update(quarantined_workbench_source_sha256=previous["sha256"],
+                                       quarantined_workbench_drop_sha256=quarantined)
+                receipt.update(retry_scheduled_for=scheduled.isoformat(), calendar_sha256=calendar.sha256)
+                if conflicts:
+                    receipt["superseded_workbench_source_sha256"] = previous["sha256"]
+            elif conflicts:
+                raise ValueError("NATIVE_WORKFLOW_DROP_ROLE_ALREADY_ADMITTED")
             if actual not in ledger:
                 manifest = {"schema": _CONTRACT, "trade_date": day, "sources": {**installed, **sources},
                             "collector_drops": {**ledger, actual: receipt}, **SAFE}
                 publish_json(current_path, manifest)
         return {"status": "ADMITTED", "trade_date": day, **receipt, **SAFE}
+
+    def _sealed_previous_workbench_drop(self, day, installed, ledger, asof):
+        matches = []
+        for digest, receipt in ledger.items():
+            if (not SHA256.fullmatch(digest) or not isinstance(receipt, dict) or receipt.get("sha256") != digest
+                    or not isinstance(receipt.get("roles"), list) or WORKBENCH_ROLE not in receipt["roles"]):
+                continue
+            try:
+                raw = _read_local(self.inputs / day, f"inbox/{digest}.json", digest)
+                drop = _object(json.loads(raw), "A_DAILY_RETRY_PREVIOUS_DROP_INVALID")
+                exported = timestamp(drop.get("exported_at"), day)
+                sources = _object(drop.get("sources"), "A_DAILY_RETRY_PREVIOUS_DROP_INVALID")
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+            if (drop.get("schema") == _DROP_CONTRACT and drop.get("trade_date") == day and safe_record(drop)
+                    and drop.get("capture_owner") == receipt.get("capture_owner")
+                    and isinstance(drop.get("capture_owner"), str) and drop["capture_owner"]
+                    and drop["exported_at"] == receipt.get("exported_at") and exported <= asof
+                    and sorted(sources) == receipt["roles"] and sources.get(WORKBENCH_ROLE) == installed):
+                matches.append((exported, digest))
+        if not matches:
+            raise ValueError("A_DAILY_RETRY_PREVIOUS_DROP_UNVERIFIED")
+        return max(matches)
+
+    def _verify_a_daily_retry(self, day, incoming, installed, asof, calendar, ledger):
+        current = self.publications.read(day, WORKBENCH_KIND, WORKBENCH_SLOT)
+        if current and self.product_status(current) in {"READY", "READY_EMPTY"}:
+            raise ValueError("A_DAILY_RETRY_VALID_PRODUCT_ALREADY_PRESENT")
+        if current and (not installed or installed.get("sha256") != current["input_sha256"]):
+            raise ValueError("A_DAILY_RETRY_CURRENT_PRODUCT_INPUT_UNBOUND")
+        if installed is None:
+            return
+        try:
+            previous, _ = self._source(day, WORKBENCH_ROLE, installed, asof, workbench_runtime=True)
+        except (OSError, ValueError, TypeError, KeyError):
+            # A damaged current product must not look absent just because its reader returned None.
+            head = self.publications.manifests.active()
+            refs = head.references if head else self.publications._legacy_refs(day)
+            if current or f"{day}/{WORKBENCH_ROLE}" in refs:
+                raise ValueError("A_DAILY_RETRY_PREVIOUS_PRODUCT_INPUT_INVALID") from None
+            exported, source_drop = self._sealed_previous_workbench_drop(day, installed, ledger, asof)
+            if aware_timestamp(incoming["observed_at"]) <= exported:
+                raise ValueError("A_DAILY_RETRY_INPUT_NOT_NEWER")
+            return source_drop
+        if (aware_timestamp(incoming["observed_at"]) <= aware_timestamp(previous["observed_at"])
+                or aware_timestamp(incoming["source_timestamp"]) < aware_timestamp(previous["source_timestamp"])):
+            raise ValueError("A_DAILY_RETRY_INPUT_NOT_NEWER")
+        try:
+            validate_workbench_input(previous, day, calendar=calendar)
+        except (KeyError, TypeError, ValueError):
+            if current is None:
+                return
+            raise ValueError("A_DAILY_RETRY_PREVIOUS_PRODUCT_INPUT_INVALID") from None
+        # An already admitted exact close anchors the market roster and quotes.
+        # A successor may repair per-stock history or formula evidence.
+        def close_rows(source):
+            return {row["symbol"]: {key: value for key, value in row.items() if key != "group_states"}
+                    for row in source["rows"]}
+
+        if (close_rows(incoming) != close_rows(previous) or any(
+                incoming["source_refs"][key]["sha256"] != previous["source_refs"][key]["sha256"]
+                for key in ("selector_close", "security_master"))):
+            raise ValueError("A_DAILY_RETRY_CLOSE_AUTHORITY_CHANGED")
 
     def _manifest(self, day: str) -> dict:
         data, _ = read_json_file(self.inputs, Path(day) / "manifest.json")
@@ -331,11 +425,19 @@ class WorkflowOwner:
             raise ValueError("NATIVE_WORKFLOW_INPUT_MANIFEST_INVALID")
         return _object(data.get("sources"), "NATIVE_WORKFLOW_SOURCE_BINDINGS_UNAVAILABLE")
 
-    def _source(self, day: str, role: str, binding: dict, asof: datetime) -> tuple[dict, str]:
+    def _source(self, day: str, role: str, binding: dict, asof: datetime, *,
+                workbench_runtime: bool = False) -> tuple[dict, str]:
         path = binding.get("path")
         if not isinstance(path, str) or not path or Path(path).is_absolute() or ".." in Path(path).parts:
             raise ValueError("NATIVE_WORKFLOW_INPUT_PATH_INVALID")
-        data, digest = read_json_file(self.inputs, Path(day) / path)
+        if workbench_runtime:
+            digest = binding.get("sha256")
+            if (not isinstance(digest, str) or not SHA256.fullmatch(digest)
+                    or path != f"inbox/payloads/{digest}.json"):
+                raise ValueError("A_DAILY_RUNTIME_INPUT_UNBOUND")
+            data = _object(json.loads(_read_local(self.inputs / day, path, digest)), "A_DAILY_RUNTIME_INPUT_INVALID")
+        else:
+            data, digest = read_json_file(self.inputs, Path(day) / path)
         if (binding.get("sha256") != digest or trade_date(data.get("trade_date")) != day
                 or data.get("role") != role or aware_timestamp(data.get("observed_at")) > asof
                 or not safe_record(data)):
@@ -440,9 +542,10 @@ class WorkflowOwner:
                  require_stage7_raw: bool = False,
                  calendar: SessionCalendar | None = None) -> tuple[str, str, dict, str]:
         kind, slot = role.split("/", 1)
-        source, digest = self._source(day, role, binding, asof)
+        source, digest = self._source(day, role, binding, asof,
+                                      workbench_runtime=role == WORKBENCH_ROLE and calendar is not None)
         if role == WORKBENCH_ROLE:
-            payload, _ = prepare_workbench_product(self.config, day, source, digest)
+            payload, _ = prepare_workbench_product(self.config, day, source, digest, calendar=calendar)
         elif role == HK_DAILY_ROLE:
             payload, _ = build_hk_workbench(self.config, day, source, digest, asof)
         elif role == CONTEXT_ROLE:
@@ -799,6 +902,20 @@ class WorkflowOwner:
         if model_pool:
             data["model_pool_publication_id"] = model_pool["publication_id"]
         return kind, slot, {**payload, **data}, sha256(json_bytes(data)).hexdigest()
+
+    def a_daily_preflight(self, day: str, *, asof: datetime, calendar: SessionCalendar) -> str:
+        """Check the admitted runtime package identity without materializing any row."""
+        day = trade_date(day)
+        require_capture_config(self.config, day, roles=frozenset({WORKBENCH_ROLE}))
+        try:
+            binding = self._manifest(day)[WORKBENCH_ROLE]
+        except (FileNotFoundError, KeyError, PublicationUnavailable) as exc:
+            if isinstance(exc, PublicationUnavailable) and str(exc) != "NATIVE_EVIDENCE_PATH_UNAVAILABLE":
+                raise
+            raise ValueError("A_DAILY_PREFLIGHT_INPUT_NOT_ADMITTED") from exc
+        source, digest = self._source(day, WORKBENCH_ROLE, binding, asof, workbench_runtime=True)
+        validate_workbench_source_header(source, day, calendar=calendar)
+        return digest
 
     def source_digest(self, day: str, role: str, *, asof: datetime) -> str | None:
         """Read the current exact input identity for idempotent early backfill."""
@@ -1200,14 +1317,16 @@ class WorkflowOwner:
     def run_date(self, day: str, *, asof: datetime, mode: str = "BACKFILL", run_id: str | None = None,
                  scheduled_for: datetime | None = None, roles: frozenset[str] | None = None,
                  executed_at: datetime | None = None, derive_missing: bool = False,
-                 defer_stage7_carry: bool = False, a_daily_primary: bool = False) -> dict:
+                 defer_stage7_carry: bool = False, a_daily_primary: bool = False,
+                 calendar: SessionCalendar | None = None) -> dict:
         """Publish every result of one producer invocation through a single commit."""
         day = trade_date(day)
         try:
             with self.publications.transaction() as commit:
                 result = self._run_date(day, asof=asof, mode=mode, run_id=run_id, scheduled_for=scheduled_for,
                                         roles=roles, executed_at=executed_at, derive_missing=derive_missing,
-                                        defer_stage7_carry=defer_stage7_carry, a_daily_primary=a_daily_primary)
+                                        defer_stage7_carry=defer_stage7_carry, a_daily_primary=a_daily_primary,
+                                        calendar=calendar)
         except (PublicationUnavailable, ConcurrentHistoryChange, WriterBusy, OSError) as exc:
             return {"trade_date": day, "status": "CANNOT_CONFIRM", "publications": [],
                     "cannot_confirm": {"commit": bounded_error_reason(exc)}, **SAFE}
@@ -1216,7 +1335,7 @@ class WorkflowOwner:
     def _run_date(self, day: str, *, asof: datetime, mode: str, run_id: str | None,
                   scheduled_for: datetime | None, roles: frozenset[str] | None,
                   executed_at: datetime | None, derive_missing: bool, defer_stage7_carry: bool,
-                  a_daily_primary: bool = False) -> dict:
+                  a_daily_primary: bool = False, calendar: SessionCalendar | None = None) -> dict:
         day = trade_date(day)
         asof = timestamp(asof.isoformat(), day)
         if mode not in EXECUTION_MODES or (mode == "NATURAL" and (not run_id or scheduled_for is None)):
@@ -1253,8 +1372,21 @@ class WorkflowOwner:
                                      and roles == {role} and not scheduled)
             if clock.isdecimal() and clock > bounded_clock and not standalone_disclosure:
                 continue
+            if role == WORKBENCH_ROLE and calendar is not None and scheduled_clock == "1610":
+                current = self.publications.read(day, kind, slot)
+                if current and self.product_status(current) in {"READY", "READY_EMPTY"}:
+                    gaps[role] = "A_DAILY_RETRY_VALID_PRODUCT_ALREADY_PRESENT"
+                    continue
+                if current and (previous_sha := current["input_sha256"]) != sources[role].get("sha256"):
+                    previous_ref = {"path": f"inbox/payloads/{previous_sha}.json", "sha256": previous_sha}
+                    try:
+                        self._source(day, role, previous_ref, asof, workbench_runtime=True)
+                    except (OSError, ValueError, TypeError, KeyError):
+                        gaps[role] = "A_DAILY_RETRY_PREVIOUS_PRODUCT_INPUT_INVALID"
+                        continue
             try:
-                kind, slot, payload, digest = (self._project(day, role, sources[role], asof, require_stage7_raw=mode == "NATURAL") if role in sources
+                kind, slot, payload, digest = (self._project(day, role, sources[role], asof, require_stage7_raw=mode == "NATURAL",
+                                            calendar=calendar) if role in sources
                                                else self._derive_stage_role(day, role, asof, mode))
                 if kind == "observation" and mode == "NATURAL":
                     gaps[role] = "AFTERFACT_OBSERVATION_REQUIRES_EXPLICIT_BACKFILL"

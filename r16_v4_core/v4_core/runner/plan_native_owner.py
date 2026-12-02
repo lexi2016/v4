@@ -80,6 +80,7 @@ class NativePlanOwners:
             "preopen_market_inputs": self.execute_domains,
             "preopen_market_context": self.execute_domains,
             "native_workflow": self.execute_domains,
+            "a_daily_preflight": self.preflight_a_daily,
             "a_daily_primary": self.execute_domains,
             "a_daily_retry": self.execute_domains,
             "manager_workbench": self.execute_domains,
@@ -128,6 +129,11 @@ class NativePlanOwners:
                            for market in ("A", "HK_CONNECT") if self.calendar.session(market, day) is not None)
             return (SourceDecision("READY", "NATIVE_PREOPEN_EXACT_SESSION_SCOPED", scopes) if scopes
                     else SourceDecision("BLOCKED", "NATIVE_PREOPEN_MARKETS_CLOSED"))
+        if task == "a_daily_preflight":
+            session = self.calendar.session("A", day)
+            if mode != "NATURAL" or start.strftime("%H%M") != "1530" or session is None or session.close_at > start:
+                return SourceDecision("BLOCKED", "A_DAILY_PREFLIGHT_SESSION_OR_MODE_UNBOUND")
+            return SourceDecision("READY", "A_DAILY_PREFLIGHT_POST_CLOSE", (SessionScope("A", day, day),))
         if (task, start.strftime("%H%M")) in _DOMAIN_PRODUCTS:
             return self._resolve_domains(task, start, now, mode, spec.get("recovery_input"))
         role = self.role(task, start)
@@ -143,6 +149,22 @@ class NativePlanOwners:
         if not scopes:
             return SourceDecision("BLOCKED", "NATIVE_PLAN_STAGE_MARKETS_CLOSED")
         return SourceDecision("READY", "NATIVE_EXACT_STAGE_ADMISSION", scopes)
+
+    def preflight_a_daily(self, context: TaskContext) -> TaskResult:
+        day, start = context.execution_date, context.scheduled_for
+        now = beijing_time(self.clock())
+        session = self.calendar.session("A", day)
+        if (context.execution_mode != "NATURAL" or context.session_scopes != (SessionScope("A", day, day),)
+                or start.date().isoformat() != day or start.strftime("%H%M") != "1530" or session is None
+                or session.close_at > start or not start <= now < start + CLAIM_WINDOW):
+            return TaskResult("FAILED", reason="A_DAILY_PREFLIGHT_EXECUTION_SCOPE_INVALID")
+        calendar_ref = f"calendar:A:{day}:{self.calendar.sha256}"
+        try:
+            digest = self.owner_factory(self.config).a_daily_preflight(day, asof=now, calendar=self.calendar)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            return TaskResult("PARTIAL", (calendar_ref,), bounded_error_reason(exc))
+        return TaskResult("DONE", (calendar_ref, f"input:{WORKBENCH_ROLE}:{digest}"),
+                          "A_DAILY_PREFLIGHT_RUNTIME_INPUT_VERIFIED")
 
     def _domain_scope(self, task, start):
         day = start.date().isoformat()
@@ -196,11 +218,20 @@ class NativePlanOwners:
 
     def _domain_input(self, owner, role, task, start, asof, mode):
         day = start.date().isoformat()
+        if role == WORKBENCH_ROLE:
+            try:
+                digest = owner.a_daily_preflight(day, asof=asof, calendar=self.calendar)
+            except (OSError, ValueError, TypeError, KeyError):
+                digest = None
+            if task == "a_daily_retry" and mode == "NATURAL":
+                fresh = self.find_staged(self.config, start, roles=frozenset({role}), a_daily_retry_asof=asof,
+                                         a_daily_admitted_sha256=digest)
+                if fresh is not None:
+                    return None, fresh, False
+            return digest, None, False
         digest = owner.source_digest(day, role, asof=asof)
         if digest is not None:
             return digest, None, False
-        if role == WORKBENCH_ROLE and task == "a_daily_primary":
-            return None, None, False
         # A derived intraday review/manager result may consume an already
         # published stage product, but must prove its exact dependency.
         pin = self.find_staged(self.config, start, roles=frozenset({role}))
@@ -251,7 +282,9 @@ class NativePlanOwners:
         self.require_scope(self.config, day, roles=roles)
         digest, pin, derived = self._domain_input(owner, role, context.task, start, asof, mode)
         if pin:
-            intake = self.admit(self.config, start, asof, staged_pin=pin, requested_roles=roles)
+            retry = ({"a_daily_retry_calendar": self.calendar} if role == WORKBENCH_ROLE and
+                     context.task == "a_daily_retry" and mode == "NATURAL" else {})
+            intake = self.admit(self.config, start, asof, staged_pin=pin, requested_roles=roles, **retry)
             receipt = intake.get("sources", {}).get(role) if intake.get("new_capture_verified") is True else None
             if receipt is None:
                 raise ValueError(intake.get("reason") or "NATIVE_DOMAIN_STAGED_ADMISSION_UNBOUND")
@@ -261,7 +294,9 @@ class NativePlanOwners:
         if mode == "RECOVERY" and digest != (context.recovery_input or {}).get("source_sha256"):
             raise ValueError("NATIVE_DOMAIN_RECOVERY_SOURCE_PIN_MISMATCH")
         run = _product_run(context.attempt_id, role)
-        kwargs = {"a_daily_primary": True} if role == WORKBENCH_ROLE and context.task == "a_daily_primary" else {}
+        kwargs = {}
+        if role == WORKBENCH_ROLE:
+            kwargs = {"a_daily_primary": context.task == "a_daily_primary", "calendar": self.calendar}
         result = owner.run_date(day, asof=asof, mode=mode, scheduled_for=start, run_id=run,
                                 roles=roles, derive_missing=derived, **kwargs)
         published_role = _MEMBERSHIP if role == _LATE_MEMBERSHIP else role

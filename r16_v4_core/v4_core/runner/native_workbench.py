@@ -76,12 +76,16 @@ def _validated_history(symbol, rows, session_row, day):
     return bars
 
 
-def _validate_input(value, day):
+def validate_workbench_source_header(value, day, *, calendar=None):
     if value.get("schema") != INPUT_SCHEMA or value.get("source_date") != day:
         raise ValueError("WORKBENCH_INPUT_DATE_OR_SCHEMA_UNBOUND")
     observation = trade_date(value["observation_date"])
-    if observation <= day:
+    if observation <= day or (calendar is not None and observation != calendar.next_session("A", day).date):
         raise ValueError("WORKBENCH_OBSERVATION_DATE_INVALID")
+    if calendar is not None:
+        session = calendar.session("A", day)
+        if session is None or timestamp(value.get("source_timestamp"), day) < session.close_at:
+            raise ValueError("A_DAILY_RUNTIME_SOURCE_PRE_CLOSE")
     if value.get("formula_sha256") != APPROVED_FORMULA_SHA256:
         raise ValueError("WORKBENCH_ORIGINAL_FORMULA_SHA_MISMATCH")
     refs = _validated_source_refs(value.get("source_refs"))
@@ -93,6 +97,14 @@ def _validate_input(value, day):
         raise ValueError("WORKBENCH_EVALUATOR_OR_ADJUSTMENT_PROVENANCE_UNBOUND")
     if not isinstance(value.get("rows"), list) or not value["rows"]:
         raise ValueError("WORKBENCH_SESSION_ROWS_UNAVAILABLE")
+    if not isinstance(value.get("history", {}), dict):
+        raise ValueError("WORKBENCH_HISTORY_INDEX_INVALID")
+    return observation, refs
+
+
+def validate_workbench_input(value, day, *, calendar=None):
+    observation, refs = validate_workbench_source_header(value, day, calendar=calendar)
+    evaluator = refs.get("formula_evaluation")
     session_rows, candidates, quote_rows, names, close_reference = {}, [], [], {}, {}
     for row in value["rows"]:
         symbol = _code(row["symbol"])
@@ -146,10 +158,27 @@ def _validate_input(value, day):
     candidates.sort(key=lambda row: row["symbol"])
     top200 = [{"rank": rank, "daily_gain_rank_eligibility": True, "source_date": day, **row}
               for rank, row in enumerate(quote_rows[:200], 1)]
-    histories = {symbol: _validated_history(symbol, bars, session_rows[symbol], day)
-                 for symbol, bars in value.get("history", {}).items()}
+    histories, history_gaps = {}, {}
+    for symbol, bars in value.get("history", {}).items():
+        try:
+            _code(symbol)
+        except ValueError:
+            key_sha = sha256(json_bytes(symbol)).hexdigest()
+            history_gaps[symbol] = f"WORKBENCH_HISTORY_SYMBOL_INVALID:{key_sha}"
+            continue
+        if symbol not in session_rows:
+            history_gaps[symbol] = f"WORKBENCH_HISTORY_SESSION_SYMBOL_UNBOUND:{symbol}"
+            continue
+        try:
+            histories[symbol] = _validated_history(symbol, bars, session_rows[symbol], day)
+        except (KeyError, OverflowError, TypeError, ValueError) as exc:
+            reason = str(exc)
+            history_gaps[symbol] = (
+                reason if reason.startswith("WORKBENCH_HISTORY_") and reason.endswith(f":{symbol}")
+                else f"WORKBENCH_HISTORY_BAR_INVALID:{symbol}"
+            )
     return (observation, refs, candidates, counts, ready_groups, top200, names, histories,
-            len(session_rows), len(quote_rows), close_reference)
+            len(session_rows), len(quote_rows), close_reference, history_gaps)
 
 
 class HistoryDependencyMoved(ValueError):
@@ -211,12 +240,12 @@ def _materialize_scores(day, rows, histories, outcomes):
     return scores
 
 
-def prepare_workbench_product(cfg, day, value, source_sha):
+def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
     require_capture_config(cfg, day, roles=frozenset({ROLE}))
     if not SHA256.fullmatch(str(source_sha)):
         raise ValueError("WORKBENCH_INPUT_SHA256_INVALID")
     (observation, refs, rows, counts, ready_groups, top200, names, histories, nominal,
-     eligible, close_reference) = _validate_input(value, day)
+     eligible, close_reference, history_gaps) = validate_workbench_input(value, day, calendar=calendar)
     if value.get("history_price_basis", "RAW") != "RAW" and "history" not in refs:
         raise ValueError("WORKBENCH_ADJUSTED_HISTORY_SOURCE_UNBOUND")
     basis = value.get("history_price_basis", "RAW")
@@ -231,13 +260,15 @@ def prepare_workbench_product(cfg, day, value, source_sha):
     lock = checkpoint_root / ".r16-writer.lock"
     if checkpoint_root.resolve() != checkpoint_root or lock.resolve() != lock:
         raise ValueError("WORKBENCH_HISTORY_ROOT_ESCAPE")
-    outcomes, history_gaps = {}, {}
+    outcomes = {}
     with writer_lease(checkpoint_root, cfg.logs_dir, f"workbench-history-{day}") as lease:
         for symbol, bars in histories.items():
             try:
                 outcomes[symbol] = _materialize_stock_checkpoint(checkpoint_root, day, symbol, bars, source_sha, lease)
             except HistoryDependencyMoved as exc:
                 history_gaps[symbol] = str(exc)
+            except OSError:
+                history_gaps[symbol] = f"WORKBENCH_HISTORY_CHECKPOINT_IO_UNAVAILABLE:{symbol}"
     formula_status = "CANNOT_CONFIRM_NOT_MATERIALIZED"
     if ready_groups == FORMULA_LABELS.keys():
         formula_status = "READY" if any(counts.values()) else "READY_EMPTY"
@@ -255,6 +286,8 @@ def prepare_workbench_product(cfg, day, value, source_sha):
                "directory_count": nominal, "eligible_count": eligible, "source_refs": refs,
                "status": "PARTIAL" if group_gaps or history_gaps or mark_gaps else "READY",
                "cannot_confirm": group_gaps + list(history_gaps.values()) + mark_gaps, **SAFETY_FLAGS}
+    if calendar is not None:
+        payload["calendar_sha256"] = calendar.sha256
     if "perfect_pattern_binding" in coverage:
         payload["perfect_pattern_binding"] = coverage["perfect_pattern_binding"]
     if marks is not None:

@@ -172,7 +172,7 @@ def test_bundle_recurring_plist_and_controlled_admitted_owner(tmp_path, bundle_i
     admitted = {
         ("01:00", "overnight_materials"), ("02:00", "overnight_industry_mapping"),
         ("06:30", "preopen_cross_check"), ("08:00", "preopen_market_inputs"), ("08:30", "preopen_market_context"),
-        ("11:30", "native_workflow"), ("15:40", "a_daily_primary"),
+        ("11:30", "native_workflow"), ("15:30", "a_daily_preflight"), ("15:40", "a_daily_primary"),
         ("16:10", "a_daily_retry"), ("16:10", "manager_workbench"), ("16:30", "native_workflow"),
     }
     for key in admitted:
