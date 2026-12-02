@@ -1,0 +1,146 @@
+{
+  "SOP": {
+    "id": "11DP-GQCRP5BNOTRKLhbDXAbxYbaAC7As-hDfATGuOD0",
+    "revision": "AHj4eMSbdiUElkO6Ele9Me7sMgRKh7Z8awPfEqRVxxysiaYsEDE6q4CbOjGEVZZjzy7y-8-9sy1UHekL-accEQnTddrYHrJXeWJvNTIPftM",
+    "sha256": "f6b9509936a85e7717e9150662e188ec064b20dfd7e3c519ef30934f89878b99"
+  },
+  "artifact_facts_before_cleanup_attestation": {
+    "ACT110A_R1_KB10_YAOGU_DNA_REPORT_20261202.md": {
+      "bytes": 4233,
+      "sha256": "181d5724415eae9d0d90574bfa2a471c8a690aed50084df572ff19a0cc991e08"
+    },
+    "ACT110A_R1_KB10_YAOGU_DNA_SUMMARY_20261202.json": {
+      "bytes": 158766,
+      "sha256": "b4870e3dc217e32cb5a4cde87642af9fba82d61b5768506d63138d9ff944b627"
+    }
+  },
+  "baseline_commit": "29574c5acad2c1ba7160c4419610c6db9e2ed871",
+  "commands": [
+    "PYTHONDONTWRITEBYTECODE=1 PANEL_PYTHON -m research.qgqm_act110a.runner --profile > ../temp_cache/approved.sb",
+    "/usr/bin/time -p /usr/bin/sandbox-exec -f ../temp_cache/approved.sb PANEL_PYTHON -m research.qgqm_act110a.runner",
+    "scoped structural validation on saved JSON and manifest, with no market replay"
+  ],
+  "coverage": {
+    "attacks": 630,
+    "missing_post_listing": 0,
+    "surges": 511,
+    "valid_main": 11462,
+    "valid_warmup": 1295
+  },
+  "encoded_archive_sha": "a56c962378a5d3dd86a90186cc830ee6c8fd968557ce6eddeb310d203c5ff3c0",
+  "fixtures": {
+    "cross_year": "PASS",
+    "date_fence": "PASS",
+    "metrics": "PASS"
+  },
+  "governance": {
+    "2024+_decoded": "0B",
+    "2024_plus_decoded_bytes": 0,
+    "ACT086_V1_accessed": false,
+    "ACT086_V1_unchanged": true,
+    "B_FIT": 0,
+    "FIT": 0,
+    "OOS_UNLOCK_ALLOWED": false,
+    "PFT_V4_ZERO_CONTACT": true,
+    "PFT_contact": false,
+    "RESEARCH_ONLY": true,
+    "S_FIT": 0,
+    "buy_gate_updated": false,
+    "cumulative_FIT_frozen": 291,
+    "later_market_rows_decoded": 0,
+    "minute_payloads_read": 0,
+    "minute_read": 0,
+    "orders_sent": false,
+    "production_allowed": false,
+    "ventoy_mounted": false
+  },
+  "interpreter": "3.14.6",
+  "limitations": [
+    "Retrospective 10-stock exposed microscope, no OOS or return-validation claim",
+    "No official absence or halt reason for missing trusted exchange sessions",
+    "Board/date regime proxy lacks PIT ST and IPO exception labels"
+  ],
+  "market_source_boundary": {
+    "TDX_date_gate": "literal packed calendar date match before OHLCV decode",
+    "first": "2018-06-01",
+    "last": "2023-12-29",
+    "later_decoded_bytes": 0,
+    "rehab_date_gate": "lexical ex-date header before factor value decode",
+    "sessions": 1358
+  },
+  "metrics_checked": 1020,
+  "opened_daily_members": 10,
+  "phase_log": {
+    "final_projection": "sandbox reused with narrowed packaging check",
+    "first_fixtures": "synthetic reclaim expectation corrected before decode",
+    "first_projection": "successful authorized read, packaging assertion denied directory enumeration; no deliverables written"
+  },
+  "process_wall_seconds": 0.52,
+  "runner_seconds": 0.2745321672409773,
+  "sandbox_profile": {
+    "approved.sb": {
+      "bytes": 7264,
+      "sha256": "0df30a14d0221e721c65dd09e8bb885d920e941a0348a15b0a9639f01da9d047"
+    }
+  },
+  "signed_calendar": {
+    "file_id": "1Ll781pfi0XvXXZRcYVpLmIuJKOSutrG-",
+    "sessions": 1358,
+    "sha256": "f29685e1538bd91c935ac05846a30de692b6d344465f1d4dde1e2ae0d39381ff"
+  },
+  "signed_source": {
+    "CANDIDATE_HISTORY_AUTHORITY_20261202.json": "9e92983abe3480a2903458200c51d5d7695b4b142d26aea006f188063b6aea9f",
+    "LIVE_SOURCE_CONFIG_5542.json": "e6f85a920180b768c4c9e19f4e6215b1633e47bd17375149c34ae488f0efe725",
+    "checkpoint.json": "ae2fb6672c00e968358a71acc13d358149ce0e645c04666b502f4898cd40d0f1"
+  },
+  "source_payload_receipts": {
+    "selected_member_fingerprints": {
+      "bytes": 1154,
+      "sha256": "ffc85283725c489aeb058c5a8e64fd2ff9910f83bd457b4586a061682e4354ef"
+    },
+    "selected_rehab_fingerprints": {
+      "bytes": 885,
+      "sha256": "d305e2dfd97bd2b25c9f94f9b5dceb95267e2c16048d2e21fedbd4b550727b93"
+    }
+  },
+  "span": [
+    "2018-06-01",
+    "2023-12-29"
+  ],
+  "stability_pairs_checked": 68,
+  "statistical_window": [
+    "2019-01-02",
+    "2023-12-29"
+  ],
+  "status": "ACT110A_REVIEW_READY",
+  "status_counts_including_full": {
+    "NOT_LISTED": 2,
+    "VALID": 58
+  },
+  "stocks_covered": 10,
+  "task": "ACT-110A-R1",
+  "top3": [
+    {
+      "rho": 0.46401515151515155,
+      "trait": "intraday_mean"
+    },
+    {
+      "rho": 0.4417854362546175,
+      "trait": "gap_up_fade_rate"
+    },
+    {
+      "rho": 0.278030303030303,
+      "trait": "u_mean"
+    }
+  ],
+  "writers_files": {
+    "runner.py": {
+      "bytes": 16952,
+      "sha256": "d4f9a71e1e6f254773d1cbbcf455687ef64ca6074b147fc1ea25f4c9123e94b4"
+    },
+    "traits.py": {
+      "bytes": 13717,
+      "sha256": "aa9ae2e712178e8b1b8ebb16ff9fd82a5f25e6f1f8c9b88c16cdce6fe10dca5d"
+    }
+  }
+}
