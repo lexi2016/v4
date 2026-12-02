@@ -1,0 +1,120 @@
+{
+  "task": "ACT-107A",
+  "status": "SUCCESS",
+  "baseline": "486a502c67e7eed9b2036a0e1b9424ee537d0c03",
+  "T1_T3": "3/3 PASS",
+  "governance": {
+    "FIT": 0,
+    "cumulative_FIT_frozen": 291,
+    "2024_plus_decoded_bytes": 0,
+    "later_market_rows_decoded": 0,
+    "PFT_contact": false,
+    "PFT_V4_ZERO_CONTACT": true,
+    "minute_payloads_read": 0,
+    "RESEARCH_ONLY": true,
+    "production_allowed": false,
+    "buy_gate_updated": false,
+    "orders_sent": false,
+    "OOS_UNLOCK_ALLOWED": false
+  },
+  "EXP1": {
+    "verdict": "SUPPORT_RESEARCH_ONLY",
+    "contrasts": {
+      "Delta_L1": {
+        "estimate": 5.418529110542456e-05,
+        "ci95": [
+          3.536652127946527e-05,
+          7.636791088412168e-05
+        ],
+        "stock_cluster_ci95": [
+          4.4610810903298206e-05,
+          6.371543506626707e-05
+        ],
+        "movable_blocks": 14,
+        "evaluated_periods": 15,
+        "scored_stock_periods": 44224,
+        "changed_periods": 15,
+        "changed_stocks": 3577,
+        "leave_one_period_min": 5.001764587886364e-05,
+        "leave_one_stock_min": 5.3205909176959484e-05
+      },
+      "Delta_L_XP": {
+        "estimate": 0.00015158677014015656,
+        "ci95": [
+          0.00013069242637089534,
+          0.000175679502643859
+        ],
+        "stock_cluster_ci95": [
+          0.00014192758069272147,
+          0.00016132547095595252
+        ],
+        "movable_blocks": 14,
+        "evaluated_periods": 15,
+        "scored_stock_periods": 44224,
+        "changed_periods": 15,
+        "changed_stocks": 3577,
+        "leave_one_period_min": 0.00014791788653683975,
+        "leave_one_stock_min": 0.00015060783520501707
+      }
+    }
+  },
+  "EXP3": {
+    "verdict": "INCONCLUSIVE",
+    "contrasts": {
+      "Delta_L3": {
+        "estimate": 2.929793273946674e-07,
+        "ci95": [
+          -5.8002127335088176e-08,
+          7.995279188173136e-07
+        ],
+        "stock_cluster_ci95": [
+          -7.120079021041052e-08,
+          9.671066859257816e-07
+        ],
+        "movable_blocks": 45,
+        "evaluated_periods": 47,
+        "scored_stock_periods": 138203,
+        "changed_periods": 22,
+        "changed_stocks": 6,
+        "leave_one_period_min": 2.014792582173808e-07,
+        "leave_one_stock_min": -2.672021055653336e-08
+      },
+      "Delta_L_RG": {
+        "estimate": 2.8144940888438693e-07,
+        "ci95": [
+          -7.315874697713985e-08,
+          8.011588674227594e-07
+        ],
+        "stock_cluster_ci95": [
+          -9.19608426214377e-08,
+          9.696312272363128e-07
+        ],
+        "movable_blocks": 45,
+        "evaluated_periods": 47,
+        "scored_stock_periods": 138203,
+        "changed_periods": 22,
+        "changed_stocks": 12,
+        "leave_one_period_min": 2.0158807827768266e-07,
+        "leave_one_stock_min": -3.8253064845609375e-08
+      }
+    }
+  },
+  "alert_ratio": 0.00016882861082191395,
+  "artifacts": {
+    "summary": {
+      "name": "ACT107A_QGQM_D1_IDENTITY_DRIFT_SUMMARY_20261202.json",
+      "bytes": 310863,
+      "sha256": "84f884e617368c67213a211ce1e1b78b686fccedb7575c21cab29d6c3b545f17"
+    },
+    "panels": {
+      "name": "ACT107A_QGQM_D1_IDENTITY_DRIFT_PANELS_20261202.csv",
+      "bytes": 24936535,
+      "sha256": "bf54b08676f56999ee293a54ecbd075ccbe22a7f1fa8f6f67db85dbc01d02e01"
+    },
+    "report": {
+      "name": "ACT107A_QGQM_D1_IDENTITY_DRIFT_REPORT_20261202.md",
+      "bytes": 2245,
+      "sha256": "72cc1fc8e61645dbc26c272469e276053862fe0ce8de921fac3f8e7a67c5723a"
+    }
+  }
+}
