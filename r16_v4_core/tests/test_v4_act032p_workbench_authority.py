@@ -281,13 +281,19 @@ def test_managed_official_gain_ties_follow_symbol_and_exclude_source_flagged_row
     lowest, higher, loaned = source["rows"][:3]
     higher["amount_cny"] = lowest["amount_cny"] * 100
     loaned.update(close=1000, official_close_rank_eligible=False)
+    lowest["canonical_close_quote"] = {
+        "source_selector_sha256": source["source_refs"]["selector_close"]["sha256"],
+        "close": lowest["close"], "amount_cny": lowest["amount_cny"] + 3, "reference_pre_close": 10,
+    }
     _, _, _, _, _, top200, _, _, nominal, eligible, quotes, _ = validate_workbench_input(
         source, DAY, calendar=pinned_calendar
     )
     assert top200[1]["symbol"] == lowest["symbol"]
     assert top200[2]["symbol"] == higher["symbol"]
     assert all(row["symbol"] != loaned["symbol"] for row in top200)
-    assert quotes[loaned["symbol"]]["price"] == 1000
+    assert quotes[lowest["symbol"]]["amount_source"] == lowest["amount_cny"] + 3
+    assert top200[1]["amount_cny"] == lowest["amount_cny"]
+    assert loaned["symbol"] not in quotes
     assert nominal == len(source["rows"]) + 2
     assert eligible == len(source["rows"]) - 1
     higher.pop("official_close_rank_eligible")

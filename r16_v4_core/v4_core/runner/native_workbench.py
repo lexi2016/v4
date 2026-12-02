@@ -111,6 +111,18 @@ def validate_workbench_source_header(value, day, *, calendar=None):
     return observation, refs
 
 
+def _canonical_close_quote(symbol, value, selector_sha):
+    """Do not conflate exact official rank turnover with canonical chart turnover."""
+    if (not isinstance(value, dict) or value.keys() != {"source_selector_sha256", "close", "amount_cny", "reference_pre_close"}
+            or value["source_selector_sha256"] != selector_sha):
+        raise ValueError(f"WORKBENCH_CANONICAL_CLOSE_QUOTE_UNBOUND:{symbol}")
+    price = _number(value["close"], positive=True)
+    amount = _number(value["amount_cny"])
+    reference = value["reference_pre_close"]
+    change = (price / _number(reference, positive=True) - 1) * 100 if reference is not None else None
+    return {"symbol": symbol, "price": price, "amount_source": amount, "change_percent_source": change}
+
+
 def validate_workbench_input(value, day, *, calendar=None):
     observation, refs = validate_workbench_source_header(value, day, calendar=calendar)
     evaluator = refs.get("formula_evaluation")
@@ -136,10 +148,6 @@ def validate_workbench_input(value, day, *, calendar=None):
             raise ValueError(f"WORKBENCH_FORMULA_ROW_INVALID:{symbol}")
         if any(state != "UNKNOWN" for state in states.values()) and "formula_evaluation" not in refs:
             raise ValueError(f"WORKBENCH_FORMULA_EVIDENCE_UNBOUND:{symbol}")
-        if "TRUE" in states.values():
-            candidates.append({"symbol": symbol, "enriched_display_name": name or symbol,
-                               "group_states": states, "eligible_candidate": True,
-                               "source_close": close, "amount_cny": amount})
         rank_eligible = row.get("official_close_rank_eligible") if rank_ref else True
         if type(rank_eligible) is not bool:
             raise ValueError(f"WORKBENCH_OFFICIAL_CLOSE_RANK_ELIGIBILITY_UNKNOWN:{symbol}")
@@ -157,8 +165,17 @@ def validate_workbench_input(value, day, *, calendar=None):
                 if rank_eligible:
                     quote_rows.append({"symbol": symbol, "name": name or symbol, "close": close, "amount_cny": amount,
                                        "change_pct": change, "reference_pre_close": reference})
-        close_reference[symbol] = {"symbol": symbol, "price": close, "amount_source": amount,
-                                   "change_percent_source": change}
+        chart_quote = row.get("canonical_close_quote") if rank_ref else None
+        if chart_quote is not None:
+            close_reference[symbol] = _canonical_close_quote(symbol, chart_quote, refs["selector_close"]["sha256"])
+        elif not rank_ref:
+            close_reference[symbol] = {"symbol": symbol, "price": close, "amount_source": amount,
+                                       "change_percent_source": change}
+        if "TRUE" in states.values():
+            visible = close_reference.get(symbol, {})
+            candidates.append({"symbol": symbol, "enriched_display_name": name or symbol,
+                               "group_states": states, "eligible_candidate": True,
+                               "source_close": visible.get("price"), "amount_cny": visible.get("amount_source")})
         session_rows[symbol] = {"close": close, "amount_cny": amount, "group_states": states}
 
     counts = {group: sum(row["group_states"][group] == "TRUE" for row in candidates) for group in FORMULA_LABELS}
