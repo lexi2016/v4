@@ -73,7 +73,7 @@ def test_native_owner_scopes_hourly_stage_visibility_and_preserves_recovery_sha(
                               resolve_source=bindings.resolve_source)
     for clock, role in (("22:00:00", "research/2200"), ("23:00:00", "research/2300")):
         running.now = at(clock)
-        outcome, = dispatch.tick()["events"].values()
+        outcome = dispatch.tick()["events"][f"{DAY}/fixed:{clock[:2]}00:hourly_research"]
         assert outcome["status"] == "DONE" and outcome["refs"][-1] == f"native:composite:{COMPOSITE}"
         assert calls[-1][1]["roles"] == {role}
         assert (DAY, frozenset({role})) in scoped_calls

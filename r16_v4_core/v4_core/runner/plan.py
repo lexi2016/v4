@@ -147,6 +147,10 @@ def plan_for_date(execution_date: str) -> tuple[PlanEvent, ...]:
             tasks.append("hourly_research")
         if point == (16, 10):
             tasks.append("manager_workbench")
+        if point in {(22, 0), (23, 0)}:
+            tasks.append("d1_late_refresh")
+        if point == (8, 0):
+            tasks.append("preopen_asia_context")
         for task in tasks:
             recovery = "IN_WINDOW_ONLY" if point in MAIN_STAGES and task == phase else "DURABLE_INPUT"
             capture = _capture_interval(scheduled, point) if recovery == "IN_WINDOW_ONLY" else {}

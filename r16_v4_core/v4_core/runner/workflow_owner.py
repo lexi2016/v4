@@ -340,9 +340,16 @@ class WorkflowOwner:
             installed = self._manifest(day) if current else {}
             conflicts = {role for role, ref in sources.items() if role in installed and installed[role] != ref}
             ledger = _object(current.get("collector_drops", {}), "NATIVE_WORKFLOW_DROP_LEDGER_INVALID")
+            versions = current.get("d1_source_versions", [])
             receipt = {"capture_owner": drop["capture_owner"], "exported_at": drop["exported_at"],
                        "sha256": actual, "roles": sorted(sources)}
-            if a_daily_retry is not None:
+            if prepare_d1:
+                if actual in ledger:
+                    return {"status": "ADMITTED", "trade_date": day, **ledger[actual], **SAFE}
+                versions = self._extend_d1_sources(day, versions, installed.get("pool/d1"), ledger,
+                                                  sources["pool/d1"], actual, data, acquired_asof)
+                receipt["d1_generation"] = versions[-1]["generation"]
+            elif a_daily_retry is not None:
                 previous = installed.get(WORKBENCH_ROLE)
                 if actual in ledger and not conflicts and previous is not None:
                     return {"status": "ADMITTED", "trade_date": day, **ledger[actual], **SAFE}
@@ -359,8 +366,78 @@ class WorkflowOwner:
             if actual not in ledger:
                 manifest = {"schema": _CONTRACT, "trade_date": day, "sources": {**installed, **sources},
                             "collector_drops": {**ledger, actual: receipt}, **SAFE}
+                if versions:
+                    manifest["d1_source_versions"] = versions
                 publish_json(current_path, manifest)
         return {"status": "ADMITTED", "trade_date": day, **receipt, **SAFE}
+
+    def _extend_d1_sources(self, day, versions, previous, ledger, binding, drop_sha, source, asof):
+        previous_source = None
+        if previous is not None:
+            previous_source, _ = self._source(day, "pool/d1", previous, asof)
+            if not versions:
+                # Old one-generation manifests retain the original content-addressed drop.
+                candidates = []
+                for digest, receipt in ledger.items():
+                    if "pool/d1" not in receipt.get("roles", ()):
+                        continue
+                    original, actual = read_json_file(self.inputs / day, Path("inbox") / f"{digest}.json")
+                    exported = aware_timestamp(receipt["exported_at"])
+                    if (actual == digest == receipt.get("sha256") and original.get("schema") == _DROP_CONTRACT
+                            and original.get("trade_date") == day and safe_record(original)
+                            and original.get("exported_at") == receipt["exported_at"]
+                            and original.get("sources", {}).get("pool/d1") == previous
+                            and aware_timestamp(previous_source["observed_at"]) <= exported <= asof):
+                        candidates.append((exported, digest))
+                if not candidates:
+                    raise ValueError("NATIVE_D1_PREVIOUS_SOURCE_GENERATION_UNVERIFIED")
+                exported, prior_drop = min(candidates)
+                versions = [{"generation": 1, "binding": previous, "drop_sha256": prior_drop,
+                             "available_at": exported.isoformat()}]
+            if versions[-1]["binding"] != previous:
+                raise ValueError("NATIVE_D1_ACTIVE_SOURCE_GENERATION_INVALID")
+            if binding == previous:
+                return versions
+            if (any(item["binding"] == binding for item in versions)
+                    or asof <= aware_timestamp(versions[-1]["available_at"])
+                    or aware_timestamp(source["observed_at"]) <= aware_timestamp(previous_source["observed_at"])):
+                raise ValueError("NATIVE_D1_SOURCE_GENERATION_NOT_ADVANCED")
+        return [*versions, {"generation": len(versions) + 1, "binding": binding, "drop_sha256": drop_sha,
+                            "available_at": asof.isoformat()}]
+
+    def _d1_source_at(self, day, asof):
+        data = self._manifest_data(day)
+        installed = _object(data.get("sources"), "NATIVE_WORKFLOW_SOURCE_BINDINGS_UNAVAILABLE")["pool/d1"]
+        versions = data.get("d1_source_versions", [])
+        if not versions:
+            return installed, None
+        selected = None
+        previous = None
+        for generation, version in enumerate(versions, start=1):
+            binding = version["binding"]
+            available = aware_timestamp(version["available_at"])
+            if (version["generation"] != generation or (previous is not None and available <= previous)
+                    or not SHA256.fullmatch(version["drop_sha256"]) or not SHA256.fullmatch(binding["sha256"])
+                    or binding["path"] != f"inbox/payloads/{binding['sha256']}.json"):
+                raise ValueError("NATIVE_D1_SOURCE_GENERATION_INVALID")
+            previous = available
+            if available <= asof:
+                selected = version
+        if versions[-1]["binding"] != installed:
+            raise ValueError("NATIVE_D1_ACTIVE_SOURCE_GENERATION_INVALID")
+        if selected is None:
+            raise ValueError("NATIVE_D1_SOURCE_NOT_YET_ADMITTED")
+        drop_sha = selected["drop_sha256"]
+        receipt = data.get("collector_drops", {}).get(drop_sha, {})
+        drop, actual = read_json_file(self.inputs / day, Path("inbox") / f"{drop_sha}.json")
+        if (drop_sha != actual or receipt.get("sha256") != actual or drop.get("schema") != _DROP_CONTRACT
+                or drop.get("trade_date") != day or not safe_record(drop)
+                or drop.get("capture_owner") != receipt.get("capture_owner")
+                or drop.get("exported_at") != receipt.get("exported_at")
+                or aware_timestamp(drop.get("exported_at")) > aware_timestamp(selected["available_at"])
+                or drop.get("sources", {}).get("pool/d1") != selected["binding"]):
+            raise ValueError("NATIVE_D1_SOURCE_GENERATION_DROP_INVALID")
+        return selected["binding"], selected
 
     def _sealed_previous_workbench_drop(self, day, installed, ledger, asof):
         matches = []
@@ -432,12 +509,15 @@ class WorkflowOwner:
         ):
             raise ValueError("A_DAILY_RETRY_CLOSE_AUTHORITY_CHANGED")
 
-    def _manifest(self, day: str) -> dict:
+    def _manifest_data(self, day: str) -> dict:
         data, _ = read_json_file(self.inputs, Path(day) / "manifest.json")
         if (data.get("schema") != _CONTRACT or trade_date(data.get("trade_date")) != day
                 or not safe_record(data)):
             raise ValueError("NATIVE_WORKFLOW_INPUT_MANIFEST_INVALID")
-        return _object(data.get("sources"), "NATIVE_WORKFLOW_SOURCE_BINDINGS_UNAVAILABLE")
+        return data
+
+    def _manifest(self, day: str) -> dict:
+        return _object(self._manifest_data(day).get("sources"), "NATIVE_WORKFLOW_SOURCE_BINDINGS_UNAVAILABLE")
 
     def _source(self, day: str, role: str, binding: dict, asof: datetime, *,
                 workbench_runtime: bool = False) -> tuple[dict, str]:
@@ -942,7 +1022,7 @@ class WorkflowOwner:
         """Read the current exact input identity for idempotent early backfill."""
         day = trade_date(day)
         try:
-            binding = self._manifest(day)[role]
+            binding = self._d1_source_at(day, asof)[0] if role == "pool/d1" else self._manifest(day)[role]
             _, digest = self._source(day, role, binding, asof)
             return digest
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -957,7 +1037,7 @@ class WorkflowOwner:
             raise ValueError("D1_PREPARATION_TARGET_NOT_FUTURE")
         with self.publications.transaction() as commit:
             role = "pool/d1"
-            binding = self._manifest(day)[role]
+            binding, generation = self._d1_source_at(day, asof)
             source, source_sha = self._source(day, role, binding, asof)
             if source.get("d1_preparation") is not True or not source.get("native_d1_inputs"):
                 raise ValueError("D1_PREPARATION_SOURCE_NOT_ATTESTED")
@@ -967,6 +1047,26 @@ class WorkflowOwner:
                 payload["calendar_sha256"] = calendar.sha256
             payload["target_date"] = day
             payload["owner_source_sha256"] = source_sha
+            if generation is not None:
+                payload["owner_source_generation"] = generation["generation"]
+                payload["owner_drop_sha256"] = generation["drop_sha256"]
+            previous = self.publications.read(day, kind, slot)
+            if (previous and previous["execution_mode"] == PREPARED_MODE
+                    and aware_timestamp(previous["observed_at"]) <= asof
+                    and previous["payload"].get("calendar_sha256") == payload.get("calendar_sha256")
+                    and previous["payload"].get("target_date") == day):
+                retained = {}
+                prior_refs = previous["payload"].get("retained_lane_publications", {})
+                for lane, rows in previous["payload"]["pools"].items():
+                    if lane not in payload["pools"]:
+                        payload["pools"][lane] = rows
+                        retained[lane] = prior_refs.get(lane, previous["publication_id"])
+                if retained:
+                    payload["retained_lane_publications"] = retained
+                    digest = sha256(json_bytes({"source": digest, "retained_lanes": retained})).hexdigest()
+            if (previous and previous["execution_mode"] == PREPARED_MODE and previous["input_sha256"] == digest
+                    and {k: v for k, v in previous["payload"].items() if k != "prepared_evidence_asof"} == payload):
+                asof = aware_timestamp(previous["observed_at"])
             payload["prepared_evidence_asof"] = asof.isoformat()
             record = self.publications.publish(day, kind, slot, payload, input_sha256=digest,
                 observed_at=asof.isoformat(), mode=PREPARED_MODE, run_id=f"prepared-d1-{digest[:16]}")
@@ -1047,9 +1147,25 @@ class WorkflowOwner:
 
     def _available_overnight_product(self, day, kind, slot, cutoff):
         record = self.publications.read(day, kind, slot)
-        if (record and record["execution_mode"] != "RECOVERY"
-                and aware_timestamp(record.get("executed_at") or record["observed_at"]) <= cutoff):
+        if not record:
+            return None
+        def available(item):
+            return item["execution_mode"] != "RECOVERY" and aware_timestamp(
+                item.get("executed_at") or item["observed_at"]) <= cutoff
+        if available(record):
             return record
+        inspected = {record["publication_id"]}
+        head = self.publications.manifests.active()
+        if head:
+            key = f"{day}/{kind}/{slot}"
+            for snapshot in self.publications.manifests.history(head):
+                identifier = snapshot.references.get(key)
+                if identifier is None or identifier in inspected:
+                    continue
+                inspected.add(identifier)
+                previous = self.publications.read_pinned(snapshot, day, kind, slot)
+                if previous and available(previous):
+                    return previous
         return None
 
     def _overnight_materials(self, active, day, cutoff):
@@ -1201,7 +1317,7 @@ class WorkflowOwner:
                 "composite_publication_id": commit.publication_id, "cannot_confirm": gaps, **SAFE}
 
     def publish_preopen_checkpoint(self, day: str, slot: str, *, asof: datetime, scheduled_for: datetime,
-                                  run_id: str, calendar: SessionCalendar) -> dict:
+                                  run_id: str, calendar: SessionCalendar, verified_asia: str | None = None) -> dict:
         """Publish an exact formal delivery or freeze using durable owner references."""
         day = trade_date(day)
         moment, scheduled = timestamp(asof.isoformat(), day), timestamp(scheduled_for.isoformat(), day)
@@ -1230,7 +1346,8 @@ class WorkflowOwner:
                 refs["formal_delivery"] = delivered["publication_id"]
                 gaps.extend(f"0810:{gap}" for gap in body["cannot_confirm"])
 
-            base = self.publications.read(day, "pool", "d1", publication_id=base_id)
+            base = (self.publications.read(day, "pool", "d1", publication_id=base_id) if base_id
+                    else self._available_overnight_product(day, "pool", "d1", scheduled))
             if (not base or base["execution_mode"] != PREPARED_MODE
                     or base["payload"].get("calendar_sha256") != calendar.sha256
                     or base["payload"].get("target_date") != day):
@@ -1281,13 +1398,16 @@ class WorkflowOwner:
                     refs["workbench"] = board["publication_id"]
                 else:
                     gaps.append("PREOPEN_T1_WORKBENCH_UNBOUND")
-            for key, kind, role in (("materials", "preopen", "0700"), ("market_context", WORKBENCH_KIND, CONTEXT_SLOT)):
-                record = self.publications.read(day, kind, role)
-                if (record and timestamp(record["observed_at"], day) <= moment
-                        and self.product_status(record) in {"READY", "READY_EMPTY"}):
-                    refs[key] = record["publication_id"]
-                else:
-                    gaps.append(f"PREOPEN_{key.upper()}_UNBOUND")
+            materials = self._available_overnight_product(day, "preopen", "0700", scheduled)
+            if materials and materials["execution_mode"] == "NATURAL" and self.product_status(materials) in {"READY", "READY_EMPTY"}:
+                refs["materials"] = materials["publication_id"]
+            else:
+                gaps.append("PREOPEN_MATERIALS_UNBOUND")
+            context = self.publications.read(day, WORKBENCH_KIND, CONTEXT_SLOT, publication_id=verified_asia) if verified_asia else None
+            if context and context["execution_mode"] == "NATURAL" and timestamp(context["observed_at"], day) <= scheduled:
+                refs["market_context"] = context["publication_id"]
+            else:
+                gaps.append("PREOPEN_MARKET_CONTEXT_UNBOUND")
             payload = {"schema": "v4.native_preopen_checkpoint.v1", "checkpoint": slot,
                        "trade_date": day, "calendar_sha256": calendar.sha256,
                        "source_sessions": active, "refs": refs, "lane_counts": counts,
@@ -1323,6 +1443,9 @@ class WorkflowOwner:
         if kind == "preopen":
             if payload.get("schema") == "v4.native_preopen_checkpoint.v1":
                 return "READY" if payload.get("status") == "READY" else "PARTIAL"
+            if record["slot"] == "0700":
+                articles = payload.get("morning_news")
+                return "READY" if isinstance(payload.get("announcements"), list) and isinstance(articles, list) and len(articles) == 3 else "PARTIAL"
             return "READY" if all(value is not None for value in payload.values()) else "PARTIAL"
         if kind == "manager":
             return "READY" if all(

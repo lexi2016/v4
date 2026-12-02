@@ -15,7 +15,7 @@ from v4_core.runner.native_capture import (
 )
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.native_d1 import PREPARED_MODE
-from v4_core.runner.native_market_context import _us_benchmarks
+from v4_core.runner.native_market_context import _asia_quote, _us_benchmarks
 from v4_core.runner.plan import CLAIM_WINDOW, SessionScope, beijing_time
 from v4_core.runner.plan_dispatch import SourceDecision, TaskContext, TaskResult
 from v4_core.runner.plan_dynamic_events import US_CLOSE_BUFFER
@@ -76,6 +76,9 @@ class NativePlanOwners:
             **dict.fromkeys(_OVERNIGHT_SLOTS, self.overnight_checkpoint),
             "evening": self.prepare_evening,
             "review": self.prepare_evening,
+            "d1_late_refresh": self.prepare_evening,
+            "preopen_research": self.execute,
+            "preopen_asia_context": self.verify_asia_context,
             "formal_preopen_publish": self.preopen_checkpoint,
             "preopen_pool_freeze": self.preopen_checkpoint,
             "preopen_market_inputs": self.execute_domains,
@@ -93,6 +96,8 @@ class NativePlanOwners:
         slot = start.strftime("%H%M")
         if task == "hourly_research" and slot in HOURLY_RESEARCH_SLOTS:
             return f"research/{slot}"
+        if task == "preopen_research" and slot == "0700":
+            return "preopen/0700"
         point = (start.hour, start.minute)
         phase = {(9, 25): "main_preopen", (15, 0): "main_stage7"}.get(point, "main_stage")
         if task == phase and point in MAIN_STAGES:
@@ -117,7 +122,7 @@ class NativePlanOwners:
             except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
                 return SourceDecision("BLOCKED", bounded_error_reason(exc))
             return SourceDecision("READY", "NATIVE_US_CLOSE_EXACT_CONTEXT_BOUND", scopes)
-        if task in {"evening", "review", "stage7_carry"}:
+        if task in {"evening", "review", "d1_late_refresh", "stage7_carry"}:
             markets = ("A",) if task == "stage7_carry" else ("A", "HK_CONNECT")
             scopes = tuple(SessionScope(market, day, self.calendar.next_session(market, day).date)
                            for market in markets if self.calendar.session(market, day) is not None)
@@ -135,6 +140,18 @@ class NativePlanOwners:
             if mode != "NATURAL" or start.strftime("%H%M") != "1530" or session is None or session.close_at > start:
                 return SourceDecision("BLOCKED", "A_DAILY_PREFLIGHT_SESSION_OR_MODE_UNBOUND")
             return SourceDecision("READY", "A_DAILY_PREFLIGHT_POST_CLOSE", (SessionScope("A", day, day),))
+        if task == "preopen_asia_context":
+            if mode != "NATURAL" or start.strftime("%H%M") != "0800":
+                return SourceDecision("BLOCKED", "NATIVE_ASIA_CONTEXT_WINDOW_UNBOUND")
+            if not any(self.calendar.session(market, day) for market in ("A", "HK_CONNECT")):
+                return SourceDecision("BLOCKED", "NATIVE_PREOPEN_MARKETS_CLOSED")
+            try:
+                self._asia_context_refs(day, start, now)
+            except LookupError:
+                return SourceDecision("WAITING_INPUT", "NATIVE_0800_JP_KR_CONTEXT_ORIGINAL_UNAVAILABLE")
+            except (OSError, TypeError, ValueError) as exc:
+                return SourceDecision("BLOCKED", bounded_error_reason(exc))
+            return SourceDecision("READY", "NATIVE_0800_JP_KR_CONTEXT_BOUND")
         if (task, start.strftime("%H%M")) in _DOMAIN_PRODUCTS:
             return self._resolve_domains(task, start, now, mode, spec.get("recovery_input"))
         role = self.role(task, start)
@@ -143,6 +160,14 @@ class NativePlanOwners:
         if role.startswith("stage/") and mode != "NATURAL":
             return SourceDecision("BLOCKED", "NATIVE_PLAN_STAGE_RECOVERY_DENIED")
         self.require_scope(self.config, day, roles=frozenset({role}))
+        if role == "preopen/0700":
+            scopes = tuple(SessionScope(market, self.calendar.previous_session(market, day).date, day)
+                           for market in ("A", "HK_CONNECT") if self.calendar.session(market, day))
+            if not scopes:
+                return SourceDecision("BLOCKED", "NATIVE_PREOPEN_MARKETS_CLOSED")
+            if not self.find_staged(self.config, start, roles=frozenset({role})):
+                return SourceDecision("WAITING_INPUT", "NATIVE_0700_ANNOUNCEMENTS_AND_ARTICLES_UNAVAILABLE", scopes)
+            return SourceDecision("READY", "NATIVE_0700_EXACT_MATERIALS_ADMISSION", scopes)
         if role.startswith("research/"):
             return SourceDecision("READY", "NATIVE_EXACT_RESEARCH_ADMISSION")
         markets = ("HK_CONNECT",) if role.endswith("STAGE_1545_1555") else ("A", "HK_CONNECT")
@@ -572,8 +597,8 @@ class NativePlanOwners:
         return f"native:{product}:{body}", f"native:composite:{composite}"
 
     def prepare_evening(self, context: TaskContext) -> TaskResult:
-        expected = {"evening": "1900", "review": "2115"}.get(context.task)
-        if (context.scheduled_for.strftime("%H%M") != expected or not context.session_scopes
+        expected = {"evening": {"1900"}, "review": {"2115"}, "d1_late_refresh": {"2200", "2300"}}.get(context.task, ())
+        if (context.scheduled_for.strftime("%H%M") not in expected or not context.session_scopes
                 or context.execution_mode not in {"NATURAL", "RECOVERY"}):
             return TaskResult("FAILED", reason="NATIVE_D1_PREPARATION_SCOPE_INVALID")
         refs, gaps = [], []
@@ -624,14 +649,77 @@ class NativePlanOwners:
         status = ("PARTIAL" if gaps else "DONE") if refs else "FAILED"
         return TaskResult(status, tuple(dict.fromkeys(refs)), "|".join(gaps)[:500])
 
+    def _asia_context_refs(self, day, scheduled, observed):
+        owner = self.owner_factory(self.config)
+        self.require_scope(self.config, day, roles=frozenset({CONTEXT_ROLE}))
+        snapshot = owner.publications.manifests.active()
+        record = owner.publications.read_pinned(snapshot, day, KIND, CONTEXT_SLOT) if snapshot else None
+        if not record:
+            raise LookupError("NATIVE_0800_CONTEXT_PRODUCT_UNAVAILABLE")
+        cutoff = min(observed, scheduled + CLAIM_WINDOW)
+        captured = timestamp(record["observed_at"], day)
+        if (record["execution_mode"] != "NATURAL" or not scheduled - timedelta(minutes=15) <= captured <= cutoff
+                or captured >= scheduled + CLAIM_WINDOW
+                or record["payload"].get("observation_date") != day):
+            raise LookupError("NATIVE_0800_CONTEXT_TIMING_UNBOUND")
+        binding = owner._manifest(day).get(CONTEXT_ROLE)
+        if not binding:
+            raise LookupError("NATIVE_0800_CONTEXT_INPUT_UNAVAILABLE")
+        original, digest = owner._source(day, CONTEXT_ROLE, binding, cutoff)
+        if digest != record["input_sha256"]:
+            raise ValueError("NATIVE_0800_CONTEXT_INPUT_SHA_MISMATCH")
+        published, retained = record["payload"].get("asia", {}), original.get("asia", {})
+        for code in ("^N225", "^KS11"):
+            if code not in published or code not in retained:
+                raise LookupError("NATIVE_0800_JP_KR_CONTEXT_INCOMPLETE")
+            verified = _asia_quote(owner.inputs / day / "staged", day, code, retained[code], cutoff)
+            if verified != published[code]:
+                raise ValueError("NATIVE_0800_JP_KR_ORIGINAL_MISMATCH")
+        return self._refs({**record, "composite_publication_id": snapshot.publication_id},
+                          f"workbench/{CONTEXT_SLOT}:{day}", mode="NATURAL")
+
+    def verify_asia_context(self, context: TaskContext) -> TaskResult:
+        if context.execution_mode != "NATURAL" or context.scheduled_for.strftime("%H%M") != "0800":
+            return TaskResult("FAILED", reason="NATIVE_ASIA_CONTEXT_WINDOW_UNBOUND")
+        try:
+            refs = self._asia_context_refs(context.execution_date, context.scheduled_for, self.clock())
+        except (LookupError, OSError, TypeError, ValueError) as exc:
+            return TaskResult("FAILED", reason=bounded_error_reason(exc))
+        return TaskResult("DONE", refs)
+
+    def _preopen_asia_ref(self, day, cutoff, publications):
+        if self.ledger is None:
+            return None
+        try:
+            event = self.ledger.read(day)["events"]["fixed:0800:preopen_asia_context"]
+            attempt = event["attempts"][-1]
+            if (event["state"] != "DONE" or attempt["execution_mode"] != "NATURAL"
+                    or attempt["status"] != "DONE"
+                    or aware_timestamp(attempt["completed_at"]) > cutoff):
+                return None
+            product, composite = attempt["refs"]
+            prefix = f"native:workbench/{CONTEXT_SLOT}:{day}:"
+            identifier = product.removeprefix(prefix)
+            composite_id = composite.removeprefix("native:composite:")
+            if (not product.startswith(prefix) or not composite.startswith("native:composite:")
+                    or not SHA256.fullmatch(identifier) or not SHA256.fullmatch(composite_id)):
+                return None
+            snapshot = publications.manifests.resolve(composite_id)
+            record = publications.read_pinned(snapshot, day, KIND, CONTEXT_SLOT)
+            return identifier if record and record["publication_id"] == identifier else None
+        except (IndexError, KeyError, OSError, PlanConflict, ValueError):
+            return None
+
     def preopen_checkpoint(self, context: TaskContext) -> TaskResult:
         slot = {"formal_preopen_publish": "0810", "preopen_pool_freeze": "0850"}.get(context.task)
         if context.execution_mode != "NATURAL" or slot is None:
             return TaskResult("FAILED", reason="NATIVE_PREOPEN_CHECKPOINT_PROVENANCE_INVALID")
         owner = self.owner_factory(self.config)
         try:
+            asia = self._preopen_asia_ref(context.execution_date, context.scheduled_for, owner.publications)
             outcome = owner.publish_preopen_checkpoint(context.execution_date, slot, asof=self.clock(),
-                scheduled_for=context.scheduled_for, run_id=context.attempt_id, calendar=self.calendar)
+                scheduled_for=context.scheduled_for, run_id=context.attempt_id, calendar=self.calendar,
+                verified_asia=asia)
             refs = self._refs(outcome, f"preopen/{slot}:{context.execution_date}", mode="NATURAL")
         except (OSError, ValueError, TypeError, KeyError) as exc:
             return TaskResult("FAILED", reason=bounded_error_reason(exc))

@@ -1,4 +1,5 @@
 from datetime import datetime
+from copy import deepcopy
 from hashlib import sha256
 
 import pytest
@@ -127,6 +128,53 @@ def test_archived_calendar_pin_does_not_override_a_real_intervening_session(pinn
                             {"trade_date": "2026-12-02", "is_session": True}]}
     with pytest.raises(ValueError, match="D1_MARKET_CALENDAR_SESSION_MISMATCH"):
         authority_bound_prior("2026-12-02", "A", claimed, pinned_calendar)
+
+
+def test_late_d1_worker_extends_owner_generation_and_keeps_verified_lanes(capture_home, pinned_calendar):
+    cfg = config(capture_home)
+    owner = WorkflowOwner(cfg)
+    decision = [at(PRIOR, "19:00")]
+    ledger = PlanLedger(cfg.logs_dir / "d1-generations")
+    original = binding()
+    original["calendars"] = {key: {**next_market_session_binding(PRIOR, market, pinned_calendar),
+                                    "source_sha256": proof * 64}
+                             for key, market, proof in (("A", "A", "8"), ("HK", "HK_CONNECT", "9"))}
+    evening = deepcopy(original)
+    evening["lanes"].pop("hk_connect_pool")
+    assert admit_d1(owner, TARGET, decision[0], evening)["d1_generation"] == 1
+    adapters = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: decision[0], ledger=ledger)
+    worker = PlanDispatcher(ledger, clock=lambda: decision[0], release_sha256=RELEASE,
+                            resolve_source=adapters.resolve_source, owners=adapters.tasks)
+    first = worker.tick()["events"][f"{PRIOR}/fixed:1900:evening"]
+    before = owner.publications.read(TARGET, "pool", "d1")
+    assert f"native:pool/d1:{TARGET}:{before['publication_id']}" in first["refs"]
+    assert "hk_connect_pool" not in before["payload"]["pools"]
+
+    decision[0] = at(PRIOR, "22:00")
+    # The later bound owner drop adds HK and does not replace the independently verified A lane.
+    late = deepcopy(original)
+    late["lanes"].pop("a_share_main_pool")
+    receipt = admit_d1(owner, TARGET, decision[0], late)
+    assert receipt["d1_generation"] == 2
+    refreshed = worker.tick()["events"][f"{PRIOR}/fixed:2200:d1_late_refresh"]
+    after = owner.publications.read(TARGET, "pool", "d1")
+    assert f"native:pool/d1:{TARGET}:{after['publication_id']}" in refreshed["refs"]
+    assert after["publication_id"] != before["publication_id"]
+    assert after["payload"]["owner_drop_sha256"] == receipt["sha256"]
+    assert after["payload"]["retained_lane_publications"]["a_share_main_pool"] == before["publication_id"]
+    assert after["payload"]["pools"]["a_share_main_pool"] == before["payload"]["pools"]["a_share_main_pool"]
+    assert len(after["payload"]["pools"]["hk_connect_pool"]["rows"]) == 100
+    cutoff = at(PRIOR, "21:15")
+    assert owner.source_digest(TARGET, "pool/d1", asof=cutoff) == before["payload"]["owner_source_sha256"]
+    assert owner._available_overnight_product(TARGET, "pool", "d1", cutoff) == before
+
+    decision[0] = at(PRIOR, "23:00")
+    unchanged = worker.tick()["events"][f"{PRIOR}/fixed:2300:d1_late_refresh"]
+    assert f"native:pool/d1:{TARGET}:{after['publication_id']}" in unchanged["refs"]
+    decision[0] = at(TARGET, "08:10")
+    worker.tick()
+    delivery = owner.publications.read(TARGET, "preopen", "0810")
+    assert delivery["payload"]["refs"]["d1"] == after["publication_id"]
 
 
 def test_holiday_split_and_unbound_pool_is_not_manufactured(capture_home, pinned_calendar):

@@ -7,9 +7,13 @@ from test_v4_act032p_d1_chain import RELEASE, admit_d1, at, config, stage_drop
 from test_v4_act032p_session_calendar import pinned_calendar
 
 from v4_core.contracts.workflows import SAFE
+from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, KIND
+from v4_core.runner.native_capture import REAL_CAPTURE
+from v4_core.runner.native_market_context import _asia_quote
 from v4_core.runner.plan_dispatch import PlanDispatcher
 from v4_core.runner.plan_ledger import PlanLedger
 from v4_core.runner.plan_native_owner import NativePlanOwners
+from v4_core.runner.state import json_bytes
 from v4_core.runner.workflow_owner import WorkflowOwner
 
 
@@ -20,6 +24,50 @@ def start(capture_home, calendar, now):
     worker = PlanDispatcher(ledger, clock=lambda: now[0], release_sha256=RELEASE,
                             resolve_source=adapters.resolve_source, owners=adapters.tasks)
     return WorkflowOwner(cfg), worker
+
+
+def test_independent_0700_and_0800_events_require_exact_originals(capture_home, pinned_calendar):
+    now = [at(TARGET, "07:00")]
+    owner, worker = start(capture_home, pinned_calendar, now)
+    morning_key = f"{TARGET}/fixed:0700:preopen_research"
+    assert worker.tick()["events"][morning_key]["status"] == "WAITING_INPUT"
+    instant = now[0].isoformat()
+    stage_drop(owner, TARGET, "preopen/0700", {
+        "observed_at": instant, "source_timestamp": instant, "announcements": [],
+        "morning_news": [{"title": f"Article {i}"} for i in range(3)],
+    })
+    assert worker.tick()["events"][morning_key]["status"] == "DONE"
+    assert owner.publications.read(TARGET, "preopen", "0700")["execution_mode"] == "NATURAL"
+
+    now[0] = at(TARGET, "08:00")
+    asia_key = f"{TARGET}/fixed:0800:preopen_asia_context"
+    assert worker.tick()["events"][asia_key]["status"] == "WAITING_INPUT"
+    stamp = now[0].isoformat()
+    folder = owner.inputs / TARGET
+    staged = folder / "staged"
+    references = {}
+    for code, zone in (("^N225", "Asia/Tokyo"), ("^KS11", "Asia/Seoul")):
+        chart = json_bytes({"chart": {"result": [{"meta": {"symbol": code, "exchangeTimezoneName": zone,
+             "regularMarketTime": int(now[0].timestamp()), "regularMarketPrice": 102, "chartPreviousClose": 100}}]}})
+        digest = sha256(chart).hexdigest()
+        (staged / f"{digest}.json").write_bytes(chart)
+        references[code] = {"path": f"{digest}.json", "sha256": digest, "recorded_at": stamp,
+                            "source_url": f"https://query1.finance.yahoo.com/v8/finance/chart/{code}"}
+    raw = json_bytes({"role": CONTEXT_ROLE, "trade_date": TARGET, "capture_mode": REAL_CAPTURE,
+                      "observed_at": stamp, "source_timestamp": stamp, "asia": references, **SAFE})
+    digest = sha256(raw).hexdigest()
+    relative = f"inbox/payloads/{digest}.json"
+    (folder / relative).write_bytes(raw)
+    source = owner._manifest_data(TARGET)
+    source["sources"][CONTEXT_ROLE] = {"path": relative, "sha256": digest}
+    (folder / "manifest.json").write_bytes(json_bytes(source))
+    published = owner.publications.publish(TARGET, KIND, CONTEXT_SLOT,
+        {"observation_date": TARGET, "asia": {code: _asia_quote(staged, TARGET, code, ref, now[0])
+                                            for code, ref in references.items()}, **SAFE},
+        input_sha256=digest, observed_at=stamp, mode="NATURAL", run_id="controlled-0800-owner")
+    finished = worker.tick()["events"][asia_key]
+    assert finished["status"] == "DONE"
+    assert finished["refs"][0] == f"native:workbench/{CONTEXT_SLOT}:{TARGET}:{published['publication_id']}"
 
 
 def stage_research(owner, day, clock):
