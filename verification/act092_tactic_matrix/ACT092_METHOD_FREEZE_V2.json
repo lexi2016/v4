@@ -1,0 +1,120 @@
+{
+  "task": "ACT-092",
+  "baseline_commit": "e8f023366819fa73cd409c2eb95337b0c79e1ccb",
+  "scope": {
+    "type": "D",
+    "role_writer": "evo_writer",
+    "role_independent_review": "evo_fit_review",
+    "worktree": "/Users/lexi/.codex/worktrees/act092-v4-2-regime-habit-matrix",
+    "writable_source": "verification/act092_tactic_matrix",
+    "forbidden": [
+      "ACT086 V1 originals except before/after SHA",
+      "ACT086 forward journals",
+      "any 2024-2026 market prices or statuses",
+      "any production or order path"
+    ]
+  },
+  "dispatch": {
+    "file_id": "1JsBt_iR7shrmE1HY7yk0kxokayc35vpj4f9iAWCoHyY",
+    "revision_id": "AHj4eMQW2OZgTTuKNHmg1ivFnVkuwPWb-oYcP402s0EVHRUUuiMsA0qI4R9_9GfNfPsxRzzxFmRc5Zzf3jdAIWuuSpuMovaAbwSN9I5kmZE",
+    "local_text_sha256": "ab9f7ed11356a6727054ee270cbb961cbe84550db789efb032fa50f4a9ebad8d",
+    "latest_user_overrides": [
+      "ACT-092 numbering",
+      "STATIC_ELITE_REGIME added to Part B",
+      "No historical ST filtering",
+      "No PIT preflight block; exact prior 4,451-security source and static L2"
+    ]
+  },
+  "sources": {
+    "act090_sha256": "00889543ee7675eec0b67c3b80e9b3c713b3f5e593a73edfa8e60ceb68e78e70",
+    "act091_sha256": "079a1b7010afc6d307da885ba07353b205a8e2d6ba11a24cedcfe71da50f41dc",
+    "dot_sha256": "bfba6cddd5e15c4c0cd937750d0ed9988ea09a271fb188beb3175ac1e68cf4a5",
+    "native_4451_prefix_expected_bytes": 416898976,
+    "status_policy": "No ST data consumed, no ST-based selection or exclusions; native market & Dot lineage only"
+  },
+  "frozen_v1_sha256": {
+    "mechanical": "901807c86a75f931c89783eaf1fa1bfbdefb6fa40d5873a908fbd12c7479b42c",
+    "recorder": "b5a2fad5d7c21bd231afd9f93827b82076cefab2b827a5a5a84635c073cc663e",
+    "manifest": "efa2c445a71202d9a21f5975446353ceafd1ca35c05d5363aa2f8ae77a24fdba"
+  },
+  "guards": {
+    "RESEARCH_ONLY": true,
+    "S_FIT": 0,
+    "B_FIT": 0,
+    "PRODUCTION_ALLOWED": false,
+    "orders_sent": false,
+    "max_price_date": 20231229,
+    "historical_st_filter": false,
+    "pit_preflight": false
+  },
+  "a": {
+    "window": [
+      20190102,
+      20231229
+    ],
+    "tactics": [
+      "T06",
+      "T03",
+      "T01",
+      "T04",
+      "T09",
+      "T07A"
+    ],
+    "fee_bp": 40,
+    "temperature_boundaries": [
+      "0.20",
+      "0.3491",
+      "0.5546"
+    ],
+    "high_role": "observation only",
+    "eligibility": "Original frozen confirmed ACT082 tactic flags before R2/golden, known R1 W>Y and clear original V01, amount20 [50m,200m), Shanghai/Shenzhen main and ChiNext. No historical ST status filter or PIT preflight.",
+    "evaluation": "Each multi-hit stock is independently eligible for each confirmed tactic. D+1 open and executable nominal D+10 close, same-day exact prior All-A, equal eligible realized trades within a D; aggregate D equally.",
+    "static_controls": [
+      "V4.2-IND",
+      "V4.2-TIE-HABIT"
+    ],
+    "feature_bins": "dispatch amplitude & 750-day rank & big yang 20 & mature 60 support",
+    "industry_sample_min_total": 30
+  },
+  "b": {
+    "window": [
+      20200117,
+      20231229
+    ],
+    "fees_round_trip_bp": [
+      20,
+      40
+    ],
+    "fees_buy_sell_bp": {
+      "20": [
+        5,
+        15
+      ],
+      "40": [
+        10,
+        30
+      ]
+    },
+    "slots": 10,
+    "l2_cap": 3,
+    "static_arms": [
+      "STATIC_IND_BASE",
+      "STATIC_TIE_HABIT",
+      "STATIC_ELITE_REGIME"
+    ],
+    "dynamic_arm": "DYNAMIC_REGIME_SEASON_ROUTER",
+    "availability": "Prior calendar years, signal AND actual outcome maturity/exit and matched benchmark availability < Jan 1 current year",
+    "groups": "Exact D-close calendar season x temperature. HIGH barred; no matching past realized cell means no new selection. Allow one if only one historical tactic supported.",
+    "rank": "For each exact cell, top two tactics by prior mean same-day paired daily excess at 40bp. Tactic ordinal resolves exact tie. Once selected, each tactic chooses prior best prespecified amplitude bin/ANY x one other known dispatch habit-bin/ANY; use at least one paired matured day and record n; exact tie favors less restrictive and deterministic fixed order. Same rulebook for both fee cases.",
+    "time": "No dynamic trade before evaluation start; existing static controls carry inherited positions/state. Preserve original execution for static and dynamic 10-slot accounting, except intended routing.",
+    "status_policy": "No historical ST status filter or PIT preflight; static exact ancestors and dynamic use respective frozen/defined candidate eligibility."
+  },
+  "delivery": [
+    "ACT092_TACTIC_REGIME_HABIT_MATRIX_20261202.json",
+    "ACT092_TACTIC_REGIME_HABIT_SUMMARY_20261202.md"
+  ],
+  "pass_signal": "ACT092_REVIEW_PASS",
+  "stop_rule": "Hash mismatch, out-of-bounds read, lookahead, incomplete material requirement or unresolved independent defect blocks a complete PASS claim.",
+  "method_revision": 2,
+  "supersedes_method_sha256": "c2947bed05b4b8a261a98e241252e67a40b1a73005f7184fed94574f2ff0ab2e"
+}
