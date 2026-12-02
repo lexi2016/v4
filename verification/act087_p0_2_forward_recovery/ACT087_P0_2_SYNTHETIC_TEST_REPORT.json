@@ -1,0 +1,83 @@
+{
+  "task": "ACT-087-P0-2",
+  "release_version": "ACT086_FORWARD_RECORDER_V1_1",
+  "status": "PASS",
+  "tests_passed": 14,
+  "tests_total": 14,
+  "original_v1_fixture_sha256": "7e11cde159504bdfc76209f1c67cd64b7a7f61bdc05a37279845dd3c161a5be4",
+  "recorder_source_sha256": "9957bae5e87df968ce82531b863ede01a159f17182ebdfc3efc7e37dd25d2ff2",
+  "synthetic_only": true,
+  "isolation": {
+    "history_market_bytes": 0,
+    "historical_strategy_invocations": 0,
+    "real_ledger_reads": 0,
+    "real_ledger_writes": 0,
+    "external_downloads": 0
+  },
+  "guards": {
+    "RESEARCH_ONLY": true,
+    "S_FIT": 0,
+    "B_FIT": 0,
+    "PRODUCTION_ALLOWED": false,
+    "buy_gate_updated": false,
+    "orders_sent": false
+  },
+  "tests": [
+    {
+      "test": "test_amount_star_tags_j_and_ties",
+      "status": "PASS"
+    },
+    {
+      "test": "test_book_exact_exit_one_and_r2_open_deferral",
+      "status": "PASS"
+    },
+    {
+      "test": "test_date_gate_has_no_backfill_or_pre_close",
+      "status": "PASS"
+    },
+    {
+      "test": "test_denominator_and_tracker_database_isolation",
+      "status": "PASS"
+    },
+    {
+      "test": "test_nested_match_timestamp_cannot_exceed_execution_bundle",
+      "status": "PASS"
+    },
+    {
+      "test": "test_owner_feature_math_800_window_synthetic",
+      "status": "PASS"
+    },
+    {
+      "test": "test_raw_price_gap_keeps_candidate_record",
+      "status": "PASS"
+    },
+    {
+      "test": "test_same_auction_price_before_order_and_round_lot",
+      "status": "PASS"
+    },
+    {
+      "test": "test_unknown_execution_does_not_invent_book",
+      "status": "PASS"
+    },
+    {
+      "test": "test_T10_persistent_fail_closed",
+      "status": "PASS"
+    },
+    {
+      "test": "test_T11_append_only_recovery",
+      "status": "PASS"
+    },
+    {
+      "test": "test_T12_legacy_snapshot_to_cross_year",
+      "status": "PASS"
+    },
+    {
+      "test": "test_T13_illegal_rollover_fail_closed",
+      "status": "PASS"
+    },
+    {
+      "test": "test_T14_three_clocks_and_unexited_exposure",
+      "status": "PASS"
+    }
+  ]
+}
