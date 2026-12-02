@@ -22,6 +22,7 @@ REPLACEMENTS = {
         "workbench-host/bootstrap.mjs",
         "workbench-host/kb-single-stock.mjs",
         "workbench-host/dot/shell/workbench.local.mjs",
+        "workbench-host/dot/shell/formula-daily-chart.mjs",
         "workbench-host/dot/shell/perfect-pattern-left.mjs",
     )
 }

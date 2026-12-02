@@ -144,3 +144,54 @@ def test_unbound_workbench_day_preserves_legacy_score_without_claiming_formula_g
         assert history["count"] == 1 and history["days"][0]["revision"] == "sqlite-current"
         for bad_date in ("2026-02-30", "20261123"):
             assert client.get(f"{BASE}/days/{bad_date}").status_code == 404
+
+
+def test_sqlite_compat_never_echoes_an_unknown_revision_and_hashes_visible_scores(tmp_path):
+    from v4_core.api.routes_sse import build_cold_start_workbench_event
+
+    app = create_app(V4Config.from_env(tmp_path))
+    store = app.state.store
+    symbol = "000001.SZ"
+    common = {"trade_date": SOURCE, "symbol": symbol, "open": 9, "high": 11, "low": 8, "close": 10}
+    store.upsert_daily_bars([{**common, "market": "A", "volume": 100, "amount": 1000, "pre_close": 9}])
+    store.save_top200(SOURCE, [{**common, "rank": 1, "name": symbol, "pct_chg": 1, "amount": 1000,
+                               "daily_gain_rank_eligibility": 1, "historical_pit": 0}])
+
+    def save(hold, action):
+        store.save_workbench_scores(SOURCE, [{
+            "trade_date": SOURCE, "symbol": symbol, "selection_group": "192", "rule_version": "legacy",
+            "score": 25, "action": action, "status": "READY", "detail_json": json.dumps({"hold_score": {"score": hold}}),
+        }])
+
+    path = f"{BASE}/days/{SOURCE}"
+    chart_path = f"{path}/formula-daily-k/{symbol}"
+    save(1, "WATCH_ONLY")
+    with TestClient(app) as client:
+        before = client.get(path).json()
+        old_chart = client.get(chart_path).json()
+        old_sse = build_cold_start_workbench_event(store, SOURCE)
+        save(4, "WATCH_ONLY")
+        after_hold = client.get(path).json()
+        after_chart = client.get(chart_path).json()
+        after_sse = build_cold_start_workbench_event(store, SOURCE)
+        assert before["generation"] != after_hold["generation"]
+        assert old_chart["generation"] != after_chart["generation"]
+        assert after_chart["score"]["hold_score"]["score"] == 4
+        assert old_sse["id"] != after_sse["id"]
+        assert old_sse["data"]["generation"] == before["generation"]
+        assert after_sse["data"]["generation"] == after_hold["generation"]
+        assert before["numeric_manifest"]["sha256"] != after_hold["numeric_manifest"]["sha256"]
+        save(4, "OBSERVE_ONLY")
+        after_action = client.get(path).json()
+        assert after_hold["generation"] != after_action["generation"]
+        assert client.get(path + "/versions").json()["current"]["generation"] == after_action["generation"]
+        suffixes = ("", "/top200", "/charts", "/projections", "/context", "/observations", "/versions", "/v192",
+                    f"/formula-daily-k/{symbol}", f"/company/{symbol}", f"/f10/{symbol}", f"/single-research/{symbol}")
+        for suffix in suffixes:
+            current = client.get(path + suffix, params={"revision": "sqlite-current"})
+            assert current.status_code == 200, suffix
+            assert current.json()["revision"] == "sqlite-current", suffix
+            for revision in ("f" * 64, after_action["generation"]):
+                unknown = client.get(path + suffix, params={"revision": revision})
+                assert unknown.status_code == 404, suffix
+                assert "WORKBENCH_REVISION_NOT_MATERIALIZED" in unknown.json()["detail"], suffix

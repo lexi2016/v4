@@ -6,6 +6,7 @@ import json
 
 from fastapi import APIRouter, HTTPException, Query
 
+from v4_core.api.routes_workbench import require_current_workbench_revision
 from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.read_models.workbench_native import KIND, bind_workbench, read_workbench, top200_view
 from v4_core.contracts.publication import trade_date
@@ -49,8 +50,7 @@ def build_top200_router(store: V4Store, publication_index=None) -> APIRouter:
                 return {"source_date": source_date, "status": "CANNOT_CONFIRM_NOT_MATERIALIZED",
                         "top200": [], "RESEARCH_ONLY": True, "production_allowed": False,
                         "buy_gate_updated": False, "orders_sent": False}
-        if revision is not None and revision != "sqlite-current":
-            raise HTTPException(404, f"TOP200_REVISION_NOT_MATERIALIZED:{source_date}")
+        current_revision = require_current_workbench_revision(source_date, revision)
         rows = store.get_top200(source_date)
         if not rows:
             raise HTTPException(status_code=404, detail=f"TOP200_NOT_PUBLISHED:{source_date}")
@@ -74,7 +74,7 @@ def build_top200_router(store: V4Store, publication_index=None) -> APIRouter:
         return {
             "source_date": source_date,
             "data_date": compact_date,
-            "revision": revision,
+            "revision": current_revision,
             "source_generation": digest,
             "input_sha256": digest,
             "numeric_manifest": {"path": f"v4_core://top200/{source_date}/numeric_manifest.json", "sha256": digest},

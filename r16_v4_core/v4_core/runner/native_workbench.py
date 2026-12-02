@@ -342,7 +342,7 @@ def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
     symbols = coverage["symbols"] if automatic else {row["symbol"] for row in rows}
     close_reference = {symbol: close_reference[symbol] for symbol in symbols if symbol in close_reference}
     if automatic:
-        if ready_groups != FORMULA_LABELS.keys():
+        if not ready_groups or (managed and ready_groups != FORMULA_LABELS.keys()):
             raise ValueError("WORKBENCH_REQUIRED_FORMULA_GROUPS_UNAVAILABLE")
         if not bound_qfq or (not managed and not histories):
             raise ValueError("WORKBENCH_REQUIRED_DISPLAY_ARTIFACTS_UNAVAILABLE:daily_k")
@@ -396,11 +396,24 @@ def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
                     history_gaps[symbol] = str(exc)
                 except (OSError, ValueError):
                     history_gaps[symbol] = f"WORKBENCH_HISTORY_CHECKPOINT_IO_UNAVAILABLE:{symbol}"
-    formula_status = "CANNOT_CONFIRM_NOT_MATERIALIZED"
+    group_evidence = {}
+    for group in FORMULA_LABELS:
+        if group in ready_groups:
+            group_evidence[group] = {
+                "status": "READY" if counts[group] else "READY_EMPTY", "count": counts[group],
+                "source_sha256": refs["formula_evaluation"]["sha256"],
+            }
+        else:
+            group_evidence[group] = {"status": "CANNOT_CONFIRM", "count": None,
+                                     "reason": "WORKBENCH_FORMULA_GROUP_EVIDENCE_UNAVAILABLE"}
     if ready_groups == FORMULA_LABELS.keys():
         formula_status = "READY" if any(counts.values()) else "READY_EMPTY"
+    elif ready_groups:
+        formula_status = "PARTIAL"
+    else:
+        formula_status = "CANNOT_CONFIRM_NOT_MATERIALIZED"
     group_gaps = (["WORKBENCH_REQUIRED_FORMULA_GROUPS_UNAVAILABLE"]
-                  if formula_status == "CANNOT_CONFIRM_NOT_MATERIALIZED" else [])
+                  if set(ready_groups) != set(FORMULA_LABELS) else [])
     if not managed and bound_qfq:
         for symbol in outcomes.keys() & symbols:
             if score := _score_history(day, symbol, verified_histories[symbol], outcomes[symbol][1]):
@@ -415,7 +428,7 @@ def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
     if managed and authority_groups["perfect_pattern"]["risk_status"] != "BOUND":
         group_gaps.append("WORKBENCH_PERFECT_PATTERN_RISK_UNAVAILABLE")
     payload = {"schema": "v4.native_workbench_day.v1", "observation_date": observation, "rows": rows,
-               "group_counts": counts, "formula_group_status": formula_status,
+               "group_counts": counts, "formula_group_status": formula_status, "formula_group_evidence": group_evidence,
                "formula_sha256": APPROVED_FORMULA_SHA256, "top200": top200,
                "d35c_coverage": chart_coverage(coverage, verified_histories, outcomes, marks),
                "security_names": names, "history_sha256": {symbol: digest for symbol, (_, digest) in outcomes.items()},

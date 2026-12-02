@@ -14,13 +14,13 @@ const navigation=document.querySelector('#interactiveChart .chart-nav');if(navig
 const container=add(el('interactiveChart'),'div');container.id='macOriginalRenderer';
 const stat=add(el('interactivePanel'),'section');stat.className='panel';stat.id='macHistoricalStatistics';
 let context=null,current=null,contextSerial=0,completionCallback=null,contextReply=null,activeDay=null,moduleEvents=null,moduleSerial=0,preservedChart=null,foregroundRead=null,marketObservation=null;
-let r2Serial=0,r2Controller=null,skillReviewCleanup=null,top200Serial=0;
+let r2Serial=0,r2Controller=null,skillReviewCleanup=null,top200Serial=0,stockOpenSerial=0;
 let originalReadyObserver=null;
 const singleResearch=installSingleResearch({loadDetails:loadSingleDetails});
 el('stockList').addEventListener('click',event=>{const symbol=event.target.closest?.('[data-symbol]')?.dataset.symbol;if(symbol&&activeDay?.source_date!=='2026-10-30')return;else if(symbol==='301048.SZ')singleResearch.openSymbol(symbol);else if(symbol)singleResearch.clear()});
 const bridge=makeStockBridge({origin:location.origin,basePath:'/api/v4/research/a-share',fetcher:fetch,loadProjection,container,eventTarget:window});
 const original=bridge.OriginalFullChart;
-window.OriginalFullChart={...original,clear(){cancelOriginalReady();++r2Serial;r2Controller?.abort();r2Controller=null;if(skillReviewCleanup){skillReviewCleanup();skillReviewCleanup=null}original.clear();current=null;context=null;stat.replaceChildren();if(!activeDay){++contextSerial;contextReply=null;el('marketCards').textContent='跨市场来源尚未与所选日期绑定';}else paintContext();},
+window.OriginalFullChart={...original,clear(){cancelOriginalReady();++stockOpenSerial;++r2Serial;r2Controller?.abort();r2Controller=null;if(skillReviewCleanup){skillReviewCleanup();skillReviewCleanup=null}original.clear();current=null;context=null;stat.replaceChildren();if(!activeDay){++contextSerial;contextReply=null;el('marketCards').textContent='跨市场来源尚未与所选日期绑定';}else paintContext();},
   setWindow(value){if(!current?.r2)return original.setWindow(value);const w=frame.contentWindow;if(!w?.setOriginalWindow||!w.RESEARCH_PANEL_STATE)throw Error('ORIGINAL_RENDERER_NOT_READY');if(value!=='all'&&(!Number.isSafeInteger(value)||value<1))throw Error('INVALID_RENDERER_WINDOW');w.setOriginalWindow(value==='all'?0:value,w.RESEARCH_PANEL_STATE.rows.length)},
   setStock(value){if(!current?.r2)return original.setStock(value);if(value!==current.projection)throw Error('RENDERER_CONTEXT_UNBOUND');return this.setWindow(120)}};
 const frame=original.bind();frame.style.height="460px";
@@ -213,6 +213,7 @@ frame.addEventListener('load',()=>whenOriginalReady((w,child)=>{if(!child.getEle
 window.StockPanelHost={
   clearCompany(){singleResearch.clear();if(activeDay?.formula_groups)el('kbSingleResearch').hidden=true;setCompanyContext(null);renderCompanyStatus(document,'IDLE');},
   async open(day,row,selectedGroup,{renderChart=true}={}){
+    const mine=++stockOpenSerial;
     if(day.ruleset_id==='ZGE_SKILL_DAILY_CANDIDATES_R2')return openSkill(day,row,selectedGroup);
     const own=Object.entries(row.group_states).filter(([,v])=>v==='TRUE').map(([g])=>g);
     const group=row.v192_assets?'v192':own.includes(selectedGroup)?selectedGroup:own[0];
@@ -229,25 +230,31 @@ window.StockPanelHost={
       return {status:'NOT_MATERIALIZED',reason:'同日原式图未物化',context};
     }
     let coverage=el('macScopeCoverage');if(!coverage){coverage=document.createElement('p');coverage.id='macScopeCoverage';coverage.className='counts';document.querySelector('.source-note').append(coverage);}coverage.textContent=`当前已交付候选 ${day.scope_count} 条；原处理 ${day.original_processed_count} 条，未交付台账行不在本页展示。`;
-    const bundle=await bridge.open(context,{render:true,...(row.v192_assets?{v192:row.v192_assets}:{})});current=bundle;context=bundle.context;el('fullCoverage').textContent=`${bundle.projection.data.rows.length}行原式51变量/22绘图 · 来源日${context.source_date} · 统计manifest ${bundle.numeric_manifest.sha256.slice(0,12)}`;if(selectedGroup==='v192'){stat.replaceChildren();add(stat,'h3','v1.9.2候选 · 历史统计');add(stat,'p','同定义D+2/D+5统计未接入；原四组统计请切回对应组查看。')}else showStatistics(bundle);return bundle;
+    const bundle=await bridge.open(context,{render:false,...(row.v192_assets?{v192:row.v192_assets}:{})});
+    if(mine!==stockOpenSerial||!sameWorkbenchIdentity(activeDay,day))return;
+    current=bundle;context=bundle.context;original.setStock(bundle.projection);el('fullCoverage').textContent=`${bundle.projection.data.rows.length}行原式51变量/22绘图 · 来源日${context.source_date} · 统计manifest ${bundle.numeric_manifest.sha256.slice(0,12)}`;if(selectedGroup==='v192'){stat.replaceChildren();add(stat,'h3','v1.9.2候选 · 历史统计');add(stat,'p','同定义D+2/D+5统计未接入；原四组统计请切回对应组查看。')}else showStatistics(bundle);return bundle;
   },
   async paintTop200(){
     const bound=activeDay,mine=++top200Serial;if(!bound)return;
+    const notify=result=>window.dispatchEvent(new CustomEvent('v4-workbench-top200-loaded',{
+      detail:{...result,identity:{source_date:bound.source_date,observation_date:bound.observation_date,
+        revision:bound.revision,generation:bound.generation,input_sha256:bound.input_sha256}}
+    }));
     let box=el('macTop200');if(!box){box=document.createElement('details');box.id='macTop200';box.className='evidence-panel';document.querySelector('.source-note').after(box);}
     box.replaceChildren();add(box,'summary','收盘 Top200 · 行业 / 结构分组');
     try{
-      const response=await fetch('/api/v4/research/workbench/days/'+bound.source_date+'/top200?'+new URLSearchParams({revision:companionRevision(bound)}));
+      const response=await fetch('/api/v4/research/workbench/days/'+bound.source_date+'/top200?'+new URLSearchParams({revision:companionRevision(bound)}),{cache:'no-store'});
       const value=await response.json();if(mine!==top200Serial||activeDay!==bound)return;
       if(!response.ok||!companionBound(value,bound))throw Error('读取失败');
       const validated=validateTop200Payload(value,bound.source_date);
-      window.dispatchEvent(new CustomEvent('v4-workbench-top200-loaded',{detail:validated}));
+      notify(validated);
       if(validated.status==='CANNOT_CONFIRM'){add(box,'p','本日 Top200 待核：'+validated.reason);return;}
       if(validated.status==='EMPTY'){add(box,'p','本日 Top200 尚未物化 · CANNOT_CONFIRM');return;}
       add(box,'p',`源日 ${bound.source_date} · 目录 ${value.directory_count} · 正价记录 ${value.positive_price_record_count??value.valid_quote_count} · 当日可排名 ${value.valid_daily_gain_rank_record_count??'待确认'} · 无成交或无有效bar ${value.excluded_nontrading_or_invalid_bar_count??'未知'} · 缺报价 ${value.missing_quote_count} · Top200 ${value.top200_count}。数值结构描述；逐股图审未完成。`);
       for(const [key,title]of [['previous_session','前一交易日冻结候选覆盖'],['same_day','同日事后对照']]){const c=value.comparison?.[key];if(c)add(box,'p',`${title} · ${c.source_date} · ${c.hits??'待核'}/${c.candidate_count??'待核'}候选，Top榜 ${c.hits??'待核'}/${c.top_count}。事前可得性待证；图审名单未完成。`);}
       for(const [axis,title] of [['industry','行业'],['structure','结构'],['theme','题材（多标签）']]){const group=add(box,'details');add(group,'summary',title);for(const row of value.statistics?.[axis]??[])add(group,'p',`${row.label} · Top200 ${row.top200_count} · 同范围可计算 ${row.members_with_valid_quote}`);}
       if(validated.status==='PARTIAL')add(box,'p',`仅接入 ${validated.count}/200 行；Top200 列表标记为部分。`);
-    }catch(error){if(mine===top200Serial&&activeDay===bound){window.dispatchEvent(new CustomEvent('v4-workbench-top200-loaded',{detail:{status:'CANNOT_CONFIRM',source_date:bound.source_date,rows:[],count:0,reason:error.message}}));add(box,'p','本日 Top200 待确认：'+error.message);}}
+    }catch(error){if(mine===top200Serial&&activeDay===bound){notify({status:'CANNOT_CONFIRM',source_date:bound.source_date,rows:[],count:0,reason:error.message});add(box,'p','本日 Top200 待确认：'+error.message);}}
   },
   paintContext,
   paintClassificationCoverage(day){let line=el('macClassificationCoverage');if(!line){line=document.createElement('p');line.id='macClassificationCoverage';line.className='counts';document.querySelector('.source-note').append(line);}const counts=day.classification_identity_counts??{};line.textContent='分类代码+名称 '+(counts.BOUND_EXACT_CODE_NAME??0)+'/'+day.scope_count+' · 冲突 '+(counts.IDENTITY_CONFLICT_NAME??0)+' · '+day.classification_status;},

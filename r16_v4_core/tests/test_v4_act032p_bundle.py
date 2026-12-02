@@ -38,7 +38,8 @@ def bundle_input(tmp_path):
         shutil.copytree(ROOT / subtree, repo / "r16_v4_core" / subtree,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     overlays = {}
-    originals = {f"rollout/dist/file-{i}.js": f"frozen-{i}".encode() for i in range(43)}
+    unmodified_static_count = BUILDER["BASELINE_COUNT"] - 3 - len(BUILDER["REPLACEMENTS"])
+    originals = {f"rollout/dist/file-{i}.js": f"frozen-{i}".encode() for i in range(unmodified_static_count)}
     originals.update({
         "rollout/dist/index.html": b'<html><script type="module" src="/assets/plan-fixture.js"></script></html>',
         "rollout/dist/assets/plan-fixture.js": b"const fixture = true;",
@@ -66,7 +67,7 @@ def bundle_input(tmp_path):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_bytes(raw)
     frozen = folder / "032O.json"
-    frozen_pin = wire(frozen, {"commit": BUILDER["BASELINE_COMMIT"], "current_static_count": 50,
+    frozen_pin = wire(frozen, {"commit": BUILDER["BASELINE_COMMIT"], "current_static_count": BUILDER["BASELINE_COUNT"],
                               "files": {name: {"after_sha256": sha256(raw).hexdigest()} for name, raw in originals.items()}})
     calendar = folder / "calendar.json"
     calendar_pin = wire(calendar, {

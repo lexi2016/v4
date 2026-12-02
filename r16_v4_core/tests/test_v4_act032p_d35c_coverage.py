@@ -147,18 +147,24 @@ def test_composite_without_attested_pattern_does_not_reuse_valid_latest(home, tm
         assert original.status_code == 404
 
 
-@pytest.mark.parametrize(("zero_evidenced", "status"), [(False, "CANNOT_CONFIRM_NOT_MATERIALIZED"), (True, "READY")])
+@pytest.mark.parametrize(("zero_evidenced", "status"), [(False, "PARTIAL"), (True, "READY")])
 def test_formula_positive_group_survives_verified_zero(home, zero_evidenced, status):
     product = _close_input()
     product["rows"][-1]["group_states"]["pb2_confirm"] = "FALSE"
     if zero_evidenced:
         product["source_refs"]["formula_evaluation"]["group_counts"] = {"b23_entry": 1, "pb2_confirm": 0}
+    _prepare_d35c(home, product, {STOCK})
     _materialize(home, _stage(home, product))
     with TestClient(create_app(config=home, default_ui_compat=True)) as client:
         day = client.get(WORKBENCH).json()
-    assert day["formula_groups"]["status"] == status
-    assert [row["symbol"] for row in day["rows"]] == ([STOCK] if zero_evidenced else [])
-    assert day["formula_groups"]["group_counts"]["pb2_confirm"] == (0 if zero_evidenced else None)
+        chart = client.get(f"{WORKBENCH}/formula-daily-k/{STOCK}", params={"revision": day["revision"]}).json()
+    groups = day["formula_groups"]
+    assert groups["status"] == status
+    assert [row["symbol"] for row in day["rows"]] == [STOCK]
+    assert groups["group_counts"] == {"b23_entry": 1, "pb2_confirm": 0 if zero_evidenced else None}
+    assert groups["group_evidence"]["b23_entry"]["status"] == "READY"
+    assert groups["group_evidence"]["pb2_confirm"]["status"] == ("READY_EMPTY" if zero_evidenced else "CANNOT_CONFIRM")
+    assert chart["original_marks"]["status"] == "READY"
 
 
 def test_declared_zero_cannot_replace_absent_row_evidence(home):

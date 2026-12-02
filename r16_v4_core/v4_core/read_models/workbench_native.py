@@ -77,19 +77,53 @@ def day_identity(record, binding=None):
     return {**identity, **binding.identity()} if binding else identity
 
 
+def _read_formula_group_evidence(payload):
+    """Bind each visible group to its own verified count and evaluator digest."""
+    digest = payload["source_refs"].get("formula_evaluation", {}).get("sha256")
+    stored = payload.get("formula_group_evidence")
+    counts = payload["group_counts"]
+    membership = {group: 0 for group in FORMULA_LABELS}
+    for row in payload["rows"]:
+        states = row.get("group_states")
+        if isinstance(states, dict):
+            for group in membership:
+                membership[group] += states.get(group) == "TRUE"
+    result = {}
+    for group in FORMULA_LABELS:
+        count = counts.get(group)
+        expected = {"status": "READY" if count else "READY_EMPTY", "count": count, "source_sha256": digest}
+        legacy_ready = stored is None and (bool(count) or payload.get("formula_group_status") in {"READY", "READY_EMPTY"})
+        if (digest and type(count) is int and count == membership[group]
+                and (legacy_ready or (isinstance(stored, dict) and stored.get(group) == expected))):
+            result[group] = expected
+        else:
+            result[group] = {"status": "CANNOT_CONFIRM", "count": None,
+                             "reason": "WORKBENCH_FORMULA_GROUP_EVIDENCE_UNAVAILABLE"}
+    return result
+
+
 def day_view(record, binding=None):
     payload, identity = record["payload"], day_identity(record, binding)
     refs = payload["source_refs"]
     selector = {"path": f"v4_core://admitted/{identity['source_date']}/selector_close", "sha256": refs["selector_close"]["sha256"]}
     snapshot = {"path": f"v4_core://admitted/{identity['source_date']}/{record['input_sha256']}", "sha256": record["input_sha256"]}
-    missing = "CANNOT_CONFIRM_NOT_MATERIALIZED"
-    formula_status = payload.get("formula_group_status")
-    if formula_status is None:
-        formula_status = "READY" if all(payload["group_counts"].values()) else missing
-    complete = formula_status in {"READY", "READY_EMPTY"} and "formula_evaluation" in refs
-    rows = payload["rows"] if complete else []
+    evidence = _read_formula_group_evidence(payload)
+    ready = {group for group, item in evidence.items() if item["status"] in {"READY", "READY_EMPTY"}}
+    counts = {group: item["count"] for group, item in evidence.items()}
+    if ready == FORMULA_LABELS.keys():
+        formula_status = "READY" if any(counts.values()) else "READY_EMPTY"
+    elif ready:
+        formula_status = "PARTIAL"
+    else:
+        formula_status = "CANNOT_CONFIRM_NOT_MATERIALIZED"
+    rows = [
+        {**row, "group_states": {group: state if group in ready else "UNKNOWN"
+                                 for group, state in row["group_states"].items()}}
+        for row in payload["rows"]
+        if isinstance(row.get("group_states"), dict) and any(row["group_states"].get(group) == "TRUE" for group in ready)
+    ]
     group_ref = {"path": f"v4_core://admitted/{identity['source_date']}/formula_evaluation",
-                 "sha256": refs["formula_evaluation"]["sha256"]} if complete else None
+                 "sha256": refs["formula_evaluation"]["sha256"]} if ready else None
     coverage = payload.get("d35c_coverage")
     prices = payload.get("close_reference", {})
     price_basis = f"QFQ_ASOF_{identity['source_date'].replace('-', '')}"
@@ -103,9 +137,9 @@ def day_view(record, binding=None):
             "count": len(rows), "scope_count": len(rows), "rows": rows,
             "observation_date_basis": "PINNED_NATIVE_SESSION_INPUT", "formula_review": "PENDING",
             "chart_review": "UNKNOWN_NOT_REVIEWED",
-            "formula_groups": {"labels": FORMULA_LABELS,  "group_counts": payload["group_counts"] if complete else dict.fromkeys(FORMULA_LABELS),
+            "formula_groups": {"labels": FORMULA_LABELS, "group_counts": counts, "group_evidence": evidence,
                                "formula_sha256": payload["formula_sha256"],
-                               "status": formula_status if complete else missing, "artifact": group_ref},
+                               "status": formula_status, "artifact": group_ref},
             **({"d35c_coverage": {**coverage,
                                   "formula_group_sha256": refs.get("formula_evaluation", {}).get("sha256")}}
                if coverage is not None else {}),
@@ -304,8 +338,10 @@ def verify_staged_display(data_root, record):
 
     if (not bound(day) or not bound(quotes) or not bound(top)
             or day["schema"] != "RESEARCH_SYSTEM_DAY_V1"
-            or day["formula_groups"]["status"] not in {"READY", "READY_EMPTY"}
-            or day["formula_groups"]["group_counts"] != payload["group_counts"]
+            or day["formula_groups"]["status"] not in {"READY", "READY_EMPTY", "PARTIAL"}
+            or day["formula_groups"]["group_counts"] != {
+                group: item["count"] for group, item in _read_formula_group_evidence(payload).items()
+            }
             or quotes["status"] != "BOUND_SOURCE_CLOSE" or top["status"] != "READY"
             or top["top200_count"] != 200 or len(top["top200"]) != 200
             or len({row["symbol"] for row in top["top200"]}) != 200):

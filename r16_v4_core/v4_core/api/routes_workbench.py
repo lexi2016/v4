@@ -67,23 +67,17 @@ def compute_observation_date(source_date: str) -> str:
 
 def compute_workbench_lineage(source_date: str, scores: list[dict[str, Any]]) -> dict[str, Any]:
     """Deterministic shared lineage bound identically by workbench API and SSE completion events."""
-    symbols = [s["symbol"] for s in scores]
-    input_sha256 = _stable_hash({"source_date": source_date, "symbols": symbols})
-    generation = _stable_hash(
-        {
-            "source_date": source_date,
-            "rows": [
-                {
-                    "symbol": s["symbol"],
-                    "selection_group": s["selection_group"],
-                    "score": s["score"],
-                    "status": s["status"],
-                    "rule_version": s["rule_version"],
-                }
-                for s in scores
-            ],
-        }
-    )
+    rows = [
+        {"symbol": row["symbol"], "selection_group": row["selection_group"], "score": row["score"],
+         "status": row["status"], "rule_version": row["rule_version"],
+         "action": row["action"], "detail": row.get("detail")}
+        for row in sorted(scores, key=lambda row: row["symbol"])
+    ]
+    input_sha256 = _stable_hash({
+        "source_date": source_date,
+        "inputs": [{key: row[key] for key in ("symbol", "rule_version", "detail")} for row in rows],
+    })
+    generation = _stable_hash({"source_date": source_date, "input_sha256": input_sha256, "rows": rows})
     manifest_sha = _stable_hash({"generation": generation, "input_sha256": input_sha256, "count": len(scores)})
     numeric_manifest = {
         "path": f"v4_core://workbench/{source_date}/numeric_manifest.json",
@@ -118,6 +112,13 @@ def _build_hold_score_dict(item: dict[str, Any] | None) -> dict[str, Any]:
         "action": item["action"],
         "rule_version": item["rule_version"],
     }
+
+
+def require_current_workbench_revision(source_date: str, revision: str | None) -> str:
+    """A mutable SQLite view has one selector; immutable pins never select it."""
+    if revision not in (None, SQLITE_CURRENT_REVISION):
+        raise HTTPException(404, detail=f"WORKBENCH_REVISION_NOT_MATERIALIZED:{source_date}")
+    return SQLITE_CURRENT_REVISION
 
 
 def _build_chart_response(
@@ -164,13 +165,15 @@ def _build_chart_response(
         ),
     }
 
-    digest = _stable_hash({"source_date": source_date, "symbol": canon, "bars": len(enriched), "last": enriched[-1]["trade_date"]})
+    input_sha256 = _stable_hash({"source_date": source_date, "symbol": canon,
+                                "price_basis": price_basis, "rows": bars})
+    digest = _stable_hash({"input_sha256": input_sha256, "rows": enriched, "score": score_block})
     return {
         "source_date": source_date,
         "symbol": canon,
         "market": market,
         "generation": digest,
-        "input_sha256": digest,
+        "input_sha256": input_sha256,
         "numeric_manifest": {"path": f"v4_core://chart/{source_date}/{canon}.json", "sha256": digest},
         "price_basis": price_basis,
         "volume_basis": "SHARES_INT64",
@@ -561,8 +564,9 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             record = workbench_native.read_workbench(publication_index, source_date, revision)
             if record is not None:
                 return workbench_native.native_daily_chart(publication_index.native.root, record, canon, limit)
+        current_revision = require_current_workbench_revision(source_date, revision)
         payload = _build_chart_response(store, symbol, market, source_date, limit)
-        payload["revision"] = revision
+        payload["revision"] = current_revision
         return payload
 
     def bound_stock(source_date: str, symbol: str, revision: str | None):
@@ -605,11 +609,12 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                 "score": score, "hold_score": None, "latest_bar": bars[-1] if bars else None,
                 "bar_count": len(bars) if bars is not None else None,
             }}
+        current_revision = require_current_workbench_revision(source_date, revision)
         chart = _build_chart_response(store, symbol, market, source_date, 120)
         return {
             "source_date": source_date,
             "symbol": chart["symbol"],
-            "revision": revision,
+            "revision": current_revision,
             "generation": chart["generation"],
             "numeric_manifest": chart["numeric_manifest"],
             "status": chart["score"]["status"],
@@ -652,10 +657,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         lineage = compute_workbench_lineage(source_date, scores) if scores else {
             "source_date": source_date, "observation_date": compute_observation_date(source_date), "generation": None,
         }
-        if revision is not None and revision not in {SQLITE_CURRENT_REVISION, lineage["generation"]}:
-            raise HTTPException(404, detail={"status": "CANNOT_CONFIRM", "source_date": source_date,
-                                            "requested_revision": revision, "reason": "WORKBENCH_REVISION_NOT_MATERIALIZED"})
-        return {**lineage, "revision": revision or SQLITE_CURRENT_REVISION}
+        return {**lineage, "revision": require_current_workbench_revision(source_date, revision)}
 
     @router.get("/workbench/days/{source_date}/single-research/{symbol}/assets/{kind}")
     def get_single_research_asset(source_date: str, symbol: str, kind: str,
@@ -708,6 +710,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                         "symbol": canon, "display_name": record["payload"]["security_names"].get(canon),
                         "status": "CANNOT_CONFIRM", "business": {}, "facts": [],
                         "cannot_confirm": ["BOUND_COMPANY_EVIDENCE_UNAVAILABLE"], **workbench_native.SAFETY_FLAGS}
+        current_revision = require_current_workbench_revision(source_date, revision)
         canon = normalize_symbol(symbol) or symbol
         name = store.resolve_security_name(source_date, canon) or canon
         materials = store.query_research_materials(trade_date=source_date, symbol=canon, limit=20)
@@ -715,7 +718,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             "source_date": source_date,
             "symbol": canon,
             "display_name": name,
-            "revision": revision,
+            "revision": current_revision,
             "summary": f"{name} ({canon})",
             "business": {"materials_count": len(materials)},
             "value": {"status": "READY" if materials else "PARTIAL"},
@@ -739,6 +742,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             return {"status": "READY" if f10 is not None else "CANNOT_CONFIRM", "source_date": source_date,
                     "symbol": exact["symbol"], "display_name": (f10 or {}).get("name"), "revision": identity,
                     "source_generation": identity, "publication_id": identity, "f10": f10}
+        current_revision = require_current_workbench_revision(source_date, revision)
         canon = normalize_symbol(symbol) or symbol
         scores = store.get_workbench_scores(source_date)
         gen = compute_workbench_lineage(source_date, scores)["generation"] if scores else _stable_hash({"date": source_date, "symbol": canon})
@@ -747,7 +751,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             "source_date": source_date,
             "symbol": canon,
             "display_name": store.resolve_security_name(source_date, canon) or canon,
-            "revision": revision,
+            "revision": current_revision,
             "source_generation": gen,
             "f10": {},
         }
@@ -792,6 +796,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                     **binding.identity(), "schema": "V4_WORKBENCH_V192_GROUP_V1", "group_id": "v192",
                     "label": "v1.9.2候选", "status": "CANNOT_CONFIRM", "count": 0, "symbols": [], "rows": [],
                     "cannot_confirm": ["BOUND_V192_EVIDENCE_UNAVAILABLE"], **workbench_native.SAFETY_FLAGS}
+        current_revision = require_current_workbench_revision(source_date, revision)
         selections = store.get_workbench_selections(source_date)
         v192_syms = [s for s, g in selections.items() if g in {"192", "both"}]
         scores = store.get_workbench_scores(source_date)
@@ -800,7 +805,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             "observation_date": compute_observation_date(source_date),
             "generation": _stable_hash({"source_date": source_date, "v192": v192_syms}),
         }
-        return {**lineage, "revision": revision, "count": len(v192_syms), "symbols": v192_syms, "rows": [{"symbol": s} for s in v192_syms]}
+        return {**lineage, "revision": current_revision, "count": len(v192_syms), "symbols": v192_syms, "rows": [{"symbol": s} for s in v192_syms]}
 
     @router.get("/workbench/days/{source_date}/v192-assets/{symbol}")
     def get_workbench_v192_assets(source_date: str, symbol: str, model_sha256: str | None = Query(None),
@@ -819,11 +824,12 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         if binding := composite_binding(source_date, revision):
             item = workbench_native.day_identity(daily_product(binding, source_date), binding)
             return {"source_date": source_date, **binding.identity(), "current": item, "versions": [item]}
+        current_revision = require_current_workbench_revision(source_date, revision)
         scores = store.get_workbench_scores(source_date)
         lineage = compute_workbench_lineage(source_date, scores) if scores else None
         return {
             "source_date": source_date,
-            "revision": revision,
+            "revision": current_revision,
             "current": lineage,
             "versions": [lineage] if lineage else [],
         }
