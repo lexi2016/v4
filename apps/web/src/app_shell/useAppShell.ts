@@ -7,7 +7,7 @@ import { loadPoolSnapshot, loadStageSnapshot, loadStageTimelineBatch, projectSum
 import type { ReviewEnvelope } from "../contracts/review";
 import type { DateResponse, ModelSelectionReview, NavigationUrlState, PoolGroup, PoolResponse, StageRow, StageTimelineSnapshot, StageWorkbench } from "./types";
 
-import { poolRows, poolEvidenceReason, poolEvidenceDetails, poolRowCode, poolRowName, poolRowSource, poolRowSourceLane, poolCountLabel, poolRowSignalDate, formatPercent, assertExactResponseDate, formatDateInput, compactDateInput, evidenceValue, rowCode, rowName, rowRank, aShareChangePct, rowSupport, rowPressure, rowInvalidation, rowNextEvidence, rowScore, qualityScore, stageCountText, stageMarketStateText, stageMarketCountText, hasExactMissingStageReceipt, exactMissingStageReceiptMessage, is0920D1ReferenceRow, hkChangeLabel, rowMissingFields, hitTop20, reviewClassification } from "./formatters";
+import { poolRows, poolEvidenceReason, poolEvidenceDetails, poolRowCode, poolRowName, poolRowSource, poolRowSourceLane, poolCountLabel, poolRowSignalDate, formatPercent, formatDateInput, compactDateInput, evidenceValue, rowCode, rowName, rowRank, aShareChangePct, rowSupport, rowPressure, rowInvalidation, rowNextEvidence, rowScore, qualityScore, stageCountText, stageMarketStateText, stageMarketCountText, hasExactMissingStageReceipt, exactMissingStageReceiptMessage, is0920D1ReferenceRow, hkChangeLabel, rowMissingFields, hitTop20, reviewClassification } from "./formatters";
 import { createTimeline, projectClosingTimeline, nextClosingStatusDelay } from "./timeline";
 import { loadTaskStatus } from "../api/runtime";
 import { frontendBuildIdentity, loadedFrontendScript } from './buildIdentity';
@@ -717,8 +717,7 @@ async function loadCloseReview(
   const requestedDate = selectedDate.value;
   const requestedLabel = reviewTitle.value;
   try {
-    const payload = await loadReview(requestedDate, undefined, pin);
-    assertExactResponseDate(payload, requestedDate, ["trade_date"], requestedLabel);
+    const payload = await loadReview(requestedDate, undefined, pin, requestedLabel);
     if (version === closeReviewRequestVersion && requestedDate === selectedDate.value && pin === viewPublicationId.value) {
       closeReviewPayload.value = payload;
     }

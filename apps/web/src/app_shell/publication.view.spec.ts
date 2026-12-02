@@ -65,7 +65,14 @@ it("threads one bootstrap pin through concurrent pool, stage, timeline and revie
     if (route.endsWith("/preselection-pools")) return json(pool(pin, "预选池 A"));
     if (route.endsWith("/stage")) return held.promise;
     if (route.endsWith("/stage-batch")) return json(batch(pin, request.searchParams.get("stages")!.split(",")));
-    if (route.endsWith("/review")) return json({ ...flags, publication_id: pin, trade_date: date });
+    if (route.endsWith("/review")) return json({
+      ...flags, publication_id: pin, trade_date: date,
+      market_reviews: {
+        A: { status: "CANNOT_CONFIRM", big_picture: [], mainlines: [], core_stocks: [], observation_pool: [],
+          next_day_trigger_tree: [], quality_gate: [] },
+        HK: { status: "CANNOT_CONFIRM" },
+      },
+    });
     return missing;
   }));
   render(Harness);
