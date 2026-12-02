@@ -89,3 +89,45 @@ def test_live_web_frontend_facts_require_the_exact_served_bundle(tmp_path):
     assert identity["production_switch"] == "NO_GO"
     asset.write_bytes(b"changed js")
     assert _frontend_build(tmp_path, facts) is None
+
+
+def test_buffered_socket_reply_stays_bound_to_the_exact_loopback_listener(tmp_path):
+    if sys.platform != "darwin":
+        pytest.skip("macOS TCP socket contract")
+    source = """
+import runpy
+import socket
+import sys
+from pathlib import Path
+
+root, work = map(Path, sys.argv[1:])
+launch = runpy.run_path(str(root / "launch" / "plan_tick.py"))
+listener, other = socket.socket(), socket.socket()
+for server in (listener, other):
+    server.bind(("127.0.0.1", 0))
+    server.listen()
+client = socket.create_connection(listener.getsockname())
+other_client = socket.create_connection(other.getsockname())
+reply, _ = listener.accept()
+other_reply, _ = other.accept()
+snapshot = launch["install_fence"](root, {"legacy_paths": [], "protected_roots": [], "files": {}},
+                                  writable_state=work, api_db=work / "unused.db",
+                                  api_listener=listener.getsockname())
+assert reply.sendmsg([b"partial ", b"reply"]) == 13
+assert client.recv(13, socket.MSG_WAITALL) == b"partial reply"
+for method, args in (
+    ("socket.sendmsg", (reply, ("127.0.0.1", 8873))),
+    ("socket.sendmsg", (other_reply, None)),
+    ("socket.connect", (reply, ("127.0.0.1", 8873))),
+    ("socket.sendto", (reply, ("127.0.0.1", 11111))),
+):
+    try:
+        sys.audit(method, *args)
+    except PermissionError:
+        continue
+    raise AssertionError(method)
+assert snapshot()["denials_by_method"] == {"socket.sendmsg": 2, "socket.connect": 1, "socket.sendto": 1}
+"""
+    result = subprocess.run([sys.executable, "-IBS", "-c", source, str(ROOT), str(tmp_path)],
+                            capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0, result.stderr

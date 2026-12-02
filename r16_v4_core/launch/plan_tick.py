@@ -237,7 +237,8 @@ def _connection_class(args: tuple) -> str:
 
 
 def install_fence(root: Path, release: dict, *, writable_state: Path | None = None,
-                  runtime: tuple[Path | None, dict] = (None, {}), api_db: Path | None = None) -> Callable[[], dict]:
+                  runtime: tuple[Path | None, dict] = (None, {}), api_db: Path | None = None,
+                  api_listener: tuple[str, int] | None = None) -> Callable[[], dict]:
     state = writable_state if writable_state is not None else root / STATE_DIR
     legacy = frozenset(Path(value) for value in release["legacy_paths"])
     protected = frozenset(Path(value) for value in release["protected_roots"])
@@ -273,6 +274,17 @@ def install_fence(root: Path, release: dict, *, writable_state: Path | None = No
                 return
             if event == "socket.__new__" and args[1:3] in {(1, 1), (2, 1)}:
                 return
+            if event == "socket.sendmsg" and api_listener is not None and args[1] is None:
+                # asyncio uses sendmsg when a normal write leaves a buffered tail.
+                # Admit only a reply on a connected TCP socket at this listener.
+                connection = args[0]
+                try:
+                    if (connection.family == 2 and connection.type == 1
+                            and connection.getsockname() == api_listener
+                            and connection.getpeername()[0] == api_listener[0]):
+                        return
+                except OSError:
+                    pass
         if (event.startswith(("socket.", "subprocess.", "ctypes.", "sqlite3.connect", "os.exec"))
                 or event in {"os.system", "os.posix_spawn", "os.fork", "os.forkpty", "os.kill", "os.killpg"}):
             with audit_lock:
@@ -525,7 +537,8 @@ def _serve_web_api(root: Path, release: dict, home: Path, runtime: tuple, seal: 
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", spec["port"]))
         listener.listen(32)
-        install_fence(root, release, writable_state=home, runtime=runtime, api_db=db)
+        install_fence(root, release, writable_state=home, runtime=runtime, api_db=db,
+                      api_listener=listener.getsockname())
         import uvicorn
         from v4_core.api.app import create_app
         from v4_core.config import V4Config
