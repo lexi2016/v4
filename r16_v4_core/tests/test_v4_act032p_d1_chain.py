@@ -46,6 +46,11 @@ def stage_drop(owner, day, role, fields):
     return pin
 
 
+def stage_d1(owner, day, observed, authority):
+    return stage_drop(owner, day, "pool/d1", {"d1_preparation": True, "observed_at": observed.isoformat(),
+                      "source_timestamp": AVAILABLE, "native_d1_inputs": authority})
+
+
 def admit_d1(owner, day, observed, authority):
     role = "pool/d1"
     raw = json_bytes({"trade_date": day, "role": role, "capture_mode": REAL_CAPTURE, "d1_preparation": True,
@@ -76,7 +81,9 @@ def test_actual_owner_evening_review_formal_delivery_freeze(capture_home, pinned
     }
     authority["calendars"]["A"]["source_sha256"] = "8" * 64
     authority["calendars"]["HK"]["source_sha256"] = "9" * 64
-    assert admit_d1(owner, TARGET, asof[0], authority)["status"] == "ADMITTED"
+    pin = stage_d1(owner, TARGET, asof[0], authority)
+    assert owner.source_digest(TARGET, "pool/d1", asof=asof[0]) is None
+    assert owner.publications.read(TARGET, "pool", "d1") is None
     bindings = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: asof[0], ledger=ledger)
     dispatch = PlanDispatcher(ledger, clock=lambda: asof[0], release_sha256=RELEASE,
                               resolve_source=bindings.resolve_source, owners=bindings.tasks)
@@ -84,10 +91,13 @@ def test_actual_owner_evening_review_formal_delivery_freeze(capture_home, pinned
     base = owner.publications.read(TARGET, "pool", "d1")
     assert initial["status"] == "PARTIAL"
     assert base["execution_mode"] == PREPARED_MODE and base["payload"]["calendar_sha256"] == pinned_calendar.sha256
+    assert base["payload"]["owner_source_generation"] == 1
+    assert owner._manifest_data(TARGET)["d1_source_versions"][0]["drop_sha256"] == base["payload"]["owner_drop_sha256"]
     assert set(base["payload"]["pools"]) >= {"a_share_main_pool", "hk_connect_pool"}
     for name, expected in (("a_share_main_pool", "8"), ("hk_connect_pool", "9")):
         assert base["payload"]["pools"][name]["source_binding"]["calendar_sha256"] == expected * 64
     assert f"native:pool/d1:{TARGET}:{base['publication_id']}" in initial["refs"]
+    assert f"staged:pool/d1:{TARGET}:{pin}:{base['payload']['owner_source_sha256']}" in initial["refs"]
 
     asof[0] = at(PRIOR, "21:15")
     stage_drop(owner, PRIOR, "review/close", {
@@ -141,7 +151,11 @@ def test_late_d1_worker_extends_owner_generation_and_keeps_verified_lanes(captur
                              for key, market, proof in (("A", "A", "8"), ("HK", "HK_CONNECT", "9"))}
     evening = deepcopy(original)
     evening["lanes"].pop("hk_connect_pool")
-    assert admit_d1(owner, TARGET, decision[0], evening)["d1_generation"] == 1
+    stage_d1(owner, TARGET, decision[0], evening)
+    # This candidate is already present in the isolated intake but cannot be consumed at 19:00.
+    late = deepcopy(original)
+    late["lanes"].pop("a_share_main_pool")
+    stage_d1(owner, TARGET, at(PRIOR, "21:58"), late)
     adapters = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: decision[0], ledger=ledger)
     worker = PlanDispatcher(ledger, clock=lambda: decision[0], release_sha256=RELEASE,
                             resolve_source=adapters.resolve_source, owners=adapters.tasks)
@@ -151,16 +165,13 @@ def test_late_d1_worker_extends_owner_generation_and_keeps_verified_lanes(captur
     assert "hk_connect_pool" not in before["payload"]["pools"]
 
     decision[0] = at(PRIOR, "22:00")
-    # The later bound owner drop adds HK and does not replace the independently verified A lane.
-    late = deepcopy(original)
-    late["lanes"].pop("a_share_main_pool")
-    receipt = admit_d1(owner, TARGET, decision[0], late)
-    assert receipt["d1_generation"] == 2
+    # The later staged owner generation adds HK and preserves the independently verified A lane.
     refreshed = worker.tick()["events"][f"{PRIOR}/fixed:2200:d1_late_refresh"]
     after = owner.publications.read(TARGET, "pool", "d1")
+    assert after["payload"]["owner_source_generation"] == 2
     assert f"native:pool/d1:{TARGET}:{after['publication_id']}" in refreshed["refs"]
     assert after["publication_id"] != before["publication_id"]
-    assert after["payload"]["owner_drop_sha256"] == receipt["sha256"]
+    assert after["payload"]["owner_drop_sha256"] == owner._manifest_data(TARGET)["d1_source_versions"][1]["drop_sha256"]
     assert after["payload"]["retained_lane_publications"]["a_share_main_pool"] == before["publication_id"]
     assert after["payload"]["pools"]["a_share_main_pool"] == before["payload"]["pools"]["a_share_main_pool"]
     assert len(after["payload"]["pools"]["hk_connect_pool"]["rows"]) == 100
@@ -171,10 +182,39 @@ def test_late_d1_worker_extends_owner_generation_and_keeps_verified_lanes(captur
     decision[0] = at(PRIOR, "23:00")
     unchanged = worker.tick()["events"][f"{PRIOR}/fixed:2300:d1_late_refresh"]
     assert f"native:pool/d1:{TARGET}:{after['publication_id']}" in unchanged["refs"]
+    decision[0] = at(TARGET, "06:30")
+    cross_check = worker.tick()["events"][f"{TARGET}/fixed:0630:preopen_cross_check"]
+    qualified = owner.publications.read(TARGET, "preopen", "0630")
+    assert cross_check["status"] == "PARTIAL" and qualified["payload"]["refs"]["d1"] == after["publication_id"]
     decision[0] = at(TARGET, "08:10")
     worker.tick()
     delivery = owner.publications.read(TARGET, "preopen", "0810")
     assert delivery["payload"]["refs"]["d1"] == after["publication_id"]
+    assert delivery["payload"]["refs"]["overnight_0630"] == qualified["publication_id"]
+
+
+def test_conflicting_staged_d1_generations_leave_the_previous_owner_product_intact(capture_home, pinned_calendar):
+    cfg = config(capture_home)
+    owner = WorkflowOwner(cfg)
+    decision = [at(PRIOR, "19:00")]
+    ledger = PlanLedger(cfg.logs_dir / "d1-conflict")
+    original = binding()
+    original["calendars"] = {key: next_market_session_binding(PRIOR, market, pinned_calendar)
+                             for key, market in (("A", "A"), ("HK", "HK_CONNECT"))}
+    stage_d1(owner, TARGET, decision[0], original)
+    adapters = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: decision[0], ledger=ledger)
+    worker = PlanDispatcher(ledger, clock=lambda: decision[0], release_sha256=RELEASE,
+                            resolve_source=adapters.resolve_source, owners=adapters.tasks)
+    worker.tick()
+    before = owner.publications.manifests.active().publication_id
+    source_before = owner._manifest_data(TARGET)
+    for when in ("21:55", "21:58"):
+        stage_d1(owner, TARGET, at(PRIOR, when), original)
+    decision[0] = at(PRIOR, "22:00")
+    failed = worker.tick()["events"][f"{PRIOR}/fixed:2200:d1_late_refresh"]
+    assert failed["status"] == "FAILED" and "D1_STAGED_GENERATION_AMBIGUOUS" in failed["reason"]
+    assert owner.publications.manifests.active().publication_id == before
+    assert owner._manifest_data(TARGET) == source_before
 
 
 def test_holiday_split_and_unbound_pool_is_not_manufactured(capture_home, pinned_calendar):

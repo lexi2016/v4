@@ -11,7 +11,7 @@ from v4_core.contracts.session_calendar import SessionCalendar
 from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, HK_DAILY_ROLE, KIND, ROLE as WORKBENCH_ROLE
 from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, timestamp
 from v4_core.runner.native_capture import (
-    bounded_error_reason, collect_window_inputs, replay_asof, role_cutoff, window_staged_pin,
+    bounded_error_reason, collect_native_inputs, collect_window_inputs, replay_asof, role_cutoff, window_staged_pin,
 )
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.native_d1 import PREPARED_MODE, available_adjacent_sessions
@@ -604,6 +604,9 @@ class NativePlanOwners:
         refs, gaps = [], []
         now = beijing_time(self.clock())
         day = context.execution_date
+        if (context.scheduled_for.date().isoformat() != day or
+                (context.execution_mode == "NATURAL" and not context.scheduled_for <= now < context.scheduled_for + CLAIM_WINDOW)):
+            return TaskResult("FAILED", reason="NATIVE_D1_PREPARATION_CLOCK_INVALID")
         asof = replay_asof(day, now)
         recovery_sha = (context.recovery_input or {}).get("source_sha256")
         owner = self.owner_factory(self.config)
@@ -636,12 +639,30 @@ class NativePlanOwners:
             try:
                 if now >= datetime.fromisoformat(f"{target}T09:25:00+08:00"):
                     raise ValueError("NATIVE_D1_TARGET_FREEZE_PASSED")
-                self.require_scope(self.config, target, roles=frozenset({"pool/d1"}))
-                if (context.execution_mode == "RECOVERY"
-                        and owner.source_digest(target, "pool/d1", asof=asof) != recovery_sha):
+                role = "pool/d1"
+                roles = frozenset({role})
+                self.require_scope(self.config, target, roles=roles)
+                expected_source = owner.source_digest(target, role, asof=asof)
+                staged_pin = None
+                if context.execution_mode == "RECOVERY" and expected_source != recovery_sha:
                     raise ValueError("NATIVE_D1_RECOVERY_SOURCE_PIN_MISMATCH")
-                outcome = owner.prepare_d1(target, asof=asof, calendar=self.calendar)
+                if context.execution_mode == "NATURAL":
+                    staged = owner.staged_d1_source(target, source_day=day, asof=asof, calendar=self.calendar)
+                    if staged:
+                        staged_pin, expected_source = staged
+                        intake = collect_native_inputs(self.config, target, staged_pin=staged_pin, staged_roles=roles,
+                                                       admit=True, prepare_d1=True, clock=lambda: asof)
+                        receipt = intake.get("admission")
+                        if (not isinstance(receipt, dict) or receipt.get("status") != "ADMITTED"
+                                or intake.get("sources", {}).get(role, {}).get("sha256") != expected_source):
+                            raise ValueError("NATIVE_D1_STAGED_ADMISSION_UNBOUND")
+                if expected_source is None:
+                    raise ValueError("NATIVE_D1_EXACT_STAGED_SOURCE_UNAVAILABLE")
+                outcome = owner.prepare_d1(target, asof=asof, calendar=self.calendar,
+                                           expected_source_sha256=expected_source)
                 refs.extend(self._refs(outcome, f"pool/d1:{target}", mode=PREPARED_MODE))
+                if staged_pin:
+                    refs.append(f"staged:{role}:{target}:{staged_pin}:{expected_source}")
                 if outcome["status"] not in {"READY", "READY_EMPTY"}:
                     gaps.append(f"d1/{target}:PREPARED_D1_PARTIAL")
             except (OSError, ValueError, TypeError, KeyError) as exc:

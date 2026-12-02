@@ -32,7 +32,8 @@ from v4_core.runner.native_d1 import (
     available_adjacent_sessions, next_market_session_binding, next_stage7_calendar, stage7_review_pool, stage7_supplement,
 )
 from v4_core.runner.native_capture import (
-    REAL_CAPTURE, _read_local, bounded_error_reason, futu_close_review, replay_asof, role_cutoff, validate_capture_member,
+    REAL_CAPTURE, STAGING_SCHEMA, _read_local, _staged, bounded_error_reason, futu_close_review, replay_asof,
+    role_cutoff, validate_capture_member,
 )
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.native_workbench import (
@@ -654,7 +655,8 @@ class WorkflowOwner:
             if source.get("native_d1_inputs") is not None:
                 if source.get("pools"):
                     raise ValueError("NATIVE_D1_SOURCE_AMBIGUOUS")
-                pools, rejected = build_d1(day, source["native_d1_inputs"], asof, calendar=calendar)
+                lane_cutoff = aware_timestamp(source["observed_at"]) if source.get("d1_preparation") is True else asof
+                pools, rejected = build_d1(day, source["native_d1_inputs"], lane_cutoff, calendar=calendar)
                 stage7_ref = None
                 try:
                     a_binding = source["native_d1_inputs"]["calendars"]["A"]
@@ -1028,7 +1030,67 @@ class WorkflowOwner:
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return None
 
-    def prepare_d1(self, day: str, *, asof: datetime, calendar: SessionCalendar | None = None) -> dict:
+    def staged_d1_source(self, day: str, *, source_day: str, asof: datetime,
+                         calendar: SessionCalendar) -> tuple[str, str] | None:
+        """Find one advancing receipt-bound generation in the exact target-day intake."""
+        day, source_day = trade_date(day), trade_date(source_day)
+        asof = timestamp(asof.isoformat(), source_day)
+        sessions, _ = available_adjacent_sessions(calendar, source_day)
+        if day not in sessions.values():
+            raise ValueError("D1_STAGED_SOURCE_SESSION_UNBOUND")
+        role = "pool/d1"
+        roles = frozenset({role})
+        require_capture_config(self.config, day, roles=roles)
+        folder = self.inputs / day
+        staged = folder / "staged"
+        if not staged.is_dir():
+            return None
+
+        previous_sha, previous_at = None, None
+        if (folder / "manifest.json").exists() and role in self._manifest(day):
+            binding, _ = self._d1_source_at(day, asof)
+            previous, previous_sha = self._source(day, role, binding, asof)
+            previous_at = aware_timestamp(previous["observed_at"])
+
+        match = None
+        dated_indexes = 0
+        target_start = datetime.combine(date.fromisoformat(day), time.min, ZONE)
+        for checked, path in enumerate(staged.iterdir(), 1):
+            if checked > 512:
+                raise ValueError("D1_STAGED_INDEX_SEARCH_LIMIT")
+            pin = path.stem
+            if (path.suffix != ".json" or not SHA256.fullmatch(pin) or path.is_symlink()
+                    or not path.is_file() or path.stat().st_size > 64 * 1024):
+                continue
+            try:
+                index = json.loads(_read_local(staged, path.name, pin))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(index, dict) or index.get("schema") != STAGING_SCHEMA:
+                continue
+            sources = index.get("sources")
+            if not isinstance(sources, dict) or role not in sources:
+                continue
+            dated_indexes += 1
+            if dated_indexes > 32:
+                raise ValueError("D1_STAGED_GENERATION_SEARCH_LIMIT")
+            if isinstance(ref := sources[role], dict) and ref.get("sha256") == previous_sha and previous_sha is not None:
+                continue
+            members, evidence = _staged(staged, pin, day, target_start, roles, role_filter=roles)
+            observed = aware_timestamp(evidence[role]["observed_at"])
+            if observed.date().isoformat() != source_day or observed > asof or (previous_at and observed < previous_at):
+                continue
+            if match is not None or observed == previous_at:
+                raise ValueError("D1_STAGED_GENERATION_AMBIGUOUS")
+            source = json.loads(members[role])
+            lanes, _ = build_d1(day, source["native_d1_inputs"], observed, calendar=calendar)
+            if not lanes or any(lane["source_binding"]["signal_date"] != source_day for lane in lanes.values()):
+                raise ValueError("D1_STAGED_GENERATION_NO_EXACT_OWNER_LANES")
+            match = (pin, evidence[role]["sha256"])
+        return match
+
+    def prepare_d1(self, day: str, *, asof: datetime, calendar: SessionCalendar | None = None,
+                   expected_source_sha256: str | None = None) -> dict:
         """Publish only prior-session D-1 evidence ahead of an authorized target."""
         day = trade_date(day)
         require_capture_config(self.config, day, roles=frozenset({"pool/d1"}))
@@ -1039,6 +1101,8 @@ class WorkflowOwner:
             role = "pool/d1"
             binding, generation = self._d1_source_at(day, asof)
             source, source_sha = self._source(day, role, binding, asof)
+            if expected_source_sha256 is not None and source_sha != expected_source_sha256:
+                raise ValueError("D1_PREPARATION_SOURCE_PIN_MISMATCH")
             if source.get("d1_preparation") is not True or not source.get("native_d1_inputs"):
                 raise ValueError("D1_PREPARATION_SOURCE_NOT_ATTESTED")
             kind, slot, payload, digest = self._project(day, role, binding, asof,
