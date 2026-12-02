@@ -1,0 +1,141 @@
+{
+  "task": "ACT-087-P0-2R1",
+  "version": "ACT086_FORWARD_RECORDER_V1_2",
+  "status": "PASS",
+  "tests_passed": 18,
+  "tests_total": 18,
+  "V1_test_sha256": "7e11cde159504bdfc76209f1c67cd64b7a7f61bdc05a37279845dd3c161a5be4",
+  "V1_1_source_sha256": "9957bae5e87df968ce82531b863ede01a159f17182ebdfc3efc7e37dd25d2ff2",
+  "V1_1_test_sha256": "2c2290a8bedf44d02768208f517657993b84116492c4ed53e0511a29ba192a37",
+  "V1_2_source_sha256": "b65eefa2d550ddd3f2fa38bd6917c9da3fe7e1dc1b8d28536a0e02a2a6a786cd",
+  "tests": [
+    {
+      "test": "test_amount_star_tags_j_and_ties",
+      "status": "PASS"
+    },
+    {
+      "test": "test_book_exact_exit_one_and_r2_open_deferral",
+      "status": "PASS"
+    },
+    {
+      "test": "test_date_gate_has_no_backfill_or_pre_close",
+      "status": "PASS"
+    },
+    {
+      "test": "test_denominator_and_tracker_database_isolation",
+      "status": "PASS"
+    },
+    {
+      "test": "test_nested_match_timestamp_cannot_exceed_execution_bundle",
+      "status": "PASS"
+    },
+    {
+      "test": "test_owner_feature_math_800_window_synthetic",
+      "status": "PASS"
+    },
+    {
+      "test": "test_raw_price_gap_keeps_candidate_record",
+      "status": "PASS"
+    },
+    {
+      "test": "test_same_auction_price_before_order_and_round_lot",
+      "status": "PASS"
+    },
+    {
+      "test": "test_unknown_execution_does_not_invent_book",
+      "status": "PASS"
+    },
+    {
+      "test": "test_T10_persistent_fail_closed",
+      "status": "PASS"
+    },
+    {
+      "test": "test_T11_append_only_recovery",
+      "status": "PASS"
+    },
+    {
+      "test": "test_T12_legacy_snapshot_to_cross_year",
+      "status": "PASS"
+    },
+    {
+      "test": "test_T13_illegal_rollover_fail_closed",
+      "status": "PASS"
+    },
+    {
+      "test": "test_T14_three_clocks_and_unexited_exposure",
+      "status": "PASS"
+    },
+    {
+      "test": "test_T15_cash_and_successor_rehashed",
+      "status": "PASS"
+    },
+    {
+      "test": "test_T16_holdings_and_custody_rehashed",
+      "status": "PASS"
+    },
+    {
+      "test": "test_T17_pending_rehashed_and_missing_authority",
+      "status": "PASS"
+    },
+    {
+      "test": "test_T18_separated_and_blank_clocks_after_reopen",
+      "status": "PASS"
+    }
+  ],
+  "explicit_R1_probe_results": {
+    "T15": {
+      "rehashed_internal_chain": true,
+      "recovery_cash_plus_100_both_arms": "RECOVERY_REPLAY_REFUSED",
+      "independent_successor_cash": "DAILY_REPLAY_REFUSED",
+      "forged_legacy_successor": "DAILY_REPLAY_REFUSED",
+      "direct_audit": true,
+      "fresh_cli_verify": true
+    },
+    "T16": {
+      "rehashed_internal_chain": true,
+      "swapped_symbol_and_quantity": "RECOVERY_REPLAY_REFUSED",
+      "rewritten_source_and_request_sha": "RECOVERY_AUTHORITY_REFUSED",
+      "direct_audit": true,
+      "fresh_cli_verify": true
+    },
+    "T17": {
+      "rehashed_internal_chain": true,
+      "pending_order_symbol_changed": "RECOVERY_REPLAY_REFUSED",
+      "missing_or_wrong_external_authority": "RECOVERY_AUTHORITY_REFUSED",
+      "direct_audit": true,
+      "fresh_cli_verify": true,
+      "candidate_v1_snapshot_rollover": "PASS_NO_DRIFT Original V1 synthetic snapshot bytes unchanged"
+    },
+    "T18": {
+      "opening_submission": "09:15:00",
+      "opening_matching": "09:25:00",
+      "closing_submission": "14:57:00",
+      "closing_matching": "15:00:00",
+      "mixed_or_inverted": "ORDER_TIMING_REFUSED",
+      "missing_required_proof": "NULL_UNKNOWN",
+      "proxy_only_buy_sell": "NULL_UNKNOWN",
+      "candidate_T10_block_and_two_HOLD": "PASS_LAST_KNOWN_RETAINED",
+      "candidate_R2_observed_signal": "PASS"
+    }
+  },
+  "guards": {
+    "RESEARCH_ONLY": true,
+    "S_FIT": 0,
+    "B_FIT": 0,
+    "PRODUCTION_ALLOWED": false,
+    "buy_gate_updated": false,
+    "orders_sent": false,
+    "adoption": "NOT_RUN",
+    "deployment": "NOT_RUN"
+  },
+  "isolation": {
+    "history_market_bytes": 0,
+    "historical_strategy_invocations": 0,
+    "real_ledger_reads": 0,
+    "real_ledger_writes": 0,
+    "external_downloads": 0,
+    "synthetic_only": true,
+    "actual_cli_uses_pinned_v1_contract_and_release_only": true,
+    "canonical_market_reader_calls": 0
+  }
+}

@@ -1,0 +1,984 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ACT087 P0-2R1 V1.2 recovery replay, release and execution evidence",
+  "description": "JSON Schema checks one named entity via its $defs reference. CLI verifies external custody, exact raw bytes, signed phase semantics and deterministic complete Book replay.",
+  "$defs": {
+    "official_calendar": {
+      "type": "object",
+      "required": [
+        "dates",
+        "source_documents",
+        "source_explanation"
+      ],
+      "properties": {
+        "dates": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 19000101,
+            "maximum": 20991231
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "source_documents": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "type": "object",
+            "required": [
+              "url",
+              "sha256",
+              "public_available_at"
+            ],
+            "properties": {
+              "url": {
+                "type": "string",
+                "format": "uri"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "public_available_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "source_explanation": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "run_release": {
+      "type": "object",
+      "required": [
+        "version",
+        "base_release_sha256",
+        "mechanical_contract_sha256",
+        "recorder_sha256",
+        "prev_release_sha256",
+        "signed_at",
+        "sessions",
+        "official_calendar"
+      ],
+      "properties": {
+        "version": {
+          "const": "ACT086_FORWARD_RECORDER_V1_2"
+        },
+        "base_release_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "mechanical_contract_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "recorder_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "prev_release_sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "signed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "sessions": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 19000101,
+            "maximum": 20991231
+          }
+        },
+        "official_calendar": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/official_calendar"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "recovery_request": {
+      "type": "object",
+      "required": [
+        "target_session_date",
+        "original_missing_receipt_id",
+        "evidence_source_sha256",
+        "evidence_public_available_ts",
+        "evidence_actual_arrival_ts",
+        "evidence_custody_id"
+      ],
+      "properties": {
+        "target_session_date": {
+          "type": "integer",
+          "minimum": 19000101,
+          "maximum": 20991231
+        },
+        "original_missing_receipt_id": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "evidence_source_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "evidence_public_available_ts": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "evidence_actual_arrival_ts": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "evidence_custody_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "recovery_events": {
+      "type": "object",
+      "required": [
+        "target_session_date",
+        "original_missing_receipt_id",
+        "evidence_source_sha256",
+        "evidence_public_available_ts",
+        "evidence_actual_arrival_ts",
+        "evidence_custody_id",
+        "recovery_event_id",
+        "recovery_derivation_chain",
+        "ledger_mode",
+        "prev_record_hash",
+        "event_hash",
+        "evidence_source_json_utf8",
+        "arms",
+        "recovery_request_json_utf8",
+        "recovery_request_sha256",
+        "replay_completed_at"
+      ],
+      "properties": {
+        "target_session_date": {
+          "type": "integer",
+          "minimum": 19000101,
+          "maximum": 20991231
+        },
+        "original_missing_receipt_id": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "evidence_source_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "evidence_public_available_ts": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "evidence_actual_arrival_ts": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "evidence_custody_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "recovery_event_id": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "recovery_derivation_chain": {
+          "type": "object"
+        },
+        "ledger_mode": {
+          "const": "LATE_EVIDENCE_RESEARCH_REBUILD"
+        },
+        "prev_record_hash": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "event_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "evidence_source_json_utf8": {
+          "type": "string",
+          "minLength": 1
+        },
+        "arms": {
+          "type": "object"
+        },
+        "recovery_request_json_utf8": {
+          "type": "string",
+          "minLength": 1
+        },
+        "recovery_request_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "replay_completed_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": true
+    },
+    "handover_body": {
+      "type": "object",
+      "required": [
+        "handover_id",
+        "prev_release_sha256",
+        "new_release_sha256",
+        "prev_db_last_session_date",
+        "prev_db_last_record_hash",
+        "prev_effective_record_hash",
+        "prev_record_hash",
+        "carryover_cash_json",
+        "carryover_positions_json",
+        "carryover_pending_orders_json",
+        "appended_official_calendar_dates",
+        "mechanical_contract_sha256",
+        "last_v1_original_record_hash",
+        "effective_book_sha256",
+        "ledger_mode"
+      ],
+      "properties": {
+        "handover_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "prev_release_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "new_release_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "prev_db_last_session_date": {
+          "type": "integer",
+          "minimum": 19000101,
+          "maximum": 20991231
+        },
+        "prev_db_last_record_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "prev_effective_record_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "prev_record_hash": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "carryover_cash_json": {
+          "type": "object"
+        },
+        "carryover_positions_json": {
+          "type": "object"
+        },
+        "carryover_pending_orders_json": {
+          "type": "object"
+        },
+        "appended_official_calendar_dates": {
+          "$ref": "#/$defs/official_calendar"
+        },
+        "mechanical_contract_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "last_v1_original_record_hash": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effective_book_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "ledger_mode": {
+          "const": "RESEARCH_ONLY_RELEASE_ROLLOVER"
+        }
+      },
+      "additionalProperties": false
+    },
+    "release_chain_handovers": {
+      "type": "object",
+      "required": [
+        "handover_id",
+        "prev_release_sha256",
+        "new_release_sha256",
+        "prev_db_last_session_date",
+        "prev_db_last_record_hash",
+        "prev_effective_record_hash",
+        "prev_record_hash",
+        "carryover_cash_json",
+        "carryover_positions_json",
+        "carryover_pending_orders_json",
+        "appended_official_calendar_dates",
+        "mechanical_contract_sha256",
+        "last_v1_original_record_hash",
+        "effective_book_sha256",
+        "ledger_mode",
+        "handover_sha256",
+        "new_release_raw",
+        "externally_pinned_handover_body_sha256",
+        "adopted_at"
+      ],
+      "properties": {
+        "handover_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "prev_release_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "new_release_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "prev_db_last_session_date": {
+          "type": "integer",
+          "minimum": 19000101,
+          "maximum": 20991231
+        },
+        "prev_db_last_record_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "prev_effective_record_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "prev_record_hash": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "carryover_cash_json": {
+          "type": "object"
+        },
+        "carryover_positions_json": {
+          "type": "object"
+        },
+        "carryover_pending_orders_json": {
+          "type": "object"
+        },
+        "appended_official_calendar_dates": {
+          "$ref": "#/$defs/official_calendar"
+        },
+        "mechanical_contract_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "last_v1_original_record_hash": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effective_book_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "ledger_mode": {
+          "const": "RESEARCH_ONLY_RELEASE_ROLLOVER"
+        },
+        "handover_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "new_release_raw": {
+          "type": "string",
+          "minLength": 1
+        },
+        "externally_pinned_handover_body_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "adopted_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": false
+    },
+    "candidate_or_order_evidence": {
+      "type": "object",
+      "required": [
+        "signal_intent_ts",
+        "actual_or_simulated_fill_ts",
+        "pre_order_ref_price",
+        "ordered_qty",
+        "lot_size_valid",
+        "estimated_fee",
+        "actual_fill_status",
+        "unfilled_reason",
+        "proxy_ledger_not_real_execution",
+        "order_submission_window_start_ts",
+        "first_legal_matching_ts"
+      ],
+      "properties": {
+        "signal_intent_ts": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "actual_or_simulated_fill_ts": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pre_order_ref_price": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "ordered_qty": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "lot_size_valid": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "estimated_fee": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "actual_fill_status": {
+          "enum": [
+            "FILLED",
+            "PARTIAL",
+            "UNFILLED",
+            "UNKNOWN"
+          ]
+        },
+        "unfilled_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proxy_ledger_not_real_execution": {
+          "const": true
+        },
+        "order_submission_window_start_ts": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "first_legal_matching_ts": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "order_submission_ts": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "submission_evidence_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "matching_evidence_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "matching_observed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "fill_evidence_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "legacy_proxy_fill_observation": {
+          "enum": [
+            "BOOK_PROXY_BUY",
+            "BOOK_PROXY_SELL"
+          ]
+        },
+        "execution_phase": {
+          "enum": [
+            "OPENING_CALL_AUCTION",
+            "CONTINUOUS_MORNING",
+            "CONTINUOUS_AFTERNOON",
+            "CLOSING_CALL_AUCTION"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "position_or_exit_evidence": {
+      "type": "object",
+      "required": [
+        "signal_intent_ts",
+        "actual_or_simulated_fill_ts",
+        "pre_order_ref_price",
+        "ordered_qty",
+        "lot_size_valid",
+        "estimated_fee",
+        "actual_fill_status",
+        "unfilled_reason",
+        "proxy_ledger_not_real_execution",
+        "exit_reason",
+        "first_exit_trigger_ts",
+        "unexited_days",
+        "residual_position",
+        "worst_unrealized_loss",
+        "same_direction_exit_concentration",
+        "order_submission_window_start_ts",
+        "first_legal_matching_ts",
+        "exit_trigger_proxy_session"
+      ],
+      "properties": {
+        "signal_intent_ts": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "actual_or_simulated_fill_ts": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pre_order_ref_price": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "ordered_qty": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "lot_size_valid": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "estimated_fee": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "actual_fill_status": {
+          "enum": [
+            "FILLED",
+            "PARTIAL",
+            "UNFILLED",
+            "UNKNOWN"
+          ]
+        },
+        "unfilled_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proxy_ledger_not_real_execution": {
+          "const": true
+        },
+        "exit_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "first_exit_trigger_ts": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unexited_days": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "residual_position": {
+          "type": "object",
+          "required": [
+            "shares",
+            "marked_value_cny",
+            "basis"
+          ],
+          "properties": {
+            "shares": {
+              "type": "number",
+              "minimum": 0
+            },
+            "marked_value_cny": {
+              "type": "number",
+              "minimum": 0
+            },
+            "basis": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "additionalProperties": true
+        },
+        "worst_unrealized_loss": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "maximum": 0
+        },
+        "same_direction_exit_concentration": {
+          "type": "object"
+        },
+        "order_submission_window_start_ts": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "first_legal_matching_ts": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "order_submission_ts": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "submission_evidence_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "matching_evidence_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "matching_observed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "fill_evidence_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "legacy_proxy_fill_observation": {
+          "enum": [
+            "BOOK_PROXY_BUY",
+            "BOOK_PROXY_SELL"
+          ]
+        },
+        "execution_phase": {
+          "enum": [
+            "OPENING_CALL_AUCTION",
+            "CONTINUOUS_MORNING",
+            "CONTINUOUS_AFTERNOON",
+            "CLOSING_CALL_AUCTION"
+          ]
+        },
+        "exit_trigger_proxy_session": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "execution_and_exposure": {
+      "type": "object",
+      "required": [
+        "opening_orders",
+        "candidate_orders",
+        "position_exposures",
+        "proxy_ledger_not_real_execution"
+      ],
+      "properties": {
+        "opening_orders": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/candidate_or_order_evidence"
+          }
+        },
+        "candidate_orders": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/candidate_or_order_evidence"
+          }
+        },
+        "position_exposures": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/position_or_exit_evidence"
+          }
+        },
+        "proxy_ledger_not_real_execution": {
+          "const": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "recovery_custody_map": {
+      "type": "object",
+      "required": [
+        "version",
+        "initial_release_sha256",
+        "requests"
+      ],
+      "properties": {
+        "version": {
+          "const": "ACT086_V12_RECOVERY_CUSTODY_V1"
+        },
+        "initial_release_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "requests": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[0-9]{8}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "timing_review_evidence": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^(MODE_A_CORE|MODE_A_STRICT_B2)/(BUY|SELL)/[0-9]{6}\\.(SH|SZ)$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "submission": {
+            "type": "object",
+            "required": [
+              "phase",
+              "submitted_at",
+              "evidence_id"
+            ],
+            "properties": {
+              "phase": {
+                "enum": [
+                  "OPENING_CALL_AUCTION",
+                  "CONTINUOUS_MORNING",
+                  "CONTINUOUS_AFTERNOON",
+                  "CLOSING_CALL_AUCTION"
+                ]
+              },
+              "submitted_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "evidence_id": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "additionalProperties": false
+          },
+          "matching": {
+            "type": "object",
+            "required": [
+              "first_legal_matching_ts",
+              "observed_at",
+              "evidence_id"
+            ],
+            "properties": {
+              "first_legal_matching_ts": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "observed_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "evidence_id": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "additionalProperties": false
+          },
+          "fill": {
+            "type": "object",
+            "required": [
+              "status",
+              "filled_at",
+              "evidence_id"
+            ],
+            "properties": {
+              "status": {
+                "enum": [
+                  "FILLED",
+                  "PARTIAL",
+                  "UNFILLED"
+                ]
+              },
+              "filled_at": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "evidence_id": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "official_rule_sources": [
+    {
+      "exchange": "SSE",
+      "url": "https://www.sse.com.cn/lawandrules/sselawsrules2025/stocks/exchange/c/c_20260424_10816482.shtml",
+      "clauses": [
+        "2.4.2",
+        "3.3.1"
+      ],
+      "attachment_sha256": "fc922c433438b2636cb631eab25cca405209712acbb6aaded768c45456ff8888"
+    },
+    {
+      "exchange": "SZSE",
+      "url": "https://docs.static.szse.cn/www/lawrules/rule/trade/W020260424690713155663.pdf"
+    }
+  ]
+}

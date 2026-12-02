@@ -1,0 +1,17 @@
+(version 1)
+(allow default)
+(deny network*)
+(deny file-read-data
+  (subpath "/Users/lexi/Desktop/学习/v4_app/artifacts")
+  (subpath "/Users/lexi/.codex/worktrees/act086-frozen-contract-20261201")
+  (subpath "/Users/lexi/.codex/worktrees/v4-review-qfq-anchor-20261120")
+  (subpath "/Users/lexi/Library/Application Support/com.lexi.v35.local")
+  (subpath "/Users/lexi/Library/Application Support/com.lexi.v4.local/state")
+  (subpath "/Users/lexi/.codex/worktrees/act087-p0-2r1-p0-3-v1-2/artifacts"))
+(deny file-write*)
+(allow file-write*
+  (subpath "/private/tmp")
+  (subpath "/Users/lexi/.codex/worktrees/act087-p0-2r1-p0-3-v1-2/verification/act087_p0_2r1_forward_recovery"))
+(allow file-read-data
+  (literal "/Users/lexi/Desktop/学习/v4_app/artifacts/ACT086_FROZEN_CONTRACT_20261201/ACT086_FROZEN_MECHANICAL_CONTRACT_V1.json")
+  (literal "/Users/lexi/Desktop/学习/v4_app/artifacts/ACT086_FROZEN_CONTRACT_20261201/ACT086_FORWARD_FREEZE.json"))

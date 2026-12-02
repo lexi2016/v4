@@ -1,0 +1,776 @@
+{
+  "task": "ACT-087-P0-3",
+  "status": "PASS_READONLY_HAC_RECOMPUTED",
+  "RESEARCH_ONLY": true,
+  "S_FIT": 0,
+  "B_FIT": 0,
+  "PRODUCTION_ALLOWED": false,
+  "buy_gate_updated": false,
+  "orders_sent": false,
+  "adoption": "NOT_RUN",
+  "deployment": "NOT_RUN",
+  "DSR": "NOT_IDENTIFIED",
+  "PBO": "NOT_IDENTIFIED",
+  "isolation": {
+    "historical_raw_market_bytes_read": 0,
+    "market_bytes_2024_plus_read": 0,
+    "strategy_reruns": 0,
+    "archived_python_code_executions": 0,
+    "archive_extractions": 0,
+    "empirical_input_opens": 1,
+    "external_access": "DENIED_BY_RUNTIME_OPEN_AND_SOCKET_HOOK"
+  },
+  "reproduction_environment": {
+    "python": "3.14.6",
+    "numpy": "2.5.2"
+  },
+  "provenance": {
+    "contract": {
+      "id": "1fb_mbwiZi4aG598ZpolglWe4fT2bhG9BTVXo9dsNqWE",
+      "revision_id": "AHj4eMQ53eU7ZqUYHpHrit9TM2VLLbwBn0JMj2i6K7AbCH7P3m_JU6tY_qjoLXJgF9VxQL_gwMJHzaHTpy-i3hKyG9O65SEmurj_Zt0Twa4",
+      "frozen_snapshot_sha256": "8277f119d81ffa3a8ab307d47a1b39ded32c90c33c0a81fdb4694f8afc2c174d",
+      "section": "4"
+    },
+    "package": {
+      "name": "ACT081_IS_OUTCOME_EVALUATION_PACK_20261130.zip",
+      "file_id": "17j8S_4vqTIByKWqBTOruiz4nbKcyE5V1",
+      "bytes": 152950,
+      "sha256": "6cc30dfcb1292fecfb9bf58c044bd79f2686e503cb08416b0cae9a2dde24ba66"
+    },
+    "manifest_member": {
+      "name": "ACT081_PACKAGE_MANIFEST.json",
+      "sha256": "6493402f409a0fe19c69744146331b944e017bda1b48b0ecc956645edfbefb2a"
+    },
+    "manifest_verified_members": {
+      "ACT081_DENOMINATOR_AND_QA_RECEIPT.json": {
+        "bytes": 144265,
+        "sha256": "48d2ecb6ffc6de69dfde8f91a1fc96830bc2e7251050babf4ff86f5e39a4ea96"
+      },
+      "ACT081_DESCRIPTIVE_SLICES.json": {
+        "bytes": 103558,
+        "sha256": "4cd756ff43e2fbb05e1fae3dbe99303b1e45adcf9cfe172446fc3eff5a46facf"
+      },
+      "ACT081_EXECUTIVE_SUMMARY.md": {
+        "bytes": 1106,
+        "sha256": "f265ec93c86231b33ae5f0a727afe5fe621ec6788b186eeb9cd401b24b282ba2"
+      },
+      "ACT081_PRIMARY_HYPOTHESES_RESULTS.json": {
+        "bytes": 304750,
+        "sha256": "bcad19b98176bcd82a976085eb5bad31e1ca90d264e89b10b3175017f3e0bd3a"
+      },
+      "code/bound.py": {
+        "bytes": 6762,
+        "sha256": "b01b1b0d7409b1f72dc4df98f42ed4f4eeba7ebdb4d24d8efbdbd94d14047b7c"
+      },
+      "code/qa.py": {
+        "bytes": 8719,
+        "sha256": "7c1d1f5773e578dff3a0dc635e092d81b296f3a291673faf9c25e53b291fbde8"
+      },
+      "code/report_recover.py": {
+        "bytes": 7388,
+        "sha256": "883c75a4dfba6a0c8c141dba345de614e4a4ce9b848438f9ed098460c432e53f"
+      },
+      "code/run_a.py": {
+        "bytes": 6360,
+        "sha256": "89616489a591f450b5aaeab5af3600bcc30e6906963d7561fc77704900b30034"
+      },
+      "code/run_b.py": {
+        "bytes": 13745,
+        "sha256": "7bdcefb1e68b62c5ab43ee1cac3a8f68d5e7a8d73d08ce2d9fd48ff4a4e5035e"
+      },
+      "code/stage_a.py": {
+        "bytes": 9229,
+        "sha256": "fc462d335c89381e7f7faeb1a4e1108cc0c054b8dfdebc1ba94d16e3222fd91a"
+      },
+      "code/stage_b.py": {
+        "bytes": 8206,
+        "sha256": "c6ae66f7b7312b7a663642d88162fd05c7f447bbe2de609986e4661a89a9be0f"
+      },
+      "code/stats.py": {
+        "bytes": 11810,
+        "sha256": "8f21b58877de981e8ce5763e219318aaef8618b46d8f8e438f8d86b461c7282c"
+      },
+      "execution/PREOUTCOME_FREEZE.json": {
+        "bytes": 2968,
+        "sha256": "1bfa44e6fd19340e0637b362ec18096afa2450836eb80e3ff5c9082cec959c78"
+      },
+      "execution/STAGE_B_IMPLEMENTATION_FREEZE.json": {
+        "bytes": 1293,
+        "sha256": "9804366cf76d7e579cf1f8dcdce8c94c4b6e6e10a5e2af64bf964c13bae294ab"
+      }
+    },
+    "statistics_source": {
+      "member": "code/stats.py",
+      "formula_lines": "39–77",
+      "estimand_lines": "89–124",
+      "family_lines": "144–165"
+    },
+    "frozen_statistics_rule": {
+      "member": "execution/PREOUTCOME_FREEZE.json",
+      "pointer": "/HAC"
+    }
+  },
+  "hypotheses": {
+    "H1": "原始 B1",
+    "H2": "原始 B1 × 750 日 LOW"
+  },
+  "estimands": {
+    "absolute": "Equal-day mean of finite within-day equal-stock net returns on the frozen event cohort.",
+    "increment": "Equal-day mean of frozen event minus frozen matched control net means on dates where both are finite.",
+    "horizon": "T+5 (D+1 open to D+5 close), frozen net returns already deduct 0.20% cost once.",
+    "missing_returns": "Null economic returns stay null; inactive dates add no mean denominator and carry zero influence.",
+    "alternative": "mean > 0",
+    "p_reference_distribution": "upper standard-normal tail",
+    "holm_family": [
+      "H1.absolute",
+      "H1.increment",
+      "H2.absolute",
+      "H2.increment"
+    ],
+    "holm_scope": "one original four-test family independently per specification",
+    "strict_rejection": "p_holm < 0.05"
+  },
+  "axes": {
+    "natural": {
+      "first": "2019-01-01",
+      "last": "2023-12-31",
+      "days": 1826,
+      "nontrading_days": 612,
+      "weekend_days": 522,
+      "other_nontrading_days": 90
+    },
+    "trading": {
+      "first": "2019-01-02",
+      "last": "2023-12-29",
+      "days": 1214,
+      "days_by_year": {
+        "2019": 244,
+        "2020": 243,
+        "2021": 243,
+        "2022": 242,
+        "2023": 242
+      },
+      "date_vector_member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+      "date_vector_pointer": "/signal_dates",
+      "denominator_date_vector_member": "ACT081_DENOMINATOR_AND_QA_RECEIPT.json",
+      "denominator_date_vector_pointer": "/signal_dates",
+      "date_vector_sha256_canonical_json": "67eb3d1e02cde1aabb65286d79634718cf78794dbb78933319a3884133d3c456"
+    },
+    "event_date_counts": {
+      "H1": {
+        "event_admitted_dates_before_outcome": 1210,
+        "non_event_dates_before_outcome": 4,
+        "event_dates_without_valid_event_return": 5,
+        "active_absolute_dates": 1205,
+        "active_increment_dates": 1205,
+        "valid_event_without_paired_control_dates": 0
+      },
+      "H2": {
+        "event_admitted_dates_before_outcome": 1099,
+        "non_event_dates_before_outcome": 115,
+        "event_dates_without_valid_event_return": 3,
+        "active_absolute_dates": 1096,
+        "active_increment_dates": 1096,
+        "valid_event_without_paired_control_dates": 0
+      }
+    },
+    "calendar_vs_market_bandwidth_pairs_by_trading_lag": {
+      "1": {
+        "calendar_lag5_nonzero_weight_market_pairs": 1198,
+        "all_market_pairs": 1213,
+        "weight_in_market_axis_lag4": 0.8,
+        "weight_in_market_axis_lag5": 0.8333333333333334,
+        "weight_in_market_axis_lag9": 0.9
+      },
+      "2": {
+        "calendar_lag5_nonzero_weight_market_pairs": 1174,
+        "all_market_pairs": 1212,
+        "weight_in_market_axis_lag4": 0.6,
+        "weight_in_market_axis_lag5": 0.6666666666666667,
+        "weight_in_market_axis_lag9": 0.8
+      },
+      "3": {
+        "calendar_lag5_nonzero_weight_market_pairs": 1117,
+        "all_market_pairs": 1211,
+        "weight_in_market_axis_lag4": 0.4,
+        "weight_in_market_axis_lag5": 0.5,
+        "weight_in_market_axis_lag9": 0.7
+      },
+      "4": {
+        "calendar_lag5_nonzero_weight_market_pairs": 221,
+        "all_market_pairs": 1210,
+        "weight_in_market_axis_lag4": 0.19999999999999996,
+        "weight_in_market_axis_lag5": 0.33333333333333337,
+        "weight_in_market_axis_lag9": 0.6
+      },
+      "5": {
+        "calendar_lag5_nonzero_weight_market_pairs": 0,
+        "all_market_pairs": 1209,
+        "weight_in_market_axis_lag4": 0.0,
+        "weight_in_market_axis_lag5": 0.16666666666666663,
+        "weight_in_market_axis_lag9": 0.5
+      },
+      "6": {
+        "calendar_lag5_nonzero_weight_market_pairs": 0,
+        "all_market_pairs": 1208,
+        "weight_in_market_axis_lag4": 0.0,
+        "weight_in_market_axis_lag5": 0.0,
+        "weight_in_market_axis_lag9": 0.4
+      },
+      "7": {
+        "calendar_lag5_nonzero_weight_market_pairs": 0,
+        "all_market_pairs": 1207,
+        "weight_in_market_axis_lag4": 0.0,
+        "weight_in_market_axis_lag5": 0.0,
+        "weight_in_market_axis_lag9": 0.30000000000000004
+      },
+      "8": {
+        "calendar_lag5_nonzero_weight_market_pairs": 0,
+        "all_market_pairs": 1206,
+        "weight_in_market_axis_lag4": 0.0,
+        "weight_in_market_axis_lag5": 0.0,
+        "weight_in_market_axis_lag9": 0.19999999999999996
+      },
+      "9": {
+        "calendar_lag5_nonzero_weight_market_pairs": 0,
+        "all_market_pairs": 1205,
+        "weight_in_market_axis_lag4": 0.0,
+        "weight_in_market_axis_lag5": 0.0,
+        "weight_in_market_axis_lag9": 0.09999999999999998
+      }
+    }
+  },
+  "influence_normalization": {
+    "phi_t": "N/m * (r_t - mean) on active dates; 0 otherwise; m is active days, N is full axis days.",
+    "autocovariance": "gamma_k = sum(phi_t * phi_(t-k)) / N, truncating unavailable endpoint pairs.",
+    "variance": "gamma_0 + 2 * sum((1-k/(L+1)) * gamma_k for k in 1..L); se = sqrt(max(0, variance) / N)."
+  },
+  "specifications": {
+    "SPEC_ORIG_CALENDAR_LAG5": {
+      "axis": "NATURAL_DAYS",
+      "axis_days": 1826,
+      "lag": 5,
+      "kernel": "BARTLETT_NEWEY_WEST",
+      "holm_family_size": 4,
+      "rows": {
+        "H1.absolute": {
+          "mean": -0.00023705823945760303,
+          "se": 0.0018494136848011167,
+          "t": -0.12818021268351107,
+          "p_one_sided": 0.5509968205618079,
+          "active_days": 1205,
+          "zero_influence_inactive_days": 621,
+          "long_run_variance": 0.00624552436496913,
+          "autocovariance": [
+            0.0023466126091346616,
+            0.0013253155268118488,
+            0.0006994258007058439,
+            0.00045009213965584806,
+            0.0003503432580287703,
+            0.0002214914955957008
+          ],
+          "holm_p": 1.0,
+          "status": "CONFIRMED_RECOMPUTED",
+          "provenance": {
+            "member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+            "date_pointer": "/signal_dates",
+            "value_pointer": "/H1/daily_vectors/event_net"
+          }
+        },
+        "H1.increment": {
+          "mean": -0.0010652084038659658,
+          "se": 0.0009698421137710609,
+          "t": -1.0983317683783496,
+          "p_one_sided": 0.8639701776727404,
+          "active_days": 1205,
+          "zero_influence_inactive_days": 621,
+          "long_run_variance": 0.0017175241430257967,
+          "autocovariance": [
+            0.000766619658287248,
+            0.00034966262476892766,
+            0.0001614223513087971,
+            8.993805767208703e-05,
+            7.016398144757523e-05,
+            4.856878922440789e-05
+          ],
+          "holm_p": 1.0,
+          "status": "CONFIRMED_RECOMPUTED",
+          "provenance": {
+            "member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+            "date_pointer": "/signal_dates",
+            "value_pointer": "/H1/daily_vectors/event_minus_control_on_paired_dates"
+          }
+        },
+        "H2.absolute": {
+          "mean": 0.0016744854252856512,
+          "se": 0.0021169252381673708,
+          "t": 0.7909988482801872,
+          "p_one_sided": 0.21447233178481814,
+          "active_days": 1096,
+          "zero_influence_inactive_days": 730,
+          "long_run_variance": 0.008182986119245703,
+          "autocovariance": [
+            0.003786410879294741,
+            0.0014482607324580359,
+            0.0006999236857193683,
+            0.0006285738542480276,
+            0.00048258016644362416,
+            0.00029784541905390207
+          ],
+          "holm_p": 0.8578893271392726,
+          "status": "CONFIRMED_RECOMPUTED",
+          "provenance": {
+            "member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+            "date_pointer": "/signal_dates",
+            "value_pointer": "/H2/daily_vectors/event_net"
+          }
+        },
+        "H2.increment": {
+          "mean": 0.0009286012825347337,
+          "se": 0.001428756551432316,
+          "t": 0.6499366750786332,
+          "p_one_sided": 0.257866563426055,
+          "active_days": 1096,
+          "zero_influence_inactive_days": 730,
+          "long_run_variance": 0.003727496487234156,
+          "autocovariance": [
+            0.0021844132041070516,
+            0.0005385649156256654,
+            0.0001345782727834869,
+            0.0002867929487471256,
+            0.0002252336502148838,
+            8.726603344789486e-05
+          ],
+          "holm_p": 0.8578893271392726,
+          "status": "CONFIRMED_RECOMPUTED",
+          "provenance": {
+            "member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+            "date_pointer": "/signal_dates",
+            "value_pointer": "/H2/daily_vectors/event_minus_control_on_paired_dates"
+          }
+        }
+      }
+    },
+    "SPEC_TRADING_LAG4": {
+      "axis": "MARKET_TRADING_DAYS",
+      "axis_days": 1214,
+      "lag": 4,
+      "kernel": "BARTLETT_NEWEY_WEST",
+      "holm_family_size": 4,
+      "rows": {
+        "H1.absolute": {
+          "mean": -0.00023705823945760303,
+          "se": 0.00190183341872171,
+          "t": -0.12464721522084637,
+          "p_one_sided": 0.5495985762429443,
+          "active_days": 1205,
+          "zero_influence_inactive_days": 9,
+          "long_run_variance": 0.004391002008015983,
+          "autocovariance": [
+            0.0015601247028967575,
+            0.001090190389251558,
+            0.0007001103262982342,
+            0.0003059463859743291,
+            4.207954948469027e-06
+          ],
+          "holm_p": 1.0,
+          "status": "CONFIRMED_RECOMPUTED",
+          "provenance": {
+            "member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+            "date_pointer": "/signal_dates",
+            "value_pointer": "/H1/daily_vectors/event_net"
+          }
+        },
+        "H1.increment": {
+          "mean": -0.0010652084038659658,
+          "se": 0.0009970231599935573,
+          "t": -1.0683888264670292,
+          "p_one_sided": 0.8573274224480789,
+          "active_days": 1205,
+          "zero_influence_inactive_days": 9,
+          "long_run_variance": 0.0012067829904181357,
+          "autocovariance": [
+            0.0005096803204604158,
+            0.0002794873449386102,
+            0.00016182940211069486,
+            6.246615843739728e-05,
+            1.4386771932979893e-05
+          ],
+          "holm_p": 1.0,
+          "status": "CONFIRMED_RECOMPUTED",
+          "provenance": {
+            "member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+            "date_pointer": "/signal_dates",
+            "value_pointer": "/H1/daily_vectors/event_minus_control_on_paired_dates"
+          }
+        },
+        "H2.absolute": {
+          "mean": 0.0016744854252856512,
+          "se": 0.0022125536809280625,
+          "t": 0.75681120856841,
+          "p_one_sided": 0.2245814883592058,
+          "active_days": 1096,
+          "zero_influence_inactive_days": 118,
+          "long_run_variance": 0.0059430080622598185,
+          "autocovariance": [
+            0.002517361887986755,
+            0.001291414533797442,
+            0.0008368880074365629,
+            0.0004055763367713443,
+            7.664060464051434e-05
+          ],
+          "holm_p": 0.8983259534368232,
+          "status": "CONFIRMED_RECOMPUTED",
+          "provenance": {
+            "member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+            "date_pointer": "/signal_dates",
+            "value_pointer": "/H2/daily_vectors/event_net"
+          }
+        },
+        "H2.increment": {
+          "mean": 0.0009286012825347337,
+          "se": 0.0015109905077039254,
+          "t": 0.6145646036822693,
+          "p_one_sided": 0.269421148144057,
+          "active_days": 1096,
+          "zero_influence_inactive_days": 118,
+          "long_run_variance": 0.002771674069646839,
+          "autocovariance": [
+            0.0014522878585903395,
+            0.0005543580791334452,
+            0.0002838696116965511,
+            0.00010150434972450575,
+            2.641567656880366e-05
+          ],
+          "holm_p": 0.8983259534368232,
+          "status": "CONFIRMED_RECOMPUTED",
+          "provenance": {
+            "member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+            "date_pointer": "/signal_dates",
+            "value_pointer": "/H2/daily_vectors/event_minus_control_on_paired_dates"
+          }
+        }
+      }
+    },
+    "SPEC_TRADING_LAG5": {
+      "axis": "MARKET_TRADING_DAYS",
+      "axis_days": 1214,
+      "lag": 5,
+      "kernel": "BARTLETT_NEWEY_WEST",
+      "holm_family_size": 4,
+      "rows": {
+        "H1.absolute": {
+          "mean": -0.00023705823945760303,
+          "se": 0.0019373299280295046,
+          "t": -0.12236338066522284,
+          "p_one_sided": 0.5486943807363358,
+          "active_days": 1205,
+          "zero_influence_inactive_days": 9,
+          "long_run_variance": 0.00455644216154711,
+          "autocovariance": [
+            0.0015601247028967575,
+            0.001090190389251558,
+            0.0007001103262982342,
+            0.0003059463859743291,
+            4.207954948469027e-06,
+            -0.00018869594331959668
+          ],
+          "holm_p": 1.0,
+          "status": "CONFIRMED_RECOMPUTED",
+          "provenance": {
+            "member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+            "date_pointer": "/signal_dates",
+            "value_pointer": "/H1/daily_vectors/event_net"
+          }
+        },
+        "H1.increment": {
+          "mean": -0.0010652084038659658,
+          "se": 0.0010208775775695917,
+          "t": -1.0434242334932193,
+          "p_one_sided": 0.8516240726223951,
+          "active_days": 1205,
+          "zero_influence_inactive_days": 9,
+          "long_run_variance": 0.0012652199084586101,
+          "autocovariance": [
+            0.0005096803204604158,
+            0.0002794873449386102,
+            0.00016182940211069486,
+            6.246615843739728e-05,
+            1.4386771932979893e-05,
+            5.692411680600586e-06
+          ],
+          "holm_p": 1.0,
+          "status": "CONFIRMED_RECOMPUTED",
+          "provenance": {
+            "member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+            "date_pointer": "/signal_dates",
+            "value_pointer": "/H1/daily_vectors/event_minus_control_on_paired_dates"
+          }
+        },
+        "H2.absolute": {
+          "mean": 0.0016744854252856512,
+          "se": 0.0022556266652721353,
+          "t": 0.7423592968934994,
+          "p_one_sided": 0.22893483690740146,
+          "active_days": 1096,
+          "zero_influence_inactive_days": 118,
+          "long_run_variance": 0.006176651906847245,
+          "autocovariance": [
+            0.002517361887986755,
+            0.001291414533797442,
+            0.0008368880074365629,
+            0.0004055763367713443,
+            7.664060464051434e-05,
+            -0.0001967648617470535
+          ],
+          "holm_p": 0.9157393476296058,
+          "status": "CONFIRMED_RECOMPUTED",
+          "provenance": {
+            "member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+            "date_pointer": "/signal_dates",
+            "value_pointer": "/H2/daily_vectors/event_net"
+          }
+        },
+        "H2.increment": {
+          "mean": 0.0009286012825347337,
+          "se": 0.001535409132463781,
+          "t": 0.6047907771947805,
+          "p_one_sided": 0.2726590112244236,
+          "active_days": 1096,
+          "zero_influence_inactive_days": 118,
+          "long_run_variance": 0.0028619821817205612,
+          "autocovariance": [
+            0.0014522878585903395,
+            0.0005543580791334452,
+            0.0002838696116965511,
+            0.00010150434972450575,
+            2.641567656880366e-05,
+            -3.55302753738893e-05
+          ],
+          "holm_p": 0.9157393476296058,
+          "status": "CONFIRMED_RECOMPUTED",
+          "provenance": {
+            "member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+            "date_pointer": "/signal_dates",
+            "value_pointer": "/H2/daily_vectors/event_minus_control_on_paired_dates"
+          }
+        }
+      }
+    },
+    "SPEC_TRADING_LAG9": {
+      "axis": "MARKET_TRADING_DAYS",
+      "axis_days": 1214,
+      "lag": 9,
+      "kernel": "BARTLETT_NEWEY_WEST",
+      "holm_family_size": 4,
+      "rows": {
+        "H1.absolute": {
+          "mean": -0.00023705823945760303,
+          "se": 0.0019433406671818104,
+          "t": -0.12198491158082933,
+          "p_one_sided": 0.5485445160808247,
+          "active_days": 1205,
+          "zero_influence_inactive_days": 9,
+          "long_run_variance": 0.00458475955974929,
+          "autocovariance": [
+            0.0015601247028967575,
+            0.001090190389251558,
+            0.0007001103262982342,
+            0.0003059463859743291,
+            4.207954948469027e-06,
+            -0.00018869594331959668,
+            -0.0001864055558821142,
+            -0.0001482258579144288,
+            -0.0001341183701844482,
+            -5.427800665972725e-05
+          ],
+          "holm_p": 1.0,
+          "status": "CONFIRMED_RECOMPUTED",
+          "provenance": {
+            "member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+            "date_pointer": "/signal_dates",
+            "value_pointer": "/H1/daily_vectors/event_net"
+          }
+        },
+        "H1.increment": {
+          "mean": -0.0010652084038659658,
+          "se": 0.0010518214247982355,
+          "t": -1.0127274257322703,
+          "p_one_sided": 0.8444048129218669,
+          "active_days": 1205,
+          "zero_influence_inactive_days": 9,
+          "long_run_variance": 0.0013430825679328125,
+          "autocovariance": [
+            0.0005096803204604158,
+            0.0002794873449386102,
+            0.00016182940211069486,
+            6.246615843739728e-05,
+            1.4386771932979893e-05,
+            5.692411680600586e-06,
+            -1.9150259697497232e-05,
+            -1.2155274368506442e-05,
+            -2.9469535450697844e-05,
+            -2.3049950236826544e-05
+          ],
+          "holm_p": 1.0,
+          "status": "CONFIRMED_RECOMPUTED",
+          "provenance": {
+            "member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+            "date_pointer": "/signal_dates",
+            "value_pointer": "/H1/daily_vectors/event_minus_control_on_paired_dates"
+          }
+        },
+        "H2.absolute": {
+          "mean": 0.0016744854252856512,
+          "se": 0.002338470453310909,
+          "t": 0.7160601165239618,
+          "p_one_sided": 0.23697711468049407,
+          "active_days": 1096,
+          "zero_influence_inactive_days": 118,
+          "long_run_variance": 0.0066386910900638665,
+          "autocovariance": [
+            0.002517361887986755,
+            0.001291414533797442,
+            0.0008368880074365629,
+            0.0004055763367713443,
+            7.664060464051434e-05,
+            -0.0001967648617470535,
+            -5.625639000179852e-05,
+            1.4252719969092953e-05,
+            4.46744758857419e-05,
+            6.667591853728202e-05
+          ],
+          "holm_p": 0.9479084587219763,
+          "status": "CONFIRMED_RECOMPUTED",
+          "provenance": {
+            "member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+            "date_pointer": "/signal_dates",
+            "value_pointer": "/H2/daily_vectors/event_net"
+          }
+        },
+        "H2.increment": {
+          "mean": 0.0009286012825347337,
+          "se": 0.001608160773878632,
+          "t": 0.5774306261028198,
+          "p_one_sided": 0.2818242951382769,
+          "active_days": 1096,
+          "zero_influence_inactive_days": 118,
+          "long_run_variance": 0.0031396238246152917,
+          "autocovariance": [
+            0.0014522878585903395,
+            0.0005543580791334452,
+            0.0002838696116965511,
+            0.00010150434972450575,
+            2.641567656880366e-05,
+            -3.55302753738893e-05,
+            4.547862607521168e-05,
+            5.969839213428319e-05,
+            5.506383614855515e-05,
+            1.3989740735622492e-05
+          ],
+          "holm_p": 0.9479084587219763,
+          "status": "CONFIRMED_RECOMPUTED",
+          "provenance": {
+            "member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+            "date_pointer": "/signal_dates",
+            "value_pointer": "/H2/daily_vectors/event_minus_control_on_paired_dates"
+          }
+        }
+      }
+    }
+  },
+  "original_parity": {
+    "H1.absolute": {
+      "verification": "EXACT_RECOMPUTED_MATCH",
+      "reference_member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+      "reference_pointer": "/H1/hac/absolute",
+      "field_differences": {
+        "mean": 0.0,
+        "se": 0.0,
+        "t": 0.0,
+        "p_one_sided": 0.0,
+        "holm_p": 0.0,
+        "long_run_variance": 0.0
+      },
+      "autocovariance_differences": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "H1.increment": {
+      "verification": "EXACT_RECOMPUTED_MATCH",
+      "reference_member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+      "reference_pointer": "/H1/hac/increment",
+      "field_differences": {
+        "mean": 0.0,
+        "se": 0.0,
+        "t": 0.0,
+        "p_one_sided": 0.0,
+        "holm_p": 0.0,
+        "long_run_variance": 0.0
+      },
+      "autocovariance_differences": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "H2.absolute": {
+      "verification": "EXACT_RECOMPUTED_MATCH",
+      "reference_member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+      "reference_pointer": "/H2/hac/absolute",
+      "field_differences": {
+        "mean": 0.0,
+        "se": 0.0,
+        "t": 0.0,
+        "p_one_sided": 0.0,
+        "holm_p": 0.0,
+        "long_run_variance": 0.0
+      },
+      "autocovariance_differences": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "H2.increment": {
+      "verification": "EXACT_RECOMPUTED_MATCH",
+      "reference_member": "ACT081_PRIMARY_HYPOTHESES_RESULTS.json",
+      "reference_pointer": "/H2/hac/increment",
+      "field_differences": {
+        "mean": 0.0,
+        "se": 0.0,
+        "t": 0.0,
+        "p_one_sided": 0.0,
+        "holm_p": 0.0,
+        "long_run_variance": 0.0
+      },
+      "autocovariance_differences": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  },
+  "missing_statistics_fields": [],
+  "conclusion": {
+    "ACT081_original_decision": "STOP_LOSS_DESCRIPTIVE_ONLY",
+    "decision_unchanged": true,
+    "any_holm_rejection": false,
+    "bandwidth": "All three trading-axis specifications have higher SE in these four rows than the original; the direction is data-dependent.",
+    "sharpe": "Square-root-of-252 annualization can be biased with serial dependence and overlapping holds."
+  }
+}
