@@ -37,6 +37,16 @@ _HK_MODEL_SHA = "3b0d5d5239342439cabf25b30012365a64d78839bc3cd4d90bad7be6ff4aaa0
 SOURCE_SCHEMA = "v4.d1.source_inputs.v1"
 PREPARED_MODE = "PREPARED_D1"
 STAGE7_CARRY_SCHEMA = "v4.native_d1_stage7_carry.v1"
+TOP200_POOL = "a_share_native_close_top200_pool"
+TOP200_ROLE = "A_NATIVE_CLOSE_TOP200"
+TOP200_DRIVE_FILE_ID = "1N1lpVboUgyLt7ppSBILfmDAmas19aNa4"
+TOP200_SOURCE_SHA256 = "45bdf54245a98b86119c6231896da28e8ee01ebde1cabf4e6906eb1c255b6f5c"
+_TOP200_SCHEMA = "v4.a_share.overnight_close_top200_export.v1"
+_TOP200_GENERATION = "29000e46dd8bec70d08d9642435d747e3b7012762d67d2f557f14fafb5cbc218"
+_TOP200_CALENDAR_SHA256 = "a28bd2721ddd0bd4d16eab83e4504f13b43e29679d210b657801157620e222ee"
+_TOP200_DRIVE_MODIFIED_AT = datetime.fromisoformat("2026-12-02T21:16:29.157+08:00")
+_TOP200_RANK_BASIS = "ORIGINAL_CLOSE_GAIN_RANK"
+_TOP200_EXCHANGES = {"SH": "SSE", "SZ": "SZSE", "BJ": "BSE"}
 _FUPAN_COMPONENTS = frozenset({"anchor_role", "theme_stocks", "prior_plan", "intraday_handoff"})
 # Frozen automatic review rule: base 50 + role increment + observation-group increment.
 _FUPAN_ROLE_ADDITIONS = {"leader": 36 + 18, "capacity_anchor": 28 + 18, "rear_row": 12 - 6, "risk_anchor": -18 - 16}
@@ -364,6 +374,70 @@ def _ranked_rows(rows: list, manifest: dict, *, day: str, prior: str, market: st
     return output
 
 
+def _top200_pool(group: dict, day: str, prior: str, asof: datetime, calendar_sha: str) -> dict:
+    """Publish the one authorized close-rank roster as an independent watch-only lane."""
+    if ((prior, day) != ("2026-12-02", "2026-12-03") or calendar_sha != _TOP200_CALENDAR_SHA256
+            or not isinstance(group, dict) or not safe_record(group)
+            or group.get("source_contract") != TOP200_ROLE
+            or group.get("source_drive_file_id") != TOP200_DRIVE_FILE_ID
+            or group.get("source_sha256") != TOP200_SOURCE_SHA256
+            or trade_date(group.get("signal_date")) != prior or trade_date(group.get("target_date")) != day):
+        raise ValueError("D1_TOP200_SOURCE_IDENTITY_UNBOUND")
+    available = aware_timestamp(group.get("available_at"))
+    cutoff = aware_timestamp(f"{day}T09:25:00+08:00")
+    if not _TOP200_DRIVE_MODIFIED_AT <= available <= min(asof, cutoff):
+        raise ValueError("D1_TOP200_SOURCE_TIME_UNBOUND")
+
+    source = json.loads(_bytes(group, "source_json_b64", "source_sha256"))
+    if (not isinstance(source, dict) or source.get("schema") != _TOP200_SCHEMA
+            or source.get("source_date") != prior or source.get("observation_date") != day
+            or source.get("source_generation") != _TOP200_GENERATION or source.get("rank_basis") != _TOP200_RANK_BASIS
+            or source.get("execution_mode") != "BACKFILL" or source.get("RESEARCH_ONLY") is not True
+            or source.get("FIT") != 0 or source.get("history_calls") != 0
+            or any(source.get(key) is not False for key in SAFE)):
+        raise ValueError("D1_TOP200_ORIGINAL_CONTRACT_INVALID")
+    raw_rows = source.get("rows")
+    if source.get("count") != 200 or not isinstance(raw_rows, list) or len(raw_rows) != 200:
+        raise ValueError("D1_TOP200_ORIGINAL_COUNT_MISMATCH")
+
+    rows, seen = [], set()
+    for rank, row in enumerate(raw_rows, 1):
+        if not isinstance(row, dict):
+            raise ValueError("D1_TOP200_ORIGINAL_ROW_INVALID")
+        code = symbol(row.get("symbol"), "A")
+        name, price, change = row.get("name"), row.get("close"), row.get("change_pct")
+        if (code in seen or code != row["symbol"] or a_share_instrument_rejection(code, row)
+                or row.get("exchange") != _TOP200_EXCHANGES[code[-2:]]
+                or type(row.get("rank")) is not int or row["rank"] != rank
+                or row.get("source_date") != prior or row.get("eligible_for_daily_gain_rank") is not True
+                or not isinstance(name, str) or not name.strip()
+                or type(price) not in (int, float) or not math.isfinite(price) or price <= 0
+                or type(change) not in (int, float) or not math.isfinite(change)):
+            raise ValueError("D1_TOP200_ORIGINAL_ROW_INVALID")
+        seen.add(code)
+        rows.append({
+            "symbol": code, "name": name, "market": "A", "trade_date": day, "signal_date": prior,
+            "target_date": day, "rank": rank, "pool_rank": rank, "close": price, "change_pct": change,
+            "rank_basis": _TOP200_RANK_BASIS, "source_tag": TOP200_ROLE, "recommendation_status": "WATCH_ONLY",
+            "identity_status": row.get("identity_status"), "historical_pit_eligibility": row.get("historical_pit_eligibility"),
+            "research_only": True, **SAFE,
+        })
+    conflicts = sum(row["identity_status"] == "NAME_CONFLICT" for row in rows)
+    return {
+        "market": "A", "rows": rows, "status": "PARTIAL_WITH_ROWS" if conflicts else "READY",
+        "data_origin": "NATIVE_FROM_VERIFIED_UPSTREAM_SIGNALS",
+        "cannot_confirm": [f"D1_TOP200_ORIGINAL_NAME_CONFLICT:{conflicts}"] if conflicts else [],
+        "source_binding": {
+            "role": TOP200_ROLE, "signal_date": prior, "target_date": day, "available_at": available.isoformat(),
+            "calendar_sha256": calendar_sha, "source_sha256": TOP200_SOURCE_SHA256, "drive_file_id": TOP200_DRIVE_FILE_ID,
+            "generation": _TOP200_GENERATION, "source_execution_mode": "BACKFILL", "rank_basis": _TOP200_RANK_BASIS,
+            "owner_top200_sha256": _digest(source["owner_top200"]["sha256"]),
+            "official_input_sha256": _digest(source["official_input"]["sha256"]),
+            "rule_sha256": _digest(source["rule"]["sha256"]),
+        },
+    }
+
+
 def build_d1(day: str, binding: dict, asof: datetime, *,
              calendar: SessionCalendar | None = None) -> tuple[dict, dict]:
     """Materialize authority-backed lanes separately; missing rules stay explicit."""
@@ -374,16 +448,22 @@ def build_d1(day: str, binding: dict, asof: datetime, *,
     output = {}
     rejected = {}
     for lane, group in lanes.items():
-        is_fupan = lane == _FUPAN_POOL
-        if lane not in _STRICT_ROLES and not is_fupan:
+        is_fupan, is_top200 = lane == _FUPAN_POOL, lane == TOP200_POOL
+        if lane not in _STRICT_ROLES and not (is_fupan or is_top200):
             rejected[lane] = "D1_LANE_RULE_AUTHORITY_UNAVAILABLE"
             continue
-        market, role = POOL_MARKETS[lane], _FUPAN_ROLE if is_fupan else _STRICT_ROLES[lane]
+        market = "A" if is_top200 else POOL_MARKETS[lane]
         try:
             prior = authority_bound_prior(day, market, calendars.get(market), calendar)
             execution_day = asof.date().isoformat()
             if execution_day < day and (execution_day < prior or (calendar is None and execution_day != prior)):
                 raise ValueError("D1_PREPARATION_REQUIRES_PRIOR_SESSION")
+            if is_top200:
+                if calendar is not None and calendar.sha256 != _TOP200_CALENDAR_SHA256:
+                    raise ValueError("D1_TOP200_CALENDAR_IDENTITY_UNBOUND")
+                output[lane] = _top200_pool(group, day, prior, asof, calendars[market]["source_sha256"])
+                continue
+            role = _FUPAN_ROLE if is_fupan else _STRICT_ROLES[lane]
             rows, manifest, receipt = _source(group, role, market, day, prior, asof, strict=not is_fupan)
             selected = (_fupan_rows(rows, manifest, receipt, group, day, prior) if is_fupan
                         else _ranked_rows(rows, manifest, day=day, prior=prior, market=market))

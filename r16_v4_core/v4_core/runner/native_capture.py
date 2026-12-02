@@ -568,7 +568,11 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     from v4_core.runner.workflow_owner import _DROP_CONTRACT, _INGRESS_ROLES, WorkflowOwner
 
     day = trade_date(day)
-    require_capture_config(cfg, day, roles=_INGRESS_ROLES)
+    allowed_roles = frozenset({"pool/d1"}) if prepare_d1 else _INGRESS_ROLES
+    capture_roles = allowed_roles if staged_roles is None else staged_roles
+    if not capture_roles or not capture_roles <= allowed_roles:
+        raise ValueError("CAPTURE_REQUESTED_ROLES_OUTSIDE_SCOPE")
+    require_capture_config(cfg, day, roles=capture_roles)
     if futu_history:
         raise ValueError("FUTU_HISTORY_KLINE_DISABLED")
     if futu or open_quote is not None:
@@ -585,7 +589,6 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     if prepare_d1 and (not staged_pin or hkex or not admit or not materialize or
                        before.date().isoformat() >= day):
         raise ValueError("D1_PREPARATION_REQUIRES_PRIOR_SESSION_STAGED_POOL")
-    allowed_roles = frozenset({"pool/d1"}) if prepare_d1 else _INGRESS_ROLES
     asof = before if prepare_d1 else replay_asof(day, before)
     owner = WorkflowOwner(cfg)
     folder = owner.inputs / day
@@ -600,6 +603,8 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     if hkex:
         from v4_core.runner.hkex_capture import ROLE, capture_hkex
 
+        if ROLE not in capture_roles:
+            raise ValueError("CAPTURE_REQUESTED_ROLES_OUTSIDE_SCOPE")
         if ROLE in payloads:
             raise ValueError("CAPTURE_HKEX_SOURCE_AMBIGUOUS")
         try:
@@ -657,7 +662,7 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     result["exported_at"] = export_time.isoformat()
     if admit:
         result["admission"] = owner.admit_input_drop(day, digest, asof=export_time, prepare_d1=prepare_d1,
-                                                     a_daily_retry=a_daily_retry)
+                                                     a_daily_retry=a_daily_retry, requested_roles=capture_roles)
     if prepare_d1:
         result["materialization"] = owner.prepare_d1(day, asof=export_time)
         result["status"] = result["materialization"]["status"]

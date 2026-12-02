@@ -275,12 +275,17 @@ class WorkflowOwner:
         self.publications = NativePublications(cfg.data_dir, cfg.logs_dir)
 
     def admit_input_drop(self, day: str, expected_sha256: str, *, asof: datetime, prepare_d1: bool = False,
-                         a_daily_retry: tuple[datetime, SessionCalendar] | None = None) -> dict:
+                         a_daily_retry: tuple[datetime, SessionCalendar] | None = None,
+                         requested_roles: frozenset[str] | None = None) -> dict:
         """Admit a date-bound collector drop identified by an independently supplied digest."""
         if not self.config.enable_native_workflows or self.config.api_host != "127.0.0.1" or self.config.api_port != 18874:
             raise ValueError("NATIVE_WORKFLOW_INGRESS_REQUIRES_ISOLATED_18874")
         day = trade_date(day)
-        require_capture_config(self.config, day, roles=_INGRESS_ROLES)
+        allowed_roles = frozenset({"pool/d1"}) if prepare_d1 else _INGRESS_ROLES
+        validate_roles = allowed_roles if requested_roles is None else requested_roles
+        if not validate_roles or not validate_roles <= allowed_roles:
+            raise ValueError("NATIVE_WORKFLOW_DROP_ROLES_INVALID")
+        require_capture_config(self.config, day, roles=validate_roles)
         acquired_asof = aware_timestamp(asof.isoformat())
         if prepare_d1 and not acquired_asof.date().isoformat() < day:
             raise ValueError("D1_PREPARATION_TARGET_NOT_FUTURE")
@@ -304,7 +309,7 @@ class WorkflowOwner:
                 or not safe_record(drop)):
             raise ValueError("NATIVE_WORKFLOW_DROP_INVALID")
         sources = _object(drop.get("sources"), "NATIVE_WORKFLOW_DROP_SOURCES_INVALID")
-        if not sources or not set(sources) <= _INGRESS_ROLES:
+        if not sources or not set(sources) <= validate_roles:
             raise ValueError("NATIVE_WORKFLOW_DROP_ROLES_INVALID")
         if prepare_d1 and set(sources) != {"pool/d1"}:
             raise ValueError("D1_PREPARATION_REQUIRES_POOL_ONLY")

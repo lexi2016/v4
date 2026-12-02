@@ -1013,7 +1013,8 @@ def main(argv: list[str] | None = None) -> int:
         from v4_core.runner.workflow_owner import _INGRESS_ROLES
 
         try:
-            home = require_capture_home(args.home, args.date, roles=_INGRESS_ROLES)
+            roles = frozenset({"pool/d1"}) if args.prepare_d1 else _INGRESS_ROLES
+            home = require_capture_home(args.home, args.date, roles=roles)
             cfg = V4Config.from_env(home, api_port=18874, enable_native_workflows=True)
             if args.hkex_issuer and not args.hkex_announcements:
                 raise ValueError("CAPTURE_SOURCE_SELECTOR_REQUIRED")
