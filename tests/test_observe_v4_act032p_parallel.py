@@ -78,6 +78,26 @@ class ParallelObserverTest(TestCase):
         self.assertEqual(metrics["selected_hk_rows"], "MISMATCH")
         self.assertEqual(metrics["selected_a_rows"], "UNKNOWN")
 
+    def test_legacy_d1_may_take_a_write_lock_so_only_18874_is_requested(self):
+        def payload(port, route):
+            if route == observer.IDENTITY_ROUTE:
+                return {"transport": "OK"}, {"api_release_id": str(port)}
+            if "preselection-pools" in route:
+                return {"transport": "OK"}, {"date": "20261204", "unified_row_count": 4}
+            return {"transport": "OK"}, {"business_date": "20261203"}
+
+        reader = Mock(side_effect=payload)
+        scheduled = datetime.fromisoformat("2026-12-03T21:15:00+08:00")
+        report = observer.collect("21:15", scheduled, reader=reader)
+        d1_calls = [call.args[0] for call in reader.call_args_list if "preselection-pools" in call.args[1]]
+        self.assertEqual(d1_calls, [18874])
+        legacy = report["ports"]["8873"]
+        self.assertEqual(legacy["intentional_skipped_routes"], ["d1"])
+        self.assertEqual(legacy["http_or_transport_errors"], 0)
+        self.assertEqual(legacy["samples"]["d1"]["reason"], "LEGACY_D1_GET_MAY_WRITE_IMPORT_LOCK")
+        self.assertEqual(report["ports"]["18874"]["samples"]["d1"]["rows"]["unified_row_count"], 4)
+        self.assertEqual(report["comparison"]["d1"]["date_consistency"], "UNKNOWN")
+
     def test_slot_parser_and_failed_atomic_overwrite(self):
         result = observer.task_status({"timeline_nodes": [
             {"schedule_time": "15:40/16:10", "node_id": "one", "status": "SCHEDULED"},

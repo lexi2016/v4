@@ -233,6 +233,13 @@ def facts(name, body, expected_date, slot):
 
 
 def collect_route(port, route, expected_date, name, slot, reader):
+    if port == 8873 and name == "d1":
+        # This legacy GET may create an import lock while recovering a pool.
+        return {
+            "route": route, "http_status": None, "observed_at": clock().isoformat(),
+            "transport": "NOT_RUN", "reason": "LEGACY_D1_GET_MAY_WRITE_IMPORT_LOCK",
+            "date_expected": expected_date, "date_status": "UNKNOWN", "rows": {},
+        }
     transport, body = reader(port, route)
     if body is None:
         return {**transport, "date_expected": expected_date, "date_status": "UNKNOWN", "rows": {}}
@@ -269,8 +276,9 @@ def collect_port(port, plan, slot, reader):
     return {
         "runtime_before": before, "runtime_after": after, "runtime_identity_consistency": same,
         "http_or_transport_errors": sum(
-            row["transport"] != "OK" for row in (*samples.values(), before, after)
+            row["transport"] not in {"OK", "NOT_RUN"} for row in (*samples.values(), before, after)
         ),
+        "intentional_skipped_routes": [name for name, row in samples.items() if row["transport"] == "NOT_RUN"],
         "samples": samples,
     }
 
