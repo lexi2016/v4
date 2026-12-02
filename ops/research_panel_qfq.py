@@ -1568,20 +1568,434 @@ def verify_release_gate(root: Path, output: Path, identity: dict, target: int, c
 
 def accepted_history_retention(pointers: dict[str, Path]) -> dict | None:
     """The accepted dual-role generation carries the next daily source binding."""
-    bindings = [panel_contract(Path(p.read_text(encoding="utf-8-sig").strip())).get("history_retention_binding")
-                for p in pointers.values()]
+    configured = os.environ.get("V4_A_HISTORY_AUTHORITY_MANIFEST_PATH")
+    configured_sha = os.environ.get("V4_A_HISTORY_AUTHORITY_MANIFEST_SHA256")
+    if bool(configured) != bool(configured_sha):
+        raise QfqGateError("A_HISTORY_AUTHORITY_MANIFEST_PATH_AND_SHA_REQUIRED")
+    # Keep the former behavior byte-for-byte in the absence of the explicit
+    # migration override; legacy bindings do not gain a new pass condition.
+    if not configured:
+        bindings = [panel_contract(Path(p.read_text(encoding="utf-8-sig").strip())).get("history_retention_binding")
+                    for p in pointers.values()]
+        if not any(bindings):
+            return None
+        if not all(bindings) or any(binding != bindings[0] for binding in bindings):
+            raise QfqGateError("DAILY_HISTORY_DUAL_ROLE_BINDING_CONFLICT")
+        value = bindings[0]
+        for ref in [value["source_config"], value["source_policy"], *value["archive_refs"], *value["accepted_evidence"]]:
+            _source(ref, owner="accepted daily history retention")
+        return value
+    if set(pointers) != {"selector", "backtest"}:
+        raise QfqGateError("DAILY_HISTORY_DUAL_ROLE_POINTERS_REQUIRED")
+    contracts = {}
+    for role, pointer in pointers.items():
+        try:
+            output = Path(pointer.read_text(encoding="utf-8-sig").strip())
+            contracts[role] = (output, panel_contract(output))
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise QfqGateError(f"DAILY_HISTORY_POINTER_UNREADABLE:{role}:{exc}") from exc
+    bindings = [contracts[role][1].get("history_retention_binding") for role in ("selector", "backtest")]
     if not any(bindings):
+        if configured:
+            raise QfqGateError("A_HISTORY_AUTHORITY_PREDECESSOR_BINDING_REQUIRED")
         return None
     if not all(bindings) or any(binding != bindings[0] for binding in bindings):
         raise QfqGateError("DAILY_HISTORY_DUAL_ROLE_BINDING_CONFLICT")
+    if configured and (contracts["selector"][1].get("generation_id") != contracts["backtest"][1].get("generation_id")
+                       or contracts["selector"][1].get("asof_date") != contracts["backtest"][1].get("asof_date")):
+        raise QfqGateError("A_HISTORY_AUTHORITY_PAIRED_GENERATION_CONFLICT")
     value = bindings[0]
-    for ref in [value["source_config"], value["source_policy"], *value["archive_refs"], *value["accepted_evidence"]]:
-        _source(ref, owner="accepted daily history retention")
+    if configured:
+        value = _admit_a_history_authority(
+            pointers=pointers, contracts=contracts, current=value,
+            manifest_path=Path(configured), manifest_sha=configured_sha,
+        )
     return value
+
+
+def _verify_a_history_role_artifact(role: str, pointer: Path, output: Path, contract: dict,
+                                   declared: dict | None, expected_binding: dict,
+                                   *, verify_block_bytes: bool = True) -> None:
+    """Verify pointer, actual panel anchor, embedded receipt, snapshot and blocks."""
+    from ops import research_panel_logical as logical
+
+    pointer_sha = sha(pointer)
+    output_sha = sha(output)
+    if declared is not None and (
+            not re.fullmatch(r"[0-9a-f]{64}", declared.get("pointer_sha256", ""))
+            or pointer_sha != declared["pointer_sha256"]
+            or not re.fullmatch(r"[0-9a-f]{64}", declared.get("output_sha256", ""))
+            or output_sha != declared["output_sha256"]):
+        raise QfqGateError(f"A_HISTORY_AUTHORITY_OUTPUT_BYTES_INVALID:{role}")
+    generation_id, asof_date = contract.get("generation_id"), contract.get("asof_date")
+    if ((declared is not None and (declared.get("generation_id") != generation_id or declared.get("asof_date") != asof_date))
+            or contract.get("history_retention_binding") != expected_binding):
+        raise QfqGateError(f"A_HISTORY_AUTHORITY_OUTPUT_CONTRACT_INVALID:{role}")
+
+    receipt_path = Path(contract.get("generation_manifest_path", ""))
+    if (not receipt_path.is_absolute() or ".." in receipt_path.parts or receipt_path.resolve() != receipt_path
+            or receipt_path.is_symlink()
+            or (declared is not None and (str(receipt_path) != declared.get("generation_manifest_path")
+                or not re.fullmatch(r"[0-9a-f]{64}", declared.get("generation_manifest_sha256", ""))
+                or sha(receipt_path) != declared["generation_manifest_sha256"]))):
+        raise QfqGateError(f"A_HISTORY_AUTHORITY_GENERATION_RECEIPT_INVALID:{role}")
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise QfqGateError(f"A_HISTORY_AUTHORITY_GENERATION_RECEIPT_UNREADABLE:{role}") from exc
+    receipt_date = receipt.get("target_date")
+    if isinstance(receipt_date, str) and re.fullmatch(r"\d{8}", receipt_date):
+        receipt_date = int(receipt_date)
+    if (receipt.get("status") not in {"CANDIDATE_READY", "READY"}
+            or receipt.get("generation_id") != generation_id or receipt_date != asof_date
+            or receipt.get("candidates", {}).get(role) != str(output)
+            or receipt.get("candidate_sha256", {}).get(role) != output_sha
+            or receipt.get("history_retention_binding") != expected_binding):
+        raise QfqGateError(f"A_HISTORY_AUTHORITY_GENERATION_RECEIPT_CONFLICT:{role}")
+
+    snapshot_ref = contract.get("adjustment_snapshot")
+    if (not isinstance(snapshot_ref, dict) or set(snapshot_ref) != {"path", "sha256"}
+            or (declared is not None and snapshot_ref != declared.get("adjustment_snapshot"))):
+        raise QfqGateError(f"A_HISTORY_AUTHORITY_ADJUSTMENT_SNAPSHOT_REF_INVALID:{role}")
+    snapshot_path = Path(snapshot_ref["path"])
+    if (not snapshot_path.is_absolute() or ".." in snapshot_path.parts or snapshot_path.resolve() != snapshot_path
+            or snapshot_path.is_symlink() or sha(snapshot_path) != snapshot_ref["sha256"]):
+        raise QfqGateError(f"A_HISTORY_AUTHORITY_ADJUSTMENT_SNAPSHOT_SHA_INVALID:{role}")
+    try:
+        snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise QfqGateError(f"A_HISTORY_AUTHORITY_ADJUSTMENT_SNAPSHOT_UNREADABLE:{role}") from exc
+    if snapshot.get("asof_date") != asof_date or snapshot.get("history_retention_binding") != expected_binding:
+        raise QfqGateError(f"A_HISTORY_AUTHORITY_ADJUSTMENT_SNAPSHOT_CONFLICT:{role}")
+
+    block_refs = []
+    try:
+        if not logical.is_logical(output):
+            raise QfqGateError(f"A_HISTORY_AUTHORITY_LOGICAL_ANCHOR_REQUIRED:{role}")
+        anchor = logical.LogicalFile(output)
+        logical.validate_closure(output)
+        for block in anchor.blocks:
+            block_path = Path(block["path"])
+            if (not block_path.is_absolute() or ".." in block_path.parts or block_path.resolve() != block_path
+                    or block_path.is_symlink() or logical.stamp(block_path) != block.get("stat")
+                    or not re.fullmatch(r"[0-9a-f]{64}", block.get("sha256", ""))
+                    or (verify_block_bytes and sha(block_path) != block["sha256"])):
+                raise QfqGateError(f"A_HISTORY_AUTHORITY_LOGICAL_BLOCK_INVALID:{role}:{block_path}")
+            block_refs.append({"path": str(block_path), "sha256": block["sha256"]})
+    except QfqGateError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise QfqGateError(f"A_HISTORY_AUTHORITY_LOGICAL_ANCHOR_INVALID:{role}:{exc}") from exc
+    if declared is not None and canonical_sha(block_refs) != declared.get("logical_blocks_sha256"):
+        raise QfqGateError(f"A_HISTORY_AUTHORITY_LOGICAL_BLOCK_SET_INVALID:{role}")
+
+
+def _admit_a_history_authority(*, pointers: dict[str, Path], contracts: dict[str, tuple[Path, dict]],
+                               current: dict, manifest_path: Path, manifest_sha: str) -> dict:
+    """Admit one SHA-pinned, A-only transition from the exact paired predecessor.
+
+    Later generations may keep using the already embedded managed binding; the
+    predecessor check is therefore mandatory only for first admission. The
+    manifest remains an explicit override and never makes the legacy binding
+    default-pass when the override is absent.
+    """
+    root = (Path.home() / "Library" / "Application Support" / "com.lexi.v4.local" /
+            "state" / "research_panel_daily" / "a_history_authority").resolve()
+    try:
+        if (not manifest_path.is_absolute() or ".." in manifest_path.parts
+                or manifest_path.parent != root or manifest_path.resolve(strict=True) != manifest_path
+                or sha(manifest_path) != manifest_sha):
+            raise QfqGateError("A_HISTORY_AUTHORITY_MANIFEST_PATH_OR_SHA_INVALID")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except QfqGateError:
+        raise
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise QfqGateError(f"A_HISTORY_AUTHORITY_MANIFEST_UNREADABLE:{exc}") from exc
+    expected_keys = {"schema", "status", "managed_root", "predecessor", "roles", "approved_package",
+                     "retention_binding", "scope", "prior_absence_receipt", "migration_ledger",
+                     "replaced_process_references", "metadata_refs"}
+    if set(manifest) != expected_keys or manifest.get("schema") != "v4_a_history_authority_v1" or manifest.get("status") != "ATTESTED_READY":
+        raise QfqGateError("A_HISTORY_AUTHORITY_MANIFEST_SCHEMA_OR_STATUS_INVALID")
+    if (not isinstance(manifest["managed_root"], str) or not Path(manifest["managed_root"]).is_absolute()
+            or ".." in Path(manifest["managed_root"]).parts or Path(manifest["managed_root"]) != root
+            or Path(manifest["managed_root"]).resolve() != root):
+        raise QfqGateError("A_HISTORY_AUTHORITY_MANAGED_ROOT_INVALID")
+
+    verified_sha = {}
+    def managed_ref(ref: dict, owner: str) -> Path:
+        if (not isinstance(ref, dict) or set(ref) != {"path", "sha256"}
+                or not isinstance(ref.get("path"), str) or not isinstance(ref.get("sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", ref["sha256"])):
+            raise QfqGateError(f"A_HISTORY_AUTHORITY_REF_INVALID:{owner}")
+        path = Path(ref["path"])
+        try:
+            if not path.is_absolute() or ".." in path.parts:
+                raise ValueError("noncanonical path")
+            resolved = path.resolve(strict=True)
+            path.relative_to(root)
+            resolved.relative_to(root)
+            if resolved != path or path.is_symlink():
+                raise ValueError("path alias")
+        except (OSError, ValueError) as exc:
+            raise QfqGateError(f"A_HISTORY_AUTHORITY_REF_OUTSIDE_ROOT:{owner}:{path}") from exc
+        key = str(resolved)
+        actual_sha = verified_sha.get(key)
+        if actual_sha is None:
+            actual_sha = verified_sha[key] = sha(resolved)
+        if actual_sha != ref["sha256"]:
+            raise QfqGateError(f"A_HISTORY_AUTHORITY_REF_SHA_INVALID:{owner}:{path}")
+        return resolved
+
+    if set(manifest["predecessor"]) != {"generation_id", "asof_date", "history_binding_sha256", "history_retention_binding"}:
+        raise QfqGateError("A_HISTORY_AUTHORITY_PREDECESSOR_SCHEMA_INVALID")
+    if set(manifest["roles"]) != {"selector", "backtest"}:
+        raise QfqGateError("A_HISTORY_AUTHORITY_PAIRED_ROLES_REQUIRED")
+    candidate = manifest["retention_binding"]
+    binding_keys = {"source_config", "source_policy", "archive_refs", "accepted_evidence"}
+    if set(candidate) != binding_keys or not isinstance(candidate["archive_refs"], list) or not isinstance(candidate["accepted_evidence"], list):
+        raise QfqGateError("A_HISTORY_AUTHORITY_RETENTION_BINDING_INVALID")
+    role_keys = {"pointer_path", "pointer_sha256", "output_path", "output_sha256", "generation_id", "asof_date",
+                 "history_binding_sha256", "generation_manifest_path", "generation_manifest_sha256",
+                 "adjustment_snapshot", "logical_blocks_sha256"}
+    binding_sha = canonical_sha(current)
+    predecessor = manifest["predecessor"]
+    if canonical_sha(predecessor["history_retention_binding"]) != predecessor["history_binding_sha256"]:
+        raise QfqGateError("A_HISTORY_AUTHORITY_PREDECESSOR_BINDING_SHA_INVALID")
+    first_admission = all(
+        contracts[r][1].get("generation_id") == predecessor["generation_id"]
+        and contracts[r][1].get("asof_date") == predecessor["asof_date"]
+        and canonical_sha(contracts[r][1].get("history_retention_binding")) == predecessor["history_binding_sha256"] == binding_sha
+        for r in ("selector", "backtest")
+    )
+    persisted_successor = all(
+        contracts[r][1].get("history_retention_binding") == candidate
+        and contracts[r][1].get("asof_date", 0) > predecessor["asof_date"]
+        for r in ("selector", "backtest")
+    )
+    if not (first_admission or persisted_successor):
+        raise QfqGateError("A_HISTORY_AUTHORITY_PREDECESSOR_CONFLICT")
+    for role in ("selector", "backtest"):
+        entry = manifest["roles"][role]
+        pointer = Path(pointers[role])
+        output = contracts[role][0]
+        contract = contracts[role][1]
+        if (set(entry) != role_keys or not pointer.is_absolute() or ".." in pointer.parts
+                or pointer.resolve() != pointer or pointer.is_symlink()
+                or entry["pointer_path"] != str(pointer)
+                or entry["generation_id"] != predecessor["generation_id"]
+                or entry["asof_date"] != predecessor["asof_date"]
+                or entry["history_binding_sha256"] != predecessor["history_binding_sha256"]):
+            raise QfqGateError(f"A_HISTORY_AUTHORITY_ROLE_IDENTITY_INVALID:{role}")
+        if first_admission:
+            if (not output.is_absolute() or ".." in output.parts or output.resolve() != output or output.is_symlink()
+                    or entry["output_path"] != str(output)):
+                raise QfqGateError(f"A_HISTORY_AUTHORITY_ROLE_OUTPUT_PATH_INVALID:{role}")
+            _verify_a_history_role_artifact(role, pointer, output, contract, entry, current)
+    for key in ("source_config", "source_policy", *[f"archive:{i}" for i in range(len(candidate["archive_refs"]))],
+                *[f"evidence:{i}" for i in range(len(candidate["accepted_evidence"]))]):
+        ref = candidate[key] if key in ("source_config", "source_policy") else None
+        if ref is None:
+            prefix, index = key.split(":")
+            ref = candidate["archive_refs" if prefix == "archive" else "accepted_evidence"][int(index)]
+        managed_ref(ref, key)
+
+    scope = manifest["scope"]
+    scope_keys = {"market", "target_date", "codes", "code_count", "codes_sha256", "history_calls", "RESEARCH_ONLY", "FIT", "orders_sent"}
+    if (set(scope) != scope_keys or scope.get("market") != "A" or scope.get("history_calls") != 0
+            or scope.get("RESEARCH_ONLY") is not True or scope.get("FIT") != 0 or scope.get("orders_sent") is not False
+            or not isinstance(scope.get("target_date"), int) or scope.get("target_date", 0) < 20000101
+            or not isinstance(scope.get("codes"), list) or scope.get("codes") != sorted(set(scope["codes"]))
+            or scope.get("code_count") != len(scope["codes"]) or scope.get("codes_sha256") != canonical_sha(scope["codes"])
+            or any(not CODE.fullmatch(code) for code in scope["codes"])):
+        raise QfqGateError("A_HISTORY_AUTHORITY_SCOPE_INVALID")
+    package = manifest["approved_package"]
+    if set(package) != {"name", "path", "sha256", "member_index_sha256"} or package.get("name") != "hsjday.zip":
+        raise QfqGateError("A_HISTORY_AUTHORITY_PACKAGE_BINDING_INVALID")
+    package_path = managed_ref({"path": package["path"], "sha256": package["sha256"]}, "approved package")
+    try:
+        import zipfile
+        with zipfile.ZipFile(package_path) as archive:
+            index_sha = canonical_sha(sorted(archive.namelist()))
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise QfqGateError("A_HISTORY_AUTHORITY_PACKAGE_INVALID") from exc
+    if index_sha != package["member_index_sha256"]:
+        raise QfqGateError("A_HISTORY_AUTHORITY_PACKAGE_INDEX_INVALID")
+
+    if not isinstance(manifest["metadata_refs"], list) or not manifest["metadata_refs"]:
+        raise QfqGateError("A_HISTORY_AUTHORITY_METADATA_ATTESTATION_REQUIRED")
+    metadata_roles = []
+    metadata_values = {}
+    metadata_entries = {}
+    for i, entry in enumerate(manifest["metadata_refs"]):
+        if set(entry) != {"role", "path", "sha256"} or entry["role"] not in {"source_config", "source_policy", "paired_output", "attestation"}:
+            raise QfqGateError(f"A_HISTORY_AUTHORITY_METADATA_REF_INVALID:{i}")
+        metadata_path = managed_ref({"path": entry["path"], "sha256": entry["sha256"]}, f"metadata:{i}")
+        metadata_roles.append(entry["role"])
+        metadata_entries.setdefault(entry["role"], []).append({"path": entry["path"], "sha256": entry["sha256"]})
+        metadata_values.setdefault(entry["role"], []).append(json.loads(metadata_path.read_text(encoding="utf-8")))
+    if (not {"source_config", "source_policy", "attestation"}.issubset(metadata_roles)
+            or metadata_roles.count("paired_output") != 2):
+        raise QfqGateError("A_HISTORY_AUTHORITY_REQUIRED_METADATA_ROLES_MISSING")
+    if (len(metadata_values.get("source_config", [])) != 1 or len(metadata_values.get("source_policy", [])) != 1
+            or len(metadata_values.get("attestation", [])) != 1):
+        raise QfqGateError("A_HISTORY_AUTHORITY_METADATA_CARDINALITY_INVALID")
+    if (metadata_entries["source_config"][0] != candidate["source_config"]
+            or metadata_entries["source_policy"][0] != candidate["source_policy"]):
+        raise QfqGateError("A_HISTORY_AUTHORITY_METADATA_SOURCE_BINDING_CONFLICT")
+    paired = {item.get("role"): item for item in metadata_values.get("paired_output", [])}
+    if set(paired) != {"selector", "backtest"}:
+        raise QfqGateError("A_HISTORY_AUTHORITY_PAIRED_OUTPUT_ATTESTATIONS_REQUIRED")
+    for role, item in paired.items():
+        role_binding = manifest["roles"][role]
+        if (item.get("schema") != "v4_a_history_paired_output_attestation_v1" or item.get("status") != "VERIFIED"
+                or item.get("role") != role or any(item.get(key) != value for key, value in role_binding.items())):
+            raise QfqGateError(f"A_HISTORY_AUTHORITY_PAIRED_OUTPUT_ATTESTATION_INVALID:{role}")
+    attestation = metadata_values["attestation"][0]
+    if (attestation.get("schema") != "v4_a_history_authority_attestation_v1"
+            or attestation.get("status") != "ATTESTED_READY"
+            or attestation.get("target_date") != manifest["scope"].get("target_date")
+            or attestation.get("codes_sha256") != manifest["scope"].get("codes_sha256")
+            or attestation.get("package_sha256") != manifest["approved_package"].get("sha256")
+            or attestation.get("predecessor_generation_id") != predecessor["generation_id"]
+            or attestation.get("predecessor_history_binding_sha256") != predecessor["history_binding_sha256"]
+            or attestation.get("prior_absence_receipt_sha256") != manifest["prior_absence_receipt"].get("sha256")):
+        raise QfqGateError("A_HISTORY_AUTHORITY_ATTESTATION_INVALID")
+    prior_ref = managed_ref(manifest["prior_absence_receipt"], "prior absence receipt")
+    prior_receipt = json.loads(prior_ref.read_text(encoding="utf-8"))
+    missing_refs = prior_receipt.get("missing_refs")
+    if (prior_receipt.get("schema") != "v4_a_history_prior_missing_refs_v1"
+            or prior_receipt.get("status") != "CAPTURED"
+            or prior_receipt.get("predecessor_generation_id") != predecessor["generation_id"]
+            or prior_receipt.get("predecessor_asof_date") != predecessor["asof_date"]
+            or prior_receipt.get("predecessor_history_binding_sha256") != predecessor["history_binding_sha256"]
+            or not isinstance(missing_refs, list) or len(missing_refs) != 6):
+        raise QfqGateError("A_HISTORY_AUTHORITY_PRIOR_ABSENCE_RECEIPT_INVALID")
+    prior_binding = predecessor["history_retention_binding"]
+    prior_refs = [prior_binding["source_config"], prior_binding["source_policy"], *prior_binding["archive_refs"],
+                  *prior_binding["accepted_evidence"]]
+    prior_by_path = {}
+    for ref in prior_refs:
+        if not isinstance(ref, dict) or set(ref) != {"path", "sha256"} or ref["path"] in prior_by_path:
+            raise QfqGateError("A_HISTORY_AUTHORITY_PREDECESSOR_REFS_INVALID")
+        prior_by_path[ref["path"]] = ref["sha256"]
+    ledger = manifest["migration_ledger"]
+    if not isinstance(ledger, list) or len(ledger) != len(prior_refs) or len(prior_refs) != 33:
+        raise QfqGateError("A_HISTORY_AUTHORITY_MIGRATION_LEDGER_CARDINALITY_INVALID")
+    ledger_by_path = {}
+    for row in ledger:
+        if (not isinstance(row, dict) or set(row) != {"old_path", "old_sha256", "managed_ref"}
+                or row["old_path"] in ledger_by_path or prior_by_path.get(row["old_path"]) != row["old_sha256"]):
+            raise QfqGateError("A_HISTORY_AUTHORITY_MIGRATION_LEDGER_IDENTITY_INVALID")
+        managed_ref(row["managed_ref"], "predecessor migration ledger")
+        if row["managed_ref"]["sha256"] != row["old_sha256"]:
+            raise QfqGateError("A_HISTORY_AUTHORITY_MIGRATION_LEDGER_SHA_CONFLICT")
+        ledger_by_path[row["old_path"]] = row
+    if set(ledger_by_path) != set(prior_by_path):
+        raise QfqGateError("A_HISTORY_AUTHORITY_MIGRATION_LEDGER_COVERAGE_INVALID")
+    receipt_missing = sorted(missing_refs, key=lambda row: (row.get("path", ""), row.get("sha256", "")))
+    if (len(receipt_missing) != 6 or any(not isinstance(item, dict) or set(item) != {"path", "sha256"}
+            or prior_by_path.get(item.get("path")) != item.get("sha256") for item in receipt_missing)
+            or len({item["path"] for item in receipt_missing}) != 6):
+        raise QfqGateError("A_HISTORY_AUTHORITY_PRIOR_MISSING_REFS_NOT_FROM_BINDING")
+    restored = manifest["replaced_process_references"]
+    expected_restored = {}
+    for item in receipt_missing:
+        old_ref = {"path": item["path"], "sha256": item["sha256"]}
+        expected_restored[item["path"]] = old_ref
+    if not isinstance(restored, list) or len(restored) != 6:
+        raise QfqGateError("A_HISTORY_AUTHORITY_SIX_RESTORED_REFS_REQUIRED")
+    restored_by_path = {item.get("old_path"): item for item in restored if isinstance(item, dict)}
+    if set(restored_by_path) != set(expected_restored):
+        raise QfqGateError("A_HISTORY_AUTHORITY_RESTORED_REF_COVERAGE_INVALID")
+    for path, expected in expected_restored.items():
+        found = restored_by_path[path]
+        ledger_entry = ledger_by_path[path]
+        if (set(found) != {"old_path", "old_sha256", "status", "managed_ref"}
+                or found.get("old_sha256") != expected["sha256"] or found.get("status") != "RESTORED_SHA_MATCH"
+                or found.get("managed_ref") != ledger_entry["managed_ref"]):
+            raise QfqGateError("A_HISTORY_AUTHORITY_RESTORED_REF_IDENTITY_INVALID")
+
+    source = json.loads(_source(candidate["source_config"], owner="managed A history source config").read_text())
+    predecessor_source_ref = ledger_by_path[prior_binding["source_config"]["path"]]["managed_ref"]
+    predecessor_source = json.loads(_source(predecessor_source_ref, owner="managed predecessor source config").read_text())
+    predecessor_codes = sorted(row.get("code") for row in predecessor_source.get("stocks", []))
+    if (source.get("source_resolution") != HISTORY_RESOLUTION
+            or sorted(row.get("code") for row in source.get("stocks", [])) != scope["codes"]
+            or predecessor_codes != scope["codes"]
+            or len({row.get("code") for row in source.get("stocks", [])}) != len(source.get("stocks", []))):
+        raise QfqGateError("A_HISTORY_AUTHORITY_SOURCE_CONFIG_SCOPE_INVALID")
+    policy = json.loads(_source(candidate["source_policy"], owner="managed A history source policy").read_text())
+    if (policy.get("name") != HISTORY_RESOLUTION or policy.get("selection_unit") != "COMPLETE_SOURCE_BAR"
+            or policy.get("price_or_volume_conversion") != "NONE"):
+        raise QfqGateError("A_HISTORY_AUTHORITY_SOURCE_POLICY_INVALID")
+    archive_paths = {str(Path(ref["path"])) for ref in candidate["archive_refs"]}
+    for stock in source["stocks"]:
+        refs = stock.get("sources")
+        if not isinstance(refs, list) or not refs:
+            raise QfqGateError(f"A_HISTORY_AUTHORITY_CODE_INPUT_MISSING:{stock.get('code')}")
+        roles = set()
+        for ref in refs:
+            role = ref.get("name")
+            if role not in {"native", "archive"} or role in roles:
+                raise QfqGateError(f"A_HISTORY_AUTHORITY_CODE_SOURCE_ROLE_INVALID:{stock.get('code')}:{role}")
+            roles.add(role)
+            if ref.get("kind") == "day_bytes":
+                managed_ref({"path": ref.get("path"), "sha256": ref.get("sha256")}, f"day:{stock['code']}:{role}")
+            elif ref.get("kind") == "archive_member":
+                archive_text = ref.get("path", "")
+                archive = Path(archive_text)
+                member = ref.get("member")
+                if (not archive.is_absolute() or ".." in archive.parts or archive.resolve() != archive
+                        or archive.is_symlink() or archive_text not in archive_paths
+                        or not isinstance(member, str) or Path(member).is_absolute()
+                        or ".." in Path(member).parts or not re.fullmatch(r"[0-9a-f]{64}", str(ref.get("member_sha256", "")))):
+                    raise QfqGateError(f"A_HISTORY_AUTHORITY_ARCHIVE_MEMBER_INVALID:{stock['code']}:{role}")
+            else:
+                raise QfqGateError(f"A_HISTORY_AUTHORITY_SOURCE_KIND_INVALID:{stock['code']}:{role}")
+    if str(package_path) not in archive_paths:
+        raise QfqGateError("A_HISTORY_AUTHORITY_APPROVED_PACKAGE_NOT_BOUND_AS_ARCHIVE")
+    if first_admission:
+        return candidate
+    # A prior successful reseal embeds this exact managed binding in both role
+    # pointers. Later generations retain that immutable binding without needing
+    # the old predecessor pointers to remain current.
+    if persisted_successor:
+        for role in ("selector", "backtest"):
+            pointer = Path(pointers[role])
+            output, contract = contracts[role]
+            if (not output.is_absolute() or ".." in output.parts or output.resolve() != output or output.is_symlink()):
+                raise QfqGateError(f"A_HISTORY_AUTHORITY_SUCCESSOR_OUTPUT_PATH_INVALID:{role}")
+            _verify_a_history_role_artifact(role, pointer, output, contract, None, candidate,
+                                            verify_block_bytes=False)
+        return candidate
+    raise QfqGateError("A_HISTORY_AUTHORITY_PREDECESSOR_CONFLICT")
 
 
 def selected_history_retention(current: dict | None, *, target: int) -> dict | None:
     """Explicit D10 metadata-only admission of the independently reviewed stock."""
+    authority_path = os.environ.get("V4_A_HISTORY_AUTHORITY_MANIFEST_PATH")
+    authority_sha = os.environ.get("V4_A_HISTORY_AUTHORITY_MANIFEST_SHA256")
+    if bool(authority_path) != bool(authority_sha):
+        raise QfqGateError("A_HISTORY_AUTHORITY_MANIFEST_PATH_AND_SHA_REQUIRED")
+    if authority_path:
+        authority_file = Path(authority_path)
+        authority_root = (Path.home() / "Library" / "Application Support" / "com.lexi.v4.local" /
+                          "state" / "research_panel_daily" / "a_history_authority").resolve()
+        if (not authority_file.is_absolute() or ".." in authority_file.parts
+                or authority_file.parent != authority_root or authority_file.resolve() != authority_file
+                or authority_file.is_symlink()):
+            raise QfqGateError("A_HISTORY_AUTHORITY_MANIFEST_PATH_INVALID")
+        authority = json.loads(_source(dict(path=authority_path, sha256=authority_sha),
+                                      owner="A history target-date authority").read_text())
+        if (not isinstance(authority.get("scope"), dict) or target < authority["scope"].get("target_date", 99991231)
+                or authority.get("schema") != "v4_a_history_authority_v1"
+                or authority.get("status") != "ATTESTED_READY"
+                or authority.get("managed_root") != str(authority_root)
+                or current != authority.get("retention_binding")):
+            raise QfqGateError("A_HISTORY_AUTHORITY_TARGET_DATE_OUT_OF_SCOPE")
+        # A validated new authority is the intended successor chain. Do not
+        # also apply the retired one-off D10 baseline/successor selector.
+        return current
     import struct
     names = ("V4_QFQ_RETENTION_BASELINE_PATH", "V4_QFQ_RETENTION_BASELINE_SHA256",
              "V4_QFQ_RETENTION_SUCCESSOR_PATH", "V4_QFQ_RETENTION_SUCCESSOR_SHA256")
