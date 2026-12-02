@@ -291,19 +291,11 @@ export type ReviewEnvelope = {
   intraday_research?: IntradayResearchReview;
   schema_version?: string;
   trade_date: string;
+  status?: string;
+  cannot_confirm?: readonly string[];
   reference_snapshot?: boolean;
   market_reviews: { A: AShareReview; HK: HkReview };
   research_review?: DailyResearchReview;
-  production_allowed: false;
-  buy_gate_updated: false;
-  orders_sent: false;
-};
-
-
-export type ManualReviewResult = {
-  status: "READY_FOR_REVIEW" | "ALREADY_EXISTS";
-  trade_date: string;
-  artifact_sha256?: string;
   production_allowed: false;
   buy_gate_updated: false;
   orders_sent: false;

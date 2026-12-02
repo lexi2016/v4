@@ -366,8 +366,21 @@ export function createWorkbenchApi(transport: FetchLike = fetch) {
     },
     async getReview(date: string, runId: string, signal?: AbortSignal, pin?: PublicationPin) {
       exactDate(date); assertRunId(runId);
-      return readPinned<ReviewSummary>(
+      const result = await readPinned<ReviewSummary>(
         "/reviews/" + date + "?plan_run_id=" + encodeURIComponent(runId), signal, pin);
+      const body = result.data;
+      if (body) {
+        const rows = body.top20_rows;
+        if (body.target_date !== date || body.plan_run_id !== runId ||
+            (rows !== null && (!Array.isArray(rows) || rows.length > 20 ||
+              rows.some((row, index) => !row || typeof row !== "object" || row.rank !== index + 1 ||
+                typeof row.symbol !== "string" || !/^(HK\.[0-9]{5}|[0-9]{5}\.HK)$/.test(row.symbol) ||
+                (row.actual_change != null && (typeof row.actual_change !== "number" || !Number.isFinite(row.actual_change)))) ||
+              new Set(rows.map(row => row.symbol.replace(/^HK\./, "").replace(/\.HK$/, ""))).size !== rows.length))) {
+          throw new ApiError("复盘日期、计划版本或 Top20 行合同未通过", 502);
+        }
+      }
+      return result;
     },
     async getUsMappingCatalog(query: string, offset = 0, limit = 25, signal?: AbortSignal, researchUse = "",
                               pin?: PublicationPin) {

@@ -108,10 +108,10 @@ def test_native_assembled_workflows_and_aliases(tmp_path):
         for same_day in (day, "20261130"):
             alias = client.get(path, params={"date": same_day, "stage": "STAGE_0935_0940"})
             assert alias.status_code == 200 and alias.json() == stage
-    ledger = client.get("/api/v4/research/selection", params={"target_trade_date": day}).json()
-    assert ledger["target_trade_date"] == "20261130" and ledger["status"] == "NOT_MATERIALIZED"
-    assert ledger["formal_shortlist"] == ledger["research_candidates"] == []
-    assert ledger["counts"]["research_candidates"] == 0 and ledger["RESEARCH_ONLY"] is True
+    ledger = client.get("/api/v4/research/selection", params={"target_trade_date": day})
+    assert ledger.status_code == 410
+    assert ledger.json()["detail"]["target_trade_date"] == "20261130"
+    assert ledger.json()["detail"]["code"] == "NATIVE_SELECTION_PRODUCT_RETIRED"
     assert rows["920298.BJ"]["name"] is None
     foreign = client.get("/api/v4/workbench/stage", params={"date": day, "stage": "STAGE_0940_0945"}).json()
     assert foreign["publication_id"] == stage["publication_id"] and foreign["selected_hk_rows"] == 1
@@ -754,6 +754,12 @@ def test_mature_manager_queries_preserve_plan_and_row_bindings(tmp_path):
     assert ready["state"] == "GENERATED" and ready["data"]["top20_rows"] == []
     assert ready["data"]["target_date"] == compact and ready["data"]["plan_run_id"] == run_id
     assert mature_read(f"/reviews/{compact}", plan_run_id="other")["data"] is None
+    native.publish(day, "review", "close", {"target_date": day, "plan_run_id": run_id, "top20_rows": [None],
+                   "status": "GENERATED", **SAFE}, input_sha256="d" * 64,
+                   observed_at=f"{day}T21:18:00+08:00", mode="BACKFILL", run_id="review-malformed")
+    invalid = mature_read(f"/reviews/{compact}", plan_run_id=run_id)
+    assert invalid["state"] == "CANNOT_CONFIRM" and invalid["data"]["top20_rows"] is None
+    assert invalid["data"]["gaps"] == [{"code": "MANAGER_BOUND_REVIEW_CONTRACT_INVALID"}]
 
 
 def test_stock_f10_and_scores_enforce_native_publication_revision(tmp_path):

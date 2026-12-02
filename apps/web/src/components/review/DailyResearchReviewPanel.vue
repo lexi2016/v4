@@ -5,8 +5,8 @@ import type { DailyResearchReview, DailyResearchReviewSection, IntradayResearchR
 
 type Row = Readonly<Record<string, unknown>>;
 
-const props = defineProps<{ review?: DailyResearchReview; intraday?: IntradayResearchReview; date?: string; generating?: boolean; generationMessage?: string }>();
-const emit = defineEmits<{ generate: [] }>();
+const props = defineProps<{ review?: DailyResearchReview; intraday?: IntradayResearchReview; date?: string; reading?: boolean; readMessage?: string }>();
+const emit = defineEmits<{ read: [] }>();
 
 const currentReview = computed(() => props.review);
 const ready = computed(() => currentReview.value?.status === "READY");
@@ -103,9 +103,9 @@ function memberKey(row: Row, index: number): string {
     </div>
 
     <div v-if="date" class="daily-research-review-meta">
-      <button type="button" :disabled="generating" @click="emit('generate')">生成所选日期复盘</button>
-      <span v-if="generating" role="status">所选日期正在生成；请勿重复提交。</span>
-      <span v-if="generationMessage" role="status">{{ generationMessage }}</span>
+      <button type="button" :disabled="reading" @click="emit('read')">重新读取所选日期复盘</button>
+      <span v-if="reading" role="status">正在读取所选日期复盘。</span>
+      <span v-if="readMessage" role="status">{{ readMessage }}</span>
     </div>
 
     <section class="daily-research-review-section" data-testid="intraday-research">
@@ -138,7 +138,7 @@ function memberKey(row: Row, index: number): string {
     <div v-if="!ready" class="daily-research-review-missing" data-testid="daily-research-review-missing">
       <strong>研究复盘证据未确认</strong>
       <span v-for="item in (gaps.length ? gaps : ['DAILY_RESEARCH_REVIEW_NOT_AVAILABLE'])" :key="item">{{ item }}</span>
-      <small>只读取请求日期的 dated JSON；未使用 latest.json，生成仅通过上方按钮显式触发。</small>
+      <small>本页按所选日期读取已归档复盘。</small>
     </div>
 
     <details v-if="!ready && currentReview?.read_diagnostic"><summary>每日文件精确读链与证据缺口</summary><pre>{{ json(currentReview.read_diagnostic) }}</pre></details>

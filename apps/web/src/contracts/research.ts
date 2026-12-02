@@ -194,7 +194,7 @@ export type ResearchDayProduct = {
   production_allowed: false;
   buy_gate_updated: false;
   orders_sent: false;
-  execution_origin?: "NATURAL" | "AUTO_RETRY" | "MANUAL_RECOVERY";
+  execution_origin?: "NATURAL" | "AUTO_RETRY" | "MANUAL_RECOVERY" | "CANNOT_CONFIRM";
 };
 
 export type ResearchHourlyProduct = {

@@ -179,9 +179,10 @@ def _clue_observation(row: dict, date: str) -> tuple[str, bool] | None:
 def build_research_router(store: V4Store, publication_index=None, *, native=False) -> APIRouter:
     router = APIRouter(prefix="/api/v4", tags=["research-command"])
 
-    def available_research_dates(snapshot, *, through):
-        return sorted({d for key in snapshot.references for d, kind, _ in (key.split("/"),)
-                       if kind == "research" and (through is None or d <= through)}, reverse=True)
+    def available_research_dates(snapshot, *, through, hourly=False):
+        return sorted({d for key in snapshot.references for d, kind, slot in (key.split("/"),)
+                       if kind == "research" and (not hourly or slot != "day")
+                       and (through is None or d <= through)}, reverse=True)
 
     def exact_research(day, publication_id):
         if publication_id is not None and day is None:
@@ -225,7 +226,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
             raise HTTPException(422, "WECHAT_RECORD_ID_INVALID")
         raise HTTPException(404, {"code": "BOUND_WECHAT_STAGE_A_ARCHIVE_UNAVAILABLE",
                                   "record_id": record_id, "artifact_id": artifact_id,
-                                  "publication_id": snapshot.publication_id})
+                                  **({"publication_id": snapshot.publication_id} if snapshot else {})})
 
     # --- Baimao observations (2) ---
 
@@ -347,12 +348,13 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
             reads = workflow_reads(publication_index, date, publication_id).manager_snapshot(run_id)
             item = reads.manager(run_id=run_id, phase=phase, lane=lane)
             term = q.strip().casefold() if q else ""
-            rows = [row for group in item["lanes"].values() for row in group["rows"]
-                    if _manager_match(row, term, decision)]
-            return {**item, "data": item, "stocks": rows[offset:offset + limit],
-                    "pagination": {"total": len(rows), "offset": offset, "limit": limit,
-                                   "returned": len(rows[offset:offset + limit])},
-                    "snapshot": {"date": item["date"], "phase": item.get("phase"), "run_id": item.get("run_id")}}
+            rows = [
+                row for key, group in item["lanes"].items() for source in group["rows"]
+                if (row := _manager_display_stock(source, key.upper(), date=item["date"], cutoff=item.get("cutoff_at")))
+                and _manager_match(row, term, decision)
+            ]
+            response = _manager_display_day(item, rows, offset, limit)
+            return {**manager_envelope(item, response), **response}
         if publication_id is not None:
             raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
         materials = store.query_research_materials(trade_date=date, q=q, limit=limit)
@@ -850,77 +852,69 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
 
     @router.get("/research/day")
     def get_instruction_day(archive_date: str | None = Query(default=None), publication_id: str | None = None):
-        endpoint_mode = "EXACT" if archive_date else "LATEST"
-        if reads := exact_research(archive_date, publication_id):
-            # An hourly lane or unrelated mutable score rows cannot establish an
-            # authoritative full-day archive under this schema.
-            schema = "v3_5.research_day_product.v1"
-            slots = [f"{hour:02d}00" for hour in range(10, 18)]
-            gap = "BOUND_RESEARCH_DAY_ARCHIVE_UNAVAILABLE"
-            return {**reads.metadata, "schema_version": schema, "contract_id": schema,
-                    "workflow_name": "V4_DAILY_RESEARCH_AUTHORITY_V1",
-                    "pass_signal": "V4_DAILY_RESEARCH_AUTHORITY_PASS_V1",
-                    "date_mode": "EXACT", "timezone": "Asia/Shanghai",
-                    "status": "NOT_MATERIALIZED", "authoritative": False, "endpoint_mode": endpoint_mode,
-                    "archive_date": reads.compact, "requested_date": reads.compact, "resolved_date": None,
-                    "is_full_day": True, "expected_slots": slots,
-                    "coverage": {"complete": False, "expected_slots": len(slots), "ready_slots": 0,
-                                 "missing_slots": slots, "slot_matrix": []},
-                    "counts": {"raw_rows": 0, "evidence_rows": 0, "excluded_rows": 0, "mention_pairs": 0,
-                               "urls": 0, "stock_rollups": 0, "high_priority": 0, "duplicate_pairs": 0},
-                    "excluded_by_date": {}, "evidence_rows": [], "slot_matrix": [], "stock_rollups": [],
-                    "mention_pairs": [], "high_priority": [],
-                    "high_priority_status": {"status": "CANNOT_CONFIRM", "rule_id": None,
-                                             "registry": "CANNOT_CONFIRM", "cannot_confirm": gap},
-                    "jyg_coverage": {"status": "CANNOT_CONFIRM", "articles": None, "expected_articles": None,
-                                     "stock_mentions": None, "registry": "MISSING", "gap": gap},
-                    "lineage": None, "cannot_confirm": [gap],
-                    "write_policy": "read_only", "recommendation_status": "RESEARCH_ONLY"}
-        raw_date = archive_date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
-        compact_date = normalize_compact_date(raw_date)
-        iso_date = normalize_iso_date(raw_date)
-        scores = store.get_workbench_scores(iso_date) or store.get_workbench_scores(compact_date)
-        materials = store.query_research_materials(trade_date=iso_date, limit=200) or store.query_research_materials(trade_date=compact_date, limit=200)
-        slots = store.get_slot_executions(iso_date)
-        materialized = bool(scores or materials)
-        status = "READY" if materialized else "NOT_MATERIALIZED"
-        ready_slots = sum(1 for s in slots if s.get("status") == "DONE")
-        return {
-            "schema_version": "v3_5.research_day_product.v1",
-            "status": status,
-            "authoritative": materialized,
-            "endpoint_mode": endpoint_mode,
-            "archive_date": compact_date,
-            "requested_date": compact_date,
-            "resolved_date": compact_date if materialized else None,
-            "is_full_day": True,
-            "counts": {
-                "raw_rows": len(materials),
-                "evidence_rows": len(materials),
-                "excluded_rows": 0,
-                "mention_pairs": 0,
-                "urls": 0,
-                "stock_rollups": len(scores),
-                "high_priority": 0,
-                "duplicate_pairs": 0,
-            },
-            "coverage": {
-                "complete": ready_slots >= 6,
-                "expected_slots": 6,
-                "ready_slots": ready_slots,
-                "missing_slots": [],
-                "slot_matrix": slots,
-                "workbench_count": len(scores),
-                "materials_count": len(materials),
-            },
-            "cannot_confirm": [],
-            "write_policy": "read_only",
-            "recommendation_status": "RESEARCH_ONLY",
-            "RESEARCH_ONLY": True,
-            "production_allowed": False,
-            "buy_gate_updated": False,
-            "orders_sent": False,
-        }
+        mode = "EXACT" if archive_date is not None else "LATEST"
+        reads = exact_research(archive_date, publication_id)
+        if reads:
+            compact, metadata = reads.compact, reads.metadata
+        else:
+            dates = store.list_run_dates() if archive_date is None else ()
+            requested = archive_date if archive_date is not None else (dates[0] if dates else None)
+            compact = request_day(requested).replace("-", "") if requested is not None else None
+            metadata = {}
+        # A whole-day product must have its own role under this read's composite manifest.
+        schema = "v3_5.research_day_product.v1"
+        slots = [f"{hour:02d}00" for hour in range(10, 18)]
+        record = reads.publication.owned.get("research", {}).get("day") if reads and reads.snapshot else None
+        if record and (payload := record["payload"]):
+            lists = ("evidence_rows", "mention_pairs", "stock_rollups", "slot_matrix", "high_priority", "cannot_confirm")
+            objects = ("counts", "coverage", "excluded_by_date", "high_priority_status", "jyg_coverage")
+            state = payload.get("status")
+            if (payload.get("schema_version") == payload.get("contract_id") == schema
+                    and payload.get("workflow_name") == "V4_DAILY_RESEARCH_AUTHORITY_V1"
+                    and payload.get("pass_signal") == "V4_DAILY_RESEARCH_AUTHORITY_PASS_V1"
+                    and payload.get("archive_date") == compact and payload.get("date_mode") == "EXACT"
+                    and payload.get("timezone") == "Asia/Shanghai" and payload.get("expected_slots") == slots
+                    and payload.get("RESEARCH_ONLY") is True and payload.get("write_policy") == "read_only"
+                    and all(payload.get(key) is value for key, value in _NO_SIDE_EFFECTS.items())
+                    and all(isinstance(payload.get(key), list) for key in lists)
+                    and all(isinstance(payload.get(key), dict) for key in objects)
+                    and (state == "READY" and payload.get("authoritative") is True
+                         and payload["coverage"].get("complete") is True or
+                         state == "READY_WITH_DECLARED_GAPS" and payload.get("authoritative") is False
+                         and bool(payload["cannot_confirm"]))):
+                origin = payload.get("execution_origin")
+                if origin not in {"AUTO_RETRY", "MANUAL_RECOVERY"} and not (
+                    origin == "NATURAL" and record.get("execution_mode") == "NATURAL"
+                ):
+                    origin = "CANNOT_CONFIRM"
+                return {**payload, **metadata, "execution_origin": origin,
+                        "endpoint_mode": mode, "requested_date": compact if mode == "EXACT" else None,
+                        "resolved_date": compact, "archive_date": compact,
+                        "source_publication_id": record["publication_id"], "source_input_sha256": record["input_sha256"],
+                        "source_execution_mode": record["execution_mode"], "source_observed_at": record["observed_at"],
+                        "source_executed_at": record.get("executed_at")}
+        gap = "BOUND_RESEARCH_DAY_ARCHIVE_INVALID" if record else "BOUND_RESEARCH_DAY_ARCHIVE_UNAVAILABLE"
+        return {**metadata, "schema_version": schema, "contract_id": schema,
+                "workflow_name": "V4_DAILY_RESEARCH_AUTHORITY_V1",
+                "pass_signal": "V4_DAILY_RESEARCH_AUTHORITY_PASS_V1",
+                "date_mode": "EXACT", "timezone": "Asia/Shanghai", "execution_origin": "CANNOT_CONFIRM",
+                "status": "NOT_MATERIALIZED", "authoritative": False, "endpoint_mode": mode,
+                "archive_date": compact, "requested_date": compact if mode == "EXACT" else None, "resolved_date": None,
+                "source_publication_id": None, "source_input_sha256": None, "source_execution_mode": None,
+                "source_observed_at": None, "source_executed_at": None,
+                "is_full_day": True, "expected_slots": slots,
+                "coverage": {"complete": False, "expected_slots": len(slots), "ready_slots": 0,
+                             "missing_slots": slots, "slot_matrix": []},
+                "counts": dict.fromkeys(("raw_rows", "evidence_rows", "excluded_rows", "mention_pairs", "urls",
+                                          "stock_rollups", "high_priority", "duplicate_pairs"), 0),
+                "excluded_by_date": {}, "evidence_rows": [], "slot_matrix": [], "stock_rollups": [],
+                "mention_pairs": [], "high_priority": [],
+                "high_priority_status": {"status": "CANNOT_CONFIRM", "rule_id": None,
+                                         "registry": "CANNOT_CONFIRM", "cannot_confirm": gap},
+                "jyg_coverage": {"status": "CANNOT_CONFIRM", "articles": None, "expected_articles": None,
+                                 "stock_mentions": None, "registry": "MISSING", "gap": gap},
+                "lineage": None, "cannot_confirm": [gap], "RESEARCH_ONLY": True, **_NO_SIDE_EFFECTS,
+                "write_policy": "read_only", "recommendation_status": "RESEARCH_ONLY"}
 
     @router.get("/research/evidence-search")
     def get_research_evidence_search(
@@ -960,10 +954,11 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
                 raise HTTPException(422, "RESEARCH_EXACT_DATE_REQUIRED")
             if day is None:
                 today = shanghai_request_date(publication_index.clock()).isoformat()
-                dates = available_research_dates(snapshot, through=today)
+                dates = available_research_dates(snapshot, through=today, hourly=True)
                 day = dates[0] if dates else None
             kind_prefix = f"{day}/research/"
-            chosen = slot or max((key.split("/")[2] for key in snapshot.references if key.startswith(kind_prefix)), default=None)
+            chosen = slot or max((key.split("/")[2] for key in snapshot.references
+                                  if key.startswith(kind_prefix) and not key.endswith("/day")), default=None)
             try:
                 record = (publication_index.native.read_pinned(snapshot, day, "research", chosen)
                           if day and chosen else None)
@@ -994,7 +989,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
     def get_research_hourly_latest(publication_id: str | None = None):
         if snapshot := snapshot_for_read(publication_id):
             dates = available_research_dates(snapshot, through=None if publication_id is not None else
-                                             shanghai_request_date(publication_index.clock()).isoformat())
+                                             shanghai_request_date(publication_index.clock()).isoformat(), hourly=True)
             if not dates:
                 return material_gap(snapshot, "BOUND_HOURLY_RESEARCH_UNAVAILABLE", archive_date=None, slot=None)
             return get_research_hourly(archive_date=dates[0], slot=None, publication_id=snapshot.publication_id)
@@ -1111,26 +1106,30 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         day = request_day(identity_date) if identity_date else None
         if not 1 <= max_dates <= 30 or not 1 <= max_documents <= 200:
             raise HTTPException(422, "PDF_RELATIONS_LIMIT_INVALID")
+        if cursor is not None:
+            raise HTTPException(422, "PDF_RELATIONS_CURSOR_UNAVAILABLE")
+        if hints is not None:
+            raise HTTPException(422, "PDF_RELATIONS_HINTS_UNAVAILABLE")
         snapshot = snapshot_for_read(publication_id)
-        sym_list = [normalize_symbol(s) for s in (symbols or "").split(",") if s.strip()]
+        sym_list = [stock_symbol(s.strip()) for s in (symbols or "").split(",") if s.strip()]
         if snapshot:
-            if cursor:
-                raise HTTPException(422, "PDF_RELATIONS_CURSOR_UNAVAILABLE")
             return {"publication_id": snapshot.publication_id, "identity_date": day, "status": "CANNOT_CONFIRM",
                     "incomplete": True, "coverage": {"requested_symbols": len(sym_list),
                                                         "matched_documents": None, "max_dates": max_dates},
                     "data": [], "cursor": None, "hints": hints,
                     "cannot_confirm": ["BOUND_PDF_RELATIONS_ARCHIVE_UNAVAILABLE"],
                     "RESEARCH_ONLY": True, **_NO_SIDE_EFFECTS}
-        items = store.query_research_materials(source_type="pdf", trade_date=identity_date, limit=max_documents)
-        if sym_list:
-            items = [i for i in items if i["symbol"] in sym_list]
+        if day is None:
+            raise HTTPException(422, "PDF_RELATIONS_EXACT_IDENTITY_DATE_REQUIRED")
+        items = store.query_research_materials(source_type="pdf", trade_date=day, limit=None, exact_session=True)
+        items = [i for i in items if _evidence_date(i["trade_date"]) == day.replace("-", "")
+                 and (not sym_list or i["symbol"] in sym_list)]
         return {
-            "incomplete": False,
+            "incomplete": len(items) > max_documents,
             "coverage": {"requested_symbols": len(sym_list), "matched_documents": len(items), "max_dates": max_dates},
-            "data": items,
-            "cursor": cursor,
-            "hints": hints,
+            "data": items[:max_documents],
+            "cursor": None,
+            "hints": None,
         }
 
     @router.get("/research/stage-report-evidence")
@@ -1197,27 +1196,19 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         limit: int = Query(default=50),
         publication_id: str | None = None,
     ):
-        if snapshot := snapshot_for_read(publication_id):
-            basis = date_basis or "article"
-            if date is not None:
-                request_day(date)
-            if basis not in {"article", "received"} or not 1 <= limit <= 200 or cursor:
-                raise HTTPException(422, "WECHAT_STAGE_A_QUERY_UNAVAILABLE")
-            return {"schema_version": "v4.wechat_materials.stage_a.v1", "status": "NOT_INDEXED",
-                    "publication_id": snapshot.publication_id,
-                    "query": {"date": date, "date_basis": basis, "q": (q or "").strip(), "limit": limit},
-                    "timezone": "Asia/Shanghai", "items": [], "total": 0, "returned": 0,
-                    "next_cursor": None, "index_revision": None,
-                    "cannot_confirm": ["NATIVE_WECHAT_STAGE_A_ARCHIVE_NOT_BOUND"],
-                    "RESEARCH_ONLY": True, "WATCH_ONLY": True, "NO_BUY_GATE": True, **_NO_SIDE_EFFECTS}
-        items = store.query_research_materials(source_type="wechat", trade_date=date, q=q, limit=limit)
-        return {
-            "date": date,
-            "date_basis": date_basis or "applicable_date",
-            "status": "READY" if items else "MATERIALIZED_EMPTY",
-            "items": items,
-            "cursor": cursor,
-        }
+        snapshot = snapshot_for_read(publication_id)
+        basis = date_basis or "article"
+        if date is not None:
+            request_day(date)
+        if basis not in {"article", "received"} or not 1 <= limit <= 200 or cursor is not None:
+            raise HTTPException(422, "WECHAT_STAGE_A_QUERY_UNAVAILABLE")
+        return {"schema_version": "v4.wechat_materials.stage_a.v1", "status": "NOT_INDEXED",
+                **({"publication_id": snapshot.publication_id} if snapshot else {}),
+                "query": {"date": date, "date_basis": basis, "q": (q or "").strip(), "limit": limit},
+                "timezone": "Asia/Shanghai", "items": [], "total": 0, "returned": 0,
+                "next_cursor": None, "index_revision": None,
+                "cannot_confirm": ["NATIVE_WECHAT_STAGE_A_ARCHIVE_NOT_BOUND"],
+                "RESEARCH_ONLY": True, "WATCH_ONLY": True, "NO_BUY_GATE": True, **_NO_SIDE_EFFECTS}
 
     @router.get("/research/wechat/materials/mentions")
     def get_wechat_materials_mentions(
@@ -1230,9 +1221,9 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         publication_id: str | None = None,
     ):
         snapshot = snapshot_for_read(publication_id)
-        if snapshot and (cursor or date_basis not in {None, "article"} or not 1 <= limit <= 200):
+        if cursor is not None or date_basis not in {None, "article"} or not 1 <= limit <= 200:
             raise HTTPException(422, "WECHAT_MENTIONS_STAGE_A_QUERY_UNAVAILABLE")
-        if snapshot and date is not None:
+        if date is not None:
             request_day(date)
         if native:
             # SQLite material summaries do not bind an original mentions.csv archive.
@@ -1253,19 +1244,11 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
 
     @router.get("/research/wechat/materials/{record_id}")
     def get_wechat_material_detail(record_id: str, publication_id: str | None = None):
-        if snapshot := snapshot_for_read(publication_id):
-            wechat_record_missing(snapshot, record_id)
-        rec = store.get_research_material(record_id)
-        if not rec:
-            raise HTTPException(status_code=404, detail=f"WECHAT_MATERIAL_NOT_FOUND:{record_id}")
-        return {"status": "READY", "record": rec}
+        wechat_record_missing(snapshot_for_read(publication_id), record_id)
 
     @router.get("/research/wechat/materials/{record_id}/artifacts/{artifact_id}")
     def get_wechat_material_artifact(record_id: str, artifact_id: str, publication_id: str | None = None):
-        if snapshot := snapshot_for_read(publication_id):
-            wechat_record_missing(snapshot, record_id, artifact_id)
-        rec = store.get_research_material(record_id)
-        return {"record_id": record_id, "artifact_id": artifact_id, "status": "READY" if rec else "NOT_FOUND", "owner_ref": rec["owner_ref"] if rec else ""}
+        wechat_record_missing(snapshot_for_read(publication_id), record_id, artifact_id)
 
     @router.get("/research/wechat/materials/{record_id}/mentions")
     def get_wechat_material_record_mentions(
@@ -1276,9 +1259,8 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         limit: int = Query(default=50),
         publication_id: str | None = None,
     ):
-        if snapshot := snapshot_for_read(publication_id):
-            wechat_record_missing(snapshot, record_id)
-        rec = store.get_research_material(record_id)
-        return {"record_id": record_id, "market": market, "q": q, "cursor": cursor, "limit": limit, "items": [rec] if rec else []}
+        if cursor is not None or not 1 <= limit <= 200:
+            raise HTTPException(422, "WECHAT_MENTIONS_STAGE_A_QUERY_UNAVAILABLE")
+        wechat_record_missing(snapshot_for_read(publication_id), record_id)
 
     return router

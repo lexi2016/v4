@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
-import { generateReview, loadReview } from "../api/review";
+import { loadReview } from "../api/review";
 import AshareReviewPanel from "../components/review/AshareReviewPanel.vue";
 import DailyResearchReviewPanel from "../components/review/DailyResearchReviewPanel.vue";
 import HkCloseReviewPanel from "../components/review/HkCloseReviewPanel.vue";
@@ -23,26 +23,29 @@ const current = computed<ReviewEnvelope>(() => {
   const value = refreshed.value;
   return value && value.trade_date === props.payload.trade_date ? value : props.payload;
 });
-const generating = ref(false);
+const reading = ref(false);
 const message = ref("");
 watch(() => props.payload, () => { refreshed.value = undefined; message.value = ""; });
 
-async function generateSelectedDate() {
-  if (generating.value) return;
+async function readSelectedDate() {
+  if (reading.value) return;
   const date = props.payload.trade_date;
-  generating.value = true;
+  reading.value = true;
   message.value = "";
   try {
-    await generateReview(date);
-    const value = await loadReview(date);
+    const value = await loadReview(date, undefined, props.payload.publication_id);
     if (props.payload.trade_date === date && value.trade_date === date) {
       refreshed.value = value;
-      message.value = "所选日期复盘已刷新。";
+      const status = value.status ?? value.market_reviews.A.status;
+      const gaps = value.cannot_confirm ?? value.market_reviews.A.cannot_confirm;
+      message.value = status === "CANNOT_CONFIRM" || status === "NOT_MATERIALIZED"
+        ? `所选日期复盘不可确认（${gaps?.join("；") || "缺少可核验来源"}）。`
+        : "所选日期复盘已读取。";
     }
   } catch (error) {
-    if (props.payload.trade_date === date) message.value = error instanceof Error ? error.message : "生成状态未确认。";
+    if (props.payload.trade_date === date) message.value = error instanceof Error ? error.message : "读取状态未确认。";
   } finally {
-    generating.value = false;
+    reading.value = false;
   }
 }
 </script>
@@ -59,7 +62,7 @@ async function generateSelectedDate() {
       </template>
       <AshareReviewPanel v-else-if="section === 'A'" :review="current.market_reviews.A" />
       <DailyResearchReviewPanel v-else :review="current.research_review" :intraday="current.intraday_research" :date="current.trade_date"
-        :generating="generating" :generation-message="message" @generate="generateSelectedDate" />
+        :reading="reading" :read-message="message" @read="readSelectedDate" />
     </div>
     <ReviewEvidencePanel :review="current.market_reviews.A" :production-allowed="current.production_allowed" :buy-gate-updated="current.buy_gate_updated" :orders-sent="current.orders_sent" />
   </section>

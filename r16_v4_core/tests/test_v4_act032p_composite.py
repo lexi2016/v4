@@ -488,7 +488,7 @@ def test_bootstrap_pin_survives_a_multidomain_commit_between_default_reads(exact
         assert day_archive["status"] == "NOT_MATERIALIZED" and day_archive["authoritative"] is False
         assert day_archive["resolved_date"] is None and day_archive["evidence_rows"] == []
         assert day_archive["cannot_confirm"] == ["BOUND_RESEARCH_DAY_ARCHIVE_UNAVAILABLE"]
-        assert "execution_origin" not in day_archive
+        assert day_archive["execution_origin"] == "CANNOT_CONFIRM"
         a_plan = a["manager"]["run_id"]
         sqlite = app.state.store
         sqlite.record_slot_execution(DAY, "slot_1_preopen_research", "未发布", "07:00", "DONE", "poison-run")

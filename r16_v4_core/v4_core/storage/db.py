@@ -895,16 +895,26 @@ class V4Store:
         symbol: str | None = None,
         market: str | None = None,
         q: str | None = None,
-        limit: int = 100,
+        limit: int | None = 100,
+        exact_session: bool = False,
     ) -> list[dict[str, Any]]:
+        if limit is None and (not source_type or not trade_date or not exact_session):
+            raise ValueError("unbounded export requires a source and exact session")
         clauses: list[str] = []
         params: list[Any] = []
         if source_type:
             clauses.append("source_type=?")
             params.append(source_type)
         if trade_date:
-            clauses.append("(trade_date=? OR applicable_date=?)")
-            params.extend([trade_date, trade_date])
+            if exact_session:
+                compact, iso = normalize_compact_date(trade_date), normalize_iso_date(trade_date)
+                if datetime.fromisoformat(iso).date().isoformat() != iso:
+                    raise ValueError("invalid exact research session")
+                clauses.append("(trade_date IN (?, ?) OR applicable_date IN (?, ?))")
+                params.extend((compact, iso, compact, iso))
+            else:
+                clauses.append("(trade_date=? OR applicable_date=?)")
+                params.extend((trade_date, trade_date))
         if symbol:
             clauses.append("symbol=?")
             params.append(normalize_symbol(symbol))
@@ -916,8 +926,10 @@ class V4Store:
             like = f"%{q}%"
             params.extend([like, like, like])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM research_materials {where} ORDER BY trade_date DESC, record_id ASC LIMIT ?"
-        params.append(max(1, min(limit, 500)))
+        sql = f"SELECT * FROM research_materials {where} ORDER BY trade_date DESC, record_id ASC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(max(1, min(limit, 500)))
         with self.connect() as conn:
             out = []
             for r in conn.execute(sql, params).fetchall():
@@ -1171,7 +1183,18 @@ class V4Store:
             UNION SELECT trade_date FROM task_runs
             ORDER BY trade_date DESC
             """
-            return [str(r["trade_date"]) for r in conn.execute(sql).fetchall() if r["trade_date"]]
+            dates = {}
+            for row in conn.execute(sql):
+                raw = row["trade_date"]
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    day = datetime.fromisoformat(normalize_iso_date(raw)).date().isoformat()
+                except ValueError:
+                    continue
+                if raw in (day, day.replace("-", "")):
+                    dates.setdefault(day, raw)
+            return [dates[day] for day in sorted(dates, reverse=True)]
 
     @staticmethod
     def prune_old_logs(logs_dir: Path, keep_days: int = 30) -> int:

@@ -675,6 +675,8 @@ def test_remaining_stage_selectors_and_true_missing_product(exact_app):
         assert hk["publication_id"] == pin and hk["market"] == "HK_CONNECT"
         assert hk["rows"][0]["market"] == "HK_CONNECT" and hk["rows"][0]["symbol"] == "07688.HK"
         assert hk["pagination"] == {"limit": 1, "total": 1, "returned": 1}
+        assert hk["markets"]["HK"]["rows"][0]["market"] == "HK_CONNECT"
+        assert hk["markets"]["HK"]["selected_rows"] == hk["markets"]["HK"]["returned_rows"] == 1
         all_rows = client.get(center, params=query).json()
         assert all_rows["publication_id"] == pin
         assert {r["symbol"] for r in all_rows["rows"]} == {"07688.HK", "920298.BJ", "301391.SZ"}
@@ -685,9 +687,10 @@ def test_remaining_stage_selectors_and_true_missing_product(exact_app):
         selection = client.get(f"{RESEARCH}/selection", params=request)
         decision = client.get(f"{RESEARCH}/selection/manager-decision", params=request)
         assert selection.headers["x-v4-publication-id"] == decision.headers["x-v4-publication-id"] == pin
-        assert selection.json()["formal_shortlist"] == selection.json()["research_candidates"] == []
-        assert decision.json()["source_date"] is None and decision.json()["core"] == []
-        assert selection.json()["requested_date"] == decision.json()["requested_date"] == COMPACT
+        assert selection.status_code == decision.status_code == 410
+        assert selection.json()["detail"]["code"] == "NATIVE_SELECTION_PRODUCT_RETIRED"
+        assert decision.json()["detail"]["code"] == "NATIVE_MANAGER_DECISION_RETIRED"
+        assert selection.json()["detail"]["target_trade_date"] == decision.json()["detail"]["target_trade_date"] == COMPACT
         app.state.store.upsert_stage_selections([{"trade_date": DAY, "stage": "STAGE_0930_0935", "market": "A",
                                                    "symbol": "600999.SH", "name": "uncommitted"}])
         assert client.get(center, params=query).json() == all_rows
@@ -698,20 +701,6 @@ def test_remaining_stage_selectors_and_true_missing_product(exact_app):
             assert client.get(path, params={**request, "publication_id": "0" * 64}).status_code == 404
             assert client.get(path, params={**request, "target_trade_date": "bad"}).status_code == 422
 
-    if os.environ.get("V4_R9_VALIDATE_BROWSER_DTOS"):
-        mod = Path(__file__).resolve().parents[2] / "apps/web/src/contracts"
-        script = """
-            import fs from 'node:fs';
-            const {selection, decision, day} = JSON.parse(fs.readFileSync(0, 'utf8'));
-            const sel = await import(process.argv[1]);
-            const dec = await import(process.argv[2]);
-            const errors = [await sel.validateSelectionProduct(selection, day), dec.validateManagerDecisionResponse(decision, day)].filter(Boolean);
-            if (errors.length) throw new Error(JSON.stringify(errors));
-        """
-        subprocess.run(["node", "--input-type=module", "-e", script,
-                        (mod / "selection.ts").as_uri(), (mod / "managerDecision.ts").as_uri()],
-                       input=json.dumps({"selection": selection.json(), "decision": decision.json(), "day": COMPACT}),
-                       text=True, check=True, timeout=10)
 
 
 def test_remaining_runtime_and_static_contracts(exact_app, tmp_path):

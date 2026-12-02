@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
-import { loadSelectionExact } from "../api/selection";
+import { loadSelectionExact, ManagerReadError } from "../api/selection";
 import { loadManagerPreselectionExact } from "../api/managerPreselection";
 import { loadManagerStageSelectionExact } from "../api/managerStageSelection";
 import { loadManagerWorkbenchResearchExact } from "../api/managerWorkbenchResearch";
@@ -2310,6 +2310,10 @@ async function loadSelectionForDate(context: RequestContext): Promise<void> {
     settleQueue(sequence, date);
   } catch (reason) {
     if (!isCurrentRequest(sequence, date)) return;
+    if (reason instanceof ManagerReadError && reason.kind === "ENDPOINT_RETIRED") {
+      failSelection("CANNOT_CONFIRM", reason.message);
+      return;
+    }
     failSelection(
       "ERROR",
       `${reason instanceof Error ? reason.message : "经理选股工作台读取失败；未用其他日期替代。"}${attempt.timedOut() ? "（请求超时）" : ""}`,
@@ -2606,7 +2610,9 @@ async function loadManagerDecisionForDate(context: RequestContext): Promise<void
     if (!isCurrentRequest(sequence, date)) return;
     managerDecisionPayload.value = null;
     managerDecisionState.value = "CANNOT_CONFIRM";
-    managerDecisionIssueText.value = `独立经理决策读取失败（${reason instanceof Error ? reason.message : "响应不可确认"}${attempt.timedOut() ? "；请求超时" : ""}）。`;
+    managerDecisionIssueText.value = reason instanceof ManagerReadError && reason.kind === "ENDPOINT_RETIRED"
+      ? reason.message
+      : `独立经理决策读取失败（${reason instanceof Error ? reason.message : "响应不可确认"}${attempt.timedOut() ? "；请求超时" : ""}）。`;
   } finally {
     attempt.dispose();
   }

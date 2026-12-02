@@ -74,6 +74,7 @@ export type ManagerStageMarket = Readonly<Record<string, unknown>> & {
   selection_status?: string;
   rows?: unknown;
   selected_rows?: number | null;
+  returned_rows?: number;
   candidate_count?: number | null;
 };
 
@@ -187,7 +188,8 @@ function isRenderableHkMarket(market: ManagerStageMarket | null): boolean {
     ranks.add(rank);
   }
   if ([...ranks].some((rank, index) => rank !== index + 1)) return false;
-  if (market.selected_rows !== rows.length) return false;
+  const returned = market.returned_rows ?? market.selected_rows;
+  if (!isNonNegativeInteger(returned) || returned !== rows.length || returned > market.selected_rows) return false;
   return market.status === "READY_EMPTY"
     ? rows.length === 0
     : rows.length > 0;
@@ -288,7 +290,9 @@ export function validateManagerStageSelection(value: unknown, targetDate: string
   }
   if (!hasSelectedRows(hk)) return "stage selection markets.HK.selected_rows 缺失";
   if (hk.status === "CANNOT_CONFIRM") {
-    if (hk.rows.length > 0) return "stage selection markets.HK.status=CANNOT_CONFIRM 必须保持空 rows";
+    if (hk.rows.length > 0 || (hk.returned_rows !== undefined && hk.returned_rows !== 0)) {
+      return "stage selection markets.HK.status=CANNOT_CONFIRM 必须保持空 rows";
+    }
     if (hk.selected_rows !== null && hk.selected_rows !== 0) {
       return "stage selection markets.HK.selected_rows 在 CANNOT_CONFIRM 时必须是 0 或 null";
     }
@@ -298,8 +302,9 @@ export function validateManagerStageSelection(value: unknown, targetDate: string
     return "stage selection markets.HK.selected_rows 必须是非负整数";
   }
   const projectedRows = projectedHkRows(hk);
-  if (hk.selected_rows !== projectedRows.length) {
-    return "stage selection markets.HK.selected_rows 与 rows 不一致";
+  const pageSize = hk.returned_rows ?? hk.selected_rows;
+  if (!isNonNegativeInteger(pageSize) || pageSize !== projectedRows.length || pageSize > hk.selected_rows) {
+    return "stage selection markets.HK 页行数与总数不一致";
   }
   if (hk.status === "READY_EMPTY" && projectedRows.length !== 0) {
     return "stage selection markets.HK READY_EMPTY 必须没有 rows";

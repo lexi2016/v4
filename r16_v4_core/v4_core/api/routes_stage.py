@@ -288,7 +288,10 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
             canon = normalize_symbol(r["symbol"]) or r["symbol"]
             resolved_name = r.get("display_name") or store.resolve_security_name(req_date, canon)
             mkt = "HK" if str(r["market"]).upper() in {"HK", "HK_CONNECT"} else "A"
+            if not canon or mkt != ("HK" if canon.endswith(".HK") else "A"):
+                continue
             entry = {
+                **(r.get("payload") if isinstance(r.get("payload"), dict) else {}),
                 "pool_name": r["pool_name"],
                 "market": mkt,
                 "symbol": r["symbol"],
@@ -296,26 +299,54 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
                 "name": resolved_name,
                 "display_name": resolved_name,
                 "status": r["status"],
-                **(r.get("payload") if isinstance(r.get("payload"), dict) else {}),
             }
             grouped.setdefault(r["pool_name"], []).append(entry)
             unified.append(entry)
 
-        # WeChat pool backed by unified pure-V4 research_materials
-        wechat_items = store.query_research_materials(source_type="wechat", trade_date=req_date, limit=limit)
-        if wechat_items and "wechat_materials" not in grouped:
-            grouped["wechat_materials"] = [
-                {
-                    "pool_name": "wechat_materials",
-                    "market": "HK" if m["market"] == "HK" else "A",
-                    "symbol": m["symbol"],
-                    "name": store.resolve_security_name(req_date, m["symbol"]) or m["symbol"],
-                    "title": m["title"],
-                    "status": "READY",
-                }
-                for m in wechat_items
-                if m.get("symbol")
-            ]
+        # Account for the entire exact-session source before any display page.
+        wechat_items = store.query_research_materials(
+            source_type="wechat", trade_date=request_day(req_date), limit=None, exact_session=True,
+        ) if "wechat_materials" not in grouped else ()
+        wechat_rows = []
+        seen = set()
+        exact_day = request_day(req_date)
+        for material in wechat_items:
+            try:
+                future_material = any(request_day(material[key]) > exact_day
+                                      for key in ("trade_date", "publish_date", "collected_date"))
+            except (HTTPException, KeyError):
+                continue
+            if future_material:
+                continue
+            raw = material.get("symbol")
+            if not raw:
+                continue
+            try:
+                canon = stock_symbol(raw)
+            except HTTPException:
+                continue
+            market = "HK" if canon.endswith(".HK") else "A"
+            source_market = str(material.get("market") or "").upper()
+            if source_market not in ({"HK", "HK_CONNECT"} if market == "HK" else {"A", "A_SHARE", "BJ"}):
+                continue
+            if (market, canon) in seen or not material.get("record_id"):
+                continue
+            seen.add((market, canon))
+            name = store.resolve_security_name(req_date, canon) or canon
+            wechat_rows.append({
+                "pool_name": "wechat_materials" if market == "A" else "wechat_materials_hk",
+                "market": market, "symbol": canon, "canonical_symbol": canon,
+                "name": name, "display_name": name, "title": material["title"], "status": "READY",
+                "record_id": material["record_id"], "source_date": material["trade_date"],
+            })
+        for row in wechat_rows:
+            grouped.setdefault(row["pool_name"], []).append(row)
+            unified.append(row)
+        # The aggregate is by market/security, while each source group remains intact.
+        unique = {}
+        for row in unified:
+            unique.setdefault((row["market"], row["canonical_symbol"]), row)
+        unified = list(unique.values())
 
         eff_offset = offset if offset > 0 else max(0, (page - 1) * limit)
         sliced_unified = unified[eff_offset : eff_offset + limit]
@@ -345,7 +376,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
                 }
             )
 
-        data_status = "READY" if (unified or wechat_items) else "CANNOT_CONFIRM" if native else "MATERIALIZED_EMPTY"
+        data_status = "READY" if unified else "CANNOT_CONFIRM" if native else "MATERIALIZED_EMPTY"
         root_page = _page_entry(len(unified), eff_offset, limit, len(sliced_unified))
         pagination = {
             **root_page,
@@ -597,8 +628,17 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
     ):
         result = stage_alias(date, stage, market, limit, publication_id)
         if native and market and market.upper() == "HK_CONNECT":
-            rows = [{**row, "market": "HK_CONNECT"} for row in result["rows"]]
-            return {**result, "rows": rows, "unified_rows": rows, "items": rows,
+            def alias_rows(rows):
+                return [{**row, "market": "HK_CONNECT"} for row in rows]
+
+            rows = alias_rows(result["rows"])
+            markets = dict(result["markets"])
+            hk = markets.get("HK")
+            if hk is not None:
+                hk_rows = alias_rows(hk["rows"])
+                markets["HK"] = {**hk, "market": "HK_CONNECT", "rows": hk_rows,
+                                 "returned_rows": len(hk_rows)}
+            return {**result, "rows": rows, "unified_rows": rows, "items": rows, "markets": markets,
                     "market": "HK_CONNECT", "pagination": {"total": result["selected_total_rows"],
                                                             "returned": len(rows), "limit": limit}}
         return result
@@ -668,10 +708,15 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
             raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
         return day
 
-    @router.get("/research/selection")
+    @router.get("/research/selection", deprecated=native, responses={410: {"description": "Native product retired"}} if native else None)
     def get_research_selection(response: Response, target_trade_date: str = Query(...),
                                market_focus: str | None = None, publication_id: str | None = None):
         day = selection_date(response, target_trade_date, publication_id)
+        if native:
+            raise HTTPException(410, detail={"code": "NATIVE_SELECTION_PRODUCT_RETIRED", "target_trade_date": day,
+                                             "supported_product": "/api/v4/manager-workbench/days/{date}"},
+                                headers={"X-V4-Publication-ID": response.headers["X-V4-Publication-ID"]}
+                                if "X-V4-Publication-ID" in response.headers else None)
         phases = ("2200", "0830", "0935", "1620")
         unavailable = "NOT_MATERIALIZED"
         product = "v3_5.selection_research_product.v1"
@@ -694,9 +739,14 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
                 "first_failed_layer": reason, "cannot_confirm": [reason], "source_refs": [],
                 "RESEARCH_ONLY": True, **SAFE}
 
-    @router.get("/research/selection/manager-decision")
+    @router.get("/research/selection/manager-decision", deprecated=native, responses={410: {"description": "Native product retired"}} if native else None)
     def get_manager_decision(response: Response, target_trade_date: str = Query(...), publication_id: str | None = None):
         day = selection_date(response, target_trade_date, publication_id)
+        if native:
+            raise HTTPException(410, detail={"code": "NATIVE_MANAGER_DECISION_RETIRED", "target_trade_date": day,
+                                             "supported_product": "/api/v4/manager-workbench/days/{date}"},
+                                headers={"X-V4-Publication-ID": response.headers["X-V4-Publication-ID"]}
+                                if "X-V4-Publication-ID" in response.headers else None)
         return {"schema_version": "v3_5.manager_research_decision_read.v1",
                 "document_schema_version": "v3_5.manager_research_decision.v1",
                 "endpoint_mode": "EXACT", "status": "NOT_MATERIALIZED", "target_trade_date": day, "requested_date": day,

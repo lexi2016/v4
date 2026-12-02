@@ -1,6 +1,6 @@
 import type { SelectionProduct } from "../contracts/selection";
 
-export type ManagerReadErrorKind = "HTTP_NON_2XX";
+export type ManagerReadErrorKind = "HTTP_NON_2XX" | "ENDPOINT_RETIRED";
 
 export class ManagerReadError extends Error {
   readonly kind: ManagerReadErrorKind;
@@ -25,6 +25,9 @@ export async function loadSelectionExact(
     `/api/v4/research/selection?target_trade_date=${encodeURIComponent(targetTradeDate)}`,
     requestInit,
   );
+  if (response.status === 410) {
+    throw new ManagerReadError("ENDPOINT_RETIRED", response.status, "阶段选股研究产品在当前版本已退役，请打开经理研究工作台。");
+  }
   if (!response.ok) {
     throw new ManagerReadError(
       "HTTP_NON_2XX",

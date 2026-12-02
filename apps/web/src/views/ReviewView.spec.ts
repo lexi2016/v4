@@ -249,29 +249,24 @@ describe("ReviewView", () => {
 });
 
 
-describe("manual exact-date research generation", () => {
+describe("exact-date research readback", () => {
   afterEach(() => { cleanup(); vi.unstubAllGlobals() });
 
-  it("posts only the selected date, blocks repeated clicks and refreshes original GET", async () => {
+  it("reads the selected date once and blocks repeated clicks", async () => {
     let release!: (value: unknown) => void;
     const pending = new Promise(resolve => { release = resolve; });
-    const request = vi.fn().mockImplementationOnce(() => pending).mockResolvedValueOnce({
-      ok: true, json: async () => ({ ...payload, research_review: { ...actualShapeResearchReview,
-        trade_date: payload.trade_date, target_date: "2026-07-30" } }),
-    });
+    const request = vi.fn().mockImplementation(() => pending);
     vi.stubGlobal("fetch", request);
     render(ReviewView, { props: { payload } });
-    const button = screen.getByRole("button", { name: "生成所选日期复盘" });
+    const button = screen.getByRole("button", { name: "重新读取所选日期复盘" });
     await fireEvent.click(button);
     await fireEvent.click(button);
     expect(request).toHaveBeenCalledTimes(1);
-    expect(request.mock.calls[0][0]).toBe("/api/v4/review/generate");
-    expect(JSON.parse(request.mock.calls[0][1].body)).toEqual({ date: "20260730" });
+    expect(request.mock.calls[0][0]).toBe("/api/v4/review?date=20260730");
+    expect(request.mock.calls[0][1]?.method).toBeUndefined();
     expect((button as HTMLButtonElement).disabled).toBe(true);
-    release({ ok: true, json: async () => ({ status: "READY_FOR_REVIEW", trade_date: "20260730" }) });
-    await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
-    expect(request.mock.calls[1][0]).toBe("/api/v4/review?date=20260730");
-    await waitFor(() => expect(screen.getByText("所选日期复盘已刷新。" )).toBeTruthy());
+    release({ ok: true, json: async () => ({ ...payload, status: "READY" }) });
+    await waitFor(() => expect(screen.getByText("所选日期复盘已读取。")).toBeTruthy());
   });
 
   it("shows a bounded failure and never echoes arbitrary response detail", async () => {
@@ -279,24 +274,31 @@ describe("manual exact-date research generation", () => {
       json: async () => ({ detail: { code: "GENERATION_FAILED", message: "secret /private/key" } }),
     }));
     render(ReviewView, { props: { payload } });
-    await fireEvent.click(screen.getByRole("button", { name: "生成所选日期复盘" }));
-    await waitFor(() => expect(screen.getByText("生成未完成，请核对本地记录；未自动重试。" )).toBeTruthy());
+    await fireEvent.click(screen.getByRole("button", { name: "重新读取所选日期复盘" }));
+    await waitFor(() => expect(screen.getByText("所选日期复盘读取未完成。")).toBeTruthy());
     expect(screen.queryByText(/secret \/private/)).toBeNull();
   });
 
-  it("does not replace a newly selected date with a late generation response", async () => {
+  it("keeps the backend CANNOT_CONFIRM reason on the selected date", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true,
+      json: async () => ({ ...payload, status: "CANNOT_CONFIRM", cannot_confirm: ["EXACT_REVIEW_SOURCE_UNAVAILABLE"] }),
+    }));
+    render(ReviewView, { props: { payload } });
+    await fireEvent.click(screen.getByRole("button", { name: "重新读取所选日期复盘" }));
+    await waitFor(() => expect(screen.getByText(/EXACT_REVIEW_SOURCE_UNAVAILABLE/)).toBeTruthy());
+  });
+
+  it("does not replace a newly selected date with a late read", async () => {
     let release!: (value: unknown) => void;
-    vi.stubGlobal("fetch", vi.fn().mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
-      .mockResolvedValueOnce({ok:true,json:async()=>payload}));
+    vi.stubGlobal("fetch", vi.fn().mockImplementationOnce(() => new Promise(resolve => { release = resolve; })));
     const view = render(ReviewView, {props:{payload}});
-    await fireEvent.click(screen.getByRole("button", {name:"生成所选日期复盘"}));
+    await fireEvent.click(screen.getByRole("button", {name:"重新读取所选日期复盘"}));
     await view.rerender({payload:{...payload,trade_date:"20260731"}});
-    release({ok:true,json:async()=>({status:"READY_FOR_REVIEW",trade_date:"20260730"})});
-    await waitFor(() => expect((screen.getByRole("button", {name:"生成所选日期复盘"}) as HTMLButtonElement).disabled).toBe(false));
-    expect(screen.queryByText("所选日期复盘已刷新。" )).toBeNull();
+    release({ok:true,json:async()=>payload});
+    await waitFor(() => expect((screen.getByRole("button", {name:"重新读取所选日期复盘"}) as HTMLButtonElement).disabled).toBe(false));
+    expect(screen.queryByText("所选日期复盘已读取。")).toBeNull();
   });
 });
-
 
 describe("intraday snapshots in the same research workbench", () => {
   afterEach(cleanup);
