@@ -11,7 +11,7 @@ from test_v4_act032p_session_calendar import pinned_calendar
 from v4_core.config import V4Config
 from v4_core.contracts.workflows import SAFE
 from v4_core.runner.native_capture import REAL_CAPTURE, STAGING_SCHEMA
-from v4_core.runner.native_d1 import PREPARED_MODE, authority_bound_prior, next_market_session_binding
+from v4_core.runner.native_d1 import PREPARED_MODE, authority_bound_prior, next_market_session_binding, stage7_supplement
 from v4_core.runner.plan import plan_for_date
 from v4_core.runner.plan_dispatch import PlanDispatcher
 from v4_core.runner.plan_ledger import CaptureEvidence, PlanLedger, RecoveryInput
@@ -196,11 +196,16 @@ def test_holiday_split_and_unbound_pool_is_not_manufactured(capture_home, pinned
     assert not WorkflowOwner(cfg).publications.dates_for("pool", "d1")
 
 
-@pytest.mark.parametrize(("case", "recover"), [("complete", False), ("complete", True), ("snapshot", False)])
+@pytest.mark.parametrize(("case", "recover"), [("complete", False), ("complete", True), ("snapshot", False), ("late_raw", False)])
 def test_stage7_carry_is_independent_uses_original_and_preserves_main(capture_home, pinned_calendar, case, recover):
     cfg = config(capture_home)
     owner = WorkflowOwner(cfg)
-    source_sha = _admit_stage(owner, case)
+    source_sha = _admit_stage(owner, "complete" if case == "late_raw" else case)
+    hidden = None
+    if case == "late_raw":
+        receipt, = (owner.inputs / STAGE_DAY / "raw").glob("runs/*/*/*/receipt.json")
+        hidden = receipt.with_name("receipt-after-window.json")
+        receipt.rename(hidden)
     asof = [at(STAGE_DAY, "15:00")]
     ledger = PlanLedger(cfg.data_dir / "plan-fixture")
     ledger.register(STAGE_DAY, plan_for_date(STAGE_DAY), at=asof[0])
@@ -227,8 +232,16 @@ def test_stage7_carry_is_independent_uses_original_and_preserves_main(capture_ho
         ledger.recover(STAGE_DAY, carry_key, at=asof[0], evidence=RecoveryInput(
             STAGE_DAY, carry_key, record["publication_id"], asof[0]))
     carry = dispatch.tick()["events"][f"{STAGE_DAY}/{carry_key}"]
+    if hidden is not None:
+        assert carry["status"] == "FAILED"
+        assert owner.publications.read(CARRY_TARGET, "pool", "d1_stage7") is None
+        hidden.rename(receipt)
+        asof[0] = at(STAGE_DAY, "15:05")
+        ledger.recover(STAGE_DAY, carry_key, at=asof[0], evidence=RecoveryInput(
+            STAGE_DAY, carry_key, sha256(receipt.read_bytes()).hexdigest(), asof[0]))
+        carry = dispatch.tick()["events"][f"{STAGE_DAY}/{carry_key}"]
     assert ledger.read(STAGE_DAY)["events"][primary]["state"] == primary_status
-    assert carry["execution_mode"] == ("RECOVERY" if recover else "NATURAL")
+    assert carry["execution_mode"] == ("RECOVERY" if recover or hidden is not None else "NATURAL")
     assert owner.publications.read(STAGE_DAY, "stage", "STAGE_1445_1500") == record
     if case == "snapshot":
         assert carry["status"] == "FAILED"
@@ -238,6 +251,10 @@ def test_stage7_carry_is_independent_uses_original_and_preserves_main(capture_ho
         saved = owner.publications.read(CARRY_TARGET, "pool", "d1_stage7")
         assert saved["execution_mode"] == PREPARED_MODE
         assert saved["payload"]["stage_publication_id"] == record["publication_id"]
+        if hidden is not None:
+            base = {"trade_date": CARRY_TARGET, "execution_mode": PREPARED_MODE, "payload": {"pools": {}}}
+            assert stage7_supplement(base, saved, cutoff=at(STAGE_DAY, "15:04")) is None
+            assert stage7_supplement(base, saved, cutoff=at(STAGE_DAY, "15:05")) is not None
         rerun = owner.carry_stage7(STAGE_DAY, stage_publication_id=record["publication_id"],
                                    asof=at(STAGE_DAY, "17:00"), calendar=pinned_calendar)
         assert rerun["publication_id"] == saved["publication_id"]

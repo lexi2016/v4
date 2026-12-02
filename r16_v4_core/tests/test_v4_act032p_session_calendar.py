@@ -15,7 +15,7 @@ from v4_core.contracts.session_calendar import (
     BEIJING, CALENDAR_SCHEMA, US_ZONE, CalendarCoverageError, SessionCalendar,
 )
 from v4_core.runner import native_market_context, native_source_capture
-from v4_core.runner.native_d1 import next_stage7_calendar, prior_session
+from v4_core.runner.native_d1 import available_adjacent_sessions, next_stage7_calendar, prior_session
 
 
 _CONTRACTS = Path(__file__).resolve().parents[2] / "contracts"
@@ -87,6 +87,20 @@ def test_stage7_crosses_year_only_when_destination_has_verified_calendar(tmp_pat
         next_stage7_calendar("2026-12-31", path, "a" * 64)
     with pytest.raises(CalendarCoverageError, match=r":US:2027$"):
         SessionCalendar.load(path, pin).session("US", "2027-01-04")
+
+
+def test_missing_market_calendar_does_not_close_other_market_session(pinned_calendar):
+    class PartialCalendar:
+        session = pinned_calendar.session
+
+        def previous_session(self, market, day):
+            if market == "HK_CONNECT":
+                raise CalendarCoverageError("controlled missing HK source year")
+            return pinned_calendar.previous_session(market, day)
+
+    sessions, gaps = available_adjacent_sessions(PartialCalendar(), "2026-12-02", previous=True)
+    assert sessions == {"A": "2026-12-01"}
+    assert gaps == ("MARKET_CALENDAR_COVERAGE_UNAVAILABLE:HK_CONNECT",)
 
 
 def test_context_carries_early_us_close_separately_from_a_and_capture_date(tmp_path, monkeypatch, pinned_calendar):

@@ -22,6 +22,7 @@ from v4_core.contracts.workflows import SAFE
 from v4_core.publications import NativePublications
 from v4_core.read_models.workbench_native import observations_view
 from v4_core.runner import native_capture
+from v4_core.runner import native_source_capture
 from v4_core.runner.native_market_context import _us_benchmarks
 from v4_core.runner.zsxq_capture import capture_for_next_research_window
 from v4_core.runner.state import json_bytes
@@ -50,6 +51,41 @@ def quote_stock():
 def member(rows=None):
     return {"trade_date": DAY, "role": "stocks/exact", "observed_at": OBSERVED, "source_timestamp": SOURCE,
             "capture_mode": "REAL_OBSERVATION", "rows": [quote_stock()] if rows is None else rows, **SAFE}
+
+
+def test_source_staging_commits_index_last_and_keeps_exact_torn_preimage(cfg, monkeypatch):
+    role = "research/2200"
+    stamp = f"{DAY}T22:00:00+08:00"
+    original = json_bytes({"role": role, "trade_date": DAY, "capture_mode": native_capture.REAL_CAPTURE,
+                           "fixture": False, "observed_at": stamp, "source_timestamp": stamp, **SAFE})
+    root = native_source_capture._staged_root(cfg.base_dir, DAY)
+    canonical = native_source_capture._canonical_payload(original, role, DAY)
+    digest = sha256(canonical).hexdigest()
+    member_path = root / (digest + ".json")
+    torn = canonical[:20]
+    member_path.write_bytes(torn)
+    publish = native_source_capture.publish_bytes
+
+    # The archived fragment itself is a prefix and is not parseable JSON.
+    def interrupt_index(path, data, **kwargs):
+        if path.parent == root and path != member_path:
+            raise OSError("controlled interruption before index")
+        return publish(path, data, **kwargs)
+
+    monkeypatch.setattr(native_source_capture, "publish_bytes", interrupt_index)
+    with pytest.raises(OSError, match="controlled interruption"):
+        native_source_capture.stage_sources(cfg.base_dir, DAY, {role: original})
+    assert {path.name for path in root.glob("*.json")} == {member_path.name}
+    assert member_path.read_bytes() == canonical
+    assert next((root / ".torn").iterdir()).read_bytes() == torn
+
+    monkeypatch.setattr(native_source_capture, "publish_bytes", publish)
+    result = native_source_capture.stage_sources(cfg.base_dir, DAY, {role: original})
+    index = root / f"{result['pin']}.json"
+    inode = index.stat().st_ino
+    assert json.loads(index.read_bytes())["sources"][role]["sha256"] == digest
+    assert native_source_capture.stage_sources(cfg.base_dir, DAY, {role: original}) == result
+    assert index.stat().st_ino == inode
 
 
 def stage(cfg, body=None, *, index_change=None, relative="capture.json", digest=None):

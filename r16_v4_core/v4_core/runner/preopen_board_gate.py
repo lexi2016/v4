@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workflows import SAFE, ZONE
-from v4_core.runner.plan import beijing_time
+from v4_core.runner.plan import CLAIM_WINDOW, beijing_time
 from v4_core.runner.plan_dispatch import TaskContext, TaskResult
 from v4_core.runner.plan_ledger import PlanLedger
 from v4_core.runner.state import json_bytes, publish_json
@@ -153,24 +153,19 @@ def read_gate(logs: Path, day: str, *, release_seal: str | None = None, commit: 
              "status": "NOT_RUN", "RESEARCH_ONLY": True, **SAFE}
     try:
         record = _latest(_scope(logs, day, window, chosen))
-        if record is None and origin is None and window == _DEFAULT_WINDOW and attempt_id is None:
-            controlled = [item for item in (_latest(_scope(logs, day, window, name)) for name in _CONTROLLED)
-                          if item is not None]
-            historical = max(controlled, key=lambda item: item["started_at"], default=None)
-            if historical is None:
-                try:
-                    historical = _read_json(logs / "preopen_board_gate" / f"{day}.json")
-                except FileNotFoundError:
-                    pass
-            if historical is not None:
-                if not _matches_release(historical, release_seal, commit):
-                    return {**empty, "reason": "PREOPEN_GATE_RECEIPT_RELEASE_CHANGED"}
-                # Only an explicitly unbound historical read can display controlled evidence.
-                if release_seal is not None or commit is not None or historical.get("origin") not in _CONTROLLED:
-                    return {**empty, "reason": "PREOPEN_GATE_NATURAL_RECEIPT_UNAVAILABLE"}
+        if record is None and origin in _CONTROLLED and window == _DEFAULT_WINDOW and attempt_id is None:
+            try:
+                historical = _read_json(logs / "preopen_board_gate" / f"{day}.json")
+            except FileNotFoundError:
+                historical = None
+            if historical is not None and historical.get("origin") == origin:
                 record = historical
-                chosen = record["origin"]
         if record is None:
+            if chosen == NATURAL_OBSERVER:
+                due = datetime.fromisoformat(f"{day}T{window[:2]}:{window[2:]}:00+08:00")
+                now = _now()
+                availability = "NOT_DUE" if now < due else "MISSED" if now >= due + CLAIM_WINDOW else "WAITING_INPUT"
+                return {**empty, "availability": availability}
             return empty
         if not _matches_release(record, release_seal, commit):
             return {**empty, "reason": "PREOPEN_GATE_RECEIPT_RELEASE_CHANGED"}
@@ -179,7 +174,7 @@ def read_gate(logs: Path, day: str, *, release_seal: str | None = None, commit: 
         if (record.get("observation_date") != day or record.get("origin") != chosen
                 or record.get("status") not in STATUSES or any(record.get(key) is not value for key, value in SAFE.items())):
             raise ValueError("PREOPEN_GATE_RECEIPT_INVALID")
-        if record.get("schema") == _LEGACY_SCHEMA and chosen in _CONTROLLED and origin is None:
+        if record.get("schema") == _LEGACY_SCHEMA and origin in _CONTROLLED:
             return record
         if (record.get("schema") != SCHEMA or record.get("window") != window
                 or record.get("RESEARCH_ONLY") is not True
@@ -189,10 +184,14 @@ def read_gate(logs: Path, day: str, *, release_seal: str | None = None, commit: 
         _gate_result(record, day)
         if chosen == NATURAL_OBSERVER:
             try:
-                _, attempt = _bound_plan(logs, record["plan_ref"], record, running=False)
+                deadline, attempt = _bound_plan(logs, record["plan_ref"], record, running=False)
             except (OSError, ValueError, KeyError, TypeError, IndexError):
                 return {**empty, "reason": "PREOPEN_GATE_NATURAL_ATTEMPT_CHANGED"}
             if record["status"] in {"PASS", "PASS_WITH_STAGE7_GAP"}:
+                verified = datetime.fromisoformat(record["verified_at"])
+                if (verified.utcoffset() is None or verified < datetime.fromisoformat(attempt["started_at"])
+                        or verified >= deadline or verified > _now()):
+                    return {**empty, "reason": "PREOPEN_GATE_NATURAL_VERIFICATION_TIME_UNBOUND"}
                 if attempt["status"] == "RUNNING":
                     return {**empty, "status": "BLOCKED", "attempt_id": record["attempt_id"],
                             "reason": "PREOPEN_GATE_PLAN_COMMIT_PENDING"}

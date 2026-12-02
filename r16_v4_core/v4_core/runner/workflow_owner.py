@@ -29,7 +29,7 @@ from v4_core.runner.evidence import DatedInputs, EvidenceError, FileEvidence, sy
 from v4_core.runner.main_windows import verify_native_stage7_minutes
 from v4_core.runner.native_d1 import (
     POOL_MARKETS as _POOL_MARKETS, PREPARED_MODE, STAGE7_CARRY_SCHEMA, STAGE7_POOL, authority_bound_prior, build_d1,
-    next_market_session_binding, next_stage7_calendar, stage7_review_pool, stage7_supplement,
+    available_adjacent_sessions, next_market_session_binding, next_stage7_calendar, stage7_review_pool, stage7_supplement,
 )
 from v4_core.runner.native_capture import (
     REAL_CAPTURE, _read_local, bounded_error_reason, futu_close_review, replay_asof, role_cutoff, validate_capture_member,
@@ -662,7 +662,7 @@ class WorkflowOwner:
                     if calendar is not None:
                         carry = self.publications.read(day, "pool", "d1_stage7")
                         lane = stage7_supplement({"trade_date": day, "execution_mode": PREPARED_MODE,
-                                                  "payload": {"pools": pools}}, carry)
+                                                  "payload": {"pools": pools}}, carry, cutoff=asof)
                         if not lane or lane["source_binding"].get("signal_date") != prior or (
                                 lane["source_binding"].get("calendar_sha256") != calendar.sha256):
                             raise ValueError("D1_STAGE7_INDEPENDENT_CARRY_UNBOUND")
@@ -1093,13 +1093,16 @@ class WorkflowOwner:
             observed_at=asof.isoformat(), mode="BACKFILL", run_id=f"d1-stage7-{digest[:16]}",
             executed_at=executed_at.isoformat() if executed_at else None)
 
-    def _prepare_next_stage7(self, record, binding, asof, *, calendar: SessionCalendar | None = None):
+    def _prepare_next_stage7(self, record, binding, asof, *, calendar: SessionCalendar | None = None,
+                             available_at: datetime | None = None, recovery_sha: str | None = None):
         day = record["trade_date"]
         role = "stage/STAGE_1445_1500"
         source, source_sha = self._source(day, role, binding, asof)
         if record["input_sha256"] != source_sha or not source.get("upstream_evidence", {}).get("A"):
             raise ValueError("D1_STAGE7_EXACT_A_MINUTE_SOURCE_UNAVAILABLE")
         proof = verify_native_stage7_minutes(self.inputs / day, day, source)
+        if recovery_sha is not None and recovery_sha not in {record["publication_id"], proof["raw_receipt_sha256"]}:
+            raise ValueError("NATIVE_STAGE7_RECOVERY_SOURCE_PIN_MISMATCH")
         if calendar is None:
             calendar_path = os.getenv("V4_NATIVE_STAGE7_CALENDAR")
             calendar_sha = os.getenv("V4_NATIVE_STAGE7_CALENDAR_SHA256")
@@ -1112,17 +1115,24 @@ class WorkflowOwner:
         require_capture_config(self.config, target, roles=frozenset({"pool/d1_stage7"}))
         lane = stage7_review_pool(target, day, source, source_sha, binding_dates)
         lane["source_binding"].update(proof)
+        previous = self.publications.read(target, "pool", "d1_stage7")
+        if previous and previous["execution_mode"] == PREPARED_MODE:
+            payload = previous["payload"]
+            if payload.get("stage_publication_id") == record["publication_id"] and payload.get("pool") == lane:
+                return previous
         observed_at = record["observed_at"]
         carry = {
             "schema": STAGE7_CARRY_SCHEMA, "trade_date": target, "target_date": target,
             "signal_date": day, "stage7_source_sha256": source_sha, "stage_publication_id": record["publication_id"],
-            "prepared_evidence_asof": observed_at, "pool": lane, **SAFE,
+            "prepared_evidence_asof": observed_at, "carry_available_at": (available_at or asof).isoformat(),
+            "pool": lane, **SAFE,
         }
         digest = sha256(json_bytes(carry)).hexdigest()
         return self.publications.publish(target, "pool", "d1_stage7", carry, input_sha256=digest,
             observed_at=observed_at, mode=PREPARED_MODE, run_id=f"d1-stage7-{digest[:16]}")
 
-    def carry_stage7(self, day: str, *, stage_publication_id: str, asof: datetime, calendar: SessionCalendar) -> dict:
+    def carry_stage7(self, day: str, *, stage_publication_id: str, asof: datetime, calendar: SessionCalendar,
+                     recovery_sha: str | None = None) -> dict:
         """Independently carry an exact committed Natural stage with verified minutes."""
         day = trade_date(day)
         role = "stage/STAGE_1445_1500"
@@ -1138,7 +1148,8 @@ class WorkflowOwner:
                     or not cutoff <= timestamp(original["observed_at"], day) <= bound):
                 raise ValueError("D1_STAGE7_PINNED_NATURAL_STAGE_UNAVAILABLE")
             binding = self._manifest(day)[role]
-            carry = self._prepare_next_stage7(original, binding, replay_asof(day, bound), calendar=calendar)
+            carry = self._prepare_next_stage7(original, binding, replay_asof(day, bound), calendar=calendar,
+                                               available_at=bound, recovery_sha=recovery_sha)
             if carry["execution_mode"] != PREPARED_MODE or carry["payload"].get("stage_publication_id") != stage_publication_id:
                 raise ValueError("D1_STAGE7_CARRY_PUBLICATION_NOT_BOUND")
         return {"trade_date": target, "status": "READY", "execution_mode": carry["execution_mode"],
@@ -1262,13 +1273,12 @@ class WorkflowOwner:
                 or not cutoff <= moment < cutoff + timedelta(minutes=2)):
             raise ValueError("NATIVE_OVERNIGHT_CHECKPOINT_WINDOW_INVALID")
         require_capture_config(self.config, day, roles=frozenset({"pool/d1", f"preopen/{slot}"}))
-        active = {market: calendar.previous_session(market, day).date for market in ("A", "HK_CONNECT")
-                  if calendar.session(market, day) is not None}
+        active, calendar_gaps = available_adjacent_sessions(calendar, day, previous=True)
         if not active:
             raise ValueError("NATIVE_OVERNIGHT_MARKETS_CLOSED")
 
         with self.publications.transaction() as commit:
-            refs, gaps, evidence = {}, [], {}
+            refs, gaps, evidence = {}, list(calendar_gaps), {}
             base = self._available_overnight_product(day, "pool", "d1", cutoff)
             if (base and base["execution_mode"] == PREPARED_MODE and base["payload"].get("target_date") == day
                     and base["payload"].get("calendar_sha256") == calendar.sha256):
@@ -1325,12 +1335,11 @@ class WorkflowOwner:
                 or not scheduled <= moment < scheduled + timedelta(minutes=2)):
             raise ValueError("NATIVE_PREOPEN_CHECKPOINT_WINDOW_INVALID")
         require_capture_config(self.config, day, roles=frozenset({"pool/d1", f"preopen/{slot}"}))
-        active = {market: calendar.previous_session(market, day).date for market in ("A", "HK_CONNECT")
-                  if calendar.session(market, day) is not None}
+        active, calendar_gaps = available_adjacent_sessions(calendar, day, previous=True)
         if not active:
             raise ValueError("NATIVE_PREOPEN_MARKETS_CLOSED")
         with self.publications.transaction() as commit:
-            refs, gaps = {}, []
+            refs, gaps = {}, list(calendar_gaps)
             base_id = None
             if slot == "0850":
                 delivered = self.publications.read(day, "preopen", "0810")
@@ -1363,7 +1372,7 @@ class WorkflowOwner:
                     counts[name] = len(lane["rows"])
             if carry_id := base["payload"].get("stage7_carry_publication_id"):
                 carry = self.publications.read(day, "pool", "d1_stage7", publication_id=carry_id)
-                lane = stage7_supplement(base, carry)
+                lane = stage7_supplement(base, carry, cutoff=scheduled)
                 source = lane.get("source_binding", {}) if lane else {}
                 if ("A" in active and source.get("signal_date") == active["A"]
                         and source.get("calendar_sha256") == calendar.sha256):

@@ -793,7 +793,9 @@ def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *,
                                        earliest_staged_at=start - timedelta(minutes=15), clock=lambda: observed,
                                        a_daily_retry=retry)
     except (OSError, ValueError, WriterBusy) as exc:
-        return {**base, "status": "CANNOT_CONFIRM", "reason": bounded_error_reason(exc)}
+        attempted = ({"attempted_stage_manifest_sha256": staged_pin}
+                     if isinstance(staged_pin, str) and SHA256.fullmatch(staged_pin) else {})
+        return {**base, "status": "CANNOT_CONFIRM", "reason": bounded_error_reason(exc), **attempted}
     if intake["admission"] == "NOT_RUN":
         return {**base, "status": "CANNOT_CONFIRM", "reason": "CAPTURE_WINDOW_OWNER_ROLES_ABSENT"}
     return {**base, "status": "PARTIAL" if intake["missing_roles"] else "READY", "acquisition_mode": "OWNER_DROP_ADMISSION",

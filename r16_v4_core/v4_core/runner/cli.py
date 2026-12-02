@@ -20,7 +20,7 @@ import uuid
 from zoneinfo import ZoneInfo
 
 from v4_core.config import V4Config, assert_disk_space
-from v4_core.contracts.workflows import timestamp
+from v4_core.contracts.workflows import aware_timestamp, timestamp
 from v4_core.ingest.daily_ingest import ingest_trade_date
 from v4_core.runner.dispatch import dispatch_window
 from v4_core.runner.evidence import EvidenceError
@@ -329,6 +329,42 @@ def run_early_backfill(cfg, day, clock, *, observed, stage_root, owner_root, exp
             return persist(status, workload=workload, paired_workloads=paired)
 
 
+def _window_recoverable(status, phase, *, native, main, stage_owner):
+    if status in {"RUNNING", "STALE_RUNNING_RECOVERED", "WRITER_BUSY"}:
+        return True
+    if native and not main and phase == "native_workflow":
+        return status in {"PARTIAL", "CANNOT_CONFIRM", "FAILED"}
+    return status in {"PARTIAL", "CANNOT_CONFIRM"} and (phase == "evening" or bool(main and stage_owner))
+
+
+def _committed_native_window(cfg, day, start, previous):
+    """Recover exact visible publications owned by the interrupted journal attempt."""
+    from v4_core.publications import NativePublications
+    from v4_core.runner.workflow_owner import role_window
+
+    token, mode = previous.get("lease_token"), previous.get("execution_mode")
+    if (not isinstance(previous.get("attempt_id"), str) or not isinstance(previous.get("run_id"), str)
+            or not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token)
+            or mode not in {"NATURAL", "RECOVERY", "BACKFILL"}):
+        return None
+    publications = NativePublications(cfg.data_dir, cfg.logs_dir)
+    head = publications.manifests.active()
+    if head is None:
+        return None
+    records = []
+    for scope in head.references:
+        source_day, role = scope.split("/", 1)
+        if source_day != day or role_window(role) != start.strftime("%H%M"):
+            continue
+        kind, slot = role.split("/", 1)
+        record = publications.read_pinned(head, day, kind, slot)
+        if record and record["run_id"] == token and record["execution_mode"] == mode:
+            records.append({key: record[key] for key in ("kind", "slot", "publication_id", "input_sha256", "run_id")})
+    if records:
+        return {"composite_publication_id": head.publication_id, "publications": records}
+    return None
+
+
 def run_scheduled_window(
     cfg: V4Config,
     observed_at: datetime,
@@ -419,14 +455,8 @@ def run_scheduled_window(
                 continue
             earlier_status = earlier_record["schedule_status"]
             earlier_main = MAIN_STAGES.get((earlier.hour, earlier.minute))
-            can_resume = earlier_status in {"RUNNING", "STALE_RUNNING_RECOVERED"} or (
-                (earlier_phase == "evening" or (earlier_main and stage_root)
-                 or (cfg.native_workflows and earlier_phase == "native_workflow"))
-                and earlier_status in {"PARTIAL", "CANNOT_CONFIRM"}
-            ) or (
-                earlier_main and earlier_status == "WRITER_BUSY"
-            )
-            if not can_resume:
+            if not _window_recoverable(earlier_status, earlier_phase, native=cfg.native_workflows,
+                                       main=earlier_main, stage_owner=stage_root):
                 continue
             try:
                 resumed = run_scheduled_window(
@@ -469,7 +499,21 @@ def run_scheduled_window(
                     return {**binding, "schedule_status": "ALREADY_RUNNING"}
             elif status == "STALE_RUNNING_RECOVERED":
                 stale_reason = None
-            elif status == "WRITER_BUSY" and main:
+            elif status == "WRITER_BUSY":
+                provenance["execution_mode"] = binding["execution_mode"] = "RECOVERY"
+            elif (cfg.native_workflows and not main and phase == "native_workflow"
+                    and status in {"PARTIAL", "CANNOT_CONFIRM", "FAILED"}):
+                from v4_core.runner.native_capture import window_staged_pin
+                capture_record = previous.get("native_capture") or {}
+                old_pin = capture_record.get("stage_manifest_sha256") or capture_record.get("attempted_stage_manifest_sha256")
+                try:
+                    fresh = native_capture_pin or window_staged_pin(cfg, start, exclude=old_pin)
+                except (OSError, ValueError, WriterBusy):
+                    fresh = None
+                if fresh is None or fresh == old_pin:
+                    return {**binding, "schedule_status": "ALREADY_ATTEMPTED",
+                            "reason": "NATIVE_WINDOW_SOURCE_GENERATION_UNCHANGED"}
+                native_capture_pin = fresh
                 provenance["execution_mode"] = binding["execution_mode"] = "RECOVERY"
             elif status in {"PARTIAL", "CANNOT_CONFIRM"} and main and stage_root:
                 old_owner = (previous.get("workload") or {}).get("detail", {}).get("owner_receipt", {})
@@ -519,6 +563,8 @@ def run_scheduled_window(
         capture = None
         stage_capture_role = None
         stage_capture = None
+        principal = None
+        domain_returned = False
         try:
             native_live = cfg.native_workflows and provenance["execution_mode"] == "NATURAL"
             if waiting_main:
@@ -607,8 +653,17 @@ def run_scheduled_window(
                     persist("STALE_RUNNING_RECOVERED", stale_reason=stale_reason, stale_pid=previous.get("pid"),
                             stale_attempt_id=previous.get("attempt_id"), stale_lease_token=previous.get("lease_token"),
                             **archive)
+                    if cfg.native_workflows:
+                        committed = _committed_native_window(cfg, date, start, previous)
+                        if committed is not None:
+                            return persist("PARTIAL", attempt_id=previous["attempt_id"], run_id=previous["run_id"],
+                                lease_token=previous["lease_token"], execution_mode=previous["execution_mode"],
+                                reason="NATIVE_PUBLICATIONS_RECOVERED_AFTER_INTERRUPT",
+                                paired_workloads={"native_publications": committed})
                 if started:
                     binding.update(lease_token=lease.owner["token"])
+                    if cfg.native_workflows:
+                        persist("RUNNING", **heartbeat_record(completed_at))
                 else:
                     begin(lease.owner["token"])
                     started = True
@@ -648,16 +703,24 @@ def run_scheduled_window(
                     receipt_provenance=provenance, preopen_owner_root=owner_root,
                     a_daily_evidence_asof=a_daily_evidence_asof,
                 )
+                domain_returned = True
 
             retry_state = {}
             if phase == "evening":
                 retry_state["evening_evidence_fingerprint"] = evening_evidence_fingerprint(inputs, completed_at)
             if capture is not None:
                 retry_state["native_capture"] = capture
-                retry_state["completed_at"] = timestamp(current().isoformat(), date).isoformat()
             detail = {"workload": workload, "paired_workloads": paired,
                       "evidence_observed_through": (a_daily_evidence_asof or completed_at).isoformat(),
                       "dated_inputs_sha256": inputs.sha256 if inputs is not None else None}
+            try:
+                finished = aware_timestamp(current().isoformat())
+                if finished < completed_at:
+                    raise ValueError("SCHEDULED_COMPLETION_CLOCK_REVERSED")
+                detail["completed_at"] = finished.isoformat()
+            except Exception:
+                detail["completed_at"] = None
+                detail["completion_clock_status"] = "CANNOT_CONFIRM"
             principal = persist(status, **detail, **retry_state)
 
             # Preserve the primary receipt even if an unrelated next-window
@@ -678,15 +741,29 @@ def run_scheduled_window(
                 except Exception as exc:
                     auxiliary["next_stage_acquisition"] = {"status": "CANNOT_CONFIRM", "reason": bounded_error_reason(exc)}
                 if auxiliary:
-                    retry_state["native_capture"] = {**capture, **auxiliary}
-                    return persist(status, **detail, **retry_state)
+                    attempt = binding["attempt_id"]
+                    try:
+                        publish_json(cfg.logs_dir / "daily_window_auxiliary" / f"{date}_{start:%H%M}_{attempt}.json",
+                                     {"trade_date": date, "window": binding["window"], "attempt_id": attempt,
+                                      "execution_mode": binding["execution_mode"], "auxiliary": auxiliary})
+                    except OSError:
+                        return {**principal, "auxiliary_receipt_status": "CANNOT_CONFIRM"}
+                    return {**principal, "native_capture": {**capture, **auxiliary}}
             return principal
         except WriterBusy as exc:
-            if started:
-                return persist("WRITER_BUSY", reason=str(exc))
-            return {**binding, "schedule_status": "WRITER_BUSY", "reason": str(exc)}
+            if principal is not None:
+                return principal
+            if domain_returned:
+                raise
+            return persist("WRITER_BUSY", reason=str(exc), retryability="LEASE_AVAILABLE")
         except Exception as exc:
-            persist("FAILED", error=str(exc))
+            if principal is not None:
+                return {**principal, "auxiliary_receipt_status": "CANNOT_CONFIRM"}
+            if domain_returned:
+                # Keep the last durable RUNNING identity for publication reconciliation.
+                raise
+            retryable = "NEW_NATIVE_SOURCE_REQUIRED" if cfg.native_workflows and not main and phase == "native_workflow" else "NOT_ADMITTED"
+            persist("FAILED", error=str(exc), retryability=retryable, **({"native_capture": capture} if capture else {}))
             raise
         finally:
             heartbeat_path.unlink(missing_ok=True)
@@ -885,7 +962,7 @@ def main(argv: list[str] | None = None) -> int:
     p_backfill.add_argument("--force", action="store_true")
 
     p_run = sub.add_parser("run", help="Run idempotent pipeline steps for a trade date")
-    p_run.add_argument("--date", default=datetime.now().strftime("%Y-%m-%d"))
+    p_run.add_argument("--date", default=datetime.now(BEIJING).date().isoformat())
     p_run.add_argument("--step", choices=["all", "ingest", "qfq", "top200", "workbench"], default="all")
     p_run.add_argument("--home", default=None)
     p_run.add_argument("--allow-unit-factors", action="store_true")
@@ -1111,7 +1188,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(result, ensure_ascii=False))
             return 0
-        date = args.date or datetime.now().strftime("%Y-%m-%d")
+        date = args.date or datetime.now(BEIJING).date().isoformat()
         with writer_lease(cfg.data_dir, cfg.logs_dir, f"{date}/{args.slot}") as lease:
             if args.selections_json:
                 raw = json.loads(Path(args.selections_json).read_text(encoding="utf-8"))

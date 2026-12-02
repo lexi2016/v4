@@ -109,11 +109,28 @@ def authority_bound_prior(day: str, market: str, binding: dict, calendar: Sessio
     return prior
 
 
-def stage7_supplement(base: dict, supplement: dict | None) -> dict | None:
+def available_adjacent_sessions(calendar: SessionCalendar, day: str, markets=("A", "HK_CONNECT"), *,
+                                previous: bool = False) -> tuple[dict[str, str], tuple[str, ...]]:
+    """Resolve each market independently and preserve the missing calendar evidence."""
+    adjacent = calendar.previous_session if previous else calendar.next_session
+    bound, gaps = {}, []
+    for market in markets:
+        try:
+            if calendar.session(market, day) is not None:
+                bound[market] = adjacent(market, day).date
+        except CalendarCoverageError:
+            gaps.append(f"MARKET_CALENDAR_COVERAGE_UNAVAILABLE:{market}")
+    return bound, tuple(gaps)
+
+
+def stage7_supplement(base: dict, supplement: dict | None, *, cutoff: datetime | None = None) -> dict | None:
     """Attach a narrow Stage7 publication without updating the base D-1 pointer."""
     if supplement is None or STAGE7_POOL in base["payload"]["pools"]:
         return None
     body = supplement["payload"]
+    if cutoff is not None and body.get("carry_available_at") is not None:
+        if aware_timestamp(body["carry_available_at"]) > cutoff:
+            return None
     day = base["trade_date"]
     if supplement["trade_date"] != day or body.get("trade_date") != day:
         return None

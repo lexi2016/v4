@@ -14,7 +14,7 @@ from v4_core.runner.native_capture import (
     bounded_error_reason, collect_window_inputs, replay_asof, role_cutoff, window_staged_pin,
 )
 from v4_core.runner.native_capture_scope import require_capture_config
-from v4_core.runner.native_d1 import PREPARED_MODE
+from v4_core.runner.native_d1 import PREPARED_MODE, available_adjacent_sessions
 from v4_core.runner.native_market_context import _asia_quote, _us_benchmarks
 from v4_core.runner.plan import CLAIM_WINDOW, SessionScope, beijing_time
 from v4_core.runner.plan_dispatch import SourceDecision, TaskContext, TaskResult
@@ -77,7 +77,7 @@ class NativePlanOwners:
             "evening": self.prepare_evening,
             "review": self.prepare_evening,
             "d1_late_refresh": self.prepare_evening,
-            "preopen_research": self.execute,
+            "preopen_materials": self.execute,
             "preopen_asia_context": self.verify_asia_context,
             "formal_preopen_publish": self.preopen_checkpoint,
             "preopen_pool_freeze": self.preopen_checkpoint,
@@ -96,7 +96,7 @@ class NativePlanOwners:
         slot = start.strftime("%H%M")
         if task == "hourly_research" and slot in HOURLY_RESEARCH_SLOTS:
             return f"research/{slot}"
-        if task == "preopen_research" and slot == "0700":
+        if task == "preopen_materials" and slot == "0700":
             return "preopen/0700"
         point = (start.hour, start.minute)
         phase = {(9, 25): "main_preopen", (15, 0): "main_stage7"}.get(point, "main_stage")
@@ -124,17 +124,17 @@ class NativePlanOwners:
             return SourceDecision("READY", "NATIVE_US_CLOSE_EXACT_CONTEXT_BOUND", scopes)
         if task in {"evening", "review", "d1_late_refresh", "stage7_carry"}:
             markets = ("A",) if task == "stage7_carry" else ("A", "HK_CONNECT")
-            scopes = tuple(SessionScope(market, day, self.calendar.next_session(market, day).date)
-                           for market in markets if self.calendar.session(market, day) is not None)
-            return (SourceDecision("READY", "NATIVE_D1_FUTURE_SESSION_SCOPED", scopes) if scopes
-                    else SourceDecision("BLOCKED", "NATIVE_D1_SOURCE_MARKETS_CLOSED"))
+            sessions, gaps = available_adjacent_sessions(self.calendar, day, markets)
+            scopes = tuple(SessionScope(market, day, target) for market, target in sessions.items())
+            reason = "NATIVE_D1_FUTURE_SESSION_SCOPED" if scopes else "NATIVE_D1_SOURCE_MARKETS_CLOSED"
+            return SourceDecision("READY" if scopes else "BLOCKED", "|".join((reason, *gaps)), scopes)
         if task in {"formal_preopen_publish", "preopen_pool_freeze"} or task in _OVERNIGHT_SLOTS:
             if mode != "NATURAL":
                 return SourceDecision("BLOCKED", "NATIVE_PREOPEN_RECOVERY_CANNOT_BACKDATE")
-            scopes = tuple(SessionScope(market, self.calendar.previous_session(market, day).date, day)
-                           for market in ("A", "HK_CONNECT") if self.calendar.session(market, day) is not None)
-            return (SourceDecision("READY", "NATIVE_PREOPEN_EXACT_SESSION_SCOPED", scopes) if scopes
-                    else SourceDecision("BLOCKED", "NATIVE_PREOPEN_MARKETS_CLOSED"))
+            sessions, gaps = available_adjacent_sessions(self.calendar, day, previous=True)
+            scopes = tuple(SessionScope(market, source, day) for market, source in sessions.items())
+            reason = "NATIVE_PREOPEN_EXACT_SESSION_SCOPED" if scopes else "NATIVE_PREOPEN_MARKETS_CLOSED"
+            return SourceDecision("READY" if scopes else "BLOCKED", "|".join((reason, *gaps)), scopes)
         if task == "a_daily_preflight":
             session = self.calendar.session("A", day)
             if mode != "NATURAL" or start.strftime("%H%M") != "1530" or session is None or session.close_at > start:
@@ -161,10 +161,10 @@ class NativePlanOwners:
             return SourceDecision("BLOCKED", "NATIVE_PLAN_STAGE_RECOVERY_DENIED")
         self.require_scope(self.config, day, roles=frozenset({role}))
         if role == "preopen/0700":
-            scopes = tuple(SessionScope(market, self.calendar.previous_session(market, day).date, day)
-                           for market in ("A", "HK_CONNECT") if self.calendar.session(market, day))
+            sessions, gaps = available_adjacent_sessions(self.calendar, day, previous=True)
+            scopes = tuple(SessionScope(market, source, day) for market, source in sessions.items())
             if not scopes:
-                return SourceDecision("BLOCKED", "NATIVE_PREOPEN_MARKETS_CLOSED")
+                return SourceDecision("BLOCKED", "|".join(("NATIVE_PREOPEN_MARKETS_CLOSED", *gaps)))
             if not self.find_staged(self.config, start, roles=frozenset({role})):
                 return SourceDecision("WAITING_INPUT", "NATIVE_0700_ANNOUNCEMENTS_AND_ARTICLES_UNAVAILABLE", scopes)
             return SourceDecision("READY", "NATIVE_0700_EXACT_MATERIALS_ADMISSION", scopes)
@@ -786,10 +786,10 @@ class NativePlanOwners:
             if (entry["state"] not in {"DONE", "PARTIAL"} or last.get("execution_mode") != "NATURAL"
                     or len(pins) != 1 or not SHA256.fullmatch(pins[0])):
                 raise ValueError("NATIVE_STAGE7_PRIMARY_PLAN_REFERENCE_UNBOUND")
-            if context.execution_mode == "RECOVERY" and pins[0] != (context.recovery_input or {}).get("source_sha256"):
-                raise ValueError("NATIVE_STAGE7_RECOVERY_SOURCE_PIN_MISMATCH")
+            recovery_sha = (context.recovery_input or {}).get("source_sha256") if context.execution_mode == "RECOVERY" else None
             result = self.owner_factory(self.config).carry_stage7(day, stage_publication_id=pins[0],
-                                                                 asof=self.clock(), calendar=self.calendar)
+                                                                 asof=self.clock(), calendar=self.calendar,
+                                                                 recovery_sha=recovery_sha)
             refs = self._refs(result, f"pool/d1_stage7:{result['trade_date']}", mode=PREPARED_MODE)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             return TaskResult("FAILED", reason=bounded_error_reason(exc))

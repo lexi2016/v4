@@ -52,7 +52,9 @@ def test_controlled_and_historical_status_cannot_be_used_as_current_natural(tmp_
     monkeypatch.setattr(gate, "_now", lambda: NOW)
     replay = gate.run_gate(logs, DAY, {}, commit=COMMIT, release_seal=SEAL, execute=_pass,
                            origin="CONTROLLED_REPLAY", window="0700", attempt_id="replay")
-    assert gate.read_gate(logs, DAY) == replay
+    assert gate.read_gate(logs, DAY)["status"] == "NOT_RUN"
+    assert gate.read_gate(logs, DAY)["availability"] == "WAITING_INPUT"
+    assert gate.read_gate(logs, NEXT_DAY)["availability"] == "NOT_DUE"
     assert gate.read_gate(logs, DAY, origin="CONTROLLED_REPLAY", release_seal=SEAL,
                           window="0700", attempt_id="replay") == replay
     assert gate.read_gate(logs, DAY, release_seal=SEAL, commit=COMMIT)["status"] == "NOT_RUN"
@@ -100,6 +102,10 @@ def test_natural_read_is_scoped_to_the_exact_plan_window_seal_and_attempt(tmp_pa
     monkeypatch.setattr(gate, "_now", lambda: NOW)
     ledger.complete(DAY, PREOPEN_TASK, attempt_id, at=NOW, status="DONE", refs=(gate._result_ref(logs, good),))
     assert gate.read_gate(logs, DAY, release_seal=SEAL, commit=COMMIT) == good
+    current = gate._scope(logs, DAY, "0700", gate.NATURAL_OBSERVER) / "current.json"
+    publish_json(current, {**good, "verified_at": (NOW + timedelta(seconds=1)).isoformat()})
+    assert gate.read_gate(logs, DAY, release_seal=SEAL)["reason"] == "PREOPEN_GATE_NATURAL_VERIFICATION_TIME_UNBOUND"
+    publish_json(current, good)
     # The API verifies the actual archived bytes as well as the plan reference.
     gate._attempt_path(logs, good).write_bytes(gate._attempt_path(logs, good).read_bytes() + b" ")
     assert gate.read_gate(logs, DAY, release_seal=SEAL)["reason"] == "PREOPEN_GATE_PLAN_RECEIPT_UNCOMMITTED"

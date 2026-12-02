@@ -34,12 +34,13 @@ def test_preopen_receipt_persists_and_exposes_stage_only_gap(capture_home):
     }
     record = run_gate(cfg.logs_dir, SOURCE, {}, release_seal=SHA, commit="abc",
                       execute=lambda *_: detail, origin="CONTROLLED_REPLAY")
-    assert read_gate(cfg.logs_dir, SOURCE) == record
+    assert read_gate(cfg.logs_dir, SOURCE, origin="CONTROLLED_REPLAY") == record
+    assert read_gate(cfg.logs_dir, SOURCE)["status"] == "NOT_RUN"
     assert read_gate(cfg.logs_dir, TARGET)["status"] == "NOT_RUN"
-    stale = read_gate(cfg.logs_dir, SOURCE, release_seal="a" * 64, commit="abc")
+    stale = read_gate(cfg.logs_dir, SOURCE, release_seal="a" * 64, commit="abc", origin="CONTROLLED_REPLAY")
     assert (stale["status"], stale["reason"]) == ("NOT_RUN", "PREOPEN_GATE_RECEIPT_RELEASE_CHANGED")
     client = TestClient(create_app(cfg))
-    assert client.get("/api/v4/tasks/status", params={"date": SOURCE}).json()["preopen_board_gate"] == record
+    assert client.get("/api/v4/tasks/status", params={"date": SOURCE}).json()["preopen_board_gate"]["status"] == "NOT_RUN"
 
 
 def test_preopen_timeout_persists_explicit_block(capture_home):
@@ -48,7 +49,7 @@ def test_preopen_timeout_persists_explicit_block(capture_home):
 
     cfg = V4Config.from_env(capture_home, api_port=18874, enable_native_workflows=True)
     run_gate(cfg.logs_dir, SOURCE, {}, release_seal=SHA, commit="abc", execute=timeout)
-    receipt = read_gate(cfg.logs_dir, SOURCE)
+    receipt = read_gate(cfg.logs_dir, SOURCE, origin="CONTROLLED_LEGACY")
     assert receipt["status"] == "BLOCKED"
     assert receipt["reason"] == "PREOPEN_GATE_TIMEOUTEXPIRED"
 

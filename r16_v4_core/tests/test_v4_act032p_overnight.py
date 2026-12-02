@@ -29,7 +29,7 @@ def start(capture_home, calendar, now):
 def test_independent_0700_and_0800_events_require_exact_originals(capture_home, pinned_calendar):
     now = [at(TARGET, "07:00")]
     owner, worker = start(capture_home, pinned_calendar, now)
-    morning_key = f"{TARGET}/fixed:0700:preopen_research"
+    morning_key = f"{TARGET}/fixed:0700:preopen_materials"
     assert worker.tick()["events"][morning_key]["status"] == "WAITING_INPUT"
     instant = now[0].isoformat()
     stage_drop(owner, TARGET, "preopen/0700", {

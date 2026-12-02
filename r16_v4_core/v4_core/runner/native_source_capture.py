@@ -34,6 +34,7 @@ from v4_core.runner.hkex_capture import DIRECTORY_HOST, DOCUMENT_HOST, capture_h
 from v4_core.runner.native_capture import REAL_CAPTURE, STAGING_SCHEMA, validate_capture_member
 from v4_core.runner.native_capture_scope import require_capture_home
 from v4_core.runner.native_workbench import HK_INPUT_SCHEMA_V2, HK_TENCENT_HISTORY_BASIS
+from v4_core.runner.state import publish_bytes, writer_lease
 
 CAPTURE_OWNER = "v4_core.native_source_capture"
 MANAGER_ROLE = "manager/workbench-research"
@@ -183,18 +184,35 @@ def _bounded(exc: BaseException) -> str:
 
 def _staged_root(home: Path, day: str) -> Path:
     root = home / "data" / "native_inputs" / day / "staged"
+    if root.resolve() != root:
+        raise ValueError("SOURCE_CAPTURE_STAGING_ROOT_UNBOUND")
     root.mkdir(parents=True, exist_ok=True)
     return root
 
 
-def _write_member(root: Path, raw: bytes, suffix: str = ".json") -> str:
+def _write_member(root: Path, raw: bytes, suffix: str = ".json", *, lease=None) -> str:
+    if lease is None:
+        with writer_lease(root, root, "native-source-stage-member") as own:
+            return _write_member(root, raw, suffix, lease=own)
     name = _h(raw) + suffix
     target = root / name
+    if target.resolve() != target:
+        raise ValueError("SOURCE_CAPTURE_MEMBER_PATH_UNBOUND")
     if target.exists():
-        if target.read_bytes() != raw:
+        if not target.is_file() or target.stat().st_size > len(raw):
             raise ValueError("SOURCE_CAPTURE_MEMBER_CONFLICT")
-    else:
-        target.write_bytes(raw)
+        previous = target.read_bytes()
+        if previous == raw:
+            return name
+        # A strict prefix can only be repaired by the exact bytes at this hash.
+        if len(previous) >= len(raw) or not raw.startswith(previous):
+            raise ValueError("SOURCE_CAPTURE_MEMBER_CONFLICT")
+        orphan = root / ".torn" / f"{name}.{_h(previous)}"
+        if orphan.resolve() != orphan or (orphan.exists() and orphan.read_bytes() != previous):
+            raise ValueError("SOURCE_CAPTURE_TORN_EVIDENCE_CONFLICT")
+        if not orphan.exists():
+            publish_bytes(orphan, previous, lease=lease)
+    publish_bytes(target, raw, lease=lease)
     return name
 
 
@@ -204,21 +222,19 @@ def stage_sources(home: Path, day: str, payloads: dict[str, bytes]) -> dict:
     if not payloads:
         raise ValueError("SOURCE_CAPTURE_NO_PAYLOADS")
     root = _staged_root(home, day)
-    sources = {}
+    validated = {}
     for role, raw in payloads.items():
         if role.count("/") != 1 or not isinstance(raw, bytes) or not raw:
             raise ValueError("SOURCE_CAPTURE_ROLE_OR_MEMBER_INVALID")
-        member = _canonical_payload(raw, role, day)
-        name = _write_member(root, member)
-        sources[role] = {"path": name, "sha256": _h(member)}
-    index = {"schema": STAGING_SCHEMA, "trade_date": day, "capture_mode": REAL_CAPTURE,
-             "capture_owner": CAPTURE_OWNER, "sources": sources, **SAFE}
-    encoded = _canonical(index)
-    pin = _h(encoded)
-    target = root / f"{pin}.json"
-    if target.exists() and target.read_bytes() != encoded:
-        raise ValueError("SOURCE_CAPTURE_INDEX_CONFLICT")
-    target.write_bytes(encoded)
+        validated[role] = _canonical_payload(raw, role, day)
+    with writer_lease(root, root, "native-source-stage-index") as lease:
+        sources = {role: {"path": _write_member(root, member, lease=lease), "sha256": _h(member)}
+                   for role, member in validated.items()}
+        index = {"schema": STAGING_SCHEMA, "trade_date": day, "capture_mode": REAL_CAPTURE,
+                 "capture_owner": CAPTURE_OWNER, "sources": sources, **SAFE}
+        encoded = _canonical(index)
+        pin = _h(encoded)
+        _write_member(root, encoded, lease=lease)
     return {"status": "STAGED", "pin": pin, "roles": sorted(sources),
             "sources": {role: sources[role]["sha256"] for role in sources}}
 
