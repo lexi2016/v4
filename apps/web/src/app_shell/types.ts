@@ -142,7 +142,7 @@ export type StageWorkbench = {
   stage: { stage_id: string; label?: string; window?: string; status: string; display_status: string; cannot_confirm?: string[] };
   markets?: { A?: MarketSummary; HK?: MarketSummary };
   unified_rows: StageRow[];
-  selected_a_rows: number; selected_hk_rows: number | null; selected_total_rows: number | null;
+  selected_a_rows: number | null; selected_hk_rows: number | null; selected_total_rows: number | null;
   selection_mode: string; response_source?: string; reference_snapshot?: boolean;
   opening_second_filter?: OpeningSecondFilter;
   stage_lineage?: StageLineage;
@@ -173,7 +173,7 @@ export type StageTimelinePayload = {
   stage: StageWorkbench["stage"];
   markets?: { A?: MarketSummary; HK?: MarketSummary };
   execution_evidence?: StageExecutionEvidence;
-  selected_a_rows: number;
+  selected_a_rows: number | null;
   selected_hk_rows: number | null;
   selected_total_rows?: number | null;
   selection_mode?: string;

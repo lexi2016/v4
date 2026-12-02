@@ -403,8 +403,7 @@ function validateStageResponse(payload: unknown, requestedDate: string, stageId:
       exactMissingReceipt,
     );
   }
-  if (record.selected_a_rows === undefined) invalid("阶段工作台", "缺少 selected_a_rows");
-  count(record.selected_a_rows, "阶段工作台");
+  count(record.selected_a_rows, "阶段工作台 A股", true);
   for (const key of ["selected_hk_rows", "selected_total_rows"]) count(record[key], "阶段工作台", true);
   if (!Array.isArray(record.unified_rows) || record.unified_rows.some((row) => !isRecord(row))) {
     invalid("阶段工作台", "unified_rows 必须是行对象数组");
@@ -421,7 +420,7 @@ function validateStageResponse(payload: unknown, requestedDate: string, stageId:
       invalid(`阶段工作台 unified_rows[${index}]`, "stage_id 与请求不一致");
     }
   }
-  return record as unknown as StageWorkbench;
+  return { ...record, selected_a_rows: record.selected_a_rows ?? null } as unknown as StageWorkbench;
 }
 
 async function requestJson(url: string, signal?: AbortSignal, timeoutMs?: number) {
@@ -492,9 +491,8 @@ const STAGE_TIMELINE_BATCH_TIMEOUT_MS = 20_000;
 function validateStageTimelineSummary(value: unknown, label: string): StageTimelinePayload {
   if (!isRecord(value)) invalid(label, "阶段摘要不是对象");
   if (!isRecord(value.stage)) invalid(label, "缺少 stage");
-  count(value.selected_a_rows, label);
+  count(value.selected_a_rows, `${label} A股`, true);
   count(value.selected_hk_rows, label, true);
-  if (typeof value.selected_a_rows !== "number") invalid(label, "缺少 selected_a_rows");
   if (value.execution_evidence !== undefined && value.execution_evidence !== null
       && !isRecord(value.execution_evidence)) invalid(label, "execution_evidence 必须是对象");
   for (const key of ["markets", "snapshot_reselection", "snapshot_recovery"]) {
@@ -502,7 +500,7 @@ function validateStageTimelineSummary(value: unknown, label: string): StageTimel
       invalid(label, `${key} 必须是对象`);
     }
   }
-  return value as StageTimelinePayload;
+  return { ...value, selected_a_rows: value.selected_a_rows ?? null } as StageTimelinePayload;
 }
 
 export async function loadStageTimelineBatch(

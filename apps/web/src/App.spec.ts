@@ -518,8 +518,8 @@ describe("V4 legacy-compatible stage workbench", () => {
     }));
   }
 
-  it("keeps A unknown/null independent from ten partial HK rows", async () => {
-    useAEmptyStage(aEmptyStage());
+  it.each([0, null, undefined])("keeps A count %s independent from ten partial HK rows", async (selectedARows) => {
+    useAEmptyStage({ ...aEmptyStage(), selected_a_rows: selectedARows });
     render(App);
     await screen.findByText("港股观察10");
     const region = screen.getByRole("region", { name: "A股候选" });

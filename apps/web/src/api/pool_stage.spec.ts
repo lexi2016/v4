@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { loadPoolSnapshot, loadStageSnapshot, POOL_PAGE_SIZE } from "./pool_stage";
+import { loadPoolSnapshot, loadStageSnapshot, loadStageTimelineBatch, POOL_PAGE_SIZE } from "./pool_stage";
 
 const jsonResponse = (payload: unknown) => ({ ok: true, status: 200, json: async () => payload });
 
@@ -112,6 +112,25 @@ function selectionMarket(market: "A_SHARE" | "HK_CONNECT", date = "20261012", st
 afterEach(() => vi.unstubAllGlobals());
 
 describe("pool and stage API boundary", () => {
+  it("keeps the 13:00 HK timeline count when the A count is absent", async () => {
+    const date = "20261202";
+    const stage = "STAGE_1300_1315";
+    const summary = { ...stagePayload(date, stage), selected_a_rows: undefined, selected_hk_rows: 10 };
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({
+      schema_version: "v4.stage_timeline_batch.v1",
+      trade_date: date,
+      write_performed: false,
+      production_allowed: false,
+      buy_gate_updated: false,
+      orders_sent: false,
+      stages: { [stage]: summary },
+    })));
+
+    await expect(loadStageTimelineBatch(date, [stage])).resolves.toMatchObject({
+      [stage]: { selected_a_rows: null, selected_hk_rows: 10 },
+    });
+  });
+
   it("keeps dated A rows visible when HK has no selection artifact", async () => {
     const unavailableHK = {market: "HK_CONNECT", status: "CANNOT_CONFIRM", selection_status: "CANNOT_CONFIRM", source_status: "CANNOT_CONFIRM", requested_rows: null, source_rows: null, selected_rows: null, artifact_id: null, run_id: null, rows: [], cannot_confirm: ["SELECTION_ARTIFACT_UNAVAILABLE_OR_INVALID"]};
     const payload = {...stagePayload("20261013", "STAGE_0930_0935"), selection_markets: {A_SHARE: selectionMarket("A_SHARE", "20261013", "STAGE_0930_0935"), HK_CONNECT: unavailableHK}};
