@@ -727,14 +727,17 @@ class V4Store:
                 ).fetchone()
                 if row:
                     return str(row["display_name"])
+            # Compare both stored date forms by the same key; prefer ISO for a same-day tie.
             row = conn.execute(
-                "SELECT display_name FROM security_master WHERE symbol=? AND display_name != '' ORDER BY trade_date DESC LIMIT 1",
+                "SELECT display_name FROM security_master WHERE symbol=? AND display_name != '' "
+                "ORDER BY REPLACE(trade_date, '-', '') DESC, trade_date, market LIMIT 1",
                 (canon,),
             ).fetchone()
             if row:
                 return str(row["display_name"])
             row = conn.execute(
-                "SELECT name FROM top200_daily WHERE symbol=? AND name != '' ORDER BY trade_date DESC LIMIT 1",
+                "SELECT name FROM top200_daily WHERE symbol=? AND name != '' "
+                "ORDER BY REPLACE(trade_date, '-', '') DESC, trade_date, rank LIMIT 1",
                 (canon,),
             ).fetchone()
             if row and str(row["name"]) != canon:

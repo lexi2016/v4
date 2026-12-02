@@ -101,3 +101,33 @@ def test_legacy_pool_dates_collapse_in_api_and_keep_archived_payload(tmp_path):
             (COMPACT, POOL, SYMBOL),
         ).fetchone()
     assert historical["display_name"] == "旧记录" and json.loads(historical["payload_json"]) == {"note": "legacy"}
+
+
+def test_latest_security_names_order_mixed_dates_and_preserve_fallback_priority(tmp_path):
+    store = V4Store(tmp_path / "state.sqlite")
+    ranked_only = "600002.SH"
+    store.upsert_security_master([
+        {"trade_date": "20261201", "symbol": SYMBOL, "display_name": "旧证券主表"},
+        {"trade_date": ISO, "symbol": SYMBOL, "display_name": "新证券主表"},
+    ])
+    with store.connect() as conn:
+        conn.executemany(
+            """INSERT INTO top200_daily(trade_date, rank, symbol, name, close, pct_chg, amount, daily_gain_rank_eligibility)
+            VALUES (?, ?, ?, ?, 10, 2, 100, 'eligible')""",
+            [
+                ("20261201", 1, ranked_only, "旧排行"),
+                (ISO, 1, ranked_only, "新排行"),
+                ("20261203", 1, SYMBOL, "排行不替代主表"),
+            ],
+        )
+
+    assert store.resolve_security_name(None, SYMBOL) == "新证券主表"
+    assert store.resolve_security_name(None, ranked_only) == "新排行"
+    assert store.resolve_security_name("2026-12-01", SYMBOL) == "旧证券主表"
+    assert store.resolve_security_name("2026-12-01", ranked_only) == "旧排行"
+    assert store.resolve_security_name("2026-11-30", SYMBOL) == "新证券主表"
+
+    store.upsert_security_master([
+        {"trade_date": COMPACT, "symbol": SYMBOL, "display_name": "同日紧凑格式"},
+    ])
+    assert store.resolve_security_name(None, SYMBOL) == "新证券主表"
