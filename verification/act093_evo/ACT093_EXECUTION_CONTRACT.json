@@ -1,0 +1,95 @@
+{
+  "task": "ACT-093-EVO",
+  "base_commit": "7417d593947422ea1321588b53dd89f44eacdb9b",
+  "anchor_ACT091": {
+    "commit": "e8f023366819fa73cd409c2eb95337b0c79e1ccb",
+    "json_sha256": "079a1b7010afc6d307da885ba07353b205a8e2d6ba11a24cedcfe71da50f41dc",
+    "branch_reference": "codex/act091-v4-2-elite-regime"
+  },
+  "scope": {
+    "class": "D",
+    "writer": "evo_writer",
+    "independent_reviewer": "evo_fit_review",
+    "writable_source": "/Users/lexi/Desktop/学习/agents调试/_active_runs/ACT093_EVO_20261202/worktree/verification/act093_evo",
+    "writable_results": "/Users/lexi/Desktop/学习/agents调试/_active_runs/ACT093_EVO_20261202/output",
+    "archive": "/Users/lexi/Desktop/待删除文件夹/ACT093_EVO_20261202",
+    "no_write": [
+      "existing branch/worktree files",
+      "canonical artifacts/market data",
+      "all ACT086 V1 and forward ledger assets",
+      "unrelated current runs"
+    ]
+  },
+  "guards": {
+    "RESEARCH_ONLY": true,
+    "S_FIT": 0,
+    "B_FIT": 0,
+    "PRODUCTION_ALLOWED": false,
+    "buy_gate_updated": false,
+    "orders_sent": false,
+    "historical_st_filter": false,
+    "pit_preflight": false,
+    "max_market_date": 20231229
+  },
+  "sources": {
+    "v1_sha256": {
+      "contract": "901807c86a75f931c89783eaf1fa1bfbdefb6fa40d5873a908fbd12c7479b42c",
+      "recorder": "b5a2fad5d7c21bd231afd9f93827b82076cefab2b827a5a5a84635c073cc663e",
+      "manifest": "efa2c445a71202d9a21f5975446353ceafd1ca35c05d5363aa2f8ae77a24fdba"
+    },
+    "dot_file_id": "1NN9MjRyW4_ybzaabC-zl3upGr9aACKWE",
+    "dot_static_projection_sha256": "bfba6cddd5e15c4c0cd937750d0ed9988ea09a271fb188beb3175ac1e68cf4a5",
+    "native_codes": 4451,
+    "native_prefix_bytes": 416898976
+  },
+  "windows": {
+    "main": [
+      20190102,
+      20231229
+    ],
+    "pft": [
+      20200117,
+      20231229
+    ]
+  },
+  "arms": {
+    "ELITE-BASE": "Exact ACT091 V4.2-ELITE-REGIME, unchanged T+10 as oracle.",
+    "V4.3-HOT-LAGGARD": "Clear T07A bit. Veto highest-return 20% stocks in hot L2 groups. Prioritize bottom-60% stocks in hot groups with C/W−1 < 0.15. Retain the incumbent ranking after hot priority and for other stocks.",
+    "V4.3-FIRST-TURN": "Clear T07A bit, add T10_FIRST_TURN within existing BASE50 amount<2e8, V01-clear and inclusive 2.2–6.5% amplitude; no golden-cell restrict for new T10. W<=Y to W>Y transition at D or preceding 9 market sessions on successive valid ticker observations, end D W>Y, original VR5 including D <=.90, |C/W−1|<=.03. T10 below retained original tactics, incumbent within-tactic tie rules.",
+    "V4.3-ALL-WEATHER": "HOT plus T10. At actual D MA60 breadth >=.5546 only long-gated T03 (original raw confirmed flag before golden/R2, BASE50 amount<2e8, V01 clear, W>Y, amplitude band) or T10 in hot bottom 60% with C/W−1<.15. Keep prior market gate .554590 for other arms."
+  },
+  "rank": {
+    "inputs": "Adjusted positive-volume actual closes on matching Shanghai/Shenzhen exchange sessions D and D−20, valid exact same-market endpoints both required. Stocks with unknown Dot L2 or missing endpoints cannot qualify as hot/laggard or leader.",
+    "group": "L2 equally weights valid stocks, top ceil(30% of known observed L2s) by mean 20-day return, sort by label for tie.",
+    "stock": "Within each observed L2 rank raw 20-day adjusted returns descending then code; veto top ceil(20% group n), prefer after ceil(40% group n).",
+    "base_keys": "Retained T06>T03>T01>T04>T09; stock shape/code and incumbent ELITE within-tactic tie, including cold regime from actual breadth."
+  },
+  "execution": {
+    "horizons": [
+      10,
+      30
+    ],
+    "entry": "D+1 nominal open, exclude one-price up, no refill",
+    "sell": "Nominal D+horizon close, prior executable-close retry for account. Paired signal excess only observed nominal endpoint.",
+    "accounts": "Independent ten-slot carried-state accounts by arm/horizon/cost, cap L2=3 inclusive incumbents, original sizing.",
+    "cost_bp_buy_sell": {
+      "20": [
+        5,
+        15
+      ],
+      "40": [
+        10,
+        30
+      ]
+    },
+    "paired": "Same D same horizon all executable Shanghai/Shenzhen main+ChiNext equal-weight benchmark and same round-trip fee.",
+    "trim": "Remove ceil(1% of highest paired daily excess), tie earlier D, per horizon and window.",
+    "high_slice": "Actual D breadth>=.5546, independently pair high-only signal days and report N/A when zero such pairs"
+  },
+  "delivery": [
+    "ACT093_EVO_20261202.json",
+    "ACT093_EVO_20261202.md"
+  ],
+  "pass_signal": "ACT093_REVIEW_PASS",
+  "stop_rule": "V1/input fingerprint mismatch, data cutoff breach, ACT091 exact anchor mismatch, unfixed material independent issue, or unsafe archive ownership/dependency."
+}
