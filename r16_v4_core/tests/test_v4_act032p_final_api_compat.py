@@ -169,3 +169,25 @@ def test_replay_body_reaches_its_own_read_only_review_model(tmp_path):
     assert market["core_stocks"] == [] and market["status"] == "PARTIAL_REVIEW"
     assert body["write_performed"] is False and body["operation"] == "READ_ONLY_REVIEW_READBACK"
     assert body["data"] == report and body["publication_id"] == report["publication_id"]
+
+
+def test_exact_archived_a_model_retains_payload_and_does_not_claim_full_coverage(tmp_path):
+    app = native_app(tmp_path)
+    native = app.state.publication_index.native
+    model = {"schema_version": "replay_model_v1", "review_date": COMPACT,
+             "status": "INDEPENDENT_CLOSE_REVIEW_READY", "market_summary": {"close_scope": "FORMAL_POOL_PROXY"},
+             "board_rows": [], "anchor_role_rows": [], "shadow_watch_pool": [{"symbol": "600000.SH"}]}
+    archive = {"schema_version": "v3_5.a_share_review.v1", "trade_date": COMPACT, "model_review": model,
+               "cannot_confirm": ["FIXTURE_NO_FULL_MARKET"], "write_policy": "review_only_read_only", **SAFE}
+    native.publish(DAY, "review", "close", {"trade_date": COMPACT, "status": "PARTIAL",
+                                           "market_reviews": {"A": archive}, **SAFE},
+                   input_sha256="d" * 64, observed_at=f"{DAY}T20:19:15+08:00", executed_at="2026-12-03T01:00:00+08:00",
+                   mode="BACKFILL", run_id="fixture-transfer")
+    pinned = native.manifests.active().publication_id
+    with TestClient(app) as client:
+        result = client.get(f"{API}/review", params={"date": COMPACT, "publication_id": pinned}).json()
+    assert result["publication_id"] == pinned and result["status"] == "PARTIAL"
+    a, hk = (result["market_reviews"][key] for key in ("A", "HK"))
+    assert a["status"] == "PARTIAL" and a["market"] == "A" and a["model_review"] == model
+    assert "FIXTURE_NO_FULL_MARKET" in a["cannot_confirm"]
+    assert hk["status"] == "CANNOT_CONFIRM" and "model_review" not in hk

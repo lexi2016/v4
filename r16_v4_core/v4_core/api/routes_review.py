@@ -39,6 +39,17 @@ def _sample_count(value):
 def _review_envelope(report: dict, *, trade_date: str) -> dict:
     result = review_v1(report, trade_date=trade_date)
     review = result["market_reviews"]["A"]
+    markets = report.get("market_reviews")
+    original = markets.get("A") if isinstance(markets, dict) else None
+    if (isinstance(original, dict) and "status" not in original
+            and original.get("schema_version") == "v3_5.a_share_review.v1"
+            and original.get("trade_date") == trade_date
+            and original.get("write_policy") == "review_only_read_only" and safe_record(original)
+            and isinstance(model := original.get("model_review"), dict)
+            and model.get("schema_version") == "replay_model_v1" and model.get("review_date") == trade_date
+            and model.get("status") == "INDEPENDENT_CLOSE_REVIEW_READY"
+            and isinstance(model.get("market_summary"), dict)):
+        review.update(market="A", status="PARTIAL")
     replay = review.get("replay_model")
     if (isinstance(replay, dict) and replay.get("schema") == "review_core.local_replay.v1"
             and replay.get("schema_version") == "replay_model_v1"
