@@ -1,6 +1,6 @@
 import { fireEvent, waitFor } from "@testing-library/vue";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
+import { eastmoneyFixtureDate, makeEastmoneyWorkspaceContractFixture } from "./__tests__/fixtures/eastmoneyWorkspaceContract.fixture";
 
 const workspaceMocks = vi.hoisted(() => ({
   request: vi.fn(),
@@ -16,7 +16,7 @@ vi.mock("../api/managerWorkspace.js", async (importOriginal) => ({
 }));
 
 import { groupThemeMappings, mountCatalystObservations } from "./catalystObservationPanel";
-import { validateManagerWorkspace, type JsonObject, type ManagerWorkspace, type ReboundScreen } from "../api/managerWorkspace";
+import { validateAnnouncementReview, validateManagerWorkspace, type JsonObject, type ManagerWorkspace, type ReboundScreen } from "../api/managerWorkspace";
 
 const makeLane = (lane: "STAGE" | "CATALYST" | "CLOSE") => ({
   lane, owner: `SIMULATED_${lane}`, state: "NOT_RUN", target_date: "20260921",
@@ -334,18 +334,14 @@ describe("catalyst workspace runtime boundary", () => {
     dispose();
   });
 
-  it("renders the actual Eastmoney owner workspace readback instead of reporting a network failure", async () => {
-    const raw = JSON.parse(readFileSync(
-      "/Users/lexi/Desktop/学习/agents调试/EASTMONEY_HK_ANN_20260929/integration/workspace_after.json",
-      "utf8",
-    ));
-    workspaceMocks.request.mockImplementation(async () => validateManagerWorkspace(raw, "20260929"));
-    workspaceMocks.announcements.mockResolvedValue({
-      ...raw.announcement_review, retained_cross_day: { counts_by_publication_date: {}, source_products: [] },
-    });
+  it("renders a synthetic Eastmoney workspace response without reporting a network failure", async () => {
+    const raw = makeEastmoneyWorkspaceContractFixture();
+    workspaceMocks.request.mockImplementation(async () => validateManagerWorkspace(raw, eastmoneyFixtureDate));
+    workspaceMocks.announcements.mockImplementation(async () =>
+      validateAnnouncementReview(raw.announcement_review, eastmoneyFixtureDate));
     const host = document.createElement("div");
     document.body.append(host);
-    const dispose = mountCatalystObservations(host, "20260929");
+    const dispose = mountCatalystObservations(host, eastmoneyFixtureDate);
 
     await waitFor(() => expect(host.querySelector(".manager-catalyst-observations")?.getAttribute("data-read-state")).toBe("READY"));
     const disclosure = await waitFor(() => {
@@ -356,8 +352,8 @@ describe("catalyst workspace runtime boundary", () => {
     disclosure.open = true;
     await fireEvent(disclosure, new Event("toggle"));
     const rendered = host.textContent || "";
-    expect(rendered).toContain("HK.00700 腾讯控股");
-    expect(rendered).toContain("AN202609281829962076");
+    expect(rendered).toContain("HK.09991 合成公司甲");
+    expect(rendered).toContain("ANSYNTHFIXTURE01");
     expect(rendered).not.toContain("网络连接或响应读取失败");
     const bodyPages = host.querySelectorAll("[data-eastmoney-body-page] pre");
     expect(bodyPages).toHaveLength(4);

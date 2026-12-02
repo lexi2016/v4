@@ -1,16 +1,14 @@
-import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { validateManagerWorkspace } from '../../api/managerWorkspace';
 import { renderAnnouncementObservation } from '../announcementObservation';
+import { eastmoneyFixtureDate, makeEastmoneyWorkspaceContractFixture } from './fixtures/eastmoneyWorkspaceContract.fixture';
 
-const workspaceFixture = '/Users/lexi/Desktop/学习/agents调试/EASTMONEY_HK_ANN_20260929/integration/workspace_after.json';
+describe('Eastmoney workspace readback contract', () => {
+  it('validates a synthetic workspace response and renders the complete announcement bodies', () => {
+    const payload = makeEastmoneyWorkspaceContractFixture();
+    expect(() => validateManagerWorkspace(payload, eastmoneyFixtureDate)).not.toThrow();
 
-describe('actual Eastmoney owner workspace readback', () => {
-  it('validates the complete owner response and renders the announcement lane', () => {
-    const payload = JSON.parse(readFileSync(workspaceFixture, 'utf8'));
-    expect(() => validateManagerWorkspace(payload, '20260929')).not.toThrow();
-
-    const validated = validateManagerWorkspace(payload, '20260929');
+    const validated = validateManagerWorkspace(payload, eastmoneyFixtureDate);
     const host = document.createElement('section');
     renderAnnouncementObservation(host, validated.announcement_observation as any);
     const documents = (validated.announcement_observation as any).eastmoney_hk_documents;
