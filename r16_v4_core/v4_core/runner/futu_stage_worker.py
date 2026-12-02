@@ -1,0 +1,93 @@
+"""One sealed stage-snapshot process. It exits before the parent may publish."""
+from __future__ import annotations
+
+from datetime import datetime, time, timedelta
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+
+def main() -> None:
+    root, sdk, scratch = map(Path, sys.argv[1:4])
+    request_sha, seal = sys.argv[4:]
+    if (not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
+            or any(not path.is_absolute() or path.resolve() != path for path in (root, sdk, scratch))
+            or Path.cwd() != scratch):
+        raise ValueError("FUTU_STAGE_WORKER_EXECUTION_UNBOUND")
+    manifest = (root / "release_manifest.json").read_bytes()
+    if sha256(manifest).hexdigest() != seal:
+        raise ValueError("FUTU_STAGE_WORKER_RELEASE_SHA_MISMATCH")
+    release = json.loads(manifest)
+    worker = "v4_core/runner/futu_stage_worker.py"
+    if (Path(__file__) != root / worker
+            or sha256(Path(__file__).read_bytes()).hexdigest() != release["files"][worker]):
+        raise ValueError("FUTU_STAGE_WORKER_EXECUTION_SHA_MISMATCH")
+    sys.path[:0] = [str(root), str(sdk)]
+    from v4_core.contracts.publication import trade_date
+    from v4_core.contracts.workflows import SAFE, SHA256, ZONE, timestamp
+    from v4_core.runner.native_capture import (
+        MEMBER_LIMIT, STAGE_SNAPSHOT_A_LIMIT, _FUTU_WORKER_WIRE,
+        _object, _open_futu_stage_snapshot, _pull_futu_stage_rows, futu_stage_role, role_cutoff,
+    )
+    from v4_core.runner.state import json_bytes
+
+    raw = sys.stdin.buffer.read(MEMBER_LIMIT + 1)
+    if len(raw) > MEMBER_LIMIT or sha256(raw).hexdigest() != request_sha:
+        raise ValueError("FUTU_STAGE_WORKER_REQUEST_UNBOUND")
+    request = _object(raw)
+    if (set(request) != {"schema", "role", "day", "scheduled_for", "d1_publication_id", "candidates", "totals"}
+            or request["schema"] != _FUTU_WORKER_WIRE or not SHA256.fullmatch(request["d1_publication_id"])):
+        raise ValueError("FUTU_STAGE_WORKER_REQUEST_UNBOUND")
+    day, role = trade_date(request["day"]), request["role"]
+    start = timestamp(request["scheduled_for"], day)
+    if futu_stage_role(start) != role:
+        raise ValueError("FUTU_STAGE_WORKER_SCOPE_UNBOUND")
+    candidates, totals = request["candidates"], request["totals"]
+    expected = {"HK"} if role == "stage/STAGE_1545_1555" else {"A", "HK"}
+    if (not isinstance(candidates, dict) or candidates.keys() != expected
+            or not isinstance(totals, dict) or totals.keys() != {"A", "HK"}):
+        raise ValueError("FUTU_STAGE_WORKER_SYMBOL_SCOPE_UNBOUND")
+    eligible = {}
+    for market, values in candidates.items():
+        count, pattern = ((STAGE_SNAPSHOT_A_LIMIT, r"(SH|SZ)\.[0-9]{6}") if market == "A" else (100, r"HK\.[0-9]{5}"))
+        if (not isinstance(values, list) or len(values) > count
+                or type(totals[market]) is not int or totals[market] < len(values)):
+            raise ValueError("FUTU_STAGE_WORKER_SYMBOL_SCOPE_UNBOUND")
+        eligible[market] = {}
+        for code, item in values:
+            if (not isinstance(code, str) or not re.fullmatch(pattern, code) or code in eligible[market]
+                    or not isinstance(item, dict) or set(item) != {"symbol", "name"}
+                    or item["symbol"] != ".".join(reversed(code.split(".")))):
+                raise ValueError("FUTU_STAGE_WORKER_SYMBOL_SCOPE_UNBOUND")
+            eligible[market][code] = item
+    if not any(eligible.values()):
+        raise ValueError("FUTU_STAGE_WORKER_SYMBOL_SCOPE_UNBOUND")
+    cutoff = role_cutoff(day, role)
+    stage_begin = role.rsplit("/", 1)[1].split("_")[1]
+    lower = max(datetime.combine(start.date(), time(int(stage_begin[:2]), int(stage_begin[2:])), ZONE),
+                start - timedelta(seconds=120), cutoff - timedelta(minutes=15))
+
+    def clock():
+        return datetime.now(ZONE)
+
+    def ensure_window():
+        if not start <= clock() < cutoff + timedelta(seconds=119):
+            raise ValueError("FUTU_STAGE_COLLECTION_OUTSIDE_WINDOW")
+
+    result = _pull_futu_stage_rows(eligible, totals, day, cutoff, lower, clock=clock,
+                                  open_quote=_open_futu_stage_snapshot, ensure_budget=ensure_window)
+    ensure_window()
+    reply = json_bytes({"schema": _FUTU_WORKER_WIRE, "request_sha256": request_sha,
+                        "release_manifest_sha256": seal, "pid": os.getpid(), "sdk_close_returned": True,
+                        "result": result, **SAFE})
+    if len(reply) > MEMBER_LIMIT:
+        raise ValueError("FUTU_STAGE_WORKER_RESULT_TOO_LARGE")
+    with (scratch / "reply.json").open("xb") as handle:
+        handle.write(reply)
+
+
+if __name__ == "__main__":
+    main()

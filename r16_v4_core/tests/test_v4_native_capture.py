@@ -88,6 +88,74 @@ def test_source_staging_commits_index_last_and_keeps_exact_torn_preimage(cfg, mo
     assert index.stat().st_ino == inode
 
 
+@pytest.mark.parametrize("phase", ["snapshot", "close"])
+def test_timed_out_stage_worker_is_killed_reaped_and_cannot_reply(tmp_path, phase):
+    child = """
+import os,sys,time
+from pathlib import Path
+assert sys.stdin.buffer.read() == b'bounded-input'
+Path('started').write_text(f'{os.getpid()}:{sys.argv[1]}')
+time.sleep(5)
+Path('reply.json').write_text('must-never-exist')
+"""
+    with pytest.raises(native_capture._SnapshotBudgetExhausted) as captured:
+        native_capture._wait_stage_child([sys.executable, "-IBS", "-c", child, phase], b"bounded-input",
+                                         cwd=tmp_path, env={}, budget=0.5)
+    failure = captured.value
+    assert (failure.worker_reaped, failure.worker_still_running) == (True, False)
+    assert (tmp_path / "started").read_text() == f"{failure.worker_pid}:{phase}"
+    with pytest.raises(ChildProcessError):
+        os.waitpid(failure.worker_pid, os.WNOHANG)
+    with pytest.raises(ProcessLookupError):
+        os.kill(failure.worker_pid, 0)
+    assert not (tmp_path / "reply.json").exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt")
+@pytest.mark.parametrize("request_matches", [True, False])
+def test_sealed_stage_accepts_only_reaped_request_bound_reply(cfg, monkeypatch, tmp_path, request_matches):
+    release, sdk = tmp_path.resolve() / "release", tmp_path.resolve() / "sdk"
+    release.mkdir()
+    sdk.mkdir()
+    worker = release / "worker.py"
+    worker.write_text("""
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sys
+
+_, _, _, work, request_sha, seal = sys.argv
+request = sys.stdin.buffer.read()
+assert sha256(request).hexdigest() == request_sha
+assert Path(work) == Path.cwd()
+body = json.loads(request)
+reply = {
+    'schema': body['schema'], 'request_sha256': request_sha if body['matches'] else '0' * 64,
+    'release_manifest_sha256': seal, 'pid': os.getpid(), 'sdk_close_returned': True,
+    'result': {'controlled_fixture': True}, **body['safety'],
+}
+Path('reply.json').write_text(json.dumps(reply))
+""")
+    monkeypatch.setattr(native_capture, "_stage_worker_binding", lambda: (
+        release, worker, Path(sys.executable).resolve(), Path("/usr/bin/sandbox-exec"),
+        sdk, (tmp_path.resolve() / "protected",), (), "a" * 64,
+    ))
+    request = {"schema": native_capture._FUTU_WORKER_WIRE, "matches": request_matches, "safety": SAFE}
+    if request_matches:
+        result, execution = native_capture._sealed_stage_pull(cfg, request, 5)
+        assert result == {"controlled_fixture": True}
+        assert execution["reaped"] and execution["sdk_close_returned"]
+        pid = execution["pid"]
+    else:
+        with pytest.raises(native_capture._SnapshotWorkerFailed, match="RESULT_UNBOUND") as captured:
+            native_capture._sealed_stage_pull(cfg, request, 5)
+        pid = captured.value.pid
+    with pytest.raises(ChildProcessError):
+        os.waitpid(pid, os.WNOHANG)
+    assert not list((cfg.data_dir / "futu_stage_acquisition").glob("stage-*"))
+
+
 def stage(cfg, body=None, *, index_change=None, relative="capture.json", digest=None):
     staged = cfg.data_dir / "native_inputs" / DAY / "staged"
     staged.mkdir(parents=True, exist_ok=True)

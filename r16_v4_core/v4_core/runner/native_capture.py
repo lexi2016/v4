@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, time, timedelta
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import logging
 import math
@@ -11,7 +11,12 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
+from shutil import rmtree
+import signal
 import stat
+import subprocess
+import sys
+from tempfile import mkdtemp
 from threading import Event, Lock, Thread
 from time import monotonic
 
@@ -42,6 +47,11 @@ HK_CODE = re.compile(r"HK\.[0-9]{5}\Z")
 OWNER = re.compile(r"[A-Za-z0-9._-]{1,80}\Z")
 _FUTU_STAGE_ACTIVE = Event()
 _FUTU_STAGE_LOCK = Lock()
+_FUTU_WORKER_MEMBER = "v4_core/runner/futu_stage_worker.py"
+_FUTU_WORKER_POLICY = "v4.futu_stage_worker_policy.v1"
+_FUTU_WORKER_WIRE = "v4.futu_stage_worker_wire.v1"
+_FUTU_WORKER_CLEANUP_SECONDS = 1.0
+_FUTU_WORKER_ROOT_LIMIT = 192 * 1024 * 1024
 
 
 def _now() -> datetime:
@@ -288,13 +298,192 @@ def _futu_stage_row(row: dict, source: dict, market: str, day: str, lower: datet
 
 
 class _SnapshotBudgetExhausted(TimeoutError):
-    def __init__(self, worker_still_running: bool):
+    def __init__(self, worker_still_running: bool, *, worker_pid: int | None = None, worker_reaped: bool | None = None):
         super().__init__("FUTU_STAGE_TOTAL_BUDGET_EXHAUSTED")
         self.worker_still_running = worker_still_running
+        self.worker_pid = worker_pid
+        self.worker_reaped = worker_reaped
+
+
+class _SnapshotWorkerFailed(ValueError):
+    def __init__(self, reason: str, *, pid: int, status: int):
+        super().__init__(reason)
+        self.pid, self.status = pid, status
+
+
+def _wait_stage_child(argv, raw, *, cwd: Path, env: dict, budget: float) -> tuple[int, int]:
+    """Send one request and require a reaped subprocess, including time spent closing the SDK."""
+    started = monotonic()
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            cwd=cwd, env=env, close_fds=True, start_new_session=True)
+    timed_out = False
+    try:
+        proc.communicate(input=raw, timeout=max(0.0, budget - (monotonic() - started)))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                # Even when group signalling is unavailable, attempt the direct child.
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        try:
+            status = proc.wait(timeout=_FUTU_WORKER_CLEANUP_SECONDS)
+        except subprocess.TimeoutExpired as exc:
+            raise _SnapshotBudgetExhausted(True, worker_pid=proc.pid, worker_reaped=False) from exc
+        finally:
+            if proc.stdin is not None and not proc.stdin.closed:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+    if timed_out:
+        raise _SnapshotBudgetExhausted(False, worker_pid=proc.pid, worker_reaped=True)
+    return proc.pid, status
+
+
+def _file_sha(path: Path) -> str:
+    if not path.is_absolute() or path.resolve() != path or not path.is_file():
+        raise ValueError("FUTU_STAGE_WORKER_FILE_UNBOUND")
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+def _worker_tree(root: Path, pins: dict) -> None:
+    if (not root.is_absolute() or root.resolve() != root or not root.is_dir()
+            or not isinstance(pins, dict) or not pins):
+        raise ValueError("FUTU_STAGE_WORKER_DEPENDENCY_ROOT_UNBOUND")
+    actual, size = set(), 0
+    for path in root.rglob("*"):
+        if path.is_symlink() or (not path.is_dir() and not path.is_file()):
+            raise ValueError("FUTU_STAGE_WORKER_DEPENDENCY_PATH_UNBOUND")
+        if path.is_file():
+            name = path.relative_to(root).as_posix()
+            expected = pins.get(name)
+            size += path.stat().st_size
+            if size > _FUTU_WORKER_ROOT_LIMIT or not isinstance(expected, str) or _file_sha(path) != expected:
+                raise ValueError("FUTU_STAGE_WORKER_DEPENDENCY_SHA_MISMATCH")
+            actual.add(name)
+    if actual != pins.keys():
+        raise ValueError("FUTU_STAGE_WORKER_DEPENDENCY_CLOSURE_MISMATCH")
+
+
+def _stage_worker_binding():
+    root = Path(__file__).resolve().parents[2]
+    seal = os.environ.get("V4_RELEASE_MANIFEST_SHA256", "")
+    commit = os.environ.get("V4_CANDIDATE_COMMIT_SHA", "")
+    if sys.platform != "darwin" or not SHA256.fullmatch(seal) or not re.fullmatch(r"[a-f0-9]{40}", commit):
+        raise ValueError("FUTU_STAGE_WORKER_CAPABILITY_UNBOUND")
+    release = _object(_read_local(root, "release_manifest.json", seal))
+    role = release.get("futu_stage_worker")
+    if (release.get("candidate_commit_sha") != commit or not safe_record(release)
+            or release.get("production_switch") != "NO_GO" or role != "pins/futu-stage-worker.json"):
+        raise ValueError("FUTU_STAGE_WORKER_CAPABILITY_UNBOUND")
+    files = _object(release.get("files"))
+    policy = _object(_read_local(root, role, files[role]))
+    if policy.get("schema") != _FUTU_WORKER_POLICY or policy.get("worker") != _FUTU_WORKER_MEMBER:
+        raise ValueError("FUTU_STAGE_WORKER_POLICY_UNBOUND")
+    executable = Path(sys.executable).resolve()
+    sandbox = Path("/usr/bin/sandbox-exec")
+    worker = root / _FUTU_WORKER_MEMBER
+    if (_file_sha(worker) != files[_FUTU_WORKER_MEMBER]
+            or str(executable) != policy.get("python")
+            or _file_sha(executable) != policy.get("python_sha256")
+            or _file_sha(sandbox) != policy.get("sandbox_sha256")):
+        raise ValueError("FUTU_STAGE_WORKER_EXECUTION_SHA_MISMATCH")
+    sdk = Path(policy["sdk_root"])
+    protected = tuple(Path(path) for path in release["protected_roots"])
+    legacy = tuple(Path(path) for path in release["legacy_paths"])
+    if (len(set(legacy)) != 41 or not protected
+            or any(not p.is_absolute() or p.resolve() != p for p in (*protected, *legacy))
+            or any(sdk.is_relative_to(p) or p.is_relative_to(sdk) for p in protected)
+            or any(p.is_relative_to(sdk) for p in legacy)):
+        raise ValueError("FUTU_STAGE_WORKER_PROTECTED_SCOPE_UNBOUND")
+    _worker_tree(root / "v4_core", {name.removeprefix("v4_core/"): value
+                                   for name, value in files.items() if name.startswith("v4_core/")})
+    _worker_tree(sdk, policy["sdk_files"])
+    return root, worker, executable, sandbox, sdk, protected, legacy, seal
+
+
+def _sealed_stage_pull(cfg, request, budget):
+    deadline = monotonic() + budget
+    root, worker, executable, sandbox, sdk, protected, legacy, seal = _stage_worker_binding()
+    gate = cfg.data_dir / "futu_stage_acquisition"
+    lock, marker = gate / ".r16-writer.lock", gate / "unreaped.json"
+    if (any(path.resolve() != path for path in (gate, lock, marker))
+            or any(gate.is_relative_to(p) for p in protected)
+            or (lock.exists() and (not lock.is_file() or lock.stat().st_nlink != 1))):
+        raise ValueError("FUTU_STAGE_WORKER_LEASE_PATH_UNBOUND")
+    with writer_lease(gate, cfg.logs_dir, "native-futu-stage-acquisition"):
+        if marker.exists():
+            raise ValueError("FUTU_STAGE_WORKER_UNREAPED_PREVIOUS_ATTEMPT")
+        work, preserve = Path(mkdtemp(prefix="stage-", dir=gate)), False
+        try:
+            literal = lambda p: f"(literal {json.dumps(str(p), ensure_ascii=False)})"
+            subpath = lambda p: f"(subpath {json.dumps(str(p), ensure_ascii=False)})"
+            deny = " ".join([*(subpath(path) for path in protected), *(literal(path) for path in legacy)])
+            python_root = Path(sys.base_prefix).resolve()
+            zone_root = Path("/usr/share/zoneinfo").resolve()
+            if python_root == Path("/") or zone_root == Path("/"):
+                raise ValueError("FUTU_STAGE_WORKER_SYSTEM_SCOPE_UNBOUND")
+            admitted = " ".join(subpath(path) for path in (root, sdk, work, python_root, zone_root))
+            python_config = literal(executable.parent.parent / "pyvenv.cfg")
+            profile = (f'(version 1)(allow default)(deny network*)(deny process-exec)(deny process-fork)(deny mach-lookup)'
+                       f'(deny file-read* file-write*)'
+                       f'(allow file-read* (literal "/") (subpath "/System/Library") (subpath "/usr/lib")'
+                       f' (literal "/dev/null") (literal "/dev/urandom") {literal(executable)} {python_config} {admitted})'
+                       f'(deny file-read* file-write* {deny})'
+                       f'(allow network-outbound (remote ip "localhost:11111"))'
+                       f'(allow process-exec {literal(executable)})(allow file-write* {subpath(work)})')
+            raw = json_bytes(request)
+            request_sha = sha256(raw).hexdigest()
+            if len(raw) > MEMBER_LIMIT:
+                raise ValueError("FUTU_STAGE_WORKER_REQUEST_TOO_LARGE")
+            argv = [str(sandbox), "-p", profile, str(executable), "-IBS", str(worker),
+                    str(root), str(sdk), str(work), request_sha, seal]
+            env = {"HOME": str(work), "TMPDIR": str(work), "PATH": "/usr/bin:/bin", "TZ": "Asia/Shanghai"}
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise _SnapshotBudgetExhausted(False)
+            try:
+                pid, status = _wait_stage_child(argv, raw, cwd=work, env=env, budget=remaining)
+            except _SnapshotBudgetExhausted as exc:
+                if exc.worker_still_running:
+                    preserve = True
+                    publish_bytes(marker, json_bytes(
+                        {"pid": exc.worker_pid, "request_sha256": request_sha, "scratch": work.name, **SAFE}))
+                raise
+            except PermissionError as exc:
+                raise ValueError("FUTU_STAGE_WORKER_EXECUTION_NOT_ADMITTED") from exc
+            if status != 0:
+                raise _SnapshotWorkerFailed("FUTU_STAGE_WORKER_EXECUTION_FAILED", pid=pid, status=status)
+            reply = work / "reply.json"
+            if reply.resolve() != reply or not reply.is_file() or reply.stat().st_size > MEMBER_LIMIT:
+                raise _SnapshotWorkerFailed("FUTU_STAGE_WORKER_RESULT_UNBOUND", pid=pid, status=status)
+            try:
+                body = _object(reply.read_bytes())
+            except (OSError, ValueError) as exc:
+                raise _SnapshotWorkerFailed("FUTU_STAGE_WORKER_RESULT_UNBOUND", pid=pid, status=status) from exc
+            if (body.get("schema") != _FUTU_WORKER_WIRE or body.get("request_sha256") != request_sha
+                    or body.get("release_manifest_sha256") != seal
+                    or body.get("pid") != pid or body.get("sdk_close_returned") is not True
+                    or "result" not in body or not safe_record(body)):
+                raise _SnapshotWorkerFailed("FUTU_STAGE_WORKER_RESULT_UNBOUND", pid=pid, status=status)
+            return body["result"], {"mode": "SEALED_SUBPROCESS", "pid": pid, "reaped": True,
+                                    "request_sha256": request_sha, "sdk_close_returned": True}
+        finally:
+            if not preserve:
+                rmtree(work)
 
 
 def _bounded_snapshot_pull(budget: float, pull):
-    """Bound the caller's wait. A stalled SDK cannot stage or start a subsequent request."""
+    """Bound deterministic injected adapters. Only the subprocess can prove OS cancellation."""
     deadline = monotonic() + budget
     cancelled = Event()
     handoff = Queue(maxsize=1)
@@ -326,8 +515,54 @@ def _bounded_snapshot_pull(budget: float, pull):
     return value
 
 
+def _pull_futu_stage_rows(candidates, totals, day, cutoff, lower, *, clock, open_quote, ensure_budget):
+    def ensure_window():
+        ensure_budget()
+        if timestamp(clock().isoformat(), day) >= cutoff + timedelta(seconds=119):
+            raise ValueError("FUTU_STAGE_COLLECTION_OUTSIDE_WINDOW")
+
+    markets, counts, batches = {}, {}, []
+    ensure_window()
+    with _stage_snapshot_access(open_quote) as get_market_snapshot:
+        for market, wanted in candidates.items():
+            rows, seen, rejected = [], set(), 0
+            codes = list(wanted)
+            for offset in range(0, len(codes), STAGE_SNAPSHOT_BATCH_SIZE):
+                batch = codes[offset:offset + STAGE_SNAPSHOT_BATCH_SIZE]
+                ensure_window()
+                status, frame = get_market_snapshot(batch)
+                ensure_window()
+                returned = frame.to_dict(orient="records") if status == 0 else []
+                batch_captured = timestamp(clock().isoformat(), day)
+                added = []
+                for row in returned:
+                    code = row.get("code")
+                    if code not in batch or code in seen:
+                        continue
+                    seen.add(code)
+                    try:
+                        added.append(_futu_stage_row(row, wanted[code], market, day, lower, min(cutoff, batch_captured)))
+                    except (TypeError, ValueError, OverflowError):
+                        rejected += 1
+                rows.extend(added)
+                batches.append({"market": market, "requested": len(batch), "returned": len(returned),
+                                "eligible": len(added), "provider_status": status,
+                                "recorded_at": batch_captured.isoformat(),
+                                "eligible_rows_sha256": sha256(json_bytes(added)).hexdigest()})
+            counts[market] = {"eligible_d1_rows": totals[market], "requested": len(wanted),
+                              "same_window_verified": len(rows), "out_of_window_or_invalid": rejected}
+            if rows:
+                gaps = ["FUTU_SNAPSHOT_ONLY_NO_MINUTE_OR_ORDERBOOK_PROOF"]
+                if market == "HK":
+                    gaps.append("HK_SCOPE_IS_D1_MODEL_TOP100_NOT_HK_CONNECT_UNIVERSE")
+                if len(rows) != totals[market]:
+                    gaps.append(f"FUTU_STAGE_WINDOW_COVERAGE:{len(rows)}/{totals[market]}")
+                markets[market] = {"status": "PARTIAL", "candidate_rows": rows, "gaps": gaps, **SAFE}
+    return markets, counts, batches
+
+
 def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
-                                open_quote=_open_futu_stage_snapshot, budget_seconds=STAGE_SNAPSHOT_BUDGET_SECONDS) -> dict:
+                                open_quote=None, budget_seconds=STAGE_SNAPSHOT_BUDGET_SECONDS) -> dict:
     """Stage a bounded, unadjusted quote observation for the existing native stage owner."""
     from v4_core.publications import NativePublications
 
@@ -363,7 +598,8 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
                     source_only.add(code)
                 else:
                     a_scope.setdefault(code, item)
-        if supplement := stage7_supplement(pool, publications.read(day, "pool", "d1_stage7")):
+        stage7 = publications.read(day, "pool", "d1_stage7")
+        if supplement := stage7_supplement(pool, stage7):
             source_only.update(item["symbol"] for item in supplement["rows"])
         excluded_source_only = len(source_only - a_scope.keys())
         a_rows = list(a_scope.values())[:STAGE_SNAPSHOT_A_LIMIT]
@@ -383,56 +619,37 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
                                   if exchange in {"SH", "SZ", "HK"}}
         if not any(candidates.values()):
             raise ValueError("FUTU_STAGE_NO_ELIGIBLE_D1_CANDIDATES")
-        base["collector_invoked"] = True
-        def pull(ensure_budget):
-            def ensure_window():
-                ensure_budget()
-                if timestamp(clock().isoformat(), day) >= cutoff + timedelta(seconds=119):
-                    raise ValueError("FUTU_STAGE_COLLECTION_OUTSIDE_WINDOW")
-
-            markets, counts, batches = {}, {}, []
-            ensure_window()
-            with _stage_snapshot_access(open_quote) as get_market_snapshot:
-                for market, wanted in candidates.items():
-                    rows, seen, rejected = [], set(), 0
-                    codes = list(wanted)
-                    for offset in range(0, len(codes), STAGE_SNAPSHOT_BATCH_SIZE):
-                        batch = codes[offset:offset + STAGE_SNAPSHOT_BATCH_SIZE]
-                        ensure_window()
-                        status, frame = get_market_snapshot(batch)
-                        ensure_window()
-                        returned = frame.to_dict(orient="records") if status == 0 else []
-                        batch_captured = timestamp(clock().isoformat(), day)
-                        added = []
-                        for row in returned:
-                            code = row.get("code")
-                            if code not in batch or code in seen:
-                                continue
-                            seen.add(code)
-                            try:
-                                added.append(_futu_stage_row(row, wanted[code], market, day, lower, min(cutoff, batch_captured)))
-                            except (TypeError, ValueError, OverflowError):
-                                rejected += 1
-                        rows.extend(added)
-                        batches.append({"market": market, "requested": len(batch), "returned": len(returned),
-                                        "eligible": len(added), "provider_status": status,
-                                        "recorded_at": batch_captured.isoformat(),
-                                        "eligible_rows_sha256": sha256(json_bytes(added)).hexdigest()})
-                    counts[market] = {"eligible_d1_rows": totals[market], "requested": len(wanted),
-                                      "same_window_verified": len(rows), "out_of_window_or_invalid": rejected}
-                    if rows:
-                        gaps = ["FUTU_SNAPSHOT_ONLY_NO_MINUTE_OR_ORDERBOOK_PROOF"]
-                        if market == "HK":
-                            gaps.append("HK_SCOPE_IS_D1_MODEL_TOP100_NOT_HK_CONNECT_UNIVERSE")
-                        if len(rows) != totals[market]:
-                            gaps.append(f"FUTU_STAGE_WINDOW_COVERAGE:{len(rows)}/{totals[market]}")
-                        markets[market] = {"status": "PARTIAL", "candidate_rows": rows, "gaps": gaps, **SAFE}
-            return markets, counts, batches
-
         remaining = (cutoff + timedelta(seconds=119) - timestamp(clock().isoformat(), day)).total_seconds()
         if remaining <= 0:
             raise ValueError("FUTU_STAGE_COLLECTION_OUTSIDE_WINDOW")
-        markets, counts, batches = _bounded_snapshot_pull(min(budget_seconds, remaining), pull)
+        injected = open_quote is not None and open_quote is not _open_futu_stage_snapshot
+        if injected:
+            base["collector_invoked"] = True
+            def pull(ensure_budget):
+                return _pull_futu_stage_rows(candidates, totals, day, cutoff, lower, clock=clock,
+                                             open_quote=open_quote, ensure_budget=ensure_budget)
+
+            markets, counts, batches = _bounded_snapshot_pull(min(budget_seconds, remaining), pull)
+            process = {"mode": "CONTROLLED_INJECTED_ADAPTER", "reaped": None}
+        else:
+            request = {"schema": _FUTU_WORKER_WIRE, "role": role, "day": day,
+                       "scheduled_for": start.isoformat(), "d1_publication_id": pool["publication_id"],
+                       "candidates": {market: [[code, {"symbol": item["symbol"], "name": item.get("name")}]
+                                                for code, item in entries.items()]
+                                      for market, entries in candidates.items()},
+                       "totals": totals}
+            (markets, counts, batches), process = _sealed_stage_pull(cfg, request, min(budget_seconds, remaining))
+            base["collector_invoked"] = True
+            if (not isinstance(markets, dict) or not isinstance(counts, dict) or not isinstance(batches, list)
+                    or not set(markets) <= candidates.keys()):
+                raise ValueError("FUTU_STAGE_WORKER_RESULT_UNBOUND")
+            for market, group in markets.items():
+                eligible = {item["symbol"] for item in candidates[market].values()}
+                symbols = [row["symbol"] for row in group["candidate_rows"]]
+                if (len(symbols) != len(set(symbols)) or not set(symbols) <= eligible
+                        or any(row.get("market") != market for row in group["candidate_rows"])):
+                    raise ValueError("FUTU_STAGE_WORKER_RESULT_SYMBOL_UNBOUND")
+        base["sdk_process"] = process
         base["capture_performed"] = True
         if not markets:
             return {**base, "status": "CANNOT_CONFIRM", "reason": "FUTU_STAGE_NO_QUALIFIED_WINDOW_QUOTES",
@@ -447,7 +664,7 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
                   "upstream_evidence": {"acquisition_mode": base["acquisition_mode"], "batches": batches,
                                         "market_counts": counts, "d1_publication_id": pool["publication_id"],
                                         "a_source_only_excluded_count": excluded_source_only,
-                                        "history_requests": 0}, **SAFE}
+                                        "history_requests": 0, "sdk_process": process}, **SAFE}
         validate_capture_member(member, day, role, observed)
         assert_disk_space(cfg.base_dir, cfg.min_free_gib)
         raw = json_bytes(member)
@@ -458,6 +675,15 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
         pin = sha256(index_raw).hexdigest()
         staged = cfg.data_dir / "native_inputs" / day / "staged"
         with writer_lease(staged, cfg.logs_dir, f"native-futu-stage-{day}-{role.split('/')[1]}"):
+            if not injected:
+                current = timestamp(clock().isoformat(), day)
+                if not observed <= current < cutoff + timedelta(seconds=119):
+                    raise ValueError("FUTU_STAGE_COLLECTION_OUTSIDE_WINDOW")
+                current_pool = publications.read(day, "pool", "d1")
+                current_stage7 = publications.read(day, "pool", "d1_stage7")
+                if (not current_pool or current_pool["publication_id"] != pool["publication_id"]
+                        or (current_stage7 or {}).get("publication_id") != (stage7 or {}).get("publication_id")):
+                    raise ValueError("FUTU_STAGE_WORKER_D1_GENERATION_MOVED")
             for digest, content in ((source_sha, raw), (pin, index_raw)):
                 target = staged / f"{digest}.json"
                 if target.exists():
@@ -469,8 +695,13 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
                 "a_source_only_excluded_count": excluded_source_only}
     except _SnapshotBudgetExhausted as exc:
         return {**base, "status": "CANNOT_CONFIRM", "reason": str(exc),
+                "collector_invoked": base["collector_invoked"] or exc.worker_pid is not None,
                 "sdk_worker_still_running": exc.worker_still_running,
-                "sdk_cancellation_confirmed": not exc.worker_still_running}
+                "sdk_cancellation_confirmed": not exc.worker_still_running,
+                "sdk_worker_pid": exc.worker_pid, "sdk_worker_reaped": exc.worker_reaped}
+    except _SnapshotWorkerFailed as exc:
+        return {**base, "status": "CANNOT_CONFIRM", "reason": str(exc), "collector_invoked": True,
+                "sdk_process": {"mode": "SEALED_SUBPROCESS", "pid": exc.pid, "returncode": exc.status, "reaped": True}}
     except (OSError, TypeError, ValueError, KeyError, AttributeError, WriterBusy) as exc:
         return {**base, "status": "CANNOT_CONFIRM", "reason": bounded_error_reason(exc)}
 
@@ -586,7 +817,7 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     if a_daily_retry is not None and (not staged_pin or not admit or materialize or hkex or prepare_d1
                                       or staged_roles != {WORKBENCH_ROLE}):
         raise ValueError("A_DAILY_RETRY_CAPTURE_SCOPE_INVALID")
-    if prepare_d1 and (not staged_pin or hkex or not admit or not materialize or
+    if prepare_d1 and (not staged_pin or hkex or not admit or
                        before.date().isoformat() >= day):
         raise ValueError("D1_PREPARATION_REQUIRES_PRIOR_SESSION_STAGED_POOL")
     asof = before if prepare_d1 else replay_asof(day, before)
@@ -663,7 +894,7 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     if admit:
         result["admission"] = owner.admit_input_drop(day, digest, asof=export_time, prepare_d1=prepare_d1,
                                                      a_daily_retry=a_daily_retry, requested_roles=capture_roles)
-    if prepare_d1:
+    if prepare_d1 and materialize:
         result["materialization"] = owner.prepare_d1(day, asof=export_time)
         result["status"] = result["materialization"]["status"]
         result["execution_mode"] = PREPARED_MODE
