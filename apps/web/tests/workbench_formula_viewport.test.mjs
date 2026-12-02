@@ -1,8 +1,11 @@
+// @vitest-environment node
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import {afterEach, test, vi} from 'vitest';
 import {renderDailyChart} from '../public/research-panel/workbench-host/dot/shell/formula-daily-chart.mjs';
 
-test('D35C original lines and candle count are repainted and announced for 60 and 120 bars', t => {
+afterEach(() => vi.unstubAllGlobals());
+
+test('D35C original lines and candle count are repainted and announced for 60 and 120 bars', () => {
   const strokes = [];
   let rectangles = 0, disconnected = false;
   const context = {
@@ -29,13 +32,7 @@ test('D35C original lines and candle count are repainted and announced for 60 an
     ResizeObserver: class { observe() {} disconnect() { disconnected = true; } },
     window: {devicePixelRatio: 1},
   };
-  const original = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
-  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, {configurable: true, value});
-  t.after(() => {
-    for (const [key, descriptor] of Object.entries(original)) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
-    }
-  });
+  for (const [key, value] of Object.entries(globals)) vi.stubGlobal(key, value);
 
   const rows = Array.from({length:120}, (_, i) => ({
     trade_date: new Date(Date.UTC(2026, 0, i+1)).toISOString().slice(0, 10).replaceAll('-', ''),
