@@ -748,7 +748,8 @@ class V4Store:
             return 0
         normalized = [
             {
-                "trade_date": str(r["trade_date"]),
+                "trade_date": normalize_iso_date(r["trade_date"]),
+                "compact_date": normalize_compact_date(r["trade_date"]),
                 "stage": str(r["stage"]),
                 "market": str(r.get("market", "A")).upper(),
                 "symbol": str(r["symbol"]),
@@ -764,7 +765,16 @@ class V4Store:
         ]
         sql = """
         INSERT INTO stage_selections (trade_date, stage, market, symbol, display_name, rank, signal_date, status, execution_ref, payload_json)
-        VALUES (:trade_date, :stage, :market, :symbol, :display_name, :rank, :signal_date, :status, :execution_ref, :payload_json)
+        VALUES (
+            :trade_date, :stage, :market, :symbol,
+            COALESCE(NULLIF(:display_name, ''), (
+                SELECT display_name FROM stage_selections
+                WHERE trade_date IN (:trade_date, :compact_date) AND stage=:stage AND market=:market
+                  AND symbol=:symbol AND display_name != ''
+                ORDER BY CASE WHEN trade_date=:trade_date THEN 0 ELSE 1 END LIMIT 1
+            ), ''),
+            :rank, :signal_date, :status, :execution_ref, :payload_json
+        )
         ON CONFLICT(trade_date, stage, market, symbol) DO UPDATE SET
             display_name=CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE stage_selections.display_name END,
             rank=excluded.rank, signal_date=excluded.signal_date, status=excluded.status,
@@ -791,7 +801,19 @@ class V4Store:
         if market:
             clauses.append("market=?")
             params.append(market.upper())
-        sql = f"SELECT * FROM stage_selections WHERE {' AND '.join(clauses)} ORDER BY rank ASC, symbol ASC"
+        # A canonical write wins over its archived compact counterpart before the display limit.
+        sql = f"""
+        WITH same_day AS (
+            SELECT *, ROW_NUMBER() OVER (
+                PARTITION BY stage, market, symbol
+                ORDER BY CASE WHEN trade_date=? THEN 0 ELSE 1 END, trade_date
+            ) AS date_alias_rank
+            FROM stage_selections
+            WHERE {' AND '.join(clauses)}
+        )
+        SELECT * FROM same_day WHERE date_alias_rank=1 ORDER BY rank, symbol, stage, market
+        """
+        params.insert(0, normalize_iso_date(trade_date))
         if limit is not None and limit > 0:
             sql += " LIMIT ?"
             params.append(limit)
@@ -799,6 +821,7 @@ class V4Store:
             rows = []
             for r in conn.execute(sql, params).fetchall():
                 item = dict(r)
+                item.pop("date_alias_rank")
                 item["payload"] = json.loads(item.pop("payload_json"))
                 rows.append(item)
             return rows
@@ -808,7 +831,8 @@ class V4Store:
             return 0
         normalized = [
             {
-                "trade_date": str(r["trade_date"]),
+                "trade_date": normalize_iso_date(r["trade_date"]),
+                "compact_date": normalize_compact_date(r["trade_date"]),
                 "pool_name": str(r["pool_name"]),
                 "market": str(r.get("market", "A")).upper(),
                 "symbol": str(r["symbol"]),
@@ -821,7 +845,16 @@ class V4Store:
         ]
         sql = """
         INSERT INTO preselection_pools (trade_date, pool_name, market, symbol, display_name, status, payload_json)
-        VALUES (:trade_date, :pool_name, :market, :symbol, :display_name, :status, :payload_json)
+        VALUES (
+            :trade_date, :pool_name, :market, :symbol,
+            COALESCE(NULLIF(:display_name, ''), (
+                SELECT display_name FROM preselection_pools
+                WHERE trade_date IN (:trade_date, :compact_date) AND pool_name=:pool_name AND market=:market
+                  AND symbol=:symbol AND display_name != ''
+                ORDER BY CASE WHEN trade_date=:trade_date THEN 0 ELSE 1 END LIMIT 1
+            ), ''),
+            :status, :payload_json
+        )
         ON CONFLICT(trade_date, pool_name, market, symbol) DO UPDATE SET
             display_name=CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE preselection_pools.display_name END,
             status=excluded.status, payload_json=excluded.payload_json
@@ -835,12 +868,23 @@ class V4Store:
         ph = ",".join("?" for _ in variants)
         with self.connect() as conn:
             cur = conn.execute(
-                f"SELECT * FROM preselection_pools WHERE trade_date IN ({ph}) ORDER BY pool_name ASC, symbol ASC",
-                variants,
+                f"""
+                WITH same_day AS (
+                    SELECT *, ROW_NUMBER() OVER (
+                        PARTITION BY pool_name, market, symbol
+                        ORDER BY CASE WHEN trade_date=? THEN 0 ELSE 1 END, trade_date
+                    ) AS date_alias_rank
+                    FROM preselection_pools
+                    WHERE trade_date IN ({ph})
+                )
+                SELECT * FROM same_day WHERE date_alias_rank=1 ORDER BY pool_name, symbol, market
+                """,
+                (normalize_iso_date(trade_date), *variants),
             )
             out = []
             for r in cur.fetchall():
                 item = dict(r)
+                item.pop("date_alias_rank")
                 item["payload"] = json.loads(item.pop("payload_json"))
                 out.append(item)
             return out
