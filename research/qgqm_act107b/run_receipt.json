@@ -1,0 +1,223 @@
+{
+  "closeout": "Local cleanup and external delivery are controller-owned following independent review. The summary housekeeping field will change on verified cleanup.",
+  "commands": [
+    "Generate sandbox profiles with python -B <entry> --profile from worktree",
+    "sandbox-exec -f <parent_profile> $PANEL_PYTHON -B <replay.py> --workers 10",
+    "sandbox-exec -f <experiment_profile> $PANEL_PYTHON -B <experiment.py> --fixtures-only",
+    "sandbox-exec -f <parent_profile> $PANEL_PYTHON -B <replay.py> --workers 10 --with-outcomes",
+    "sandbox-exec -f <experiment_profile> $PANEL_PYTHON -B <experiment.py>",
+    "sandbox-exec -f <experiment_profile> $PANEL_PYTHON -B <experiment.py> --manifest-only",
+    "Python AST parse, allow-pool/date-scoped CSV, exact row counts, fixtures, deltas, manifest SHA-256 and artifact byte counts"
+  ],
+  "complete_common_ES05_day40": -0.10343922478992167,
+  "complete_common_net40": 0.0054090497727948056,
+  "delta40": {
+    "BASE": {
+      "effect": 0.0,
+      "stock_CI95": [
+        0.0,
+        0.0
+      ],
+      "time_CI95": [
+        0.0,
+        0.0
+      ]
+    },
+    "RAND": {
+      "effect": 0.0,
+      "stock_CI95": [
+        0.0,
+        0.0
+      ],
+      "time_CI95": [
+        0.0,
+        0.0
+      ]
+    }
+  },
+  "event": "ACT107B_R1_REVIEW_READY",
+  "exchange": {
+    "boundary_exchange_dates": 0,
+    "boundary_exchange_groups": 0,
+    "boundary_planned_slots": 0,
+    "groups_allowed": 5199,
+    "groups_parent": 6894,
+    "swap_ratio_on_exchange_slots": null,
+    "swap_ratio_on_parent_plans": 0.0,
+    "swap_slots": 0,
+    "unknown_fallback_groups": 0
+  },
+  "failures_recovered": [
+    "Absolute wrapper paths required by sandbox working-directory policy",
+    "Frozen functions expose delayed_total_sessions and simulation.rank_key",
+    "Unplanned days require explicit complete_common_day=False",
+    "Manifest-only rerun after granting sandbox read access to its own output directory"
+  ],
+  "fixtures": {
+    "T1": {
+      "exact_main_key": true,
+      "fallback_both_arms": true,
+      "status": "PASS"
+    },
+    "T2": {
+      "planned_slot_denominator": true,
+      "random_draws": 199,
+      "status": "PASS"
+    },
+    "T3": {
+      "legal_pool_count": 3443,
+      "pool_count": 3875,
+      "predecode_fixture": {
+        "daily_numeric_records_decoded": 1,
+        "predecode_noncalendar_records_skipped": 1,
+        "rehab_later_rows_skipped_before_value_decode": 1
+      },
+      "sandbox": {
+        "all_removable_media_read_denied": true,
+        "arbitrary_home_read_denied": true,
+        "network_denied": true,
+        "original_approved_source_write_denied": true,
+        "parent_source_write_denied": true,
+        "sealed_path_read_denied": true,
+        "sealed_path_write_denied": true,
+        "source_scope_write_denied": true
+      },
+      "status": "PASS"
+    }
+  },
+  "funnel": {
+    "allowed_D1_score_known_rows": 5060,
+    "allowed_D1_score_unknown_rows": 142,
+    "allowed_planned_slots": 542,
+    "allowed_post_gate_candidate_rows": 5202,
+    "candidate_signal_days": 634,
+    "complete_common_days": 108,
+    "complete_common_slots": 210,
+    "complete_day_coverage": 0.45188284518828453,
+    "confirmed_no_fill_allowed_slots": 0,
+    "outside_pool_dates": 131,
+    "outside_pool_parent_plan_slots": 193,
+    "parent_plan_slots": 735,
+    "parent_post_gate_candidate_days": 606,
+    "parent_post_gate_candidate_rows": 6900,
+    "positive_allowed_projected_plan_days": 217,
+    "positive_parent_plan_days": 239,
+    "right_censored_allowed_dates": 1,
+    "right_censored_allowed_slots": 9,
+    "right_censored_parent_dates": 1,
+    "unknown_execution_allowed_slots": 0
+  },
+  "governance": {
+    "2024+_decoded": "0B",
+    "2024_plus_decoded_bytes": 0,
+    "ACT086_V1_unchanged": true,
+    "B_FIT": 0,
+    "FIT": 0,
+    "OOS_UNLOCK_ALLOWED": false,
+    "PFT_V4_ZERO_CONTACT": true,
+    "PFT_contact": false,
+    "RESEARCH_ONLY": true,
+    "S_FIT": 0,
+    "buy_gate_updated": false,
+    "cumulative_FIT_frozen": 291,
+    "later_market_rows_decoded": 0,
+    "minute_payloads_read": 0,
+    "minute_read": 0,
+    "orders_sent": false,
+    "production_allowed": false,
+    "ventoy_mounted": false
+  },
+  "parent": {
+    "T10_net40": 0.009734352523901469,
+    "frozen_code_sha256": {
+      "bound_data.py": "38c80e7929ea1172130091ef6d09fa2edcce3eaa7411d33df07e2427df6d1302",
+      "run_ablation.py": "186f2dcf992930b2e70fe9c7f9a5374b1e914894540f5dfad382a18a7ed6c11c",
+      "simulation.py": "59362822edfc800416a5f1dc4949d35e36a00e8966d02c0b541abcdbf91833ed"
+    },
+    "frozen_data_sha256": {
+      "ACT082_feature_sha256": "3b46eb6bb94ae3091e76ab5e1db4a4c1a38d7c850f42b571259d8cf6a4999281",
+      "ACT083_tape_sha256": "7cfb5b7ce40d5a12b648de84b768c6fd10fca4063f8c28356f1ae2d6b6bfaabf",
+      "ACT084_frozen_signal_input_sha256": "9eef4ea7cde8db2356e8a813846bbc9d461ff5f29780bb72a3ec3183d64a282b"
+    },
+    "frozen_trace_sha256": "298f076483dc03eb56433b09ca389f945a8fca67c7a8447df30b24ecfd7a5e2f",
+    "in_memory_decisions": 8062,
+    "nominal_exits": 899,
+    "paired_days": 293,
+    "parity": {
+      "attempts": true,
+      "cash_identity": true,
+      "daywise": true,
+      "delay": true,
+      "rejections": true,
+      "shortlist": true,
+      "terminal": true
+    },
+    "prefix_receipt": {
+      "actual_prefix_bytes": 416898976,
+      "candidates_symbols": 2958,
+      "expected_prefix_bytes": 416898976,
+      "latest_record_date": 20231229,
+      "outside_raw_prefix_bytes": 0,
+      "prohibited_2024_plus_bytes": 0,
+      "symbols": 4451,
+      "synthetic_bars": 0
+    },
+    "reference_sha256": "4e41b416ce4f771dafda242b0b3d2a3cf440174953662427ee3ab7103609b170",
+    "sandbox_probes": {
+      "GBBQ_raw_policy_matches_phase": true,
+      "network_denied": true,
+      "outside_stage_write_denied": true,
+      "sealed_recorder_read_denied": true,
+      "source_day_read_allowed": true,
+      "unrelated_project_data_denied": true
+    },
+    "shortlist_sha256": "d15cbef1397da6e031e30f9bad5a29aeaada9e1eeb7977c1bbfb6b521ba8c58c"
+  },
+  "pre_closeout_artifacts": {
+    "report": {
+      "bytes": 2565,
+      "name": "ACT107B_QGQM_D1_EXP2_TIEBREAK_REPORT_20261202.md",
+      "sha256": "506bc1b672ca48732453a9b2153fecf84e3c750210874d7de44b9480c16bffba"
+    },
+    "summary": {
+      "bytes": 1311517,
+      "name": "ACT107B_QGQM_D1_EXP2_TIEBREAK_SUMMARY_20261202.json",
+      "sha256": "14084fdaff8b762ba38adf3b6d95e8600868d0a5e84e977c6f65366ba15ddf42"
+    },
+    "tape": {
+      "bytes": 1384000,
+      "name": "ACT107B_QGQM_D1_EXP2_TIEBREAK_TAPE_20261202.csv",
+      "sha256": "f717695cd312ea1347d3f5494cf00dc3d173da76736ea76de93bac569e623e48"
+    }
+  },
+  "runner_sha256": {
+    "evaluation.py": "cf81403ca0a5cc8a19257c9d0784f563f0f367bfac9bf62815810be0832dcad0",
+    "experiment.py": "62734e476ac19e62cc79c4e24513bf4f108f567c1fbf619e5cfcb3c9cbe709b6",
+    "replay.py": "4e9b123a5d10921c3e1ba23cb2cf55dc6d1b4016ff4e0c279a50830fca548d63"
+  },
+  "runtime": {
+    "compute_seconds": 12.985443915240467,
+    "panel_python": "3.14.6",
+    "platform": "Darwin/arm64",
+    "worker_threads": 10,
+    "wrapper_replays_seconds": [
+      7.020668332464993,
+      7.373003042303026
+    ]
+  },
+  "source_base": "ca8819ba3d7c9b652bcee5171f9cbe4943bbe5de",
+  "source_shas": {
+    "ACT107A": {
+      "engine.py": "e5446aed3ecffdd4ec1c089aa4d26d69f8dc37629ab7714aca5d548e6d605cc0",
+      "local_daily.py": "7502ad170a2622994bbcf0568a79d1941efb382d351fd294fd156cb6eecc36c0"
+    },
+    "allowed_pool": "f656f2c3356cd6fe07bc29983f730598fa8a1e9d8f82ab49e797a2cc96affec3",
+    "approved_local_metadata": {
+      "CANDIDATE_HISTORY_AUTHORITY_20261202.json": "9e92983abe3480a2903458200c51d5d7695b4b142d26aea006f188063b6aea9f",
+      "LIVE_SOURCE_CONFIG_5542.json": "e6f85a920180b768c4c9e19f4e6215b1633e47bd17375149c34ae488f0efe725",
+      "checkpoint.json": "ae2fb6672c00e968358a71acc13d358149ce0e645c04666b502f4898cd40d0f1"
+    }
+  },
+  "task": "ACT-107B-R1",
+  "verdict": "INCONCLUSIVE"
+}
