@@ -96,14 +96,36 @@ def drawable_chart_lines(lines):
     return True
 
 
-def _perfect_chart_group(day, observation, ref):
+def valid_original_item(item, bars):
+    if not isinstance(item, dict) or not bars:
+        return False
+    dates = [bar["trade_date"].replace("-", "") for bar in bars]
+    status, unresolved = item.get("status"), item.get("unresolved_conditions")
+    unknown = item.get("unresolved_by_trade_date")
+    return (isinstance(status, str) and status in {"READY", "PARTIAL_WITH_UNKNOWN"}
+            and type(unresolved) is int and 0 <= unresolved <= len(bars) * 22
+            and (status == "READY") == (unresolved == 0)
+            and (unknown is None or (isinstance(unknown, dict) and unknown.keys() <= set(dates)
+                                     and all(type(n) is int and 0 < n <= 22 for n in unknown.values())
+                                     and sum(unknown.values()) == unresolved))
+            and item.get("source_kind") == "DERIVED_BOUND_SELECTOR_PREFIX"
+            and SHA256.fullmatch(str(item.get("source_sha256", ""))) is not None
+            and item.get("chart_rows_sha256") == chart_rows_sha256(bars)
+            and valid_chart_lines(item.get("lines"), dates)
+            and _valid_marks(item.get("marks"), set(dates)))
+
+
+def _perfect_chart_group(day, observation, ref, *, expected_root=None):
     if ref is None:
         return [], {"status": "CANNOT_CONFIRM", "reason": "WORKBENCH_D35C_PERFECT_PATTERN_REF_UNAVAILABLE"}, None
-    root = perfect_pattern.root_path(os.environ.get(perfect_pattern.ROOT_ENV))
+    root = expected_root if expected_root is not None else perfect_pattern.root_path(os.environ.get(perfect_pattern.ROOT_ENV))
     if root is None or not perfect_pattern.valid_sha(ref.get("publication_version")):
         return [], {"status": "CANNOT_CONFIRM", "reason": "WORKBENCH_D35C_PERFECT_PATTERN_REF_UNBOUND"}, None
     try:
-        product = perfect_pattern.read(root, day, observation)
+        if expected_root is not None:
+            product = perfect_pattern.read_bound(root, day, observation, ref.get("manifest"), ref)
+        else:
+            product = perfect_pattern.read(root, day, observation)
     except perfect_pattern.Unavailable:
         return [], {"status": "CANNOT_CONFIRM", "reason": "WORKBENCH_D35C_PERFECT_PATTERN_ORIGINAL_UNAVAILABLE"}, None
     manifest = product["manifest"]
@@ -117,7 +139,7 @@ def _perfect_chart_group(day, observation, ref):
                      "result_sha256": ref["sha256"], "publication_version": manifest["version"]}, binding
 
 
-def chart_universe(day, observation, rows, top200, refs, ready_groups):
+def chart_universe(day, observation, rows, top200, refs, ready_groups, *, perfect_root=None):
     """Build the chart scope from verified membership without changing any roster."""
     coverage = {"schema": COVERAGE_SCHEMA, "groups": {}, "symbols": {}}
     symbols, groups = coverage["symbols"], coverage["groups"]
@@ -132,7 +154,9 @@ def chart_universe(day, observation, rows, top200, refs, ready_groups):
     groups["top200"] = {"status": "READY", "count": len(top200)}
     for row in top200:
         symbols.setdefault(row["symbol"], []).append("top200")
-    codes, groups["perfect_pattern"], pattern = _perfect_chart_group(day, observation, refs.get("perfect_pattern"))
+    codes, groups["perfect_pattern"], pattern = _perfect_chart_group(
+        day, observation, refs.get("perfect_pattern"), expected_root=perfect_root,
+    )
     if pattern is not None:
         coverage["perfect_pattern_binding"] = pattern
     for code in codes:
@@ -195,22 +219,11 @@ def admit_original_d35c(data_root, day, refs, histories, chart_symbols, price_ba
         if symbol not in chart_symbols:
             continue
         bars = histories.get(symbol, [])[-120:]
-        dates = [bar["trade_date"].replace("-", "") for bar in bars]
-        digest = chart_rows_sha256(bars)
-        status = item.get("status") if isinstance(item, dict) else None
-        unresolved = item.get("unresolved_conditions") if isinstance(item, dict) else None
-        if (not bars or status not in ("READY", "PARTIAL_WITH_UNKNOWN")
-                or type(unresolved) is not int or not 0 <= unresolved <= len(bars) * 22
-                or (status == "READY") != (unresolved == 0)
-                or item.get("source_kind") != "DERIVED_BOUND_SELECTOR_PREFIX"
-                or not SHA256.fullmatch(str(item.get("source_sha256", "")))
-                or item.get("chart_rows_sha256") != digest
-                or not valid_chart_lines(item.get("lines"), dates)
-                or not _valid_marks(item.get("marks"), set(dates))):
+        if not valid_original_item(item, bars):
             gaps.append(f"WORKBENCH_D35C_CHART_UNBOUND:{symbol}")
         else:
-            accepted[symbol] = digest
-            chart_states[symbol] = status
+            accepted[symbol] = item["chart_rows_sha256"]
+            chart_states[symbol] = item["status"]
             accepted_items[symbol] = item
     return {"bundle_sha256": pin, "charts": accepted, "chart_states": chart_states}, gaps, accepted_items
 
@@ -248,14 +261,17 @@ def original_chart_marks(data_root, day, binding, symbol, bars, display_rows):
 def project_chart_marks(sidecar, item, display_rows):
     """Shape an already admitted original formula result for the exact visible rows."""
     count = len(display_rows)
-    if count != len(item["lines"]["白线"]) and item["status"] != "READY":
+    unresolved, unknown = item["unresolved_conditions"], item.get("unresolved_by_trade_date")
+    if count != len(item["lines"]["白线"]) and unresolved and unknown is None:
         # A partial item's unresolved count belongs to its exact full chart.
         return None
     dates = {bar["trade_date"] for bar in display_rows}
+    if unknown is not None:
+        unresolved = sum(unknown.get(date, 0) for date in dates)
     return {
         "schema": ORIGINAL_MARK_SCHEMA, "formula_sha256": ORIGINAL_FORMULA_SHA256,
-        "engine_sha256": ORIGINAL_ENGINE_SHA256, "status": item["status"],
-        "unresolved_conditions": item["unresolved_conditions"],
+        "engine_sha256": ORIGINAL_ENGINE_SHA256, "status": "PARTIAL_WITH_UNKNOWN" if unresolved else "READY",
+        "unresolved_conditions": unresolved,
         "sidecar": sidecar,
         "source_sha256": item["source_sha256"], "chart_rows_sha256": chart_rows_sha256(display_rows),
         "marks": [mark for mark in item["marks"] if mark["trade_date"] in dates],

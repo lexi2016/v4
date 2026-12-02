@@ -62,6 +62,7 @@ class NativePlanOwners:
         self.config, self.calendar, self.clock = config, calendar, clock
         self.owner_factory, self.admit, self.require_scope = owner_factory, admit, require_scope
         self.ledger, self.find_staged = ledger, find_staged
+        self.formal_a_daily = ledger is not None and ledger.origin == "NATURAL_ADMITTED_OWNER"
 
     @property
     def tasks(self) -> dict:
@@ -160,7 +161,9 @@ class NativePlanOwners:
             return TaskResult("FAILED", reason="A_DAILY_PREFLIGHT_EXECUTION_SCOPE_INVALID")
         calendar_ref = f"calendar:A:{day}:{self.calendar.sha256}"
         try:
-            digest = self.owner_factory(self.config).a_daily_preflight(day, asof=now, calendar=self.calendar)
+            digest = self.owner_factory(self.config).a_daily_preflight(
+                day, asof=now, calendar=self.calendar, require_managed=self.formal_a_daily,
+            )
         except (OSError, ValueError, TypeError, KeyError) as exc:
             return TaskResult("PARTIAL", (calendar_ref,), bounded_error_reason(exc))
         return TaskResult("DONE", (calendar_ref, f"input:{WORKBENCH_ROLE}:{digest}"),
@@ -212,6 +215,7 @@ class NativePlanOwners:
                 record = owner.publications.read(day, kind, slot, publication_id=pin)
                 if (record and record["run_id"] == _product_run(attempt["attempt_id"], WORKBENCH_ROLE)
                         and aware_timestamp(record["observed_at"]) <= asof
+                        and (not self.formal_a_daily or "authority_panel" in record["payload"])
                         and owner.product_status(record) in {"READY", "READY_EMPTY"}):
                     return "READY", (ref,)
         return "RETRY_REQUIRED", ()
@@ -220,12 +224,17 @@ class NativePlanOwners:
         day = start.date().isoformat()
         if role == WORKBENCH_ROLE:
             try:
-                digest = owner.a_daily_preflight(day, asof=asof, calendar=self.calendar)
+                digest = owner.a_daily_preflight(day, asof=asof, calendar=self.calendar,
+                                                 require_managed=self.formal_a_daily)
             except (OSError, ValueError, TypeError, KeyError):
                 digest = None
+            if task == "a_daily_primary" and mode == "NATURAL" and digest is None:
+                primary = self.find_staged(self.config, start, roles=frozenset({role}), a_daily_primary_asof=asof)
+                if primary is not None:
+                    return None, primary, False
             if task == "a_daily_retry" and mode == "NATURAL":
                 fresh = self.find_staged(self.config, start, roles=frozenset({role}), a_daily_retry_asof=asof,
-                                         a_daily_admitted_sha256=digest)
+                                         a_daily_admitted_sha256=digest, a_daily_require_managed=self.formal_a_daily)
                 if fresh is not None:
                     return None, fresh, False
             return digest, None, False
@@ -284,6 +293,8 @@ class NativePlanOwners:
         if pin:
             retry = ({"a_daily_retry_calendar": self.calendar} if role == WORKBENCH_ROLE and
                      context.task == "a_daily_retry" and mode == "NATURAL" else {})
+            if retry and self.formal_a_daily:
+                retry["a_daily_require_managed"] = True
             intake = self.admit(self.config, start, asof, staged_pin=pin, requested_roles=roles, **retry)
             receipt = intake.get("sources", {}).get(role) if intake.get("new_capture_verified") is True else None
             if receipt is None:
@@ -296,7 +307,8 @@ class NativePlanOwners:
         run = _product_run(context.attempt_id, role)
         kwargs = {}
         if role == WORKBENCH_ROLE:
-            kwargs = {"a_daily_primary": context.task == "a_daily_primary", "calendar": self.calendar}
+            kwargs = {"a_daily_primary": context.task == "a_daily_primary", "calendar": self.calendar,
+                      "a_daily_require_managed": self.formal_a_daily}
         result = owner.run_date(day, asof=asof, mode=mode, scheduled_for=start, run_id=run,
                                 roles=roles, derive_missing=derived, **kwargs)
         published_role = _MEMBERSHIP if role == _LATE_MEMBERSHIP else role

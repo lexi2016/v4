@@ -20,4 +20,4 @@ dev = ["pytest>=8.0", "httpx>=0.27"]
 testpaths = ["tests"]
 
 [tool.setuptools.package-data]
-v4_core = ["contracts/*.json"]
+v4_core = ["contracts/*.json", "runner/authority_assets/*.py", "runner/authority_assets/*.txt"]

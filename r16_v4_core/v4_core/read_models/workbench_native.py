@@ -113,6 +113,7 @@ def day_view(record, binding=None):
             "source_close_reference": close_reference,
             **({"status": payload["status"], "cannot_confirm": payload["cannot_confirm"],
                 "display_readiness": payload["display_readiness"]} if "display_readiness" in payload else {}),
+            **({"authority_panel": payload["authority_panel"]} if "authority_panel" in payload else {}),
             "native_evidence": {"input_refs": refs, "execution_mode": record["execution_mode"]}, **SAFETY_FLAGS}
 
 
@@ -296,6 +297,7 @@ def verify_staged_display(data_root, record):
     top = top200_view(record)
     quotes = day["source_close_reference"]
     marks_date = record["trade_date"].replace("-", "")
+    allowed_marks = {"READY", "PARTIAL_WITH_UNKNOWN"} if "authority_panel" in payload else {"READY"}
 
     def bound(value):
         return all(value.get(key) == expected for key, expected in identity.items())
@@ -328,7 +330,7 @@ def verify_staged_display(data_root, record):
                     or chart["status"] != "READY" or chart["symbol"] != symbol or len(rows) != limit
                     or dates != sorted(set(dates)) or dates[-1] != marks_date
                     or rows[-1]["close"] != values[0] or rows[-1]["amount_cny"] != values[2]
-                    or original.get("status") != "READY" or not valid_chart_lines(lines, dates)
+                    or original.get("status") not in allowed_marks or not valid_chart_lines(lines, dates)
                     or not drawable_chart_lines(lines)):
                 raise DisplayReadbackFailure(f"WORKBENCH_DISPLAY_CHART_READBACK_INVALID:{symbol}:{limit}")
         research = single_research_view(record, symbol)

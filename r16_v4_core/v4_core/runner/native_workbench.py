@@ -19,9 +19,14 @@ from v4_core.contracts.workbench import (
 from v4_core.contracts.workflows import SHA256, ZONE, aware_timestamp, safe_record, timestamp
 from v4_core.publications import NativePublications, read_json_file
 from v4_core.qfq.engine import ex_rights_reference_close
-from v4_core.runner.native_capture import _read_local
+from v4_core.read_models.perfect_pattern import ROOT_SUFFIX as PERFECT_PATTERN_ROOT
+from v4_core.runner.native_capture import _read_local, bounded_error_reason
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.state import ConcurrentHistoryChange, file_identity, json_bytes, publish_json, writer_lease
+from v4_core.runner.workbench_authority import (
+    MANAGED_SCHEMA, compute_original_marks, formula_engine, read_authority_manifest,
+    read_authority_prefix, validate_authority_rosters,
+)
 from v4_core.runner.workbench_original_chart import (
     admit_original_d35c, chart_checkpoint_path, chart_coverage, chart_universe, drawable_chart_lines, read_chart_checkpoint,
 )
@@ -79,8 +84,10 @@ def _validated_history(symbol, rows, session_row, day):
 
 
 def validate_workbench_source_header(value, day, *, calendar=None):
-    if value.get("schema") != INPUT_SCHEMA or value.get("source_date") != day:
+    if value.get("schema") not in (INPUT_SCHEMA, MANAGED_SCHEMA) or value.get("source_date") != day:
         raise ValueError("WORKBENCH_INPUT_DATE_OR_SCHEMA_UNBOUND")
+    if value["schema"] == MANAGED_SCHEMA and calendar is None:
+        raise ValueError("WORKBENCH_CURRENT_AUTHORITY_CALENDAR_UNBOUND")
     observation = trade_date(value["observation_date"])
     if observation <= day or (calendar is not None and observation != calendar.next_session("A", day).date):
         raise ValueError("WORKBENCH_OBSERVATION_DATE_INVALID")
@@ -190,7 +197,8 @@ class HistoryDependencyMoved(ValueError):
     """A single stock checkpoint continued changing across the bounded retry."""
 
 
-def _materialize_stock_checkpoint(root, day, symbol, rows, source_sha, lease, *, display=False, original=None):
+def _materialize_stock_checkpoint(root, day, symbol, rows, source_sha, lease, *, display=False, original=None,
+                                  authority_prefix=None):
     path = root.parent / chart_checkpoint_path(day, symbol, source_sha, display=display)
     if path.resolve() != path:
         raise ValueError(f"WORKBENCH_HISTORY_CHECKPOINT_SCOPE_INVALID:{symbol}")
@@ -198,6 +206,8 @@ def _materialize_stock_checkpoint(root, day, symbol, rows, source_sha, lease, *,
              "source_input_sha256": source_sha, "rows": rows, **SAFETY_FLAGS}
     if original is not None:
         value["original_d35c"] = original
+    if authority_prefix is not None:
+        value["authority_prefix"] = authority_prefix
     expected_bytes = json_bytes(value)
     status = "CREATED"
     for recovery_attempt in range(2):
@@ -222,28 +232,22 @@ def _materialize_stock_checkpoint(root, day, symbol, rows, source_sha, lease, *,
     raise HistoryDependencyMoved(f"HISTORY_CHECKPOINT_DEPENDENCY_MOVED:{symbol}")
 
 
-def _materialize_scores(day, symbols, histories, outcomes):
-    scores = {}
-    for symbol in symbols:
-        history = histories.get(symbol, [])
-        if len(history) < 120 or symbol not in outcomes:
-            continue
-        bars = []
-        for index, bar in enumerate(history):
-            previous = history[index - 1]["close"] if index else None
-            bars.append({**bar, "pre_close": previous,
-                         "pct_chg": (bar["close"] / previous - 1) * 100 if previous is not None else None})
-        score = score_symbol_from_bars(day, symbol, "NATIVE_WORKBENCH", bars)
-        detail = json.loads(score.get("detail_json", "{}"))
-        if not detail.get("hold_score"):
-            continue
-        scores[symbol] = {"trade_date": day.replace("-", ""), "symbol": symbol, "hold_score": detail["hold_score"],
-                          "kb": detail["kb"], "action": detail["kb_action"], "n_structure": detail["n_structure"],
-                          "cache_identity": {"rules": detail["rule_contract_sha256"],
-                                             "history_sha256": outcomes[symbol][1],
-                                             "input_prefix_sha256": detail["input_prefix_sha256"],
-                                             "input_rows": detail["input_rows"]}}
-    return scores
+def _score_history(day, symbol, history, history_sha):
+    if len(history) < 120:
+        return None
+    bars = []
+    for index, bar in enumerate(history):
+        previous = history[index - 1]["close"] if index else None
+        bars.append({**bar, "pre_close": previous,
+                     "pct_chg": (bar["close"] / previous - 1) * 100 if previous is not None else None})
+    score = score_symbol_from_bars(day, symbol, "NATIVE_WORKBENCH", bars)
+    detail = json.loads(score.get("detail_json", "{}"))
+    if not detail.get("hold_score"):
+        return None
+    return {"trade_date": day.replace("-", ""), "symbol": symbol, "hold_score": detail["hold_score"],
+            "kb": detail["kb"], "action": detail["kb_action"], "n_structure": detail["n_structure"],
+            "cache_identity": {"rules": detail["rule_contract_sha256"], "history_sha256": history_sha,
+                               "input_prefix_sha256": detail["input_prefix_sha256"], "input_rows": detail["input_rows"]}}
 
 
 def _five_score_ready(score):
@@ -252,7 +256,7 @@ def _five_score_ready(score):
     return hold.get("kb_hold_score_status") == "COMPLETE" and type(value) is int and 0 <= value <= 5
 
 
-def _display_readiness(coverage, prices, histories, outcomes, marks, scores):
+def _display_readiness(coverage, prices, histories, outcomes, marks, scores, *, managed=False):
     required = {symbol for symbol, groups in coverage["symbols"].items()
                 if groups != ["perfect_pattern"]}
     chart_states = marks["chart_states"] if marks else {}
@@ -260,7 +264,8 @@ def _display_readiness(coverage, prices, histories, outcomes, marks, scores):
         "source_close": {symbol for symbol, quote in prices.items() if quote["change_percent_source"] is not None},
         "daily_k": outcomes.keys() & histories.keys(),
         "original_d35c": {symbol for symbol, state in chart_states.items()
-                          if state == "READY" and symbol in outcomes},
+                          if (state == "READY" or (managed and state == "PARTIAL_WITH_UNKNOWN"))
+                          and symbol in outcomes},
         "five_score": scores.keys(),
     }
     absent = [name for name, present in available.items() if not required & present]
@@ -287,6 +292,37 @@ def _display_readiness(coverage, prices, histories, outcomes, marks, scores):
             "missing_by_symbol": pending, "canary_symbols": list(canaries), "canaries_by_group": representatives}
 
 
+def _materialize_authority_symbols(cfg, day, source_sha, authority, symbols, quotes, checkpoint_root, lease):
+    """Consume one authorized stock prefix at a time, retaining only its bounded UI materialization."""
+    engine = formula_engine()
+    histories, outcomes, scores, accepted, states, gaps = {}, {}, {}, {}, {}, {}
+    for symbol in sorted(symbols):
+        try:
+            inputs, full, receipt = read_authority_prefix(cfg.data_dir, day, authority, symbol)
+            quote = quotes[symbol]
+            if full[-1]["close"] != quote["price"] or full[-1]["amount_cny"] != quote["amount_source"]:
+                raise ValueError("WORKBENCH_CURRENT_AUTHORITY_CLOSE_MISMATCH")
+            marks = compute_original_marks(engine, inputs, full, receipt)
+            if not drawable_chart_lines(marks["lines"]):
+                raise ValueError("WORKBENCH_D35C_LINES_UNAVAILABLE")
+            state, digest = _materialize_stock_checkpoint(
+                checkpoint_root, day, symbol, full[-120:], source_sha, lease, display=True, original=marks,
+                authority_prefix=receipt,
+            )
+            stored = read_chart_checkpoint(cfg.data_dir, day, symbol, source_sha, digest, display=True)
+            if stored.get("authority_prefix") != receipt:
+                raise ValueError("WORKBENCH_CURRENT_AUTHORITY_PREFIX_READBACK_INVALID")
+            score = _score_history(day, symbol, full, digest)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, HistoryDependencyMoved) as problem:
+            gaps[symbol] = f"{bounded_error_reason(problem)}:{symbol}"
+            continue
+        histories[symbol], outcomes[symbol] = stored["rows"], (state, digest)
+        accepted[symbol], states[symbol] = marks["chart_rows_sha256"], marks["status"]
+        if score is not None:
+            scores[symbol] = score
+    return histories, outcomes, scores, {"charts": accepted, "chart_states": states}, gaps
+
+
 def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
     require_capture_config(cfg, day, roles=frozenset({ROLE}))
     if not SHA256.fullmatch(str(source_sha)):
@@ -298,16 +334,19 @@ def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
     basis = value.get("history_price_basis", "RAW")
     volume_basis = value.get("history_volume_basis", "SHARES")
     bound_qfq = basis == f"QFQ_ASOF_{day.replace('-', '')}" and volume_basis == "QFQ_EVENT_VOLUME"
-    coverage = chart_universe(day, observation, rows, top200, refs, ready_groups)
+    managed = value["schema"] == MANAGED_SCHEMA
+    coverage = chart_universe(day, observation, rows, top200, refs, ready_groups,
+                              perfect_root=cfg.data_dir.joinpath(*PERFECT_PATTERN_ROOT) if managed else None)
+    authority, authority_groups = None, None
     automatic = calendar is not None
     symbols = coverage["symbols"] if automatic else {row["symbol"] for row in rows}
     close_reference = {symbol: close_reference[symbol] for symbol in symbols if symbol in close_reference}
     if automatic:
         if ready_groups != FORMULA_LABELS.keys():
             raise ValueError("WORKBENCH_REQUIRED_FORMULA_GROUPS_UNAVAILABLE")
-        if not bound_qfq or not histories:
+        if not bound_qfq or (not managed and not histories):
             raise ValueError("WORKBENCH_REQUIRED_DISPLAY_ARTIFACTS_UNAVAILABLE:daily_k")
-        if "original_d35c" not in refs:
+        if not managed and "original_d35c" not in refs:
             raise ValueError("WORKBENCH_REQUIRED_DISPLAY_ARTIFACTS_UNAVAILABLE:original_d35c")
         histories = {symbol: bars for symbol, bars in histories.items() if symbol in symbols}
         history_gaps = {symbol: reason for symbol, reason in history_gaps.items() if symbol in symbols}
@@ -319,7 +358,10 @@ def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
     if "original_d35c" in refs:
         marks, mark_gaps, original_items = admit_original_d35c(cfg.data_dir, day, refs, histories,
                                                              coverage["symbols"], basis, volume_basis)
-    if automatic:
+    if managed:
+        authority = read_authority_manifest(cfg.data_dir, day, observation, value)
+        authority_groups = validate_authority_rosters(cfg.data_dir, authority, rows, top200, coverage, refs)
+    elif automatic:
         for symbol in tuple(original_items):
             if not drawable_chart_lines(original_items[symbol]["lines"]):
                 del original_items[symbol], marks["charts"][symbol], marks["chart_states"][symbol]
@@ -331,36 +373,47 @@ def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
     lock = checkpoint_root / ".r16-writer.lock"
     if checkpoint_root.resolve() != checkpoint_root or lock.resolve() != lock:
         raise ValueError("WORKBENCH_HISTORY_ROOT_ESCAPE")
-    outcomes = {}
+    outcomes, scores = {}, {}
     verified_histories = {} if automatic else histories
     with writer_lease(checkpoint_root, cfg.logs_dir, f"workbench-history-{day}") as lease:
-        for symbol, bars in histories.items():
-            try:
-                if automatic:
-                    state, digest = _materialize_stock_checkpoint(checkpoint_root, day, symbol, bars, source_sha,
-                                                                  lease, display=True,
-                                                                  original=original_items.get(symbol))
-                    stored = read_chart_checkpoint(cfg.data_dir, day, symbol, source_sha, digest, display=True)
-                    verified_histories[symbol] = stored["rows"]
-                    outcomes[symbol] = state, digest
-                else:
-                    outcomes[symbol] = _materialize_stock_checkpoint(checkpoint_root, day, symbol, bars, source_sha, lease)
-            except HistoryDependencyMoved as exc:
-                history_gaps[symbol] = str(exc)
-            except (OSError, ValueError):
-                history_gaps[symbol] = f"WORKBENCH_HISTORY_CHECKPOINT_IO_UNAVAILABLE:{symbol}"
+        if managed:
+            verified_histories, outcomes, scores, marks, history_gaps = _materialize_authority_symbols(
+                cfg, day, source_sha, authority, symbols, close_reference, checkpoint_root, lease,
+            )
+        else:
+            for symbol, bars in histories.items():
+                try:
+                    if automatic:
+                        state, digest = _materialize_stock_checkpoint(checkpoint_root, day, symbol, bars, source_sha,
+                                                                      lease, display=True,
+                                                                      original=original_items.get(symbol))
+                        stored = read_chart_checkpoint(cfg.data_dir, day, symbol, source_sha, digest, display=True)
+                        verified_histories[symbol] = stored["rows"]
+                        outcomes[symbol] = state, digest
+                    else:
+                        outcomes[symbol] = _materialize_stock_checkpoint(checkpoint_root, day, symbol, bars, source_sha, lease)
+                except HistoryDependencyMoved as exc:
+                    history_gaps[symbol] = str(exc)
+                except (OSError, ValueError):
+                    history_gaps[symbol] = f"WORKBENCH_HISTORY_CHECKPOINT_IO_UNAVAILABLE:{symbol}"
     formula_status = "CANNOT_CONFIRM_NOT_MATERIALIZED"
     if ready_groups == FORMULA_LABELS.keys():
         formula_status = "READY" if any(counts.values()) else "READY_EMPTY"
     group_gaps = (["WORKBENCH_REQUIRED_FORMULA_GROUPS_UNAVAILABLE"]
                   if formula_status == "CANNOT_CONFIRM_NOT_MATERIALIZED" else [])
-    scores = _materialize_scores(day, symbols, verified_histories, outcomes) if bound_qfq else {}
+    if not managed and bound_qfq:
+        for symbol in outcomes.keys() & symbols:
+            if score := _score_history(day, symbol, verified_histories[symbol], outcomes[symbol][1]):
+                scores[symbol] = score
     display = None
     if automatic:
         scores = {symbol: row for symbol, row in scores.items() if _five_score_ready(row)}
-        display = _display_readiness(coverage, close_reference, verified_histories, outcomes, marks, scores)
+        display = _display_readiness(coverage, close_reference, verified_histories, outcomes, marks, scores,
+                                     managed=managed)
         if display["status"] == "PARTIAL":
             group_gaps.append("WORKBENCH_DISPLAY_SYMBOLS_UNAVAILABLE")
+    if managed and authority_groups["perfect_pattern"]["risk_status"] != "BOUND":
+        group_gaps.append("WORKBENCH_PERFECT_PATTERN_RISK_UNAVAILABLE")
     payload = {"schema": "v4.native_workbench_day.v1", "observation_date": observation, "rows": rows,
                "group_counts": counts, "formula_group_status": formula_status,
                "formula_sha256": APPROVED_FORMULA_SHA256, "top200": top200,
@@ -374,6 +427,9 @@ def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
     if calendar is not None:
         payload["calendar_sha256"] = calendar.sha256
         payload["display_readiness"] = display
+    if managed:
+        payload["authority_panel"] = {**value["authority_panel"], "historical_fragment_dependencies": 0,
+                                      "group_rosters": authority_groups}
     if "perfect_pattern_binding" in coverage:
         payload["perfect_pattern_binding"] = coverage["perfect_pattern_binding"]
     if marks is not None:

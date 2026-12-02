@@ -97,10 +97,10 @@ def _display_close_input(owner, *, empty_groups=False):
 
 
 class Run:
-    def __init__(self, home, calendar, now):
+    def __init__(self, home, calendar, now, *, origin="CONTROLLED_ADMITTED_OWNER"):
         self.cfg = V4Config.from_env(home, api_port=18874, enable_native_workflows=True)
         self.owner = WorkflowOwner(self.cfg)
-        self.ledger = PlanLedger(self.cfg.logs_dir / "plan_ledger")
+        self.ledger = PlanLedger(self.cfg.logs_dir / "plan_ledger", origin=origin)
         self.now = now
         bindings = NativePlanOwners(self.cfg, calendar=calendar, clock=lambda: self.now, ledger=self.ledger)
         self.dispatch = PlanDispatcher(self.ledger, clock=lambda: self.now, release_sha256="2" * 64,

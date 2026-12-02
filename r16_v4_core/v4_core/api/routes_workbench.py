@@ -443,7 +443,10 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         }
 
     def pattern_publication(source_date, observation_date, binding, revision):
-        if shared_pattern_root is None:
+        root = shared_pattern_root
+        if binding and "authority_panel" in binding.record["payload"]:
+            root = publication_index.native.root.joinpath(*perfect_pattern.ROOT_SUFFIX)
+        if root is None:
             return None
         try:
             if binding:
@@ -468,9 +471,9 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                         if (isinstance(source_ref, dict) and source_ref.get("sha256") == attachment["input_sha256"]
                                 and (ref is None or ref == source_ref)):
                             manifest, ref = companion.get("perfect_pattern_binding"), source_ref
-                return perfect_pattern.read_bound(shared_pattern_root, source_date, expected_observation, manifest, ref)
+                return perfect_pattern.read_bound(root, source_date, expected_observation, manifest, ref)
             if revision is None:
-                return perfect_pattern.read(shared_pattern_root, source_date, observation_date)
+                return perfect_pattern.read(root, source_date, observation_date)
         except (perfect_pattern.Unavailable, PublicationUnavailable):
             pass
         return None
@@ -484,7 +487,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
     def get_workbench_day(source_date: str, revision: str | None = Query(default=None)):
         binding = composite_binding(source_date, revision)
         day = workbench_day(source_date, revision, binding)
-        if shared_pattern_root is not None and day.get("source_date") and day.get("observation_date"):
+        if (shared_pattern_root is not None or "authority_panel" in day) and day.get("source_date") and day.get("observation_date"):
             return {**day, "materials": [*day["materials"], pattern_material(day, binding, revision)]}
         return day
 

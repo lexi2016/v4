@@ -671,23 +671,35 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     return result
 
 
-def _native_window_roles(start: datetime) -> frozenset[str]:
+def _native_window_roles(start: datetime, *, include_primary_workbench: bool = False) -> frozenset[str]:
     from v4_core.runner.workflow_owner import _INGRESS_ROLES, role_window
 
     window = start.strftime("%H%M")
-    return frozenset(role for role in _INGRESS_ROLES if role_window(role) == window
+    return frozenset(role for role in _INGRESS_ROLES if (role_window(role) == window or (
+                         include_primary_workbench and window == "1540" and role == WORKBENCH_ROLE))
                      and role != "pool/d1" and not role.startswith("observation/"))
+
+
+def _has_managed_workbench(members):
+    from v4_core.runner.workbench_authority import MANAGED_SCHEMA
+
+    return WORKBENCH_ROLE in members and _object(members[WORKBENCH_ROLE]).get("schema") == MANAGED_SCHEMA
 
 
 def window_staged_pin(cfg: V4Config, start: datetime, *, roles: frozenset[str] | None = None,
                       exclude: str | None = None, a_daily_retry_asof: datetime | None = None,
-                      a_daily_admitted_sha256: str | None = None) -> str | None:
+                      a_daily_admitted_sha256: str | None = None,
+                      a_daily_primary_asof: datetime | None = None, a_daily_require_managed: bool = False) -> str | None:
     """Read only the exact isolated staged index; never acquire or admit here."""
-    allowed = _native_window_roles(start)
+    allowed = _native_window_roles(start, include_primary_workbench=roles is not None and WORKBENCH_ROLE in roles)
     roles = allowed if roles is None else roles
     if not roles or not roles <= allowed:
         raise ValueError("CAPTURE_WINDOW_ROLES_OUTSIDE_SCOPE")
     if a_daily_retry_asof is not None and (start.strftime("%H%M") != "1610" or roles != {WORKBENCH_ROLE}):
+        raise ValueError("A_DAILY_RETRY_CAPTURE_SCOPE_INVALID")
+    if a_daily_primary_asof is not None and (start.strftime("%H%M") != "1540" or roles != {WORKBENCH_ROLE}):
+        raise ValueError("A_DAILY_PRIMARY_CAPTURE_SCOPE_INVALID")
+    if a_daily_require_managed and a_daily_retry_asof is None:
         raise ValueError("A_DAILY_RETRY_CAPTURE_SCOPE_INVALID")
     day = start.date().isoformat()
     require_capture_config(cfg, day, roles=roles)
@@ -706,18 +718,30 @@ def window_staged_pin(cfg: V4Config, start: datetime, *, roles: frozenset[str] |
                 continue
             if (index.get("schema") == STAGING_SCHEMA and isinstance(index.get("sources"), dict)
                     and roles.intersection(index["sources"])):
+                if a_daily_primary_asof is not None:
+                    try:
+                        primary, _ = _staged(folder, path.stem, day, a_daily_primary_asof, allowed, role_filter=roles,
+                                             earliest=start - timedelta(minutes=15))
+                    except ValueError as exc:
+                        if str(exc) == "CAPTURE_MEMBER_PRECEDES_WINDOW":
+                            continue
+                        raise
+                    if not _has_managed_workbench(primary):
+                        continue
                 if a_daily_retry_asof is not None:
                     ref = index["sources"][WORKBENCH_ROLE]
                     if (a_daily_admitted_sha256 is not None and isinstance(ref, dict)
                             and ref.get("sha256") == a_daily_admitted_sha256):
                         continue
                     try:
-                        _staged(folder, path.stem, day, a_daily_retry_asof, allowed, role_filter=roles,
-                                earliest=start - timedelta(minutes=15))
+                        retry, _ = _staged(folder, path.stem, day, a_daily_retry_asof, allowed, role_filter=roles,
+                                           earliest=start - timedelta(minutes=15))
                     except ValueError as exc:
                         if str(exc) == "CAPTURE_MEMBER_PRECEDES_WINDOW":
                             continue
                         raise
+                    if a_daily_require_managed and not _has_managed_workbench(retry):
+                        continue
                 pins.append(path.stem)
     if len(pins) > 1:
         raise ValueError("CAPTURE_WINDOW_STAGED_SOURCE_AMBIGUOUS")
@@ -726,10 +750,12 @@ def window_staged_pin(cfg: V4Config, start: datetime, *, roles: frozenset[str] |
 
 def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *, staged_pin: str | None = None,
                           requested_roles: frozenset[str] | None = None,
-                          a_daily_retry_calendar: SessionCalendar | None = None) -> dict:
+                          a_daily_retry_calendar: SessionCalendar | None = None,
+                          a_daily_require_managed: bool = False) -> dict:
     """Admit already collected, exact-window evidence from the existing staged intake."""
     day, window = start.date().isoformat(), start.strftime("%H%M")
-    allowed = _native_window_roles(start)
+    allowed = _native_window_roles(start, include_primary_workbench=requested_roles is not None
+                                   and WORKBENCH_ROLE in requested_roles)
     roles = allowed if requested_roles is None else requested_roles
     base = {"collector_invoked": bool(roles), "capture_performed": False, "new_capture_verified": False,
             "trade_date": day, "window": f"{window[:2]}:{window[2:]}", "expected_roles": sorted(roles), **SAFE}
@@ -741,11 +767,23 @@ def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *,
         retry = (start, a_daily_retry_calendar) if a_daily_retry_calendar is not None else None
         if retry is not None and (start.strftime("%H%M") != "1610" or roles != {WORKBENCH_ROLE}):
             raise ValueError("A_DAILY_RETRY_CAPTURE_SCOPE_INVALID")
+        if a_daily_require_managed and retry is None:
+            raise ValueError("A_DAILY_RETRY_CAPTURE_SCOPE_INVALID")
         require_capture_config(cfg, day, roles=roles)
         if staged_pin is None:
-            staged_pin = window_staged_pin(cfg, start, roles=roles, a_daily_retry_asof=observed if retry else None)
+            staged_pin = window_staged_pin(cfg, start, roles=roles, a_daily_retry_asof=observed if retry else None,
+                                          a_daily_primary_asof=observed if window == "1540"
+                                          and roles == {WORKBENCH_ROLE} else None,
+                                          a_daily_require_managed=a_daily_require_managed)
         if staged_pin is None:
             return {**base, "status": "CANNOT_CONFIRM", "reason": "CAPTURE_WINDOW_OWNER_DROP_UNAVAILABLE"}
+        if (window == "1540" and WORKBENCH_ROLE in roles) or a_daily_require_managed:
+            folder = cfg.data_dir / "native_inputs" / day / "staged"
+            workbench, _ = _staged(folder, staged_pin, day, observed, allowed,
+                                   role_filter=frozenset({WORKBENCH_ROLE}), earliest=start - timedelta(minutes=15))
+            if not _has_managed_workbench(workbench):
+                phase = "PRIMARY" if window == "1540" else "RETRY"
+                return {**base, "status": "CANNOT_CONFIRM", "reason": f"A_DAILY_{phase}_MANAGED_CAPTURE_REQUIRED"}
         intake = collect_native_inputs(cfg, day, staged_pin=staged_pin, staged_roles=roles, admit=True,
                                        earliest_staged_at=start - timedelta(minutes=15), clock=lambda: observed,
                                        a_daily_retry=retry)

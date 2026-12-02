@@ -39,6 +39,7 @@ from v4_core.runner.native_workbench import (
     ROLE as WORKBENCH_ROLE, build_hk_workbench, prepare_workbench_product,
     validate_workbench_input, validate_workbench_source_header,
 )
+from v4_core.runner.workbench_authority import MANAGED_SCHEMA, read_authority_manifest
 from v4_core.runner.native_research import build_hk_close, build_hourly_archive
 from v4_core.runner.hourly_transform import build_research_lane_snapshot
 from v4_core.runner.replay_transform import FORMAL_POOL_PROXY_SCOPE, build_daily_replay_payload
@@ -418,6 +419,13 @@ class WorkflowOwner:
                 incoming["source_refs"][key]["sha256"] != previous["source_refs"][key]["sha256"]
                 for key in ("selector_close", "security_master"))):
             raise ValueError("A_DAILY_RETRY_CLOSE_AUTHORITY_CHANGED")
+        if previous.get("schema") == MANAGED_SCHEMA and (
+            incoming.get("schema") != MANAGED_SCHEMA or any(
+                incoming.get("authority_panel", {}).get(key) != previous.get("authority_panel", {}).get(key)
+                for key in ("generation", "input_sha256")
+            )
+        ):
+            raise ValueError("A_DAILY_RETRY_CLOSE_AUTHORITY_CHANGED")
 
     def _manifest(self, day: str) -> dict:
         data, _ = read_json_file(self.inputs, Path(day) / "manifest.json")
@@ -541,11 +549,13 @@ class WorkflowOwner:
 
     def _project(self, day: str, role: str, binding: dict, asof: datetime, *,
                  require_stage7_raw: bool = False,
-                 calendar: SessionCalendar | None = None) -> tuple[str, str, dict, str]:
+                 calendar: SessionCalendar | None = None, a_daily_require_managed: bool = False) -> tuple[str, str, dict, str]:
         kind, slot = role.split("/", 1)
         source, digest = self._source(day, role, binding, asof,
                                       workbench_runtime=role == WORKBENCH_ROLE and calendar is not None)
         if role == WORKBENCH_ROLE:
+            if a_daily_require_managed and source.get("schema") != MANAGED_SCHEMA:
+                raise ValueError("WORKBENCH_CURRENT_AUTHORITY_REQUIRED_FOR_FORMAL_SCHEDULE")
             payload, _ = prepare_workbench_product(self.config, day, source, digest, calendar=calendar)
         elif role == HK_DAILY_ROLE:
             payload, _ = build_hk_workbench(self.config, day, source, digest, asof)
@@ -904,7 +914,8 @@ class WorkflowOwner:
             data["model_pool_publication_id"] = model_pool["publication_id"]
         return kind, slot, {**payload, **data}, sha256(json_bytes(data)).hexdigest()
 
-    def a_daily_preflight(self, day: str, *, asof: datetime, calendar: SessionCalendar) -> str:
+    def a_daily_preflight(self, day: str, *, asof: datetime, calendar: SessionCalendar,
+                          require_managed: bool = False) -> str:
         """Check the admitted runtime package identity without materializing any row."""
         day = trade_date(day)
         require_capture_config(self.config, day, roles=frozenset({WORKBENCH_ROLE}))
@@ -915,7 +926,11 @@ class WorkflowOwner:
                 raise
             raise ValueError("A_DAILY_PREFLIGHT_INPUT_NOT_ADMITTED") from exc
         source, digest = self._source(day, WORKBENCH_ROLE, binding, asof, workbench_runtime=True)
-        validate_workbench_source_header(source, day, calendar=calendar)
+        if require_managed and source.get("schema") != MANAGED_SCHEMA:
+            raise ValueError("WORKBENCH_CURRENT_AUTHORITY_REQUIRED_FOR_FORMAL_SCHEDULE")
+        observation, _ = validate_workbench_source_header(source, day, calendar=calendar)
+        if source["schema"] == MANAGED_SCHEMA:
+            read_authority_manifest(self.config.data_dir, day, observation, source)
         return digest
 
     def source_digest(self, day: str, role: str, *, asof: datetime) -> str | None:
@@ -1319,7 +1334,7 @@ class WorkflowOwner:
                  scheduled_for: datetime | None = None, roles: frozenset[str] | None = None,
                  executed_at: datetime | None = None, derive_missing: bool = False,
                  defer_stage7_carry: bool = False, a_daily_primary: bool = False,
-                 calendar: SessionCalendar | None = None) -> dict:
+                 calendar: SessionCalendar | None = None, a_daily_require_managed: bool = False) -> dict:
         """Publish every result of one producer invocation through a single commit."""
         day = trade_date(day)
         try:
@@ -1327,7 +1342,7 @@ class WorkflowOwner:
                 result = self._run_date(day, asof=asof, mode=mode, run_id=run_id, scheduled_for=scheduled_for,
                                         roles=roles, executed_at=executed_at, derive_missing=derive_missing,
                                         defer_stage7_carry=defer_stage7_carry, a_daily_primary=a_daily_primary,
-                                        calendar=calendar)
+                                        calendar=calendar, a_daily_require_managed=a_daily_require_managed)
         except DisplayReadbackFailure as exc:
             return {"trade_date": day, "status": "CANNOT_CONFIRM", "publications": [],
                     "cannot_confirm": {WORKBENCH_ROLE: bounded_error_reason(exc)}, **SAFE}
@@ -1339,7 +1354,8 @@ class WorkflowOwner:
     def _run_date(self, day: str, *, asof: datetime, mode: str, run_id: str | None,
                   scheduled_for: datetime | None, roles: frozenset[str] | None,
                   executed_at: datetime | None, derive_missing: bool, defer_stage7_carry: bool,
-                  a_daily_primary: bool = False, calendar: SessionCalendar | None = None) -> dict:
+                  a_daily_primary: bool = False, calendar: SessionCalendar | None = None,
+                  a_daily_require_managed: bool = False) -> dict:
         day = trade_date(day)
         asof = timestamp(asof.isoformat(), day)
         if mode not in EXECUTION_MODES or (mode == "NATURAL" and (not run_id or scheduled_for is None)):
@@ -1390,7 +1406,7 @@ class WorkflowOwner:
                         continue
             try:
                 kind, slot, payload, digest = (self._project(day, role, sources[role], asof, require_stage7_raw=mode == "NATURAL",
-                                            calendar=calendar) if role in sources
+                                            calendar=calendar, a_daily_require_managed=a_daily_require_managed) if role in sources
                                                else self._derive_stage_role(day, role, asof, mode))
                 if kind == "observation" and mode == "NATURAL":
                     gaps[role] = "AFTERFACT_OBSERVATION_REQUIRES_EXPLICIT_BACKFILL"
