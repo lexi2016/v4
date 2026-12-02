@@ -86,8 +86,15 @@ def _frontend_build(dist, facts):
                 return None
     except (OSError, UnicodeError):
         return None
-    return {"status": "VERIFIED", "script_path": path, "bundle_sha256": digest,
-            "api_manifest_sha256": seal, "api_release_id": commit[:12]}
+    identity = {"status": "VERIFIED", "script_path": path, "bundle_sha256": digest,
+                "api_manifest_sha256": seal, "api_release_id": commit[:12]}
+    if facts.get("serving_role") == "LIVE_READONLY_18874":
+        identity.update({key: facts[key] for key in (
+            "serving_role", "process_status", "pid", "process_started_at", "candidate_commit_sha",
+            "release_manifest_sha256", "production_switch", "content_projection", "RESEARCH_ONLY",
+            "production_allowed", "buy_gate_updated", "orders_sent",
+        )})
+    return identity
 
 
 def create_app(

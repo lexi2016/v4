@@ -23,6 +23,9 @@ SCHEMA = "v4.plan_launcher_dry_run.v1"
 BUNDLE_SCHEMA = "v4.plan_candidate_bundle.v1"
 LABEL = "com.lexi.v4core.r21-plan-dry-run"
 NATIVE_LABEL = "com.lexi.v4core.r21-plan-admitted"
+WEB_LABEL = "com.lexi.v4core.r21-isolated-18874"
+WEB_ROLE = "LIVE_READONLY_18874"
+WEB_SCHEMA = "v4.plan_live_web_api.v1"
 PROFILE = "v4.plan_candidate_operations.v1"
 SEAL_ENV = "V4_RELEASE_MANIFEST_SHA256"
 COMMIT_ENV = "V4_CANDIDATE_COMMIT_SHA"
@@ -104,7 +107,7 @@ def pin_release(root: Path, seal: str, commit: str) -> dict:
             raise ValueError("PLAN_RELEASE_MEMBER_OUT_OF_SCOPE")
         _content(path, digest)
     for role in ("scenario", "session_calendar", "operation_policy", "dependency_manifest",
-                 "runtime_dependency_manifest", "scratch_api", "api_runtime_dependency_manifest"):
+                 "runtime_dependency_manifest", "scratch_api", "live_api", "api_runtime_dependency_manifest"):
         if release.get(role) is not None and release[role] not in files:
             raise ValueError("PLAN_RELEASE_CONFIG_NOT_PINNED")
     # A controlled capability cannot be incorporated into a natural attempt.
@@ -424,19 +427,76 @@ def serve_scratch_api(root: Path, release: dict, home: Path, runtime: tuple, sea
             or not isinstance(spec["frontend_script"], str)
             or not re.fullmatch(r"/assets/[A-Za-z0-9_.-]+[.]js", spec["frontend_script"])):
         raise ValueError("PLAN_SCRATCH_API_POLICY_INVALID")
+    _serve_web_api(root, release, home, runtime, seal, commit, spec)
+
+
+def _live_web_spec(root: Path, release: dict) -> tuple[Path, dict]:
+    if release["schema"] != BUNDLE_SCHEMA or not release.get("live_api"):
+        raise ValueError("PLAN_LIVE_WEB_API_CAPABILITY_UNBOUND")
+    role = release["live_api"]
+    spec = json.loads(_content(_bound_member(root, role), release["files"][role]))
+    required = {"schema", "port", "home", "frontend_script", "frontend_files", "candidate_commit_sha"}
+    home = root.parent / "home"
+    protected = frozenset(Path(path) for path in release["protected_roots"])
+    if (not isinstance(spec, dict) or not required <= spec.keys()
+            or spec.keys() - required - {"perfect_pattern_root"}
+            or root.name != "runtime_source" or spec["home"] != str(home)
+            or home.resolve() != home or _within(home, protected)
+            or spec["schema"] != WEB_SCHEMA or spec["port"] != 18874
+            or spec["candidate_commit_sha"] != release["candidate_commit_sha"]
+            or not isinstance(spec["frontend_files"], dict)
+            or any(release["files"].get("rollout/dist/" + name) != digest
+                   for name, digest in spec["frontend_files"].items())
+            or not isinstance(spec["frontend_script"], str)
+            or not re.fullmatch(r"/assets/[A-Za-z0-9_.-]+[.]js", spec["frontend_script"])):
+        raise ValueError("PLAN_LIVE_WEB_API_POLICY_INVALID")
+    if "perfect_pattern_root" in spec:
+        raw = spec["perfect_pattern_root"]
+        if not isinstance(raw, str):
+            raise ValueError("PLAN_LIVE_WEB_PERFECT_PATTERN_ROOT_INVALID")
+        path = Path(raw)
+        if (not path.is_absolute() or str(path) != raw or path.resolve() != path or not path.is_dir()
+                or path.parts[-3:] != ("daily_products", "a_share", "perfect_pattern")
+                or _within(path, protected)):
+            raise ValueError("PLAN_LIVE_WEB_PERFECT_PATTERN_ROOT_INVALID")
+    return home, spec
+
+
+def _web_plist(root: Path, home: Path, seal: str, commit: str) -> bytes:
+    return plistlib.dumps({
+        "Label": WEB_LABEL,
+        "ProgramArguments": [sys.executable, "-IBS", str(root / "launch" / "plan_tick.py"), "serve-18874"],
+        "WorkingDirectory": str(root),
+        "EnvironmentVariables": {SEAL_ENV: seal, COMMIT_ENV: commit},
+        "StandardOutPath": str(home / "logs" / "web_stdout.log"),
+        "StandardErrorPath": str(home / "logs" / "web_stderr.log"),
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ThrottleInterval": 10,
+    })
+
+
+def _serve_web_api(root: Path, release: dict, home: Path, runtime: tuple, seal: str, commit: str,
+                   spec: dict, *, formal: bool = False) -> None:
     dist, panel = root / "rollout" / "dist", root / "rollout" / "research-panel"
     script = (dist / spec["frontend_script"].lstrip("/")).relative_to(root).as_posix()
     required = {script, "rollout/dist/index.html", "rollout/research-panel/workbench.html"}
     if not required <= release["files"].keys():
         raise ValueError("PLAN_SCRATCH_API_STATIC_UNSEALED")
+    if formal:
+        for directory in (dist, panel):
+            for path in directory.rglob("*"):
+                if path.is_symlink() or (path.is_file() and path.relative_to(root).as_posix() not in release["files"]):
+                    raise ValueError("PLAN_LIVE_WEB_STATIC_MEMBER_UNSEALED")
     data, logs = home / "data", home / "logs"
     bars = data / "bars"
     db = data / "v4_state.sqlite3"
     db_family = (db, *(db.with_name(db.name + suffix) for suffix in ("-wal", "-shm", "-journal")))
     folders = (home, data, logs, bars)
     if (any(path.resolve() != path for path in (*folders, *db_family))
-            or not all(path.is_dir() for path in folders) or any(path.exists() for path in db_family)):
-        raise ValueError("PLAN_SCRATCH_API_REQUIRES_FRESH_JOB_DB")
+            or not all(path.is_dir() for path in folders)
+            or any(path.exists() and (not formal or not path.is_file()) for path in db_family)):
+        raise ValueError("PLAN_LIVE_WEB_STATE_UNBOUND" if formal else "PLAN_SCRATCH_API_REQUIRES_FRESH_JOB_DB")
     import ctypes
     import socket
 
@@ -446,6 +506,8 @@ def serve_scratch_api(root: Path, release: dict, home: Path, runtime: tuple, sea
     directory_checks = " ".join(literal(path) for path in folders)
     protected = " ".join(f"(subpath {json.dumps(path, ensure_ascii=False)})" for path in release["protected_roots"])
     legacy = " ".join(literal(path) for path in release["legacy_paths"])
+    if formal:
+        writes += " " + " ".join(literal(logs / name) for name in ("web_stdout.log", "web_stderr.log"))
     profile = (f'(version 1)(allow default)(deny network*)(deny process-exec)(deny file-write*)'
                f'(allow network-bind network-inbound (local ip "localhost:{spec["port"]}"))'
                f'(allow file-write* {writes})(allow file-write-create {directory_checks})'
@@ -454,10 +516,13 @@ def serve_scratch_api(root: Path, release: dict, home: Path, runtime: tuple, sea
     sandbox.sandbox_init.argtypes = [ctypes.c_char_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_char_p)]
     error = ctypes.c_char_p()
     if sandbox.sandbox_init(profile.encode(), 0, ctypes.byref(error)) != 0:
-        raise PermissionError("PLAN_SCRATCH_API_OS_PROFILE_REJECTED")
+        raise PermissionError("PLAN_LIVE_WEB_OS_PROFILE_REJECTED" if formal else "PLAN_SCRATCH_API_OS_PROFILE_REJECTED")
     os.environ.clear()
+    if formal and "perfect_pattern_root" in spec:
+        os.environ["V4_SHARED_PERFECT_PATTERN_ROOT"] = spec["perfect_pattern_root"]
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", spec["port"]))
         listener.listen(32)
         install_fence(root, release, writable_state=home, runtime=runtime, api_db=db)
@@ -469,8 +534,17 @@ def serve_scratch_api(root: Path, release: dict, home: Path, runtime: tuple, sea
         identity = {"status": "MANIFEST_EXECUTION_FILES_VERIFIED", "pid": os.getpid(),
                     "script_path": spec["frontend_script"], "bundle_sha256": release["files"][script],
                     "release_manifest_sha256": seal, "candidate_commit_sha": commit}
+        if formal:
+            forbidden_imports = {name.split(".", 1)[0] for name in sys.modules} & _LEGACY_IMPORTS
+            if forbidden_imports:
+                raise ImportError("PLAN_LIVE_WEB_LEGACY_RUNTIME_UNBOUND")
+            identity.update(serving_role=WEB_ROLE, process_status="RUNNING",
+                            process_started_at=datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(),
+                            production_switch="NO_GO", content_projection=0, **_SAFE)
         app = create_app(config=cfg, default_ui_compat=True, web_dist=dist, research_panel_root=panel,
-                         runtime_identity=identity)
+                         runtime_identity=identity, sop_root=root / "rollout" / "docs" if formal else None)
+        if formal and app.state.frontend_build_identity() is None:
+            raise ValueError("PLAN_LIVE_WEB_FRONTEND_IDENTITY_UNAVAILABLE")
 
         async def readonly(scope, receive, send):
             if scope["type"] != "http" or scope["method"] not in {"GET", "HEAD"}:
@@ -479,7 +553,8 @@ def serve_scratch_api(root: Path, release: dict, home: Path, runtime: tuple, sea
                 return
             await app(scope, receive, send)
 
-        print(json.dumps({"scope": "CONTROLLED_SCRATCH_API", "native_home": str(home), "pid": os.getpid(),
+        print(json.dumps({"scope": WEB_ROLE if formal else "CONTROLLED_SCRATCH_API",
+                          "native_home": str(home), "pid": os.getpid(),
                           "listener": ["127.0.0.1", spec["port"]], "release_manifest_sha256": seal,
                           "sandbox_profile_sha256": sha256(profile.encode()).hexdigest(), **_SAFE}), flush=True)
         server = uvicorn.Server(uvicorn.Config(readonly, loop="asyncio", http="h11", ws="none", lifespan="off",
@@ -492,7 +567,8 @@ def serve_scratch_api(root: Path, release: dict, home: Path, runtime: tuple, sea
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["tick", "daemon", "render-plist", "inventory", "verify-preopen", "scratch-api"])
+    parser.add_argument("action", choices=["tick", "daemon", "render-plist", "inventory", "verify-preopen",
+                                          "scratch-api", "serve-18874", "render-web-plist"])
     parser.add_argument("--observation-date", help="Exact date for a sealed controlled browser rehearsal")
     parser.add_argument("--at", help="A timezone-bearing clock for a candidate dry-run")
     parser.add_argument("--owner-mode", choices=["synthetic", "admitted", "natural"], default="synthetic")
@@ -515,9 +591,25 @@ def main() -> None:
     scratch_api = args.action == "scratch-api"
     if scratch_api and args.owner_mode != "admitted":
         parser.error("scratch-api requires controlled admitted mode")
+    live_api = args.action in {"serve-18874", "render-web-plist"}
+    if live_api and args.owner_mode != "synthetic":
+        parser.error("live web uses its own sealed serving role")
     root = Path(__file__).absolute().parent.parent
     seal, commit = os.environ[SEAL_ENV], os.environ[COMMIT_ENV]
     release = pin_release(root, seal, commit)
+    if live_api:
+        home, spec = _live_web_spec(root, release)
+        runtime = _runtime_pins(root, release, api=True)
+        if sys.platform != "darwin" or not runtime[0]:
+            raise ValueError("PLAN_LIVE_WEB_API_RUNTIME_UNBOUND")
+        if args.action == "render-web-plist":
+            sys.stdout.buffer.write(_web_plist(root, home, seal, commit))
+            return
+        if (not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
+                or os.getppid() != 1 or os.environ.get("XPC_SERVICE_NAME") != WEB_LABEL):
+            raise ValueError("PLAN_LIVE_WEB_SUPERVISOR_UNBOUND")
+        _serve_web_api(root, release, home, runtime, seal, commit, spec, formal=True)
+        return
     natural = args.owner_mode == "natural"
     home = None
     if args.owner_mode != "synthetic":

@@ -30,6 +30,7 @@ _SHA = re.compile(r"[a-f0-9]{64}")
 _COMMIT = re.compile(r"[a-f0-9]{40}")
 _MAX_MEMBER = 9_000_000
 _MAX_SELECTED_BYTES = 32 * 1024 * 1024
+_BUILT_ENTRIES = frozenset({"index.html", "daily-research-command/index.html", "manager-selection/index.html"})
 
 
 def json_bytes(value) -> bytes:
@@ -132,6 +133,27 @@ def _static(matrix: dict, archive_roots: tuple[tuple[str, Path], ...], *, count:
     return static
 
 
+def _live_frontend(dist: Path, spec: dict, commit: str) -> dict[str, bytes]:
+    pins = spec.get("frontend_files")
+    script = spec.get("frontend_script")
+    if (not dist.is_absolute() or dist.resolve() != dist or not dist.is_dir()
+            or not isinstance(pins, dict) or not isinstance(script, str)
+            or not (_BUILT_ENTRIES | {script.lstrip("/")}) <= pins.keys()
+            or spec.get("candidate_commit_sha") != commit or not 4 <= len(pins) <= 100):
+        raise ValueError("CANDIDATE_LIVE_WEB_FRONTEND_UNBOUND")
+    assets = {}
+    size = 0
+    for name, digest in sorted(pins.items()):
+        if name not in _BUILT_ENTRIES and not re.fullmatch(r"assets/[A-Za-z0-9_.-]+[.](js|css|woff2|png|svg)", name):
+            raise ValueError("CANDIDATE_LIVE_WEB_FRONTEND_MEMBER_OUT_OF_SCOPE")
+        raw = pinned(dist / name, digest)
+        size += len(raw)
+        if size > _MAX_SELECTED_BYTES:
+            raise ValueError("CANDIDATE_LIVE_WEB_FRONTEND_TOO_LARGE")
+        assets["rollout/dist/" + name] = raw
+    return assets
+
+
 def _absolute_paths(values, *, required_count=None) -> tuple[str, ...]:
     if (not isinstance(values, list) or not values or (required_count is not None and len(values) != required_count)
             or len(set(values)) != len(values) or any(os.path.abspath(value) != value for value in values)):
@@ -148,7 +170,8 @@ def build_bundle(repo: Path, commit: str, output: Path, *, archived_static: tupl
                  runtime_dependency_sha256: str | None = None, browser_runtime_manifest: Path | None = None,
                  browser_runtime_sha256: str | None = None, scratch_api_manifest: Path | None = None,
                  scratch_api_sha256: str | None = None, api_runtime_dependency_manifest: Path | None = None,
-                 api_runtime_dependency_sha256: str | None = None) -> dict:
+                 api_runtime_dependency_sha256: str | None = None, live_api_manifest: Path | None = None,
+                 live_api_sha256: str | None = None, live_web_dist: Path | None = None) -> dict:
     """Verify everything before creating a fresh candidate output directory."""
     if browser_runtime_manifest is not None or browser_runtime_sha256 is not None:
         raise ValueError("PREOPEN_CHROME_CRASHPAD_PROCESS_UNADMITTED")
@@ -220,18 +243,37 @@ def build_bundle(repo: Path, commit: str, output: Path, *, archived_static: tupl
         files[runtime_role] = runtime
     api_role = "pins/scratch-api.json"
     api_deps_role = "pins/scratch-api-dependencies.json"
-    api_inputs = (scratch_api_manifest, scratch_api_sha256, api_runtime_dependency_manifest,
-                  api_runtime_dependency_sha256)
-    if any(value is not None for value in api_inputs):
-        if any(value is None for value in api_inputs):
+    live_api_role = "pins/live-api.json"
+    api_policies = (
+        (api_role, scratch_api_manifest, scratch_api_sha256, "v4.plan_scratch_api.v1"),
+        (live_api_role, live_api_manifest, live_api_sha256, "v4.plan_live_web_api.v1"),
+    )
+    for name, manifest, digest, schema in api_policies:
+        if manifest is None and digest is None:
+            continue
+        if manifest is None or digest is None:
+            raise ValueError("CANDIDATE_SCRATCH_API_PINS_REQUIRED" if name == api_role else "CANDIDATE_LIVE_WEB_API_PINS_REQUIRED")
+        api_spec = pinned(manifest, digest)
+        if json.loads(api_spec).get("schema") != schema:
+            raise ValueError("CANDIDATE_SCRATCH_API_PINS_INVALID" if name == api_role else "CANDIDATE_LIVE_WEB_API_PINS_INVALID")
+        files[name] = api_spec
+    if (live_api_role in files) != (live_web_dist is not None):
+        raise ValueError("CANDIDATE_LIVE_WEB_FRONTEND_UNBOUND")
+    if live_web_dist is not None:
+        for name in tuple(files):
+            relative = name.removeprefix("rollout/dist/")
+            if name != relative and (relative in _BUILT_ENTRIES or relative.startswith("assets/")):
+                del files[name]
+        files.update(_live_frontend(live_web_dist, json.loads(files[live_api_role]), commit))
+    if any(name in files for name, *_ in api_policies):
+        if api_runtime_dependency_manifest is None or api_runtime_dependency_sha256 is None:
             raise ValueError("CANDIDATE_SCRATCH_API_PINS_REQUIRED")
-        api_spec = pinned(scratch_api_manifest, scratch_api_sha256)
         api_deps = pinned(api_runtime_dependency_manifest, api_runtime_dependency_sha256)
-        if (json.loads(api_spec).get("schema") != "v4.plan_scratch_api.v1"
-                or json.loads(api_deps).get("schema") != "v4.plan_runtime_dependencies.v1"):
+        if json.loads(api_deps).get("schema") != "v4.plan_runtime_dependencies.v1":
             raise ValueError("CANDIDATE_SCRATCH_API_PINS_INVALID")
-        files[api_role] = api_spec
         files[api_deps_role] = api_deps
+    elif api_runtime_dependency_manifest is not None or api_runtime_dependency_sha256 is not None:
+        raise ValueError("CANDIDATE_SCRATCH_API_PINS_REQUIRED")
     runtime_gaps = ["NO_LAUNCHD_REGISTRATION", "NO_LIVE_SDK_OR_EXTERNAL_EGRESS",
                     "ACTUAL_ORIGINAL_OWNER_INPUTS_REQUIRE_SEPARATE_ADMISSION",
                     "DEPENDENCY_PROVENANCE_PIN_NOT_LIVE_RUNTIME_ATTESTATION",
@@ -254,6 +296,9 @@ def build_bundle(repo: Path, commit: str, output: Path, *, archived_static: tupl
         release["runtime_dependency_manifest"] = runtime_role
     if api_role in files:
         release["scratch_api"] = api_role
+    if live_api_role in files:
+        release["live_api"] = live_api_role
+    if api_deps_role in files:
         release["api_runtime_dependency_manifest"] = api_deps_role
     release_raw = json_bytes(release)
     output.mkdir(mode=0o700)
@@ -285,6 +330,9 @@ def main():
     parser.add_argument("--scratch-api-sha256")
     parser.add_argument("--api-runtime-dependency-manifest", type=Path)
     parser.add_argument("--api-runtime-dependency-sha256")
+    parser.add_argument("--live-api-manifest", type=Path)
+    parser.add_argument("--live-api-sha256")
+    parser.add_argument("--live-web-dist", type=Path)
     raw = vars(parser.parse_args())
     overlay = json.loads(member(raw.pop("overlay_pins").absolute()))
     roots = tuple((prefix, Path(root).absolute()) for prefix, root in
