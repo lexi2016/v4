@@ -12,6 +12,9 @@ import math
 
 from v4_core.contracts.a_share_instruments import a_share_instrument_rejection
 from v4_core.contracts.publication import trade_date
+from v4_core.contracts.session_calendar import (
+    CalendarCoverageError, SESSION_SEARCH_DAYS, SessionCalendar,
+)
 from v4_core.contracts.workflows import SAFE, SHA256, aware_timestamp, safe_record
 from v4_core.runner.cache_lanes import STAGE7_POOL, STAGE7_ROLE
 from v4_core.runner.evidence import EvidenceError, FileEvidence, symbol
@@ -52,7 +55,7 @@ def prior_session(target: str, calendar: dict) -> str:
     start, end = date.fromisoformat(prior), date.fromisoformat(target)
     span = (end - start).days
     _digest(calendar.get("source_sha256"))
-    if trade_date(calendar["target_date"]) != target or not 1 <= span <= 10:
+    if trade_date(calendar["target_date"]) != target or not 1 <= span <= SESSION_SEARCH_DAYS:
         raise ValueError("D1_MARKET_CALENDAR_INVALID")
     expected = [
         {"trade_date": (start + timedelta(days=step)).isoformat(), "is_session": step in {0, span}}
@@ -65,35 +68,34 @@ def prior_session(target: str, calendar: dict) -> str:
 
 def next_stage7_calendar(prior: str, path: Path, expected_sha: str) -> dict:
     """Derive the next A session only from the pinned exchange calendar."""
-    start = date.fromisoformat(prior)
-    if path.resolve() != path or not path.is_file() or path.stat().st_size > 256 * 1024:
-        raise ValueError("D1_STAGE7_CALENDAR_UNAVAILABLE")
-    raw = path.read_bytes()
-    if sha256(raw).hexdigest() != _digest(expected_sha):
-        raise ValueError("D1_STAGE7_CALENDAR_DIGEST_MISMATCH")
-    calendar = json.loads(raw)
-    if (calendar.get("schema_version") != "v3_5.market_calendar_2026.v1"
-            or calendar.get("timezone") != "Asia/Shanghai" or calendar.get("year") != start.year):
-        raise ValueError("D1_STAGE7_CALENDAR_COVERAGE_UNAVAILABLE")
-    holidays = [(date.fromisoformat(period["start"]), date.fromisoformat(period["end"]))
-                for period in calendar["markets"]["a_share"]["holiday_periods"]]
+    return next_market_session_binding(prior, "A", SessionCalendar.load(path, _digest(expected_sha)))
 
-    def is_session(day):
-        return day.weekday() < 5 and not any(left <= day <= right for left, right in holidays)
 
-    if not is_session(start):
-        raise ValueError("D1_STAGE7_SOURCE_DATE_NOT_A_SESSION")
-    sessions = [{"trade_date": prior, "is_session": True}]
-    for offset in range(1, 11):
-        current = start + timedelta(days=offset)
-        if current.year != start.year:
-            break
-        target = current.isoformat()
-        available = is_session(current)
-        sessions.append({"trade_date": target, "is_session": available})
-        if available:
-            return {"prior_session": prior, "target_date": target, "source_sha256": expected_sha, "sessions": sessions}
-    raise ValueError("D1_STAGE7_NEXT_SESSION_UNAVAILABLE")
+def next_market_session_binding(prior: str, market: str, calendar: SessionCalendar) -> dict:
+    """Build the exact dated proof, including verified intervening closures."""
+    prior = trade_date(prior)
+    try:
+        if calendar.session(market, prior) is None:
+            raise ValueError("D1_STAGE7_SOURCE_DATE_NOT_A_SESSION" if market == "A" else "D1_SOURCE_DATE_NOT_A_SESSION")
+        target = calendar.next_session(market, prior).date
+    except CalendarCoverageError as exc:
+        raise ValueError("D1_STAGE7_CALENDAR_COVERAGE_UNAVAILABLE") from exc
+    start, end = date.fromisoformat(prior), date.fromisoformat(target)
+    span = (end - start).days
+    sessions = [
+        {"trade_date": (start + timedelta(days=step)).isoformat(), "is_session": step in {0, span}}
+        for step in range(span + 1)
+    ]
+    return {"prior_session": prior, "target_date": target, "source_sha256": calendar.sha256, "sessions": sessions}
+
+
+def authority_bound_prior(day: str, market: str, binding: dict, calendar: SessionCalendar | None) -> str:
+    prior = prior_session(day, binding)
+    if calendar is not None:
+        authority_market = "HK_CONNECT" if market == "HK" else market
+        if next_market_session_binding(prior, authority_market, calendar) != binding:
+            raise ValueError("D1_MARKET_CALENDAR_SEAL_OR_SESSION_MISMATCH")
+    return prior
 
 
 def stage7_supplement(base: dict, supplement: dict | None) -> dict | None:
@@ -358,7 +360,8 @@ def _ranked_rows(rows: list, manifest: dict, *, day: str, prior: str, market: st
     return output
 
 
-def build_d1(day: str, binding: dict, asof: datetime) -> tuple[dict, dict]:
+def build_d1(day: str, binding: dict, asof: datetime, *,
+             calendar: SessionCalendar | None = None) -> tuple[dict, dict]:
     """Materialize authority-backed lanes separately; missing rules stay explicit."""
     if (not isinstance(binding, dict) or not safe_record(binding) or binding.get("schema") != SOURCE_SCHEMA
             or not isinstance(binding.get("lanes"), dict) or not isinstance(binding.get("calendars"), dict)):
@@ -373,8 +376,9 @@ def build_d1(day: str, binding: dict, asof: datetime) -> tuple[dict, dict]:
             continue
         market, role = POOL_MARKETS[lane], _FUPAN_ROLE if is_fupan else _STRICT_ROLES[lane]
         try:
-            prior = prior_session(day, calendars.get(market))
-            if asof.date().isoformat() < day and asof.date().isoformat() != prior:
+            prior = authority_bound_prior(day, market, calendars.get(market), calendar)
+            execution_day = asof.date().isoformat()
+            if execution_day < day and (execution_day < prior or (calendar is None and execution_day != prior)):
                 raise ValueError("D1_PREPARATION_REQUIRES_PRIOR_SESSION")
             rows, manifest, receipt = _source(group, role, market, day, prior, asof, strict=not is_fupan)
             selected = (_fupan_rows(rows, manifest, receipt, group, day, prior) if is_fupan

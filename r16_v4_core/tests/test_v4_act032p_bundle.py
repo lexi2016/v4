@@ -1,0 +1,205 @@
+from hashlib import sha256
+import json
+from pathlib import Path
+import plistlib
+import runpy
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+from v4_core.contracts.workflows import SAFE
+from v4_core.runner.native_capture import REAL_CAPTURE, STAGING_SCHEMA
+
+
+ROOT = Path(__file__).resolve().parents[1]
+BUILDER = runpy.run_path(str(ROOT / "launch" / "build_plan_bundle.py"))
+
+
+def wire(path, body):
+    raw = json.dumps(body, sort_keys=True, ensure_ascii=False).encode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(raw)
+    return sha256(raw).hexdigest()
+
+
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True).stdout.strip().decode()
+
+
+@pytest.fixture
+def bundle_input(tmp_path):
+    folder = tmp_path.resolve()
+    repo = folder / "git-fixture"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    for subtree in ("launch", "v4_core"):
+        shutil.copytree(ROOT / subtree, repo / "r16_v4_core" / subtree,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    overlays = {}
+    originals = {f"rollout/dist/file-{i}.js": f"frozen-{i}".encode() for i in range(46)}
+    for index, (name, git_path) in enumerate(BUILDER["REPLACEMENTS"].items()):
+        originals[name] = f"old-{index}".encode()
+        raw = f"reviewed-{index}".encode()
+        source = repo / git_path
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(raw)
+        overlays[name] = sha256(raw).hexdigest()
+    legacy_patch = repo / "r16_v4_core" / "patches" / "retained.cjs"
+    legacy_patch.parent.mkdir(parents=True)
+    legacy_patch.write_text("old release patch must stay outside runtime")
+    git(repo, "add", "r16_v4_core", "apps")
+    git(repo, "-c", "user.name=Local Test", "-c", "user.email=local@example.invalid",
+        "commit", "--no-verify", "-qm", "fixture source selection")
+    commit = git(repo, "rev-parse", "HEAD")
+    (repo / next(iter(BUILDER["REPLACEMENTS"].values()))).write_text("uncommitted data excluded")
+
+    archived = folder / "archived-original"
+    for name, raw in originals.items():
+        file = archived / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(raw)
+    frozen = folder / "032O.json"
+    frozen_pin = wire(frozen, {"commit": BUILDER["BASELINE_COMMIT"], "current_static_count": 50,
+                              "files": {name: {"after_sha256": sha256(raw).hexdigest()} for name, raw in originals.items()}})
+    calendar = folder / "calendar.json"
+    calendar_pin = wire(calendar, {
+        "schema_version": "v4.exchange_session_calendar.v1",
+        "calendars": [json.loads((ROOT.parent / "contracts" / name).read_bytes()) for name in (
+            "market_calendar_2026.json", "us_equity_calendar_2026.json")],
+    })
+    dependency = folder / "dependency.json"
+    dependency_pin = wire(dependency, {"production_switch": "NO_GO", "files": {"runtime_deps/mock": "a" * 64}})
+    runtime_deps = folder / "local-runtime-pins.json"
+    runtime = runpy.run_path(str(ROOT / "launch" / "pin_runtime_dependencies.py"))["runtime_pins"]()
+    runtime_pin = wire(runtime_deps, runtime)
+    retained = folder / "retained-protected-policy.json"
+    retained_pin = wire(retained, {"track": "r21_isolated_readonly_18874", "production_switch": "NO_GO",
+                                  "home": str(folder / "active" / "release_home"),
+                                  "legacy_paths": [str(folder / "legacy" / f"{i}.py") for i in range(41)],
+                                  "protected_roots": [str(folder / "protected")]})
+    ops = folder / "operations.json"
+    ops_pin = wire(ops, {"schema": BUILDER["PROFILE"], "worker_capacity": 2, "network": "DENY",
+                         "external_process": "DENY", "allow_local_admitted_owner": True,
+                         "allow_natural_admitted_owner": True})
+    return {"repo": repo, "commit": commit, "archived_static": (("rollout/", archived / "rollout"),),
+            "frozen_manifest": frozen, "frozen_sha256": frozen_pin,
+            "calendar_manifest": calendar, "calendar_sha256": calendar_pin,
+            "dependency_manifest": dependency, "dependency_sha256": dependency_pin,
+            "runtime_dependency_manifest": runtime_deps, "runtime_dependency_sha256": runtime_pin,
+            "protection_manifest": retained, "protection_sha256": retained_pin,
+            "operation_policy": ops, "operation_sha256": ops_pin, "overlay_pins": overlays}
+
+
+def inventory(bundle):
+    return {path.relative_to(bundle).as_posix(): sha256(path.read_bytes()).hexdigest()
+            for path in bundle.rglob("*") if path.is_file()}
+
+
+def test_build_is_reproducible_without_uncommitted_source_or_historical_patch(tmp_path, bundle_input):
+    first, second = tmp_path.resolve() / "release-a", tmp_path.resolve() / "release-b"
+    left = BUILDER["build_bundle"](output=first, **bundle_input)
+    right = BUILDER["build_bundle"](output=second, **bundle_input)
+    assert left == right and inventory(first) == inventory(second)
+    assert left["frozen_static"]["verified"] == 50 and left["historical_patch_runtime_members"] == 0
+    assert (first / next(iter(BUILDER["REPLACEMENTS"]))).read_bytes() == b"reviewed-0"
+    assert not any("patches/" in path for path in inventory(first))
+    manifest = json.loads((first / "release_manifest.json").read_bytes())
+    assert len(manifest["legacy_paths"]) == 41 and manifest["production_allowed"] is False
+    assert not {"trade_date", "next_trade_date"} & manifest.keys()
+    script = "v4_core/runner/preopen_board_gate.cjs"
+    assert manifest["preopen_browser_capability"] == {
+        "status": "BLOCKED", "script": script, "script_sha256": manifest["files"][script],
+    }
+    assert manifest["files"][script] == sha256((first / script).read_bytes()).hexdigest()
+
+    archived = bundle_input["archived_static"][0][1] / "dist" / "file-0.js"
+    archived.write_bytes(b"broken evidence")
+    missing = tmp_path.resolve() / "should-not-be-created"
+    with pytest.raises(ValueError, match="FROZEN_STATIC_UNAVAILABLE"):
+        BUILDER["build_bundle"](output=missing, **bundle_input)
+    assert not missing.exists()
+
+
+def test_bundle_recurring_plist_and_controlled_admitted_owner(tmp_path, bundle_input):
+    folder = tmp_path.resolve()
+    homeschool = folder / "fake-home"
+    workspace = homeschool / ".codex" / "isolated-runs" / "fixture"
+    rollout = workspace / "rollout"
+    rollout.mkdir(parents=True)
+    output = rollout / "runtime_source"
+    release = BUILDER["build_bundle"](output=output, **bundle_input)
+    entry = output / "launch" / "plan_tick.py"
+    env = {"HOME": str(homeschool), "V4_RELEASE_MANIFEST_SHA256": release["release_manifest_sha256"],
+           "V4_CANDIDATE_COMMIT_SHA": bundle_input["commit"]}
+
+    def run(*args):
+        return subprocess.run([sys.executable, "-IBS", str(entry), *args], env=env,
+                              cwd=output, capture_output=True, timeout=10)
+
+    rendered = run("--owner-mode", "natural", "render-plist")
+    assert rendered.returncode == 0, rendered.stderr.decode()
+    plist = plistlib.loads(rendered.stdout)
+    assert plist["ProgramArguments"][-4:] == [str(entry), "--owner-mode", "natural", "daemon"]
+    assert plist["Label"] == plist["EnvironmentVariables"]["V4_PLAN_NATIVE_LAUNCH_LABEL"]
+    assert len(plist["StartCalendarInterval"]) == 38
+    assert all(set(value) == {"Hour", "Minute"} for value in plist["StartCalendarInterval"])
+    inspected = run("--owner-mode", "natural", "inventory")
+    assert inspected.returncode == 0, inspected.stderr.decode()
+    capability = json.loads(inspected.stdout)
+    assert capability["stage_sdk"] == capability["preopen_browser"] == "BLOCKED"
+    assert capability["fixed_clock_count"] == 38 and len(capability["dynamic_event_families"]) == 4
+    owners = {(row["time"], row["task"]): row for row in capability["fixed_owner_rows"]}
+    unbound = {
+        ("01:00", "overnight_materials"), ("02:00", "overnight_industry_mapping"),
+        ("06:30", "preopen_cross_check"), ("17:20", "hk_ingest"),
+        ("17:30", "hk_cache_write"), ("18:00", "hk_cache_read"),
+    }
+    for key in unbound:
+        assert (owners[key]["binding"], owners[key]["reason"]) == ("BLOCKED", "NATIVE_OWNER_ADAPTER_UNBOUND")
+    preopen_owner = owners[("07:00", "preopen_research")]
+    assert (preopen_owner["binding"], preopen_owner["reason"]) == ("BLOCKED", "PREOPEN_BROWSER_CAPABILITY_UNBOUND")
+    assert capability["preopen_gate_receipt"] == "NATURAL_ATTEMPT_BOUND_FAIL_CLOSED"
+    assert capability["network"] == capability["external_process"] == "DENY"
+    assert "DESCENDANT_NEGATIVE_EGRESS_AND_HTTP_GET_ONLY_UNATTESTED" in capability["preopen_browser_capability_gaps"]
+    admitted = {
+        ("08:00", "preopen_market_inputs"), ("08:30", "preopen_market_context"),
+        ("11:30", "native_workflow"), ("15:40", "a_daily_primary"),
+        ("16:10", "a_daily_retry"), ("16:10", "manager_workbench"), ("16:30", "native_workflow"),
+    }
+    for key in admitted:
+        assert owners[key]["binding"] == "EXACT_ADMITTED_OWNER"
+    refused = run("--owner-mode", "natural", "daemon")
+    assert refused.returncode != 0 and b"PLAN_NATURAL_OWNER_SUPERVISOR_UNBOUND" in refused.stderr
+
+    home = workspace / "plan_candidate_home"
+    home.mkdir(mode=0o700)
+    marker = home / ".v4-native-capture-scope.json"
+    wire(marker, {"schema": "v4.native_capture_scope.v1", "purpose": "ISOLATED_NATIVE_CAPTURE",
+                  "workspace": str(workspace), "home": str(home), "production_allowed": False})
+    marker.chmod(0o600)
+    day, current, role = "2026-12-01", "2026-12-01T22:00:00+08:00", "research/2200"
+    preopen = run("--owner-mode", "admitted", "tick", "--at", f"{day}T07:00:00+08:00")
+    assert preopen.returncode == 0, preopen.stderr.decode()
+    assert json.loads(preopen.stdout)["events"][f"{day}/fixed:0700:preopen_research"]["reason"] == (
+        "BLOCKED:PREOPEN_BROWSER_CAPABILITY_UNBOUND")
+    stage = home / "data" / "native_inputs" / day / "staged"
+    source = wire(stage / "research-source.json", {
+        "trade_date": day, "role": role, "capture_mode": REAL_CAPTURE, "status": "READY",
+        "observed_at": current, "source_timestamp": current, "source_rows": [], "stock_master": {}, **SAFE,
+    })
+    raw = json.dumps({"schema": STAGING_SCHEMA, "trade_date": day, "capture_mode": REAL_CAPTURE,
+                      "capture_owner": "controlled-test-owner",
+                      "sources": {role: {"path": "research-source.json", "sha256": source}}, **SAFE},
+                     ensure_ascii=False, sort_keys=True).encode()
+    (stage / f"{sha256(raw).hexdigest()}.json").write_bytes(raw)
+    accepted = run("--owner-mode", "admitted", "tick", "--at", current)
+    assert accepted.returncode == 0, accepted.stderr.decode()
+    receipt = json.loads(accepted.stdout)
+    row = receipt["events"][f"{day}/fixed:2200:hourly_research"]
+    assert receipt["origin"] == "CONTROLLED_ADMITTED_OWNER" and receipt["history_calls"] == 0
+    assert row["status"] == "DONE", row
+    assert row["refs"][0].startswith("native:research/2200:")
+    assert (home / "logs" / "plan_ledger" / day / "plan.json").is_file()
+    assert not (workspace / "plan_natural_admitted_home").exists()

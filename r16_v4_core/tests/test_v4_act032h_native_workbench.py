@@ -133,7 +133,10 @@ def test_required_groups_exact_revision_and_d1_name_api(home):
         ranked = responses["/top200"].json()
         assert ranked["top200_count"] == 200 and ranked["top200"][0]["symbol"] == PEER
         history = api.get("/api/v4/research/workbench/history").json()["days"]
-        assert next(d for d in history if d["source_date"] == DAY)["revision"] == revision
+        day_version = next(d for d in history if d["source_date"] == DAY)
+        assert day_version["revision"] == native.manifests.active().publication_id
+        assert day_version["generation"] == revision
+        assert api.get(prefix, params={"revision": day_version["revision"]}).json()["generation"] == revision
         assert api.get(prefix, params={"revision": "f" * 64}).status_code == 404
         pool = api.get("/api/v4/preselection-pools", params={"date": "20261201"}).json()["pools"][0]["rows"][0]
         assert pool["name"] == "渤海汽车" and pool["name_evidence"]["publication_id"] == revision

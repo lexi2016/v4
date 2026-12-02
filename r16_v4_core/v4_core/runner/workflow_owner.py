@@ -15,17 +15,19 @@ from v4_core.config import V4Config, assert_disk_space
 from v4_core.contracts.a_share_instruments import a_share_instrument_rejection
 from v4_core.contracts.native_stock_evidence import native_stock_evidence, post_close_quote
 from v4_core.contracts.publication import trade_date
+from v4_core.contracts.session_calendar import SessionCalendar
 from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, HK_DAILY_ROLE, HK_DAILY_SLOT, KIND as WORKBENCH_KIND
+from v4_core.contracts.workbench import SLOT as WORKBENCH_SLOT
 from v4_core.contracts.workflows import (
     EXECUTION_MODES, HOURLY_RESEARCH_SLOTS, SAFE, SHA256, STAGE_CLOCKS, ZONE, aware_timestamp, safe_record, timestamp,
 )
-from v4_core.publications import NativePublications, read_json_file
+from v4_core.publications import NativePublications, PublicationUnavailable, read_json_file
 from v4_core.read_models.manager_evidence import workbench_oversold_inputs, workbench_us_issuer_lane
 from v4_core.runner.evidence import DatedInputs, EvidenceError, FileEvidence, symbol
 from v4_core.runner.main_windows import verify_native_stage7_minutes
 from v4_core.runner.native_d1 import (
-    POOL_MARKETS as _POOL_MARKETS, PREPARED_MODE, STAGE7_CARRY_SCHEMA, STAGE7_POOL, build_d1,
-    next_stage7_calendar, prior_session, stage7_review_pool,
+    POOL_MARKETS as _POOL_MARKETS, PREPARED_MODE, STAGE7_CARRY_SCHEMA, STAGE7_POOL, authority_bound_prior, build_d1,
+    next_market_session_binding, next_stage7_calendar, stage7_review_pool, stage7_supplement,
 )
 from v4_core.runner.native_capture import (
     REAL_CAPTURE, bounded_error_reason, futu_close_review, replay_asof, role_cutoff, validate_capture_member,
@@ -35,7 +37,7 @@ from v4_core.runner.native_workbench import ROLE as WORKBENCH_ROLE, build_hk_wor
 from v4_core.runner.native_research import build_hk_close, build_hourly_archive
 from v4_core.runner.hourly_transform import build_research_lane_snapshot
 from v4_core.runner.replay_transform import FORMAL_POOL_PROXY_SCOPE, build_daily_replay_payload
-from v4_core.runner.state import json_bytes, publish_json, writer_lease
+from v4_core.runner.state import ConcurrentHistoryChange, WriterBusy, json_bytes, publish_json, writer_lease
 from v4_core.strategies.manager_oversold import run_oversold
 from v4_core.strategies.manager_us.common import validate_context
 from v4_core.strategies.manager_us.mapping import run_us_mapping
@@ -435,7 +437,8 @@ class WorkflowOwner:
         return payload
 
     def _project(self, day: str, role: str, binding: dict, asof: datetime, *,
-                 require_stage7_raw: bool = False) -> tuple[str, str, dict, str]:
+                 require_stage7_raw: bool = False,
+                 calendar: SessionCalendar | None = None) -> tuple[str, str, dict, str]:
         kind, slot = role.split("/", 1)
         source, digest = self._source(day, role, binding, asof)
         if role == WORKBENCH_ROLE:
@@ -452,18 +455,29 @@ class WorkflowOwner:
             if source.get("native_d1_inputs") is not None:
                 if source.get("pools"):
                     raise ValueError("NATIVE_D1_SOURCE_AMBIGUOUS")
-                pools, rejected = build_d1(day, source["native_d1_inputs"], asof)
+                pools, rejected = build_d1(day, source["native_d1_inputs"], asof, calendar=calendar)
+                stage7_ref = None
                 try:
-                    calendar = source["native_d1_inputs"]["calendars"]["A"]
-                    prior = prior_session(day, calendar)
-                    stage_role = "stage/STAGE_1445_1500"
-                    prior_source, prior_sha = self._source(prior, stage_role, self._manifest(prior)[stage_role], asof)
-                    lane = stage7_review_pool(day, prior, prior_source, prior_sha, calendar)
-                    proof = verify_native_stage7_minutes(self.inputs / prior, prior, prior_source) if require_stage7_raw else {}
-                    lane["source_binding"].update(proof)
-                    pools[STAGE7_POOL] = lane
+                    a_binding = source["native_d1_inputs"]["calendars"]["A"]
+                    prior = authority_bound_prior(day, "A", a_binding, calendar)
+                    if calendar is not None:
+                        carry = self.publications.read(day, "pool", "d1_stage7")
+                        lane = stage7_supplement({"trade_date": day, "execution_mode": PREPARED_MODE,
+                                                  "payload": {"pools": pools}}, carry)
+                        if not lane or lane["source_binding"].get("signal_date") != prior or (
+                                lane["source_binding"].get("calendar_sha256") != calendar.sha256):
+                            raise ValueError("D1_STAGE7_INDEPENDENT_CARRY_UNBOUND")
+                        stage7_ref = carry["publication_id"]
+                        digest = sha256(json_bytes({"source": digest, "stage7_carry": stage7_ref})).hexdigest()
+                    else:
+                        stage_role = "stage/STAGE_1445_1500"
+                        prior_source, prior_sha = self._source(prior, stage_role, self._manifest(prior)[stage_role], asof)
+                        lane = stage7_review_pool(day, prior, prior_source, prior_sha, a_binding)
+                        proof = verify_native_stage7_minutes(self.inputs / prior, prior, prior_source) if require_stage7_raw else {}
+                        lane["source_binding"].update(proof)
+                        pools[STAGE7_POOL] = lane
+                        digest = sha256(json_bytes({"source": digest, "stage7": prior_sha, **proof})).hexdigest()
                     rejected.pop(STAGE7_POOL, None)
-                    digest = sha256(json_bytes({"source": digest, "stage7": prior_sha, **proof})).hexdigest()
                 except (EvidenceError, OSError, TypeError, ValueError, KeyError) as exc:
                     rejected[STAGE7_POOL] = (str(exc) if isinstance(exc, (ValueError, EvidenceError))
                                              else "D1_STAGE7_PRIOR_SESSION_SOURCE_UNAVAILABLE")
@@ -474,6 +488,8 @@ class WorkflowOwner:
                         [f"{key}:{value}" for key, value in rejected.items()],
                     "rejected_pools": rejected,
                 }
+                if stage7_ref is not None:
+                    payload["stage7_carry_publication_id"] = stage7_ref
             else:
                 payload = _pools(day, source) if source.get("pools") else {"pools": {}, "cannot_confirm": list(_POOL_MARKETS)}
             if source.get("a_session_binding") is not None:
@@ -794,25 +810,35 @@ class WorkflowOwner:
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return None
 
-    def prepare_d1(self, day: str, *, asof: datetime) -> dict:
+    def prepare_d1(self, day: str, *, asof: datetime, calendar: SessionCalendar | None = None) -> dict:
         """Publish only prior-session D-1 evidence ahead of an authorized target."""
         day = trade_date(day)
         require_capture_config(self.config, day, roles=frozenset({"pool/d1"}))
         asof = aware_timestamp(asof.isoformat())
         if asof.date().isoformat() >= day:
             raise ValueError("D1_PREPARATION_TARGET_NOT_FUTURE")
-        role = "pool/d1"
-        binding = self._manifest(day)[role]
-        source, _ = self._source(day, role, binding, asof)
-        if source.get("d1_preparation") is not True or not source.get("native_d1_inputs"):
-            raise ValueError("D1_PREPARATION_SOURCE_NOT_ATTESTED")
-        kind, slot, payload, digest = self._project(day, role, binding, asof, require_stage7_raw=True)
-        payload["target_date"] = day
-        payload["prepared_evidence_asof"] = asof.isoformat()
-        record = self.publications.publish(day, kind, slot, payload, input_sha256=digest,
-            observed_at=asof.isoformat(), mode=PREPARED_MODE, run_id=f"prepared-d1-{digest[:16]}")
+        with self.publications.transaction() as commit:
+            role = "pool/d1"
+            binding = self._manifest(day)[role]
+            source, source_sha = self._source(day, role, binding, asof)
+            if source.get("d1_preparation") is not True or not source.get("native_d1_inputs"):
+                raise ValueError("D1_PREPARATION_SOURCE_NOT_ATTESTED")
+            kind, slot, payload, digest = self._project(day, role, binding, asof,
+                                                        require_stage7_raw=True, calendar=calendar)
+            if calendar is not None:
+                payload["calendar_sha256"] = calendar.sha256
+            payload["target_date"] = day
+            payload["owner_source_sha256"] = source_sha
+            payload["prepared_evidence_asof"] = asof.isoformat()
+            record = self.publications.publish(day, kind, slot, payload, input_sha256=digest,
+                observed_at=asof.isoformat(), mode=PREPARED_MODE, run_id=f"prepared-d1-{digest[:16]}")
+            if (record["execution_mode"] != PREPARED_MODE or
+                    record["payload"].get("owner_source_sha256") != source_sha or
+                    (calendar is not None and record["payload"].get("calendar_sha256") != calendar.sha256)):
+                raise ValueError("D1_PREPARATION_PUBLICATION_NOT_BOUND")
         return {"trade_date": day, "status": self.product_status(record), "execution_mode": record["execution_mode"],
-                "publication_id": record["publication_id"],
+                "publication_id": record["publication_id"], "composite_publication_id": commit.publication_id,
+                "owner_source_sha256": source_sha,
                 "counts": {lane: len(value["rows"]) for lane, value in record["payload"]["pools"].items()},
                 "cannot_confirm": record["payload"]["cannot_confirm"], **SAFE}
 
@@ -829,21 +855,24 @@ class WorkflowOwner:
             observed_at=asof.isoformat(), mode="BACKFILL", run_id=f"d1-stage7-{digest[:16]}",
             executed_at=executed_at.isoformat() if executed_at else None)
 
-    def _prepare_next_stage7(self, record, binding, asof):
+    def _prepare_next_stage7(self, record, binding, asof, *, calendar: SessionCalendar | None = None):
         day = record["trade_date"]
         role = "stage/STAGE_1445_1500"
         source, source_sha = self._source(day, role, binding, asof)
         if record["input_sha256"] != source_sha or not source.get("upstream_evidence", {}).get("A"):
             raise ValueError("D1_STAGE7_EXACT_A_MINUTE_SOURCE_UNAVAILABLE")
         proof = verify_native_stage7_minutes(self.inputs / day, day, source)
-        calendar_path = os.getenv("V4_NATIVE_STAGE7_CALENDAR")
-        calendar_sha = os.getenv("V4_NATIVE_STAGE7_CALENDAR_SHA256")
-        if not calendar_path or not calendar_sha:
-            raise ValueError("D1_STAGE7_CALENDAR_UNAVAILABLE")
-        calendar = next_stage7_calendar(day, Path(calendar_path), calendar_sha)
-        target = calendar["target_date"]
+        if calendar is None:
+            calendar_path = os.getenv("V4_NATIVE_STAGE7_CALENDAR")
+            calendar_sha = os.getenv("V4_NATIVE_STAGE7_CALENDAR_SHA256")
+            if not calendar_path or not calendar_sha:
+                raise ValueError("D1_STAGE7_CALENDAR_UNAVAILABLE")
+            binding_dates = next_stage7_calendar(day, Path(calendar_path), calendar_sha)
+        else:
+            binding_dates = next_market_session_binding(day, "A", calendar)
+        target = binding_dates["target_date"]
         require_capture_config(self.config, target, roles=frozenset({"pool/d1_stage7"}))
-        lane = stage7_review_pool(target, day, source, source_sha, calendar)
+        lane = stage7_review_pool(target, day, source, source_sha, binding_dates)
         lane["source_binding"].update(proof)
         observed_at = record["observed_at"]
         carry = {
@@ -854,6 +883,119 @@ class WorkflowOwner:
         digest = sha256(json_bytes(carry)).hexdigest()
         return self.publications.publish(target, "pool", "d1_stage7", carry, input_sha256=digest,
             observed_at=observed_at, mode=PREPARED_MODE, run_id=f"d1-stage7-{digest[:16]}")
+
+    def carry_stage7(self, day: str, *, stage_publication_id: str, asof: datetime, calendar: SessionCalendar) -> dict:
+        """Independently carry an exact committed Natural stage with verified minutes."""
+        day = trade_date(day)
+        role = "stage/STAGE_1445_1500"
+        require_capture_config(self.config, day, roles=frozenset({role}))
+        bound = aware_timestamp(asof.isoformat())
+        target = next_market_session_binding(day, "A", calendar)["target_date"]
+        if bound >= datetime.fromisoformat(f"{target}T09:25:00+08:00"):
+            raise ValueError("D1_STAGE7_CARRY_TARGET_FREEZE_PASSED")
+        with self.publications.transaction() as commit:
+            original = self.publications.read(day, "stage", "STAGE_1445_1500", publication_id=stage_publication_id)
+            cutoff = role_cutoff(day, role)
+            if (not original or original["execution_mode"] != "NATURAL"
+                    or not cutoff <= timestamp(original["observed_at"], day) <= bound):
+                raise ValueError("D1_STAGE7_PINNED_NATURAL_STAGE_UNAVAILABLE")
+            binding = self._manifest(day)[role]
+            carry = self._prepare_next_stage7(original, binding, replay_asof(day, bound), calendar=calendar)
+            if carry["execution_mode"] != PREPARED_MODE or carry["payload"].get("stage_publication_id") != stage_publication_id:
+                raise ValueError("D1_STAGE7_CARRY_PUBLICATION_NOT_BOUND")
+        return {"trade_date": target, "status": "READY", "execution_mode": carry["execution_mode"],
+                "publication_id": carry["publication_id"], "composite_publication_id": commit.publication_id,
+                "stage_publication_id": stage_publication_id, **SAFE}
+
+    def publish_preopen_checkpoint(self, day: str, slot: str, *, asof: datetime, scheduled_for: datetime,
+                                  run_id: str, calendar: SessionCalendar) -> dict:
+        """Publish an exact formal delivery or freeze using durable owner references."""
+        day = trade_date(day)
+        moment, scheduled = timestamp(asof.isoformat(), day), timestamp(scheduled_for.isoformat(), day)
+        if (slot not in {"0810", "0850"} or scheduled.strftime("%H%M") != slot
+                or not scheduled <= moment < scheduled + timedelta(minutes=2)):
+            raise ValueError("NATIVE_PREOPEN_CHECKPOINT_WINDOW_INVALID")
+        require_capture_config(self.config, day, roles=frozenset({"pool/d1", f"preopen/{slot}"}))
+        active = {market: calendar.previous_session(market, day).date for market in ("A", "HK_CONNECT")
+                  if calendar.session(market, day) is not None}
+        if not active:
+            raise ValueError("NATIVE_PREOPEN_MARKETS_CLOSED")
+        with self.publications.transaction() as commit:
+            refs, gaps = {}, []
+            base_id = None
+            if slot == "0850":
+                delivered = self.publications.read(day, "preopen", "0810")
+                body = delivered.get("payload", {}) if delivered else {}
+                if (not delivered or delivered["execution_mode"] != "NATURAL"
+                        or body.get("schema") != "v4.native_preopen_checkpoint.v1"
+                        or body.get("calendar_sha256") != calendar.sha256
+                        or body.get("source_sessions") != active
+                        or not timestamp(delivered["observed_at"], day) < scheduled
+                        or not isinstance(body.get("refs", {}).get("d1"), str)):
+                    raise ValueError("NATIVE_PREOPEN_0810_DELIVERY_UNBOUND")
+                base_id = body["refs"]["d1"]
+                refs["formal_delivery"] = delivered["publication_id"]
+                gaps.extend(f"0810:{gap}" for gap in body["cannot_confirm"])
+
+            base = self.publications.read(day, "pool", "d1", publication_id=base_id)
+            if (not base or base["execution_mode"] != PREPARED_MODE
+                    or base["payload"].get("calendar_sha256") != calendar.sha256
+                    or base["payload"].get("target_date") != day):
+                raise ValueError("NATIVE_PREOPEN_PREPARED_D1_UNBOUND")
+            refs["d1"] = base["publication_id"]
+            counts = {}
+            for name, lane in base["payload"]["pools"].items():
+                market = "HK_CONNECT" if lane.get("market") == "HK" else lane.get("market")
+                source = lane.get("source_binding") or {}
+                if (market in active and source.get("signal_date") == active[market]
+                        and source.get("calendar_sha256") == calendar.sha256):
+                    counts[name] = len(lane["rows"])
+            if carry_id := base["payload"].get("stage7_carry_publication_id"):
+                carry = self.publications.read(day, "pool", "d1_stage7", publication_id=carry_id)
+                lane = stage7_supplement(base, carry)
+                source = lane.get("source_binding", {}) if lane else {}
+                if ("A" in active and source.get("signal_date") == active["A"]
+                        and source.get("calendar_sha256") == calendar.sha256):
+                    refs["stage7_carry"] = carry_id
+                    counts[STAGE7_POOL] = len(lane["rows"])
+                else:
+                    gaps.append("PREOPEN_STAGE7_CARRY_REFERENCE_UNBOUND")
+            if not counts:
+                raise ValueError("NATIVE_PREOPEN_VERIFIED_D1_LANES_UNAVAILABLE")
+            for market, lane in {"A": "a_share_main_pool", "HK_CONNECT": "hk_connect_pool"}.items():
+                if market in active and lane not in counts:
+                    gaps.append(f"PREOPEN_D1_PRIMARY_LANE_MISSING:{market}")
+            gaps.extend(base["payload"]["cannot_confirm"])
+            for prior in sorted(set(active.values())):
+                review = self.publications.read(prior, "review", "close")
+                if review and review["execution_mode"] == "NATURAL" and self.product_status(review) in {"READY", "READY_EMPTY"}:
+                    refs[f"review/{prior}"] = review["publication_id"]
+                else:
+                    gaps.append(f"PREOPEN_PRIOR_CLOSE_REVIEW_UNREADY:{prior}")
+            if "A" in active:
+                board = self.publications.read(active["A"], WORKBENCH_KIND, WORKBENCH_SLOT)
+                if board and board["payload"].get("observation_date") == day:
+                    refs["workbench"] = board["publication_id"]
+                else:
+                    gaps.append("PREOPEN_T1_WORKBENCH_UNBOUND")
+            for key, kind, role in (("materials", "preopen", "0700"), ("market_context", WORKBENCH_KIND, CONTEXT_SLOT)):
+                record = self.publications.read(day, kind, role)
+                if (record and timestamp(record["observed_at"], day) <= moment
+                        and self.product_status(record) in {"READY", "READY_EMPTY"}):
+                    refs[key] = record["publication_id"]
+                else:
+                    gaps.append(f"PREOPEN_{key.upper()}_UNBOUND")
+            payload = {"schema": "v4.native_preopen_checkpoint.v1", "checkpoint": slot,
+                       "trade_date": day, "calendar_sha256": calendar.sha256,
+                       "source_sessions": active, "refs": refs, "lane_counts": counts,
+                       "status": "PARTIAL" if gaps else "READY", "cannot_confirm": sorted(set(gaps)), **SAFE}
+            digest = sha256(json_bytes(payload)).hexdigest()
+            record = self.publications.publish(day, "preopen", slot, payload, input_sha256=digest,
+                observed_at=moment.isoformat(), mode="NATURAL", run_id=run_id)
+            if record["input_sha256"] != digest or record["run_id"] != run_id:
+                raise ValueError("NATIVE_PREOPEN_CHECKPOINT_PUBLICATION_NOT_BOUND")
+        return {"status": payload["status"], "execution_mode": "NATURAL", "publication_id": record["publication_id"],
+                "composite_publication_id": commit.publication_id, **SAFE}
 
     @staticmethod
     def product_status(record: dict | None) -> str:
@@ -876,6 +1018,8 @@ class WorkflowOwner:
                 return "PARTIAL" if payload["pools"] else "CANNOT_CONFIRM"
             return "READY" if any(group["rows"] for group in payload["pools"].values()) else "READY_EMPTY"
         if kind == "preopen":
+            if payload.get("schema") == "v4.native_preopen_checkpoint.v1":
+                return "READY" if payload.get("status") == "READY" else "PARTIAL"
             return "READY" if all(value is not None for value in payload.values()) else "PARTIAL"
         if kind == "manager":
             return "READY" if all(
@@ -890,8 +1034,24 @@ class WorkflowOwner:
 
     def run_date(self, day: str, *, asof: datetime, mode: str = "BACKFILL", run_id: str | None = None,
                  scheduled_for: datetime | None = None, roles: frozenset[str] | None = None,
-                 executed_at: datetime | None = None, derive_missing: bool = False) -> dict:
-        """Run the same producer used from native dispatch. Entry guard belongs to the scheduler."""
+                 executed_at: datetime | None = None, derive_missing: bool = False,
+                 defer_stage7_carry: bool = False, a_daily_primary: bool = False) -> dict:
+        """Publish every result of one producer invocation through a single commit."""
+        day = trade_date(day)
+        try:
+            with self.publications.transaction() as commit:
+                result = self._run_date(day, asof=asof, mode=mode, run_id=run_id, scheduled_for=scheduled_for,
+                                        roles=roles, executed_at=executed_at, derive_missing=derive_missing,
+                                        defer_stage7_carry=defer_stage7_carry, a_daily_primary=a_daily_primary)
+        except (PublicationUnavailable, ConcurrentHistoryChange, WriterBusy, OSError) as exc:
+            return {"trade_date": day, "status": "CANNOT_CONFIRM", "publications": [],
+                    "cannot_confirm": {"commit": bounded_error_reason(exc)}, **SAFE}
+        return {**result, "composite_publication_id": commit.publication_id}
+
+    def _run_date(self, day: str, *, asof: datetime, mode: str, run_id: str | None,
+                  scheduled_for: datetime | None, roles: frozenset[str] | None,
+                  executed_at: datetime | None, derive_missing: bool, defer_stage7_carry: bool,
+                  a_daily_primary: bool = False) -> dict:
         day = trade_date(day)
         asof = timestamp(asof.isoformat(), day)
         if mode not in EXECUTION_MODES or (mode == "NATURAL" and (not run_id or scheduled_for is None)):
@@ -906,6 +1066,9 @@ class WorkflowOwner:
         bounded_clock = asof.strftime("%H%M")
         scheduled = timestamp(scheduled_for.isoformat(), day) if scheduled_for else None
         scheduled_clock = scheduled.strftime("%H%M") if scheduled else None
+        if a_daily_primary and (roles != {WORKBENCH_ROLE} or scheduled_clock != "1540"
+                                or mode not in {"NATURAL", "RECOVERY"} or derive_missing):
+            raise ValueError("NATIVE_A_DAILY_PRIMARY_SCOPE_INVALID")
         # An opening research recommendation pool can depend on same-day
         # research publications. Manager and review depend on stage outputs.
         order = {"preopen": 0, "research": 1, "pool": 2, "stage": 3, "stocks": 4,
@@ -918,7 +1081,7 @@ class WorkflowOwner:
                 gaps[str(role)] = "NATIVE_WORKFLOW_ROLE_UNKNOWN"
                 continue
             kind, slot = role.split("/")
-            clock = role_window(role)
+            clock = "1540" if a_daily_primary else role_window(role)
             if scheduled_clock and clock != scheduled_clock:
                 continue
             standalone_disclosure = (kind == "announcements" and mode == "BACKFILL"
@@ -940,7 +1103,7 @@ class WorkflowOwner:
                     gaps[role] = "CURRENT_WINDOW_PUBLICATION_NOT_BOUND"
                     continue
                 published.append({key: record[key] for key in ("kind", "slot", "run_id", "publication_id", "input_sha256")})
-                if mode == "NATURAL" and role == "stage/STAGE_1445_1500":
+                if mode == "NATURAL" and role == "stage/STAGE_1445_1500" and not defer_stage7_carry:
                     try:
                         carry = self._prepare_next_stage7(record, sources[role], asof)
                         published.append({key: carry[key] for key in

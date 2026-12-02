@@ -11,7 +11,8 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 
 from v4_core.api.workflows import manager_envelope, workflow_reads
-from v4_core.contracts.workflows import aware_timestamp, safe_record
+from v4_core.contracts.http_v1 import review_v1
+from v4_core.contracts.workflows import aware_timestamp, safe_record, shanghai_request_date
 from v4_core.read_models.workflows import read_sop, schedule_registrations
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.api.routes_workbench import SIX_SLOT_CONTRACT
@@ -122,7 +123,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         if date is not None and (not date or _catalog_date(date) != date):
             raise HTTPException(422, "date must be a real calendar date in YYYYMMDD format")
         timezone = "Asia/Shanghai"
-        today = datetime.now(ZoneInfo(timezone)).strftime("%Y%m%d")
+        today = shanghai_request_date().strftime("%Y%m%d")
         days: dict[str, set[str]] = {key: set() for key in ("run", "market", "stage", "pool", "review", "research")}
         with store.connect() as conn:
             for lane, raw in conn.execute("""
@@ -209,68 +210,96 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
 
     @router.get("/api/v4/review")
     def get_review(date: str | None = Query(default=None), publication_id: str | None = None):
-        requested_date = date or (store.list_run_dates()[0] if store.list_run_dates() else dt_date.today().isoformat())
+        if native and publication_index.native.manifests.claimed():
+            reads = workflow_reads(publication_index, date or shanghai_request_date().isoformat(), publication_id)
+            report = _review_slot_metrics(reads.review())
+            close = reads.publication.owned.get("review", {}).get("close")
+            payload = close["payload"] if close else {}
+            return review_v1({**report, "plan_run_id": payload.get("plan_run_id"),
+                              "slot_executions": payload.get("slot_executions", []), "data": payload},
+                             trade_date=reads.compact)
+        requested_date = date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().isoformat())
         target_date = request_day(requested_date)
+        compact = target_date.replace("-", "")
         rec = store.get_review_record(target_date)
         slots = store.get_slot_executions(target_date)
         reads = publication_reads(publication_index, target_date, publication_id)
         if native:
             complete = rec["payload"] if rec and rec["status"] == "GENERATED" else None
             report = _review_slot_metrics(workflow_reads(publication_index, target_date, publication_id).review(complete))
-            return {**report, "plan_run_id": rec["plan_run_id"] if rec else None, "slot_executions": slots,
-                    "data": rec["payload"] if rec else {}}
+            return review_v1({**report, "plan_run_id": rec["plan_run_id"] if rec else None, "slot_executions": slots,
+                              "data": rec["payload"] if rec else {}}, trade_date=compact)
         if reads:
             complete = rec["payload"] if rec and rec["status"] == "GENERATED" else None
-            return {**reads.review(complete), "plan_run_id": rec["plan_run_id"] if rec else None,
-                    "data": rec["payload"] if rec else {}, "slot_executions": slots}
-        return {
+            return review_v1({**reads.review(complete), "plan_run_id": rec["plan_run_id"] if rec else None,
+                              "data": rec["payload"] if rec else {}, "slot_executions": slots}, trade_date=compact)
+        return review_v1({
             "trade_date": requested_date,
             "status": rec["status"] if rec else "NOT_MATERIALIZED",
             "plan_run_id": rec["plan_run_id"] if rec else None,
             "data": rec["payload"] if rec else {},
             "slot_executions": slots,
             "RESEARCH_ONLY": True,
-        }
+        }, trade_date=compact)
 
     @router.post("/api/v4/review/generate")
     def post_review_generate(body: dict[str, Any] = Body(default_factory=dict)):
-        target_date = str(body.get("date") or body.get("trade_date") or dt_date.today().isoformat())
-        iso_date = normalize_iso_date(target_date)
+        target_date = str(body.get("date") or body.get("trade_date") or shanghai_request_date().isoformat())
+        iso_date = request_day(target_date)
+        if native and publication_index.native.manifests.claimed():
+            reads = workflow_reads(publication_index, iso_date, body.get("publication_id"))
+            close = reads.publication.owned.get("review", {}).get("close")
+            payload = close["payload"] if close else {}
+            return {"code": "OK" if close else "CANNOT_CONFIRM",
+                    "status": "ALREADY_EXISTS" if close else "CANNOT_CONFIRM",
+                    "detail": f"Review readback for {target_date}", "trade_date": target_date,
+                    "publication_id": reads.publication.publication_id,
+                    "plan_run_id": payload.get("plan_run_id"), "execution_ref": payload.get("execution_ref"),
+                    "data": payload, "write_performed": False, "write_policy": "read_only", "RESEARCH_ONLY": True,
+                    "production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
         rec = store.get_review_record(iso_date)
         slot = next((item for item in store.get_slot_executions(iso_date)
                      if item["slot_id"] == "slot_6_review_and_maint" and rec and item["run_id"] == rec["plan_run_id"]), None)
+        existing = bool(rec and rec["status"] == "GENERATED")
+        if native and not existing:
+            close = workflow_reads(publication_index, iso_date).publication.owned.get("review", {}).get("close")
+            existing = bool(close)
         return {
-            "code": "OK" if rec and rec["status"] == "GENERATED" else "CANNOT_CONFIRM",
+            "code": "OK" if existing else "CANNOT_CONFIRM",
+            "status": "ALREADY_EXISTS" if existing else "CANNOT_CONFIRM",
             "detail": f"Review readback for {target_date}",
             "trade_date": target_date,
             "plan_run_id": rec["plan_run_id"] if rec else None,
             "execution_ref": slot["execution_ref"] if slot else None,
             "data": rec["payload"] if rec else {},
-            "write_performed": False,
+            "write_performed": False, "write_policy": "read_only", "RESEARCH_ONLY": True,
+            "production_allowed": False, "buy_gate_updated": False, "orders_sent": False,
         }
 
     @router.get("/api/v4/manager-workbench/reviews/{date}")
-    def get_manager_workbench_review(date: str, plan_run_id: str | None = Query(default=None)):
+    def get_manager_workbench_review(date: str, plan_run_id: str | None = Query(default=None),
+                                     publication_id: str | None = Query(default=None)):
         if native:
             if plan_run_id is None:
-                report = get_review(date=date)
+                report = get_review(date=date, publication_id=publication_id)
                 return manager_envelope(
                     {"target_date": report["trade_date"], "plan_run_id": report["plan_run_id"],
                      "publication_id": report["publication_id"], "status": report["status"]},
                     report,
                 )
-            reads = workflow_reads(publication_index, date)
+            reads = workflow_reads(publication_index, date, publication_id)
             plan = reads.manager(run_id=plan_run_id)
             if not plan.get("run_id"):
                 return manager_envelope(plan, None)
-            rec = store.get_review_record(reads.day, plan_run_id=plan_run_id)
-            if rec is None:
-                rec = store.get_review_record(reads.compact, plan_run_id=plan_run_id)
             close = reads.publication.owned.get("review", {}).get("close")
             report = close["payload"] if close and close["payload"].get("plan_run_id") == plan_run_id else None
             status = report.get("status", "PARTIAL") if report else "CANNOT_CONFIRM"
-            if report is None and rec:
-                report, status = rec["payload"], rec["status"]
+            if report is None and reads.snapshot is None:
+                rec = store.get_review_record(reads.day, plan_run_id=plan_run_id)
+                if rec is None:
+                    rec = store.get_review_record(reads.compact, plan_run_id=plan_run_id)
+                if rec:
+                    report, status = rec["payload"], rec["status"]
             if report is None and (bound := reads.manager_bound_review(plan)):
                 report, status = bound, bound["status"]
             report_date = report.get("target_date", report.get("trade_date", reads.day)) if isinstance(report, dict) else None
@@ -286,6 +315,8 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
                 data["gaps"] = [{"code": gap}]
                 plan = {**plan, "cannot_confirm": [gap]}
             return manager_envelope(plan, data, status=status)
+        if publication_id is not None:
+            raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
         rec = store.get_review_record(date, plan_run_id=plan_run_id)
         return {
             "target_date": date,
@@ -296,7 +327,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
 
     @router.post("/api/v4/manager-workbench/runs")
     def post_manager_workbench_runs(body: dict[str, Any] = Body(default_factory=dict)):
-        target_date = str(body.get("date") or body.get("trade_date") or dt_date.today().isoformat())
+        target_date = str(body.get("date") or body.get("trade_date") or shanghai_request_date().isoformat())
         run_id = f"mrun-{uuid.uuid4().hex[:8]}"
         rec = store.upsert_manager_run(run_id, target_date, "QUEUED", payload=body)
         return {"ok": True, "id": run_id, "run_id": run_id, "data": rec}
@@ -309,7 +340,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
     @router.post("/api/v4/manager-workbench/runs/{id}/retry")
     def post_manager_workbench_run_retry(id: str):
         existing = store.get_manager_run(id)
-        t_date = existing["trade_date"] if existing else dt_date.today().isoformat()
+        t_date = existing["trade_date"] if existing else shanghai_request_date().isoformat()
         rec = store.upsert_manager_run(id, t_date, "RETRIED", payload=existing["payload"] if existing else {})
         return {"ok": True, "id": id, "status": rec["status"], "data": rec}
 
@@ -327,7 +358,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             if result['status'] == 'NOT_FOUND':
                 raise HTTPException(404, 'No historical backfill receipt for the requested date and slot')
             return result
-        target_date = date or (store.list_run_dates()[0] if store.list_run_dates() else dt_date.today().isoformat())
+        target_date = date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().isoformat())
         iso_date = normalize_iso_date(target_date)
         if native:
             from v4_core.runner.preopen_board_gate import read_gate

@@ -20,7 +20,7 @@ import uuid
 from zoneinfo import ZoneInfo
 
 from v4_core.config import V4Config, assert_disk_space
-from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, timestamp
+from v4_core.contracts.workflows import timestamp
 from v4_core.ingest.daily_ingest import ingest_trade_date
 from v4_core.runner.dispatch import dispatch_window
 from v4_core.runner.evidence import EvidenceError
@@ -28,7 +28,8 @@ from v4_core.runner.owner_inputs import read_owner_inputs
 from v4_core.runner.main_windows import STAGE_OWNER_WAIT_MINUTES, observe_stage_receipt
 from v4_core.runner.review_inputs import await_linked_observation
 from v4_core.runner.schedule import (
-    MAIN_STAGES, at_time, dispatch_evidence_deadline, evening_evidence_fingerprint, read_dispatch_inputs,
+    DAILY_WINDOWS, MAIN_STAGES, NATIVE_WORKFLOW_WINDOWS, at_time, dispatch_evidence_deadline,
+    evening_evidence_fingerprint, read_dispatch_inputs,
     wait_for_dispatch_evidence,
 )
 from v4_core.runner.slots import SIX_SLOT_DEFS, run_slot
@@ -47,33 +48,6 @@ BEIJING = ZoneInfo("Asia/Shanghai")
 logger = logging.getLogger(__name__)
 DAILY_WINDOW_GRACE_SECONDS = 120
 NATURAL_SCHEDULER_LABEL = "com.lexi.v4core.r21-d30-native-dispatch"
-DAILY_WINDOWS = dict(sorted({
-    (7, 0): ("slot_1_preopen_research", "preopen_research"),
-    **{
-        point: ("slot_3_intraday_stage", "main_stage")
-        for point in MAIN_STAGES
-    },
-    (9, 25): ("slot_2_preopen_pool_freeze", "main_preopen"),
-    (15, 0): ("slot_3_intraday_stage", "main_stage7"),
-    (15, 40): ("slot_4_a_share_daily", "source_check"),
-    (16, 10): ("slot_4_a_share_daily", "a_daily"),
-    (17, 20): ("slot_5_hk_and_evening", "hk_ingest"),
-    (17, 30): ("slot_5_hk_and_evening", "hk_cache_write"),
-    (18, 0): ("slot_5_hk_and_evening", "hk_cache_read"),
-    (19, 0): ("slot_5_hk_and_evening", "evening"),
-    (21, 15): ("slot_6_review_and_maint", "review"),
-}.items()))
-
-
-NATIVE_WORKFLOW_WINDOWS = dict(sorted({
-    **DAILY_WINDOWS,
-    **{(int(slot[:2]), int(slot[2:])): ("slot_3_intraday_stage", "native_workflow")
-       for slot in HOURLY_RESEARCH_SLOTS if (int(slot[:2]), int(slot[2:])) not in DAILY_WINDOWS},
-    (11, 30): ("slot_3_intraday_stage", "native_workflow"),
-    (16, 30): ("slot_3_intraday_stage", "native_workflow"),
-}.items()))
-
-
 class EmptyPipelineOutputError(RuntimeError):
     """Raised when a pipeline step produces 0 records — never silently report DONE or emit SSE."""
 
@@ -544,10 +518,34 @@ def run_scheduled_window(
         started = False
         capture = None
         stage_capture_role = None
+        stage_capture = None
         try:
+            native_live = cfg.native_workflows and provenance["execution_mode"] == "NATURAL"
             if waiting_main:
                 begin(uuid.uuid4().hex)
                 started = True
+            if cfg.native_workflows:
+                from v4_core.runner.native_capture import (
+                    bounded_error_reason, collect_window_inputs, futu_stage_role, prepare_futu_stage_snapshot,
+                    role_cutoff, window_staged_pin,
+                )
+                if native_live and resume_window is None and os.environ.get("V4_NATIVE_FUTU_STAGE_SNAPSHOT") == "1":
+                    stage_capture_role = futu_stage_role(start)
+                # The exact-window call belongs before visibility verification
+                # (09:37 for the 09:35 stage), and outside the domain writer lease.
+                if stage_capture_role and role_cutoff(date, stage_capture_role) == start and native_capture_pin is None:
+                    try:
+                        existing_pin = window_staged_pin(cfg, start)
+                    except (OSError, ValueError, WriterBusy) as exc:
+                        stage_capture = {"status": "CANNOT_CONFIRM", "reason": bounded_error_reason(exc),
+                                         "capture_performed": False}
+                    else:
+                        if existing_pin is None:
+                            if not started:
+                                begin(uuid.uuid4().hex)
+                                started = True
+                            stage_capture = prepare_futu_stage_snapshot(cfg, start, stage_capture_role, clock=current)
+            if waiting_main:
                 deadline = at_time(start, main.tasks[-1].verify_at)
                 while (remaining := (deadline - current()).total_seconds()) > 0:
                     sleep_with_heartbeat(min(remaining, 60))
@@ -564,7 +562,6 @@ def run_scheduled_window(
             # The owner-evidence wait must never hold the global writer lock. A window
             # that waits (16:10 a_daily in particular) keeps only the heartbeat and lets
             # later launchd windows acquire the writer lock or run concurrently.
-            native_live = cfg.native_workflows and provenance["execution_mode"] == "NATURAL"
             source_deadline = dispatch_evidence_deadline(start, phase, native_live=native_live)
             wait_within_deadline = wait_for_deadlines and (source_deadline is None or local < source_deadline)
             if wait_within_deadline and not started:
@@ -596,6 +593,13 @@ def run_scheduled_window(
                 if source_capture is not None:
                     completed_at = timestamp(current().isoformat(), date)
 
+            captured_pin = source_capture.get("pin") if source_capture and source_capture.get("status") == "STAGED" else None
+            if stage_capture and stage_capture.get("stage_manifest_sha256") and not captured_pin:
+                provisional = stage_capture["stage_manifest_sha256"]
+                try:
+                    captured_pin = window_staged_pin(cfg, start, exclude=provisional) or provisional
+                except (OSError, ValueError, WriterBusy) as exc:
+                    stage_capture = {**stage_capture, "admission_blocked": bounded_error_reason(exc)}
             with _publication_lease(cfg, f"{date}/{start:%H:%M}/{phase}", wait=waiting_main) as lease:
                 if stale_reason is not None:
                     archive = (archive_torn_window(receipt, torn_offset, cfg.logs_dir / "daily_window_recovery",
@@ -609,22 +613,10 @@ def run_scheduled_window(
                     begin(lease.owner["token"])
                     started = True
                 if cfg.native_workflows:
-                    from v4_core.runner.native_capture import collect_window_inputs, futu_stage_role, prepare_futu_stage_snapshot, role_cutoff
-
-                    captured_pin = source_capture.get("pin") if source_capture and source_capture.get("status") == "STAGED" else None
                     capture = collect_window_inputs(cfg, start, completed_at, staged_pin=native_capture_pin or captured_pin)
                     if source_capture is not None:
                         capture = {**capture, "source_capture": source_capture}
-                    if (provenance["execution_mode"] == "NATURAL"
-                            and os.environ.get("V4_NATIVE_FUTU_STAGE_SNAPSHOT") == "1"):
-                        stage_capture_role = futu_stage_role(start)
-                    if (stage_capture_role and role_cutoff(date, stage_capture_role) == start
-                            and capture.get("reason") == "CAPTURE_WINDOW_OWNER_DROP_UNAVAILABLE"):
-                        stage_capture = prepare_futu_stage_snapshot(cfg, start, stage_capture_role, clock=current)
-                        if stage_capture.get("stage_manifest_sha256"):
-                            completed_at = timestamp(current().isoformat(), date)
-                            capture = collect_window_inputs(cfg, start, completed_at,
-                                                            staged_pin=stage_capture["stage_manifest_sha256"])
+                    if stage_capture is not None:
                         capture.update(stage_acquisition=stage_capture,
                                        capture_performed=stage_capture["capture_performed"])
 
@@ -657,27 +649,38 @@ def run_scheduled_window(
                     a_daily_evidence_asof=a_daily_evidence_asof,
                 )
 
-            # The writer lease is released before the next-window collectors run and
-            # before the final receipt is written.
             retry_state = {}
-            if cfg.native_workflows and provenance["execution_mode"] == "NATURAL" and capture is not None:
-                from v4_core.runner.zsxq_capture import capture_for_next_research_window
-
-                if next_capture := capture_for_next_research_window(cfg, start):
-                    capture["next_window_acquisition"] = next_capture
-                if stage_capture_role and role_cutoff(date, stage_capture_role) > start:
-                    capture["next_stage_acquisition"] = prepare_futu_stage_snapshot(
-                        cfg, start, stage_capture_role, clock=current,
-                    )
             if phase == "evening":
                 retry_state["evening_evidence_fingerprint"] = evening_evidence_fingerprint(inputs, completed_at)
             if capture is not None:
                 retry_state["native_capture"] = capture
-                finished_at = timestamp(current().isoformat(), date)
-                retry_state["completed_at"] = finished_at.isoformat()
-            return persist(status, workload=workload, paired_workloads=paired,
-                           evidence_observed_through=(a_daily_evidence_asof or completed_at).isoformat(),
-                           dated_inputs_sha256=inputs.sha256 if inputs is not None else None, **retry_state)
+                retry_state["completed_at"] = timestamp(current().isoformat(), date).isoformat()
+            detail = {"workload": workload, "paired_workloads": paired,
+                      "evidence_observed_through": (a_daily_evidence_asof or completed_at).isoformat(),
+                      "dated_inputs_sha256": inputs.sha256 if inputs is not None else None}
+            principal = persist(status, **detail, **retry_state)
+
+            # Preserve the primary receipt even if an unrelated next-window
+            # collector crashes or blocks after the domain lease was released.
+            if cfg.native_workflows and provenance["execution_mode"] == "NATURAL" and capture is not None:
+                auxiliary = {}
+                try:
+                    from v4_core.runner.zsxq_capture import capture_for_next_research_window
+                    if next_capture := capture_for_next_research_window(cfg, start):
+                        auxiliary["next_window_acquisition"] = next_capture
+                except Exception as exc:
+                    auxiliary["next_window_acquisition"] = {"status": "CANNOT_CONFIRM", "reason": bounded_error_reason(exc)}
+                try:
+                    if stage_capture_role and role_cutoff(date, stage_capture_role) > start:
+                        auxiliary["next_stage_acquisition"] = prepare_futu_stage_snapshot(
+                            cfg, start, stage_capture_role, clock=current,
+                        )
+                except Exception as exc:
+                    auxiliary["next_stage_acquisition"] = {"status": "CANNOT_CONFIRM", "reason": bounded_error_reason(exc)}
+                if auxiliary:
+                    retry_state["native_capture"] = {**capture, **auxiliary}
+                    return persist(status, **detail, **retry_state)
+            return principal
         except WriterBusy as exc:
             if started:
                 return persist("WRITER_BUSY", reason=str(exc))

@@ -87,8 +87,7 @@ def _artifact_names(day: str) -> dict[str, str]:
     return {"report": f"{stem}.md", "result": f"{stem}.json", "script": "daily_perfect_radar.py"}
 
 
-def _bound_manifest(root: Path, day: str) -> dict:
-    manifest = json.loads(_bounded_bytes(root, (day, "latest.json"), MANIFEST_MAX_BYTES))
+def _validate_manifest(manifest: dict, day: str) -> None:
     files, version = manifest["files"], manifest["version"]
     names = _artifact_names(day)
     _require(set(files) == set(names) and valid_sha(version) and sha256(json_bytes(files)).hexdigest() == version)
@@ -102,7 +101,6 @@ def _bound_manifest(root: Path, day: str) -> dict:
     else:
         _require(origin == "A_DAILY_POST_CLOSE" and valid_sha(manifest["input_key"]))
     _require(files["script"]["sha256"] == SCRIPT_SHA)
-    return manifest
 
 
 def _original(root: Path, day: str, manifest: dict, kind: str) -> bytes:
@@ -145,11 +143,12 @@ def _validated_groups(result: dict) -> tuple[dict[str, list], dict[str, int]]:
     return tables, counts
 
 
-def read(root: Path, close_date: str, observation_date: str | None = None) -> dict:
-    """Read one producer publication and byte-verify its three exact originals."""
+def _read(root: Path, close_date: str, observation_date: str | None, *, fixed=False, manifest=None) -> dict:
     try:
         day = _date(close_date)
-        manifest = _bound_manifest(root, day)
+        if not fixed:
+            manifest = json.loads(_bounded_bytes(root, (day, "latest.json"), MANIFEST_MAX_BYTES))
+        _validate_manifest(manifest, day)
         originals = {kind: _original(root, day, manifest, kind) for kind in ARTIFACT_LABELS}
         view = manifest["view"]
         result = json.loads(originals["result"])
@@ -180,20 +179,55 @@ def read(root: Path, close_date: str, observation_date: str | None = None) -> di
         raise Unavailable("PERFECT_PATTERN_BINDING_UNAVAILABLE") from problem
 
 
-def detail_url(close_date: str, observation_date: str) -> str:
+def read(root: Path, close_date: str, observation_date: str | None = None) -> dict:
+    """Read the latest producer release for a deliberately unpinned legacy view."""
+    return _read(root, close_date, observation_date)
+
+
+def attest(publication: dict, ref: dict) -> dict:
+    """Retain only the verified metadata needed to reopen the existing originals."""
+    manifest = publication["manifest"]
+    _require(isinstance(ref, dict) and manifest["version"] == ref.get("publication_version")
+             and manifest["files"]["result"]["sha256"] == ref.get("sha256"))
+    view = manifest["view"]
+    view_keys = ("schema", "close_date", "observation_date", "status", "source_generation", "input_sha256",
+                 "risk_status", "risk_basis", "risk_date", "counts", *SAFETY)
+    result = {key: manifest[key] for key in ("files", "version", "origin", "input_key") if key in manifest}
+    result["view"] = {key: view[key] for key in view_keys if key in view}
+    _require(len(json_bytes(result)) <= 8192)
+    return result
+
+
+def read_bound(root: Path, close_date: str, observation_date: str, manifest: dict, ref: dict) -> dict:
+    """Open the owner-pinned originals without consulting the producer's latest pointer."""
+    try:
+        _require(isinstance(manifest, dict) and attest({"manifest": manifest}, ref) == manifest)
+    except (KeyError, TypeError, ValueError, RecursionError) as problem:
+        raise Unavailable("PERFECT_PATTERN_BINDING_UNAVAILABLE") from problem
+    return _read(root, close_date, observation_date, fixed=True, manifest=manifest)
+
+
+def detail_url(close_date: str, observation_date: str, revision=None) -> str:
     query = urlencode({"observation_date": observation_date})
+    if revision is not None:
+        query += "&" + urlencode({"revision": revision})
     return f"/api/v4/research/workbench/days/{close_date}/perfect-pattern?{query}"
 
 
-def material(root: Path, close: str, observation: str) -> dict:
+def publication_material(close: str, observation: str, publication: dict | None, revision=None) -> dict:
     label = "完美图形选股 · CANNOT_CONFIRM"
-    try:
-        counts = read(root, close, observation)["manifest"]["view"]["counts"]
+    if publication is not None:
+        counts = publication["manifest"]["view"]["counts"]
         label = (f"完美图形选股 · {counts['core']}核心 / {counts['reserve']}备选 / "
                  f"{counts['risk_unknown']}待核")
+    return {"label": label, "url": detail_url(close, observation, revision)}
+
+
+def material(root: Path, close: str, observation: str) -> dict:
+    try:
+        return publication_material(close, observation, read(root, close, observation))
     except Unavailable:
-        pass
-    return {"label": label, "url": detail_url(close, observation)}
+        return publication_material(close, observation, None)
 
 
 def add_material(day: dict, root: Path) -> dict:
@@ -218,16 +252,19 @@ def _html_table(title: str, rows: list) -> str:
     return f"<h2>{title} · {len(rows)}</h2><section><table><thead><tr>{headings}</tr></thead><tbody>{''.join(entries)}</tbody></table></section>"
 
 
-def detail_html(publication: dict | None) -> str:
+def detail_html(publication: dict | None, *, revision=None) -> str:
     content = "<p>该日共享产物尚未通过核验 · CANNOT_CONFIRM。</p>"
     if publication is not None:
         manifest, tables = publication["manifest"], publication["tables"]
         view = manifest["view"]
         url = detail_url(view["close_date"], view["observation_date"]).split("?", 1)[0]
-        links = "".join(
-            f"<li><a href='{url}/original/{k}?sha256={manifest['files'][k]['sha256']}'>{label}</a></li>"
-            for k, label in ARTIFACT_LABELS.items()
-        )
+        links = []
+        for kind, label in ARTIFACT_LABELS.items():
+            query = {"sha256": manifest["files"][kind]["sha256"]}
+            if revision is not None:
+                query["revision"] = revision
+            target = escape(f"{url}/original/{kind}?{urlencode(query)}", quote=True)
+            links.append(f"<li><a href='{target}'>{label}</a></li>")
         counts = view["counts"]
         content = (
             f"<p>{view['close_date']} 收盘 · {view['observation_date']} 观察 · {view['status']} · 仅供研究</p>"
@@ -235,7 +272,7 @@ def detail_html(publication: dict | None) -> str:
             f"风险待核 {counts['risk_unknown']} 只 · 风险排除 {counts['risk_excluded']} 只</p>"
             f"<details><summary>共享面板来源</summary><p>代次 <code>{view['source_generation']}</code></p>"
             f"<p>输入 SHA-256 <code>{view['input_sha256']}</code></p></details>"
-            f"<ul>{links}</ul>"
+            f"<ul>{''.join(links)}</ul>"
             + _html_table("核心", tables["CORE_LE35"])
             + _html_table("备选", tables["RESERVE_GT35_LE45"])
             + _html_table("风险待核", tables["unknown"])

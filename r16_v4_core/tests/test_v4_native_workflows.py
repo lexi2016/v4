@@ -739,6 +739,12 @@ def test_mature_manager_queries_preserve_plan_and_row_bindings(tmp_path):
     assert mature_read(f"/reviews/{compact}", plan_run_id=run_id)["state"] == "CANNOT_CONFIRM"
     store.save_review_record(day, "GENERATED", {"target_date": day, "plan_run_id": run_id, "top20_rows": []},
                              plan_run_id=run_id)
+    uncommitted = mature_read(f"/reviews/{compact}", plan_run_id=run_id)
+    assert uncommitted["state"] == "CANNOT_CONFIRM" and uncommitted["data"]["top20_rows"] is None
+    native = client.app.state.publication_index.native
+    native.publish(day, "review", "close", {"target_date": day, "plan_run_id": run_id, "top20_rows": [],
+                   "status": "GENERATED", **SAFE}, input_sha256="c" * 64,
+                   observed_at=f"{day}T21:17:00+08:00", mode="BACKFILL", run_id="review-test")
     ready = mature_read(f"/reviews/{compact}", plan_run_id=run_id)
     assert ready["state"] == "GENERATED" and ready["data"]["top20_rows"] == []
     assert ready["data"]["target_date"] == compact and ready["data"]["plan_run_id"] == run_id

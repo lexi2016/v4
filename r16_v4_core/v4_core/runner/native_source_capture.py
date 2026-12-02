@@ -8,7 +8,8 @@ it writes content-addressed staging indexes that the parent admits and materiali
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, time, timedelta
+from dataclasses import asdict
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 from http.client import HTTPSConnection
 from ipaddress import ip_address
@@ -25,13 +26,14 @@ from urllib.parse import urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from v4_core.contracts.publication import trade_date
+from v4_core.contracts.session_calendar import CalendarCoverageError, SessionCalendar, US_CALENDAR_URL, US_ZONE
 from v4_core.contracts.workbench import CONTEXT_ROLE, HK_DAILY_ROLE, HK_DAILY_SLOT, KIND as WORKBENCH_KIND, SLOT
 from v4_core.contracts.workflows import SAFE, SHA256, ZONE, aware_timestamp, safe_record, timestamp
 from v4_core.publications import NativePublications
 from v4_core.runner.hkex_capture import DIRECTORY_HOST, DOCUMENT_HOST, capture_hkex
 from v4_core.runner.native_capture import REAL_CAPTURE, STAGING_SCHEMA, validate_capture_member
 from v4_core.runner.native_capture_scope import require_capture_home
-from v4_core.runner.native_workbench import HK_INPUT_SCHEMA, HK_TENCENT_HISTORY_BASIS
+from v4_core.runner.native_workbench import HK_INPUT_SCHEMA_V2, HK_TENCENT_HISTORY_BASIS
 
 CAPTURE_OWNER = "v4_core.native_source_capture"
 MANAGER_ROLE = "manager/workbench-research"
@@ -45,17 +47,11 @@ SOURCE_WINDOWS = {
     "1540": (ANNOUNCEMENTS_ROLE, MEMBERSHIP_LATE_ROLE),
 }
 MANAGER_INPUT_WINDOW = "1610"
-HK_HOLIDAYS = {date(2026, 10, 1), date(2026, 10, 19)}
-HK_CALENDAR_URL = (
-    "https://www.hkex.com.hk/-/media/HKEX-Market/Services/Circulars-and-Notices/"
-    "Participant-and-Members-Circulars/SEHK/2025/ce_SEHK_CT_075_2025.pdf"
-)
 SSE_URL = "https://query.sse.com.cn/commonQuery.do"
 SZSE_URL = "https://www.szse.cn/api/report/ShowReport/data"
 YAHOO_HOSTS = ("query1.finance.yahoo.com", "query2.finance.yahoo.com")
 TENCENT_HOST = "web.ifzq.gtimg.cn"
 FUTUNN_HOST = "www.futunn.com"
-NYSE_CALENDAR_URL = "https://www.nyse.com/trade/hours-calendars"
 ISSUER_RELATION_HOSTS = {
     "data.alibabagroup.com", "www.prnewswire.com", "ir.baidu.com", "ir.jd.com",
     "ir.trip.com", "www.sec.gov", "www.hkexnews.hk", "www1.hkexnews.hk",
@@ -323,14 +319,6 @@ def capture_membership(day: str, *, clock=_now, fetch=_fetch_bytes, role: str = 
         "membership_effective_date": day, "providers": providers}, observed, source_at)}, "members": len(sse)}
 
 
-def _hk_sessions(source_date: str) -> list[str]:
-    end = date.fromisoformat(source_date)
-    start = end - timedelta(days=120)
-    return [(start + timedelta(days=offset)).isoformat()
-            for offset in range((end - start).days + 1)
-            if (start + timedelta(days=offset)).weekday() < 5 and (start + timedelta(days=offset)) not in HK_HOLIDAYS]
-
-
 def _yahoo_hk(symbol: str, start: str, end: str, *, fetch=_fetch_bytes) -> tuple[dict, dict]:
     code = f"{int(symbol[:5]):04d}"
     stamp_start = int(datetime.fromisoformat(start + "T00:00:00+08:00").timestamp())
@@ -442,22 +430,25 @@ def _verified_hk_history(symbol: str, start: str, end: str, *, fetch=_fetch_byte
         return None, {"symbol": symbol, "reason": _bounded(exc), "tencent_gap": provider["reason"]}
 
 
-def capture_hk_daily(day: str, *, home: Path, clock=_now, fetch=_fetch_bytes) -> dict:
+def capture_hk_daily(day: str, *, home: Path, clock=_now, fetch=_fetch_bytes,
+                     calendar: SessionCalendar | None = None) -> dict:
     day = trade_date(day)
-    _observed_at(day, clock)
-    publications = NativePublications((home / "data"), (home / "logs"))
+    captured = aware_timestamp(_observed_at(day, clock))
+    calendar = calendar if calendar is not None else SessionCalendar.from_runtime()
+    hk_scope = calendar.date_context("HK", captured, observation_session=day)
+    connect_scope = calendar.date_context("HK_CONNECT", captured, observation_session=day)
+    publications = NativePublications(home / "data", home / "logs")
     pool, group = _pool_group(publications, day)
-    source_date = trade_date(group["source_binding"]["signal_date"])
-    if source_date >= day:
-        raise ValueError("HK_WORKBENCH_SOURCE_DATE_NOT_PRIOR")
-    sessions = _hk_sessions(source_date)
+    if trade_date(group["source_binding"]["signal_date"]) != connect_scope.source_session:
+        raise ValueError("HK_WORKBENCH_D1_SIGNAL_SESSION_UNBOUND")
+    source_date = hk_scope.source_session
+    start = (date.fromisoformat(source_date) - timedelta(days=120)).isoformat()
+    sessions = calendar.session_window("HK", start, source_date)
     if not 61 <= len(sessions) <= 180 or sessions[-1] != source_date:
         raise ValueError("HK_WORKBENCH_CALENDAR_WINDOW_INVALID")
-    raw_calendar = fetch(HK_CALENDAR_URL, 400_000, allowed={"www.hkex.com.hk"})
-    if not raw_calendar.startswith(b"%PDF"):
-        raise ValueError("HK_WORKBENCH_OFFICIAL_CALENDAR_INVALID")
     root = _staged_root(home, day)
-    calendar_name = _write_member(root, raw_calendar, ".pdf")
+    calendar_name = _write_member(root, calendar.raw, ".json")
+    calendar_url = calendar.authority_url("HK", source_date)
     core = {row["symbol"]: row.get("name") for row in group["rows"]}
     universe = {**core, **HK_UNIVERSE_EXTRAS}
     items, failures = [], []
@@ -473,18 +464,17 @@ def capture_hk_daily(day: str, *, home: Path, clock=_now, fetch=_fetch_bytes) ->
             items.append(item)
     if not items:
         raise ValueError("HK_WORKBENCH_NO_VERIFIED_HISTORY")
-    if not items:
-        raise ValueError("HK_WORKBENCH_NO_VERIFIED_HISTORY")
     observed = _observed_at(day, clock)
-    source_at = f"{source_date}T00:00:00+08:00"
-    packet = {"schema": HK_INPUT_SCHEMA, "source_date": source_date, "observation_date": day,
-              "captured_at": observed, "source_timestamp_precision": "DATE_ONLY",
+    source_at = hk_scope.source_close_at
+    packet = {"schema": HK_INPUT_SCHEMA_V2, "source_date": source_date, "observation_date": day,
+              "captured_at": observed, "source_timestamp_precision": "SESSION_CLOSE",
+              "date_context": {"HK": asdict(hk_scope), "HK_CONNECT": asdict(connect_scope)},
               "source_refs": {
-                  "calendar": {"path": calendar_name, "sha256": _h(raw_calendar), "source_url": HK_CALENDAR_URL,
-                               "provenance": "HKEX securities market holiday circular CT/075/25; weekdays with 2026-10-01/19 excluded"},
+                  "calendar": {"path": calendar_name, "sha256": calendar.sha256, "source_url": calendar_url,
+                               "provenance": "Sealed HK securities calendar"},
                   "d1_pool": {"sha256": pool["input_sha256"], "provenance": f"native pool/d1 publication {pool['publication_id']}"},
               },
-              "calendar": {"sessions": sessions, "source_url": HK_CALENDAR_URL, "sha256": _h(raw_calendar)},
+              "calendar": {"sessions": sessions, "source_url": calendar_url, "sha256": calendar.sha256},
               "securities": items, "gaps": failures, **SAFE}
     raw = _canonical(packet)
     if len(raw) > 8 * 1024 * 1024:
@@ -495,17 +485,10 @@ def capture_hk_daily(day: str, *, home: Path, clock=_now, fetch=_fetch_bytes) ->
             "calendar_sessions": len(sessions), "core": len(core)}
 
 
-def _us_close(source_date: str) -> datetime:
-    close = datetime.combine(date.fromisoformat(source_date), time(16, 0), ZoneInfo("America/New_York"))
-    if close.weekday() > 4:
-        raise ValueError("MARKET_CONTEXT_US_SESSION_INVALID")
-    return close
-
-
 def _yahoo_quote(us: str, start: str, end: str, *, fetch=_fetch_bytes) -> tuple[dict, dict]:
-    query = urlencode({"period1": int(datetime.fromisoformat(start + "T00:00:00-05:00").timestamp()),
-                       "period2": int(datetime.fromisoformat(end + "T23:59:59-05:00").timestamp()),
-                       "interval": "1d"})
+    first = datetime.fromisoformat(trade_date(start)).replace(tzinfo=US_ZONE)
+    following = datetime.fromisoformat(trade_date(end)).replace(tzinfo=US_ZONE) + timedelta(days=1)
+    query = urlencode({"period1": int(first.timestamp()), "period2": int(following.timestamp()), "interval": "1d"})
     last = None
     for host in YAHOO_HOSTS:
         url = f"https://{host}/v8/finance/chart/{us}?" + query
@@ -520,24 +503,31 @@ def _yahoo_quote(us: str, start: str, end: str, *, fetch=_fetch_bytes) -> tuple[
     raise ValueError(_bounded(last or ValueError("MARKET_CONTEXT_ISSUER_QUOTE_UNAVAILABLE")))
 
 
-def capture_market_context(day: str, *, home: Path, clock=_now, fetch=_fetch_bytes) -> dict:
+def capture_market_context(day: str, *, home: Path, clock=_now, fetch=_fetch_bytes,
+                           calendar: SessionCalendar | None = None) -> dict:
     day = trade_date(day)
-    _observed_at(day, clock)
-    publications = NativePublications((home / "data"), (home / "logs"))
-    pool, group = _pool_group(publications, day)
-    source_date = trade_date(group["source_binding"]["signal_date"])
+    observed = aware_timestamp(_observed_at(day, clock))
+    try:
+        calendar = calendar if calendar is not None else SessionCalendar.from_runtime()
+        a_context = calendar.date_context("A", observed, observation_session=day)
+    except CalendarCoverageError as exc:
+        raise ValueError(f"MARKET_CONTEXT_WORKBENCH_SOURCE_DATE_UNAVAILABLE:{exc}") from exc
+    source_date = a_context.source_session
+    publications = NativePublications(home / "data", home / "logs")
     workbench = publications.read(source_date, WORKBENCH_KIND, SLOT)
     if (not workbench or workbench["payload"].get("observation_date") != day
             or not workbench.get("input_sha256")):
         raise ValueError("MARKET_CONTEXT_WORKBENCH_SOURCE_DATE_UNAVAILABLE")
+
+    us_session = calendar.latest_completed("US", observed)
+    previous_us = calendar.previous_session("US", us_session.date)
+    next_us = calendar.next_session("US", us_session.date)
+    us_context = calendar.date_context("US", observed, observation_session=next_us.date)
     root = _staged_root(home, day)
-    raw_calendar = fetch(NYSE_CALENDAR_URL, 400_000, allowed={"www.nyse.com"})
-    if b"Core Trading Session: 9:30 a.m. to 4:00 p.m. ET" not in raw_calendar or b"hours-calendars" not in raw_calendar:
-        raise ValueError("MARKET_CONTEXT_US_CALENDAR_UNBOUND")
-    calendar_name = _write_member(root, raw_calendar, ".json")
-    close = _us_close(source_date)
-    calendar_ref = {"path": calendar_name, "sha256": _h(raw_calendar), "recorded_at": _observed_at(day, clock),
-                    "source_url": NYSE_CALENDAR_URL, "session_close_at": close.isoformat()}
+    calendar_name = _write_member(root, calendar.raw, ".json")
+    close = us_session.close_at
+    calendar_ref = {"path": calendar_name, "sha256": calendar.sha256, "recorded_at": observed.isoformat(),
+                    "source_url": US_CALENDAR_URL, "session_close_at": close.isoformat()}
     benchmarks = {}
     for symbol in (".DJI", ".SPX", ".IXIC"):
         url = f"https://www.futunn.com/index/{symbol}-US"
@@ -567,12 +557,12 @@ def capture_market_context(day: str, *, home: Path, clock=_now, fetch=_fetch_byt
         elif not re.search(rb"\b" + us.encode() + rb"\b", relation) or hk[1:5].encode() not in relation:
             raise ValueError("MARKET_CONTEXT_ISSUER_RELATION_INVALID")
         relation_name = _write_member(root, relation, suffix)
-        quote, encoded = _yahoo_quote(us, source_date, source_date, fetch=fetch)
+        quote, encoded = _yahoo_quote(us, previous_us.date, us_session.date, fetch=fetch)
         quote_name = _write_member(root, quote["raw"], ".json")
         closes = encoded["indicators"]["quote"][0]["close"]
-        stamped = [(datetime.fromtimestamp(t, ZoneInfo("America/New_York")).date().isoformat(), value)
+        stamped = [(datetime.fromtimestamp(t, US_ZONE).date().isoformat(), value)
                    for t, value in zip(encoded["timestamp"], closes, strict=True)]
-        if len(stamped) < 2 or stamped[-1][0] != source_date:
+        if [session for session, _ in stamped] != [previous_us.date, us_session.date]:
             raise ValueError("MARKET_CONTEXT_ISSUER_QUOTE_DATE_INVALID")
         close_value, previous_value = stamped[-1][1], stamped[-2][1]
         if not all(isinstance(value, (int, float)) and math.isfinite(value) and value > 0
@@ -582,16 +572,18 @@ def capture_market_context(day: str, *, home: Path, clock=_now, fetch=_fetch_byt
             "us_symbol": us, "hk_symbol": hk, "name": issuer_name, "relation_type": "SAME_ISSUER_CROSS_LISTING",
             "relation_source": {"path": relation_name, "sha256": _h(relation), "url": relation_url,
                                 "published_date": published},
-            "quote_source": {"path": quote_name, "sha256": _h(quote["raw"]), "url": quote["url"]},
-            "quote": {"close": close_value, "previous_close": previous_value, "trade_date": source_date,
+            "quote_source": {"path": quote_name, "sha256": _h(quote["raw"]), "url": quote["url"],
+                             "recorded_at": _observed_at(day, clock)},
+            "quote": {"close": close_value, "previous_close": previous_value, "trade_date": us_session.date,
                       "previous_trade_date": stamped[-2][0], "currency": "USD",
                       "change_pct": (close_value / previous_value - 1) * 100},
         })
-    issuers_raw = _canonical({"schema": "v4.native_workbench_us_issuer_observations_input.v1",
-                              "session_date": source_date, "rows": issuer_rows, **SAFE})
-    issuer_name = _write_member(root, issuers_raw, ".json")
     observed = _observed_at(day, clock)
-    source = {"schema": "v4.native_workbench_market_context_input.v1", "trade_date": day,
+    issuers_raw = _canonical({"schema": "v4.native_workbench_us_issuer_observations_input.v1",
+                              "session_date": us_session.date, "captured_at": observed, "rows": issuer_rows, **SAFE})
+    issuer_name = _write_member(root, issuers_raw, ".json")
+    source = {"schema": "v4.native_workbench_market_context_input.v2", "trade_date": day,
+              "date_context": {"A": asdict(a_context), "US": asdict(us_context)},
               "source_date": source_date, "workbench_input_sha256": workbench["input_sha256"],
               "asia": asia, "us": {"calendar": calendar_ref, "benchmarks": benchmarks},
               "us_issuer_observations": {"path": issuer_name, "sha256": _h(issuers_raw)},
@@ -601,7 +593,7 @@ def capture_market_context(day: str, *, home: Path, clock=_now, fetch=_fetch_byt
         raise ValueError("MARKET_CONTEXT_INPUT_TOO_LARGE")
     payload = _member(CONTEXT_ROLE, day, json.loads(raw), observed, latest_source.astimezone(ZONE).isoformat())
     return {"status": "READY", "roles": [CONTEXT_ROLE], "payloads": {CONTEXT_ROLE: payload},
-            "source_date": source_date, "issuers": len(issuer_rows)}
+            "source_date": source_date, "us_session": us_session.date, "issuers": len(issuer_rows)}
 
 
 def _fetch_hkex(url: str, cap: int) -> bytes:

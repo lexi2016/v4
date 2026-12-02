@@ -1,0 +1,184 @@
+from datetime import datetime
+from hashlib import sha256
+
+import pytest
+
+from test_v4_act032f_default_and_d1 import AVAILABLE, DAY as TARGET, PRIOR, binding
+from test_v4_act032o_preopen_stage7 import ROLE, SOURCE as STAGE_DAY, TARGET as CARRY_TARGET, _admit_stage
+from test_v4_act032p_session_calendar import pinned_calendar
+
+from v4_core.config import V4Config
+from v4_core.contracts.workflows import SAFE
+from v4_core.runner.native_capture import REAL_CAPTURE, STAGING_SCHEMA
+from v4_core.runner.native_d1 import PREPARED_MODE, next_market_session_binding
+from v4_core.runner.plan import plan_for_date
+from v4_core.runner.plan_dispatch import PlanDispatcher
+from v4_core.runner.plan_ledger import CaptureEvidence, PlanLedger, RecoveryInput
+from v4_core.runner.plan_native_owner import NativePlanOwners
+from v4_core.runner.state import json_bytes
+from v4_core.runner.workflow_owner import WorkflowOwner
+
+
+RELEASE = "a" * 64
+
+
+def at(day, clock):
+    return datetime.fromisoformat(f"{day}T{clock}:00+08:00")
+
+
+def config(home):
+    return V4Config.from_env(home, api_port=18874, enable_native_workflows=True)
+
+
+def stage_drop(owner, day, role, fields):
+    staged = owner.inputs / day / "staged"
+    staged.mkdir(parents=True, exist_ok=True)
+    raw = json_bytes({"trade_date": day, "role": role, "capture_mode": REAL_CAPTURE, **fields, **SAFE})
+    digest = sha256(raw).hexdigest()
+    name = f"{digest}.json"
+    (staged / name).write_bytes(raw)
+    index = json_bytes({"schema": STAGING_SCHEMA, "trade_date": day, "capture_mode": REAL_CAPTURE,
+                        "capture_owner": "isolated-test-original", "sources": {role: {"path": name, "sha256": digest}},
+                        **SAFE})
+    pin = sha256(index).hexdigest()
+    (staged / f"{pin}.json").write_bytes(index)
+    return pin
+
+
+def admit_d1(owner, day, observed, authority):
+    role = "pool/d1"
+    raw = json_bytes({"trade_date": day, "role": role, "capture_mode": REAL_CAPTURE, "d1_preparation": True,
+                      "observed_at": observed.isoformat(), "source_timestamp": AVAILABLE,
+                      "native_d1_inputs": authority, **SAFE})
+    digest = sha256(raw).hexdigest()
+    relative = f"inbox/payloads/{digest}.json"
+    payload = owner.inputs / day / relative
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    payload.write_bytes(raw)
+    drop = json_bytes({"schema": "v4.native_workflow_input_drop.v1", "trade_date": day,
+                       "exported_at": observed.isoformat(), "capture_owner": "isolated-test-original",
+                       "sources": {role: {"path": relative, "sha256": digest}}, **SAFE})
+    pin = sha256(drop).hexdigest()
+    (owner.inputs / day / "inbox" / f"{pin}.json").write_bytes(drop)
+    return owner.admit_input_drop(day, pin, asof=observed, prepare_d1=True)
+
+
+def test_actual_owner_evening_review_formal_delivery_freeze(capture_home, pinned_calendar):
+    cfg = config(capture_home)
+    owner = WorkflowOwner(cfg)
+    asof = [at(PRIOR, "19:00")]
+    ledger = PlanLedger(cfg.data_dir / "plan-fixture")
+    authority = binding()
+    authority["calendars"] = {
+        "A": next_market_session_binding(PRIOR, "A", pinned_calendar),
+        "HK": next_market_session_binding(PRIOR, "HK_CONNECT", pinned_calendar),
+    }
+    assert admit_d1(owner, TARGET, asof[0], authority)["status"] == "ADMITTED"
+    bindings = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: asof[0], ledger=ledger)
+    dispatch = PlanDispatcher(ledger, clock=lambda: asof[0], release_sha256=RELEASE,
+                              resolve_source=bindings.resolve_source, owners=bindings.tasks)
+    initial = dispatch.tick()["events"][f"{PRIOR}/fixed:1900:evening"]
+    base = owner.publications.read(TARGET, "pool", "d1")
+    assert initial["status"] == "PARTIAL"
+    assert base["execution_mode"] == PREPARED_MODE and base["payload"]["calendar_sha256"] == pinned_calendar.sha256
+    assert set(base["payload"]["pools"]) >= {"a_share_main_pool", "hk_connect_pool"}
+    assert f"native:pool/d1:{TARGET}:{base['publication_id']}" in initial["refs"]
+
+    asof[0] = at(PRIOR, "21:15")
+    stage_drop(owner, PRIOR, "review/close", {
+        "observed_at": asof[0].isoformat(), "source_timestamp": asof[0].isoformat(),
+        "review": {"trade_date": PRIOR, "status": "READY", **SAFE},
+    })
+    closing = dispatch.tick()["events"][f"{PRIOR}/fixed:2115:review"]
+    review = owner.publications.read(PRIOR, "review", "close")
+    base = owner.publications.read(TARGET, "pool", "d1")
+    assert review["execution_mode"] == "NATURAL" and review["publication_id"] != base["publication_id"]
+    assert closing["status"] == "PARTIAL"
+    assert f"native:review/close:{PRIOR}:{review['publication_id']}" in closing["refs"]
+    assert f"native:pool/d1:{TARGET}:{base['publication_id']}" in closing["refs"]
+
+    asof[0] = at(TARGET, "08:10")
+    delivery = dispatch.tick()["events"][f"{TARGET}/fixed:0810:formal_preopen_publish"]
+    assert delivery["status"] == "PARTIAL"
+    formal = owner.publications.read(TARGET, "preopen", "0810")
+    assert formal["payload"]["refs"]["d1"] == base["publication_id"]
+    assert formal["payload"]["refs"][f"review/{PRIOR}"] == review["publication_id"]
+    assert "PREOPEN_MARKET_CONTEXT_UNBOUND" in formal["payload"]["cannot_confirm"]
+    assert owner.product_status(formal) == "PARTIAL"
+
+    asof[0] = at(TARGET, "08:50")
+    freeze = dispatch.tick()["events"][f"{TARGET}/fixed:0850:preopen_pool_freeze"]
+    frozen = owner.publications.read(TARGET, "preopen", "0850")
+    assert freeze["status"] == "PARTIAL"
+    assert frozen["payload"]["refs"]["d1"] == base["publication_id"]
+    assert frozen["payload"]["refs"]["formal_delivery"] == formal["publication_id"]
+    assert frozen["publication_id"] != formal["publication_id"]
+
+
+def test_holiday_split_and_unbound_pool_is_not_manufactured(capture_home, pinned_calendar):
+    cfg = config(capture_home)
+    day = "2026-12-24"
+    now = at(day, "19:00")
+    ledger = PlanLedger(cfg.data_dir / "plan-fixture")
+    bindings = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: now, ledger=ledger)
+    dispatch = PlanDispatcher(ledger, clock=lambda: now, release_sha256=RELEASE,
+                              resolve_source=bindings.resolve_source, owners=bindings.tasks)
+    key = "fixed:1900:evening"
+    run = dispatch.tick()["events"][f"{day}/{key}"]
+    assert run["status"] == "FAILED"
+    scopes = ledger.read(day)["events"][key]["attempts"][0]["session_scopes"]
+    assert scopes == [
+        {"market": "A", "source_session": day, "observation_date": "2026-12-25"},
+        {"market": "HK_CONNECT", "source_session": day, "observation_date": "2026-12-28"},
+    ]
+    assert not WorkflowOwner(cfg).publications.dates_for("pool", "d1")
+
+
+@pytest.mark.parametrize(("case", "recover"), [("complete", False), ("complete", True), ("snapshot", False)])
+def test_stage7_carry_is_independent_uses_original_and_preserves_main(capture_home, pinned_calendar, case, recover):
+    cfg = config(capture_home)
+    owner = WorkflowOwner(cfg)
+    source_sha = _admit_stage(owner, case)
+    asof = [at(STAGE_DAY, "15:00")]
+    ledger = PlanLedger(cfg.data_dir / "plan-fixture")
+    ledger.register(STAGE_DAY, plan_for_date(STAGE_DAY), at=asof[0])
+    primary = "fixed:1500:main_stage7"
+    attempt = ledger.claim(STAGE_DAY, primary, at=asof[0], release_sha256=RELEASE)
+    published_at = datetime.fromisoformat(f"{STAGE_DAY}T15:00:56+08:00")
+    output = owner.run_date(STAGE_DAY, asof=published_at, scheduled_for=asof[0], mode="NATURAL",
+                            run_id=attempt["attempt_id"], roles=frozenset({ROLE}), defer_stage7_carry=True)
+    record = owner.publications.read(STAGE_DAY, "stage", "STAGE_1445_1500")
+    assert output["publications"][0]["publication_id"] == record["publication_id"]
+    primary_status = "DONE" if owner.product_status(record) in {"READY", "READY_EMPTY"} else "PARTIAL"
+    ledger.complete(STAGE_DAY, primary, attempt["attempt_id"], at=published_at, status=primary_status,
+                    refs=(f"native:{ROLE}:{record['publication_id']}",),
+                    capture=CaptureEvidence(source_sha, at(STAGE_DAY, "14:59")))
+    assert owner.publications.read(CARRY_TARGET, "pool", "d1_stage7") is None
+
+    asof[0] = at(STAGE_DAY, "15:05" if recover else "15:02")
+    bindings = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: asof[0], ledger=ledger)
+    dispatch = PlanDispatcher(ledger, clock=lambda: asof[0], release_sha256=RELEASE,
+                              resolve_source=bindings.resolve_source, owners=bindings.tasks)
+    carry_key = "dynamic:stage7_carry:close-stage"
+    if recover:
+        ledger.reconcile(STAGE_DAY, at=asof[0])
+        ledger.recover(STAGE_DAY, carry_key, at=asof[0], evidence=RecoveryInput(
+            STAGE_DAY, carry_key, record["publication_id"], asof[0]))
+    carry = dispatch.tick()["events"][f"{STAGE_DAY}/{carry_key}"]
+    assert ledger.read(STAGE_DAY)["events"][primary]["state"] == primary_status
+    assert carry["execution_mode"] == ("RECOVERY" if recover else "NATURAL")
+    assert owner.publications.read(STAGE_DAY, "stage", "STAGE_1445_1500") == record
+    if case == "snapshot":
+        assert carry["status"] == "FAILED"
+        assert owner.publications.read(CARRY_TARGET, "pool", "d1_stage7") is None
+    else:
+        assert carry["status"] == "DONE"
+        saved = owner.publications.read(CARRY_TARGET, "pool", "d1_stage7")
+        assert saved["execution_mode"] == PREPARED_MODE
+        assert saved["payload"]["stage_publication_id"] == record["publication_id"]
+        rerun = owner.carry_stage7(STAGE_DAY, stage_publication_id=record["publication_id"],
+                                   asof=at(STAGE_DAY, "17:00"), calendar=pinned_calendar)
+        assert rerun["publication_id"] == saved["publication_id"]
+    with pytest.raises(ValueError, match="TARGET_FREEZE_PASSED"):
+        owner.carry_stage7(STAGE_DAY, stage_publication_id=record["publication_id"],
+                            asof=at(CARRY_TARGET, "09:25"), calendar=pinned_calendar)

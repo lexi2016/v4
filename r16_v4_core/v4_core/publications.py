@@ -1,20 +1,33 @@
-"""Immutable native owner products indexed by date, kind and logical slot."""
+"""Immutable native owner products committed through a shared manifest."""
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from hashlib import sha256
-import json
 from pathlib import Path
-import re
 
+from v4_core.composite_manifest import (
+    PUBLICATION_KEY, CompositeManifests, CompositeSnapshot, PublicationUnavailable, read_json_file,
+)
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workflows import EXECUTION_MODES, NATIVE_OWNER, PRODUCTS, SAFE, SHA256, aware_timestamp, timestamp
 from v4_core.runner.native_d1 import PREPARED_MODE, STAGE7_CARRY_SCHEMA
-from v4_core.runner.state import json_bytes, publish_json, writer_lease
-
-_KEY = re.compile(r"[a-zA-Z0-9_-]{1,80}")
-_LIMIT = 64 * 1024 * 1024
+from v4_core.runner.state import json_bytes, publish_json
 
 
-class PublicationUnavailable(ValueError):
-    pass
+@dataclass
+class PublicationCommit:
+    publication_id: str | None
+
+
+@dataclass
+class _Transaction:
+    root: Path
+    base: CompositeSnapshot | None
+    initial: dict[str, str]
+    references: dict[str, str]
+
+
+_TRANSACTION = ContextVar("native_publication_transaction", default=None)
 
 
 def _publication_instant(value, day, kind, slot, mode, payload):
@@ -34,36 +47,123 @@ def _publication_instant(value, day, kind, slot, mode, payload):
     return timestamp(value, day)
 
 
-def read_json_file(root: Path, relative: Path) -> tuple[dict, str]:
-    path = root / relative
-    if path.resolve() != path or not path.is_relative_to(root) or not path.is_file():
-        raise PublicationUnavailable("NATIVE_EVIDENCE_PATH_UNAVAILABLE")
-    with path.open("rb") as handle:
-        raw = handle.read(_LIMIT + 1)
-    if len(raw) > _LIMIT:
-        raise PublicationUnavailable("NATIVE_EVIDENCE_TOO_LARGE")
-    payload = json.loads(raw)
-    if not isinstance(payload, dict):
-        raise PublicationUnavailable("NATIVE_EVIDENCE_NOT_OBJECT")
-    return payload, sha256(raw).hexdigest()
-
-
 class NativePublications:
     def __init__(self, data_dir: Path, logs_dir: Path):
         self.root = data_dir.resolve()
         self.logs = logs_dir.resolve()
+        self.manifests = CompositeManifests(self.root, self.logs)
 
     @staticmethod
     def _scope(day: str, kind: str, slot: str) -> Path:
-        if kind not in PRODUCTS or not _KEY.fullmatch(slot):
+        if kind not in PRODUCTS or not PUBLICATION_KEY.fullmatch(slot):
             raise ValueError("NATIVE_PUBLICATION_SCOPE_INVALID")
         return Path("publications") / trade_date(day) / kind / slot
 
+    def _transaction(self) -> _Transaction | None:
+        active = _TRANSACTION.get()
+        return active if active is not None and active.root == self.root else None
+
+    def _legacy_pin(self, scope: Path) -> str | None:
+        pointer = self.root / scope / "active.json"
+        if not pointer.exists() and not pointer.is_symlink():
+            return None
+        payload, _ = read_json_file(self.root, pointer)
+        digest = payload.get("publication_id")
+        if set(payload) != {"publication_id"} or not self._read_record(scope, digest):
+            raise PublicationUnavailable("ACTIVE_NATIVE_PUBLICATION_BINDING_INVALID")
+        return digest
+
+    def _legacy_refs(self, day: str | None = None) -> dict[str, str]:
+        """Read verified current bindings from a pre-manifest release for migration."""
+        root = self.root / "publications"
+        if root.resolve() != root:
+            raise PublicationUnavailable("NATIVE_PUBLICATION_READ_ESCAPES_ROOT")
+        if not root.exists():
+            return {}
+        partitions = [root / day] if day is not None else sorted(root.iterdir())
+        refs = {}
+        for partition in partitions:
+            try:
+                matching = trade_date(partition.name) == partition.name
+            except ValueError:
+                continue
+            if not matching or not partition.is_dir():
+                continue
+            for kind in sorted(PRODUCTS):
+                directory = partition / kind
+                if directory.resolve() != directory:
+                    raise PublicationUnavailable("NATIVE_PUBLICATION_READ_ESCAPES_ROOT")
+                if not directory.is_dir():
+                    continue
+                for subdir in sorted(directory.iterdir()):
+                    if not PUBLICATION_KEY.fullmatch(subdir.name):
+                        continue
+                    scope = self._scope(partition.name, kind, subdir.name)
+                    if digest := self._legacy_pin(scope):
+                        refs[scope.relative_to("publications").as_posix()] = digest
+        return refs
+
+    @contextmanager
+    def transaction(self, *, migrate_legacy: bool = False):
+        """Bind a producer batch to one starting commit and one final pointer move."""
+        if _TRANSACTION.get() is not None:
+            raise PublicationUnavailable("NATIVE_PUBLICATION_NESTED_TRANSACTION")
+        head = self.manifests.active()
+        initial = dict(head.references) if head else self._legacy_refs()
+        state = _Transaction(self.root, head, initial, dict(initial))
+        result = PublicationCommit(head.publication_id if head else None)
+        token = _TRANSACTION.set(state)
+        try:
+            yield result
+            if state.references != state.initial or (migrate_legacy and head is None and initial):
+                committed = self.manifests.commit(head, state.references,
+                                                 verify_bootstrap=lambda: self._legacy_refs() == initial)
+                result.publication_id = committed.publication_id
+        finally:
+            _TRANSACTION.reset(token)
+
+    def records(self, day: str, *, publication_id: str | None = None) -> tuple[str | None, list[dict]]:
+        head, records = self.snapshot_records(day, publication_id=publication_id)
+        return head.publication_id if head else None, records
+
+    def snapshot_records(self, day: str, *, publication_id: str | None = None) -> tuple[CompositeSnapshot | None, list[dict]]:
+        """Read every product for a date through one committed manifest pin."""
+        day = trade_date(day)
+        head = self.manifests.resolve(publication_id) if publication_id is not None else self.manifests.active()
+        refs = head.references if head else self._legacy_refs(day)
+        records = []
+        for key, digest in sorted(refs.items()):
+            if not key.startswith(day + "/"):
+                continue
+            value = self._read_record(Path("publications") / key, digest)
+            if value is None:
+                raise PublicationUnavailable("NATIVE_COMPOSITE_PRODUCT_INVALID")
+            records.append(value)
+        if publication_id is not None and not records:
+            raise PublicationUnavailable("NATIVE_COMPOSITE_DATE_UNBOUND")
+        return head, records
+
+    def read_pinned(self, snapshot: CompositeSnapshot, day: str, kind: str, slot: str) -> dict | None:
+        """Read only the owner currently bound inside an already captured commit."""
+        scope = self._scope(day, kind, slot)
+        digest = snapshot.references.get(scope.relative_to("publications").as_posix())
+        if digest is None:
+            return None
+        if (record := self._read_record(scope, digest)) is None:
+            raise PublicationUnavailable("NATIVE_COMPOSITE_PRODUCT_INVALID")
+        return record
+
     def publish(self, day: str, kind: str, slot: str, payload: dict, *, input_sha256: str,
                 observed_at: str, mode: str, run_id: str, executed_at: str | None = None) -> dict:
+        state = self._transaction()
+        if state is None:
+            with self.transaction():
+                return self.publish(day, kind, slot, payload, input_sha256=input_sha256, observed_at=observed_at,
+                                    mode=mode, run_id=run_id, executed_at=executed_at)
         day = trade_date(day)
         scope = self._scope(day, kind, slot)
-        if not SHA256.fullmatch(input_sha256) or not _KEY.fullmatch(run_id):
+        key = scope.relative_to("publications").as_posix()
+        if not SHA256.fullmatch(input_sha256) or not PUBLICATION_KEY.fullmatch(run_id):
             raise ValueError("NATIVE_PUBLICATION_PROVENANCE_INVALID")
         moment = _publication_instant(observed_at, day, kind, slot, mode, payload)
         base = {
@@ -78,50 +178,45 @@ class NativePublications:
             base["executed_at"] = execution.isoformat()
         digest = sha256(json_bytes(base)).hexdigest()
         record = {**base, "publication_id": digest}
-        pointer = self.root / scope / "active.json"
-        if pointer.resolve() != pointer:
-            raise PublicationUnavailable("NATIVE_PUBLICATION_WRITE_ESCAPES_ROOT")
-        with writer_lease(pointer.parent, self.logs, f"publication-{day}-{kind}-{slot}"):
-            current = self.read(day, kind, slot)
-            if current is None and pointer.exists():
+        if current_id := state.references.get(key):
+            current = self._read_record(scope, current_id)
+            if current is None:
                 raise PublicationUnavailable("ACTIVE_NATIVE_PUBLICATION_BINDING_INVALID")
-            if current:
-                old_time = _publication_instant(current["observed_at"], day, kind, slot,
-                                                current["execution_mode"], current["payload"])
-                if (current["input_sha256"] == input_sha256 and current["payload"] == payload
-                        and current["execution_mode"] == mode):
-                    return current
-                if old_time > moment or (mode != "NATURAL" and current["execution_mode"] == "NATURAL"):
-                    return current
-            immutable = self.root / scope / f"{digest}.json"
-            if immutable.resolve() != immutable or pointer.resolve() != pointer:
-                raise PublicationUnavailable("NATIVE_PUBLICATION_WRITE_ESCAPES_ROOT")
-            if immutable.exists():
-                existing = self.read(day, kind, slot, publication_id=digest)
-                if existing != record:
-                    raise PublicationUnavailable("NATIVE_PUBLICATION_COLLISION")
-            else:
-                publish_json(immutable, record)
-            publish_json(pointer, {"publication_id": digest})
+            old_time = _publication_instant(current["observed_at"], day, kind, slot,
+                                            current["execution_mode"], current["payload"])
+            if (current["input_sha256"] == input_sha256 and current["payload"] == payload
+                    and current["execution_mode"] == mode):
+                return current
+            if old_time > moment or (mode != "NATURAL" and current["execution_mode"] == "NATURAL"):
+                return current
+            if state.initial.get(key) != current_id:
+                raise PublicationUnavailable("NATIVE_COMPOSITE_DUPLICATE_SCOPE")
+        immutable = self.root / scope / f"{digest}.json"
+        if immutable.resolve() != immutable:
+            raise PublicationUnavailable("NATIVE_PUBLICATION_WRITE_ESCAPES_ROOT")
+        if immutable.exists():
+            if self._read_record(scope, digest) != record:
+                raise PublicationUnavailable("NATIVE_PUBLICATION_COLLISION")
+        else:
+            publish_json(immutable, record)
+        state.references[key] = digest
         return record
 
-    def read(self, day: str, kind: str, slot: str, *, publication_id: str | None = None) -> dict | None:
-        scope = self._scope(day, kind, slot)
+    def _read_record(self, scope: Path, publication_id: str | None) -> dict | None:
+        _, day, kind, slot = scope.parts
         try:
-            if publication_id is None:
-                pointer, _ = read_json_file(self.root, scope / "active.json")
-                publication_id = pointer.get("publication_id")
             if not isinstance(publication_id, str) or not SHA256.fullmatch(publication_id):
                 return None
-            record, _ = read_json_file(self.root, scope / f"{publication_id}.json")
+            record, file_sha = read_json_file(self.root, scope / f"{publication_id}.json")
             fields = {key: value for key, value in record.items() if key != "publication_id"}
             if (record.get("publication_id") != publication_id
                     or sha256(json_bytes(fields)).hexdigest() != publication_id
+                    or sha256(json_bytes(record)).hexdigest() != file_sha
                     or record.get("schema") != "v4.native_publication.v1"
                     or record.get("producer") != NATIVE_OWNER
                     or record.get("trade_date") != trade_date(day)
                     or record.get("kind") != kind or record.get("slot") != slot
-                    or any(record.get(key) != value for key, value in SAFE.items())):
+                    or any(record.get(key) is not value for key, value in SAFE.items())):
                 return None
             _publication_instant(record.get("observed_at"), trade_date(day), kind, slot,
                                  record.get("execution_mode"), record.get("payload"))
@@ -129,23 +224,42 @@ class NativePublications:
         except (OSError, ValueError, TypeError, AttributeError):
             return None
 
+    def read(self, day: str, kind: str, slot: str, *, publication_id: str | None = None) -> dict | None:
+        scope = self._scope(day, kind, slot)
+        key = scope.relative_to("publications").as_posix()
+        state = self._transaction()
+        try:
+            head = state.base if state else self.manifests.active()
+            if state:
+                current = state.references.get(key)
+            elif head:
+                current = head.references.get(key)
+            else:
+                current = self._legacy_pin(scope)
+            if publication_id is None or publication_id == current:
+                return self._read_record(scope, current)
+            if head and any(item.references.get(key) == publication_id for item in self.manifests.history(head)):
+                return self._read_record(scope, publication_id)
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+        return None
+
     def dates_for(self, kind: str, slot: str) -> list[str]:
-        root = self.root / "publications"
-        if root.resolve() != root or not root.is_dir():
-            return []
-        days = []
-        for partition in root.iterdir():
-            try:
-                day = trade_date(partition.name)
-            except ValueError:
-                continue
-            pointer = self.root / self._scope(day, kind, slot) / "active.json"
-            if partition.name == day and pointer.resolve() == pointer and pointer.is_file():
-                days.append(day)
-        return sorted(days, reverse=True)
+        _, _, kind, slot = self._scope("2000-01-01", kind, slot).parts
+        suffix = f"/{kind}/{slot}"
+        return sorted((key.split("/", 1)[0] for key in self._refs() if key.endswith(suffix)), reverse=True)
 
     def slots(self, day: str, kind: str) -> list[str]:
-        path = self.root / self._scope(day, kind, "_").parent
-        if path.resolve() != path or not path.is_dir():
-            return []
-        return sorted(item.name for item in path.iterdir() if _KEY.fullmatch(item.name) and item.is_dir())
+        day = trade_date(day)
+        prefix = self._scope(day, kind, "_").parent.relative_to("publications").as_posix() + "/"
+        return sorted(key[len(prefix):] for key in self._refs(day) if key.startswith(prefix))
+
+    def _refs(self, day: str | None = None):
+        state = self._transaction()
+        if state:
+            return state.references
+        try:
+            head = self.manifests.active()
+            return head.references if head else self._legacy_refs(day)
+        except (OSError, ValueError, TypeError):
+            return {}

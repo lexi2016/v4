@@ -1,14 +1,14 @@
 """Pure V4 Stage Selection & Preselection Pools router (Domain 2: 阶段选股域, 11 routes, strict UI validator parity)."""
 from __future__ import annotations
 
-from datetime import date as dt_date
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 
 from v4_core.api.default_ui import default_ui_pool_payload
 from v4_core.api.workflows import stock_symbol, workflow_reads
-from v4_core.contracts.workflows import STAGE_CLOCKS
+from v4_core.contracts.http_v1 import InvalidStageEnvelope, stage_timeline_summary_v1
+from v4_core.contracts.workflows import STAGE_CLOCKS, shanghai_request_date
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.publication_index import SLICE_STAGE
 from v4_core.runner.cache_lanes import STAGE7_ID, read_stage7
@@ -263,18 +263,24 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
         limit: int = Query(default=200, ge=1),
         offset: int = Query(default=0, ge=0),
         page: int = Query(default=1, ge=1),
+        publication_id: str | None = Query(default=None),
     ):
+        composite = native and publication_index.native.manifests.claimed()
         if date:
             req_date = date
+        elif composite:
+            req_date = shanghai_request_date().isoformat()
         else:
             dates = store.list_run_dates()
-            req_date = normalize_compact_date(dates[0]) if dates else dt_date.today().strftime("%Y%m%d")
+            req_date = normalize_compact_date(dates[0]) if dates else shanghai_request_date().strftime("%Y%m%d")
 
         if native:
-            reads = workflow_reads(publication_index, req_date)
+            reads = workflow_reads(publication_index, req_date, publication_id)
             result = reads.pools(limit=limit, offset=offset, page=page)
             if result is not None:
                 return default_ui_pool_payload(result) if default_ui_compat else result
+        if publication_id is not None or composite:
+            raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
         raw_rows = store.get_preselection_pools(req_date)
         grouped: dict[str, list[dict[str, Any]]] = {}
         unified: list[dict[str, Any]] = []
@@ -389,7 +395,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
         source_date: str | None = Query(default=None),
         publication_id: str | None = Query(default=None),
     ):
-        target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else dt_date.today().strftime("%Y%m%d"))
+        target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
         if native and not backfill_run_id and (source_date is None or request_day(source_date) == request_day(target_date)):
             if stage is not None and stage not in STAGE_CLOCKS:
                 raise HTTPException(422, "UNKNOWN_STAGE")
@@ -430,37 +436,55 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
         date: str | None = Query(default=None),
         stages: str | None = Query(default=None),
     ):
-        target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else dt_date.today().strftime("%Y%m%d"))
+        target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
+        target_date = request_day(target_date).replace("-", "")
         stage_list = [s.strip() for s in (stages or "").split(",") if s.strip()] or list(STAGE_IDS)
+        if any(stage_id not in STAGE_IDS and stage_id not in STAGE_CLOCKS for stage_id in stage_list):
+            raise HTTPException(422, "UNKNOWN_STAGE")
         reads = publication_reads(publication_index, target_date) if SLICE_STAGE in stage_list else None
         workflow = workflow_reads(publication_index, target_date) if native else None
-        results = [
-            {"date": target_date, "trade_date": target_date, "stage": st,
-             "payload": workflow.stage(st) if workflow and st in STAGE_CLOCKS
-             else reads.stage(None, 50) if reads and st == SLICE_STAGE
-             else _build_stage_payload(store, target_date, st, None, 50)}
-            for st in stage_list
-        ]
-        summaries = {}
-        for result in results:
-            payload = result["payload"]
-            summaries[result["stage"]] = {
-                "trade_date": target_date,
-                "stage": payload["stage"],
-                "status": payload["status"],
-                "selected_a_rows": payload["selected_a_rows"],
-                "selected_hk_rows": payload["selected_hk_rows"],
-                "markets": {
-                    market: {key: value for key, value in summary.items() if key != "rows"}
-                    for market, summary in payload["markets"].items()
-                },
-            }
+        results, summaries = [], {}
+        for stage_id in stage_list:
+            bound = bool((workflow and stage_id in STAGE_CLOCKS) or (reads and stage_id == SLICE_STAGE))
+            try:
+                if workflow and stage_id in STAGE_CLOCKS:
+                    payload = workflow.stage(stage_id)
+                elif reads and stage_id == SLICE_STAGE:
+                    payload = reads.stage(None, 50)
+                else:
+                    payload = _build_stage_payload(store, target_date, stage_id, None, 50)
+                summary = stage_timeline_summary_v1(payload)
+            except (EvidenceError, InvalidStageEnvelope, KeyError):
+                # Refuse the bad slot without replacing its authority with another reader.
+                payload = {
+                    "schema_version": "v4.stage_workbench.v1", "date": target_date,
+                    "trade_date": target_date, "stage_id": stage_id, "target_date": target_date,
+                    "stage": {**_stage_definition(stage_id), "status": "CANNOT_CONFIRM",
+                              "display_status": "CANNOT_CONFIRM"},
+                    "status": "CANNOT_CONFIRM", "selected_a_rows": 0, "selected_hk_rows": None,
+                    "markets": {}, "unified_rows": [], "rows": [], "items": [], "count": 0,
+                    "RESEARCH_ONLY": True, "write_performed": False, "production_allowed": False,
+                    "buy_gate_updated": False, "orders_sent": False, "execution_verified": False,
+                    "natural_verified": False,
+                    "execution_evidence": {"status": "CANNOT_CONFIRM", "trade_date": target_date,
+                                           "stage_id": stage_id, "execution_verified": False,
+                                           "natural_verified": False, "write_performed": False,
+                                           "cannot_confirm": ["STAGE_EVIDENCE_UNAVAILABLE"]},
+                }
+                summary = stage_timeline_summary_v1(payload)
+            if not bound:
+                # The legacy timeline never projected display-only execution metadata.
+                summary.pop("execution_evidence", None)
+            summaries[stage_id] = summary
+            results.append({"date": target_date, "trade_date": target_date, "stage": stage_id, "payload": payload})
         states = {summary["status"] for summary in summaries.values()}
         status = "CANNOT_CONFIRM"
         if "PARTIAL" in states or "PARTIAL_WITH_ROWS" in states:
             status = "PARTIAL"
         elif "OBSERVATION_UNVERIFIED" in states:
             status = "OBSERVATION_UNVERIFIED"
+        elif states & {"READY", "READY_EMPTY"}:
+            status = "PARTIAL" if "CANNOT_CONFIRM" in states else "READY" if "READY" in states else "READY_EMPTY"
         return {
             "schema_version": "v4.stage_timeline_batch.v1",
             "date": target_date,
@@ -484,7 +508,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
         stage: str | None = Query(default=None),
         force: bool = Query(default=False),
     ):
-        target_date = date or dt_date.today().strftime("%Y%m%d")
+        target_date = date or shanghai_request_date().strftime("%Y%m%d")
         target_stage = stage or "STAGE_0930_0935"
         existing = store.get_stage_selections(target_date, stage=target_stage)
         refs = {row["execution_ref"] for row in existing if row.get("execution_ref")}
@@ -514,7 +538,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
                 date=date, stage=stage, market=market, limit=limit,
                 backfill_run_id=None, source_date=None, publication_id=None,
             )
-        target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else dt_date.today().strftime("%Y%m%d"))
+        target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
         return _build_stage_payload(store, target_date, stage, market, limit)
 
     @router.get("/stage-center/selection")
@@ -528,7 +552,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
                 date=date, stage=stage, market=None, limit=limit,
                 backfill_run_id=None, source_date=None, publication_id=None,
             )
-        target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else dt_date.today().strftime("%Y%m%d"))
+        target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
         return _build_stage_payload(store, target_date, stage, None, limit)
 
     @router.post("/stage-center/selection/ensure")
@@ -545,7 +569,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
         symbol: str | None = Query(default=None),
         candidate_source_date: str | None = Query(default=None),
     ):
-        target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else dt_date.today().strftime("%Y%m%d"))
+        target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
         rows = store.get_stage_selections(target_date, stage="STAGE_0930_0935")
         if symbol:
             canon = normalize_symbol(symbol)

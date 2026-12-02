@@ -4,6 +4,7 @@ from typing import Any
 
 from v4_core.publication_index import SLICE_STAGE, Publication
 from v4_core.contracts.workflows import STAGE_CLOCKS
+from v4_core.contracts.http_v1 import stage_a_count_v1
 from v4_core.read_models.report_roles import canonical_title_code, project_report_roles
 from v4_core.runner.live_research_owner import SAFETY, STOCK, ZONE, canonical
 
@@ -140,7 +141,8 @@ class VerticalReads:
             "data_completeness": "PARTIAL" if status == "PARTIAL_WITH_ROWS" else status,
             "markets": groups, "market_summaries": groups,
             "selection_markets": {_ALIASES[key]: group for key, group in groups.items()},
-            "selected_a_rows": totals.get("A"), "selected_hk_rows": totals.get("HK"), "selected_total_rows": total,
+            "selected_a_rows": stage_a_count_v1(totals.get("A")), "selected_hk_rows": totals.get("HK"),
+            "selected_total_rows": total,
             "count": len(visible), "unified_rows": visible, "rows": visible, "items": visible,
             "execution_evidence": {"status": "SOURCE_BOUND" if self.markets else "CANNOT_CONFIRM",
                                    "trade_date": self.compact, "stage_id": self.stage_id, **_DISPLAY_ONLY, **_PUBLIC_READ,

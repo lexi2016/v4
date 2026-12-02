@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import RLock
 
 from v4_core.contracts.publication import PublicationState, SLICE_STAGE, trade_date
+from v4_core.composite_manifest import CompositeSnapshot
 from v4_core.contracts.workflows import PRODUCTS, STAGE_CLOCKS
 from v4_core.publications import NativePublications
 from v4_core.runner.evidence import EvidenceError
@@ -41,6 +42,7 @@ class Publication:
     gaps: tuple[str, ...]
     owned_stages: dict = field(default_factory=dict)
     owned: dict = field(default_factory=dict)
+    composite_snapshot: CompositeSnapshot | None = None
 
     def provenance(self) -> dict:
         return {
@@ -71,7 +73,7 @@ class PublicationIndex:
         except ValueError:
             return False
         if not self.reference:
-            return self._has_owned(day)
+            return self.native.manifests.claimed() or self._has_owned(day)
         # Isolated exact partitions control admission; a broken claimed
         # publication must fail closed instead of falling into legacy reads.
         return any(self._journal(day, journal).exists() or (self.data / self._window(day, namespace)).exists()
@@ -171,6 +173,12 @@ class PublicationIndex:
 
     def resolve(self, value: str, *, publication_id: str | None = None) -> Publication:
         day = trade_date(value)
+        if not self.reference:
+            try:
+                snapshot, records = self.native.snapshot_records(day, publication_id=publication_id)
+            except _FAILURE as exc:
+                raise KeyError("PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE") from exc
+            return self._resolve_owned(day, records, snapshot)
         with self._lock:
             if publication_id:
                 existing = self._seen.get(publication_id)
@@ -189,8 +197,6 @@ class PublicationIndex:
         return any(self.native.slots(day, kind) for kind in PRODUCTS)
 
     def _resolve(self, day):
-        if not self.reference:
-            return self._resolve_owned(day)
         markets, entries, mode, stage_gaps = self._stage(day)
         research_root, news_root = self.research_roots
         research = owner_read(read_hourly_publication, research_root, day, self.clock().astimezone(ZONE))
@@ -236,13 +242,13 @@ class PublicationIndex:
         return Publication(digest, day, entries, markets, research, news, names, state, tuple(gaps))
 
 
-    def _resolve_owned(self, day: str) -> Publication:
+    def _resolve_owned(self, day: str, records: list[dict], snapshot: CompositeSnapshot | None) -> Publication:
         entries, owned, stages = {}, {}, {}
+        by_kind = {kind: [] for kind in PRODUCTS}
+        for record in records:
+            by_kind[record["kind"]].append(record)
         for kind in sorted(PRODUCTS):
-            partitions = [
-                record for slot in self.native.slots(day, kind)
-                if (record := self.native.read(day, kind, slot))
-            ]
+            partitions = by_kind[kind]
             owned[kind] = {record["slot"]: record for record in partitions}
             for record in partitions:
                 slot = record["slot"]
@@ -287,12 +293,13 @@ class PublicationIndex:
             ("pool", "NATIVE_PRESELECTION_UNAVAILABLE"), ("manager", "NATIVE_MANAGER_PUBLICATION_UNAVAILABLE"),
             ("review", "NATIVE_REVIEW_PUBLICATION_UNAVAILABLE"),
         ) if not owned[lane])
-        digest = canonical({"schema": "v4.research_publication.v1", "trade_date": day, "index": entries, "gaps": gaps})
+        digest = snapshot.publication_id if snapshot else canonical(
+            {"schema": "v4.research_publication.v1", "trade_date": day, "index": entries, "gaps": gaps})
         selection = stages.get(SLICE_STAGE, {})
         mode = entries.get(f"stage/{SLICE_STAGE}", {}).get("execution_mode")
         state = PublicationState("PARTIAL" if entries else "CANNOT_CONFIRM", bool(entries), mode,
                                  "WATCH_ONLY" if stages else "RESEARCH_ONLY")
-        return Publication(digest, day, entries, selection, research, news, names, state, gaps, stages, owned)
+        return Publication(digest, day, entries, selection, research, news, names, state, gaps, stages, owned, snapshot)
 
 
 def _native_research(records: dict) -> tuple[tuple | None, dict | None]:

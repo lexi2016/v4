@@ -58,14 +58,15 @@ def _observed_metric(codes, truth):
             "precision_pct": len(hits) / len(codes) * 100 if codes else None}
 
 
-def bind_hk_close_observation(report: dict, index, day: str) -> dict:
+def bind_hk_close_observation(report: dict, index, day: str, *, read=None) -> dict:
+    read = read if read is not None else index.native.read
     top = report.get("close_top20") or []
     truth = {row["code"] for row in top}
     if len(top) != 20 or len(truth) != 20:
         return report
     result = dict(report)
     compact = day.replace("-", "")
-    pool = index.native.read(day, "pool", "d1")
+    pool = read(day, "pool", "d1")
     model_codes = None
     counts = {**report.get("row_counts", {}), "close_top20": len(truth)}
     if pool and (group := pool["payload"]["pools"].get("hk_connect_pool")):
@@ -84,7 +85,7 @@ def bind_hk_close_observation(report: dict, index, day: str) -> dict:
     stage_ids, run_ids, stage_inputs, stage_rows = [], [], {}, []
     expected = tuple(STAGE_CLOCKS)[:-1]
     for stage in expected:
-        record = index.native.read(day, "stage", stage)
+        record = read(day, "stage", stage)
         group = record["payload"]["markets"].get("HK") if record else None
         cutoff = timestamp(f"{day}T{STAGE_CLOCKS[stage]}:00+08:00", day)
         if (not group or group.get("data_origin") != "NATIVE_RAW_RANKED"

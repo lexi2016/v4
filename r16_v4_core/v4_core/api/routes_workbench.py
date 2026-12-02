@@ -12,6 +12,7 @@ from fastapi.responses import HTMLResponse, Response
 
 from v4_core.api.workflows import stock_symbol, workflow_reads
 from v4_core.api.workbench_formula_groups import FORMULA_LABELS, list_formula_days, read_formula_day
+from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.read_models import perfect_pattern, workbench_native
 from v4_core.read_models.a_close_review import a_close_intersections
 from v4_core.runner.slots import SIX_SLOT_DEFS
@@ -226,17 +227,47 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
     router = APIRouter(prefix="/api/v4/research", tags=["research-workbench"])
     formula_root = store.db_path.parent / "workbench_formula_groups"
     shared_pattern_root = perfect_pattern.root_path(os.environ.get(perfect_pattern.ROOT_ENV)) if default_ui_compat else None
+    native_default = default_ui_compat and publication_index is not None
+
+    def revision_unavailable(source_date):
+        return HTTPException(404, detail=f"WORKBENCH_REVISION_NOT_MATERIALIZED:{source_date}")
+
+    def composite_binding(source_date, revision=None):
+        if not native_default or not publication_index.native.manifests.claimed():
+            return None
+        if not _canonical_source_date(source_date):
+            raise revision_unavailable(source_date)
+        try:
+            return workbench_native.bind_workbench(publication_index.native, source_date, revision)
+        except PublicationUnavailable as exc:
+            raise revision_unavailable(source_date) from exc
+
+    def bound_day(binding):
+        record = binding.record
+        if record["kind"] == workbench_native.KIND:
+            return workbench_native.day_view(record, binding)
+        # A D-1 pool may verify a date without materializing formula data.
+        return {**_native_workbench_day(record, []), **binding.identity()}
+
+    def daily_product(binding, source_date):
+        if binding.record["kind"] != workbench_native.KIND:
+            raise revision_unavailable(source_date)
+        return binding.record
 
     def isolated_day(source_date, revision=None):
-        if not default_ui_compat or not _canonical_source_date(source_date):
-            return None
+        if binding := composite_binding(source_date, revision):
+            return bound_day(binding), binding
+        if not native_default or not _canonical_source_date(source_date):
+            return None, None
         real = workbench_native.read_workbench(publication_index, source_date, revision)
         if real is not None:
-            return workbench_native.day_view(real)
+            return workbench_native.day_view(real), None
         prior = publication_index.native.read(source_date, "pool", "d1", publication_id=revision)
-        return _native_workbench_day(prior, store.get_slot_executions(source_date)) if prior else None
+        return (_native_workbench_day(prior, store.get_slot_executions(source_date)) if prior else None), None
 
-    def workbench_day(source_date: str, revision: str | None):
+    def workbench_day(source_date: str, revision: str | None, binding):
+        if binding:
+            return bound_day(binding)
         if not _canonical_source_date(source_date):
             raise HTTPException(status_code=404, detail=f"WORKBENCH_DATE_NOT_MATERIALIZED:{source_date}")
         if default_ui_compat:
@@ -249,13 +280,13 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                 raise HTTPException(status_code=404, detail=f"WORKBENCH_REVISION_NOT_MATERIALIZED:{source_date}")
             return formula_day
         if revision not in (None, SQLITE_CURRENT_REVISION):
-            if default_ui_compat:
+            if native_default:
                 record = publication_index.native.read(source_date, "pool", "d1", publication_id=revision)
                 if record is not None:
                     return _native_workbench_day(record, store.get_slot_executions(source_date))
             raise HTTPException(status_code=404, detail=f"WORKBENCH_REVISION_NOT_MATERIALIZED:{source_date}")
         scores = store.get_workbench_scores(source_date)
-        if not scores and default_ui_compat and revision is None:
+        if not scores and native_default and revision is None:
             record = publication_index.native.read(source_date, "pool", "d1")
             if record is not None:
                 return _native_workbench_day(record, store.get_slot_executions(source_date))
@@ -368,36 +399,60 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             "source_close_reference": {"source_date": source_date, "basis": f"QFQ_ASOF_{compact_date}"},
         }
 
+    def pattern_publication(source_date, observation_date, binding, revision):
+        if shared_pattern_root is None:
+            return None
+        try:
+            if binding:
+                payload = binding.record["payload"]
+                expected_observation = payload.get("observation_date")
+                if (binding.record["kind"] != workbench_native.KIND or not expected_observation
+                        or (observation_date is not None and observation_date != expected_observation)):
+                    return None
+                return perfect_pattern.read_bound(shared_pattern_root, source_date, expected_observation,
+                    payload.get("perfect_pattern_binding"), payload.get("source_refs", {}).get("perfect_pattern"))
+            if revision is None:
+                return perfect_pattern.read(shared_pattern_root, source_date, observation_date)
+        except perfect_pattern.Unavailable:
+            pass
+        return None
+
+    def pattern_material(day, binding, revision):
+        close, observation = day["source_date"], day["observation_date"]
+        product = pattern_publication(close, observation, binding, revision)
+        return perfect_pattern.publication_material(close, observation, product, binding.revision if binding else revision)
+
     @router.get("/workbench/days/{source_date}")
     def get_workbench_day(source_date: str, revision: str | None = Query(default=None)):
-        day = workbench_day(source_date, revision)
-        return perfect_pattern.add_material(day, shared_pattern_root) if shared_pattern_root is not None else day
+        binding = composite_binding(source_date, revision)
+        day = workbench_day(source_date, revision, binding)
+        if shared_pattern_root is not None and day.get("source_date") and day.get("observation_date"):
+            return {**day, "materials": [*day["materials"], pattern_material(day, binding, revision)]}
+        return day
 
     if default_ui_compat:
         pattern_path = "/workbench/days/{source_date}/perfect-pattern"
 
-        def pattern_publication(source_date, observation_date=None):
-            if shared_pattern_root is not None:
-                try:
-                    return perfect_pattern.read(shared_pattern_root, source_date, observation_date)
-                except perfect_pattern.Unavailable:
-                    pass
-            return None
-
         @router.get("/workbench/perfect-pattern")
-        def get_perfect_pattern_manifest(close_date: str):
-            publication = pattern_publication(close_date)
+        def get_perfect_pattern_manifest(close_date: str, observation_date: str | None = None,
+                                         revision: str | None = None):
+            binding = composite_binding(close_date, revision)
+            publication = pattern_publication(close_date, observation_date, binding, revision)
             if publication is None:
                 return {"status": "CANNOT_CONFIRM", "reason": "PERFECT_PATTERN_EXACT_ARTIFACT_UNAVAILABLE"}
             manifest = publication["manifest"]
             return {**manifest["view"], "files": manifest["files"],
+                    **({"revision": binding.revision, "publication_version": manifest["version"]} if binding else {}),
                     "original_base": f"/api/v4/research/workbench/days/{close_date}/perfect-pattern/original"}
 
         @router.get(pattern_path, response_class=HTMLResponse)
-        def get_perfect_pattern(source_date: str, observation_date: str | None = Query(default=None)):
-            publication = pattern_publication(source_date, observation_date)
+        def get_perfect_pattern(source_date: str, observation_date: str | None = Query(default=None),
+                                revision: str | None = None):
+            binding = composite_binding(source_date, revision)
+            publication = pattern_publication(source_date, observation_date, binding, revision)
             return HTMLResponse(
-                perfect_pattern.detail_html(publication), status_code=200 if publication is not None else 404,
+                perfect_pattern.detail_html(publication, revision=binding.revision if binding else revision),
+                status_code=200 if publication is not None else 404,
                 headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                          "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"},
             )
@@ -405,10 +460,12 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         @router.get(pattern_path + "/original/{kind}")
         def get_perfect_pattern_original(
             source_date: str, kind: str, artifact_sha: str = Query(alias="sha256", pattern=r"^[0-9a-f]{64}$"),
+            revision: str | None = None,
         ):
             if kind not in perfect_pattern.ARTIFACT_LABELS:
                 raise HTTPException(status_code=404, detail="PERFECT_PATTERN_ORIGINAL_UNAVAILABLE")
-            publication = pattern_publication(source_date)
+            binding = composite_binding(source_date, revision)
+            publication = pattern_publication(source_date, None, binding, revision)
             if publication is None:
                 raise HTTPException(status_code=404, detail="PERFECT_PATTERN_ORIGINAL_UNAVAILABLE")
             ref = publication["manifest"]["files"][kind]
@@ -428,10 +485,18 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         market: str = Query(default="A"),
         limit: int = Query(default=120),
     ):
+        if native_default and not _canonical_source_date(source_date) and publication_index.native.manifests.claimed():
+            raise revision_unavailable(source_date)
         if default_ui_compat and _canonical_source_date(source_date):
             canon = stock_symbol(symbol)
             if canon.endswith(".HK"):
-                return workbench_native.native_hk_daily_chart(publication_index, source_date, canon, limit, revision)
+                try:
+                    return workbench_native.native_hk_daily_chart(publication_index, source_date, canon, limit, revision)
+                except PublicationUnavailable as exc:
+                    raise revision_unavailable(source_date) from exc
+            if binding := composite_binding(source_date, revision):
+                return workbench_native.native_daily_chart(publication_index, daily_product(binding, source_date),
+                                                          canon, limit, binding)
             record = workbench_native.read_workbench(publication_index, source_date, revision)
             if record is not None:
                 return workbench_native.native_daily_chart(publication_index, record, canon, limit)
@@ -457,6 +522,8 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         revision: str | None = Query(default=None),
         market: str = Query(default="A"),
     ):
+        if binding := composite_binding(source_date, revision):
+            return workbench_native.single_research_view(daily_product(binding, source_date), stock_symbol(symbol), binding)
         if default_ui_compat and _canonical_source_date(source_date):
             record = workbench_native.read_workbench(publication_index, source_date, revision)
             if record is not None:
@@ -543,26 +610,40 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
 
     @router.get("/workbench/days/{source_date}/charts")
     def get_workbench_charts(source_date: str, revision: str | None = Query(None)):
+        if binding := composite_binding(source_date, revision):
+            record = daily_product(binding, source_date)
+            histories = record["payload"].get("history_sha256", {})
+            charts = [{"symbol": symbol, "status": "BOUND_HISTORY_REFERENCE", "history_sha256": digest}
+                      for symbol, digest in sorted(histories.items())]
+            return {**workbench_native.day_identity(record, binding), "count": len(charts), "charts": charts}
         scores = store.get_workbench_scores(source_date)
         return {**current_lineage(source_date, scores, revision), "count": len(scores),
                 "charts": [{"symbol": score["symbol"], "status": score["status"]} for score in scores]}
 
     @router.get("/workbench/days/{source_date}/context")
     def get_workbench_context(source_date: str, revision: str | None = Query(None)):
-        if day := isolated_day(source_date, revision):
+        day, binding = isolated_day(source_date, revision)
+        if day:
             keys = ("source_date", "observation_date", "generation", "revision", "input_sha256", "numeric_manifest")
-            return workbench_native.context_view({key: day[key] for key in keys}, publication_index)
+            identity = {key: day[key] for key in keys}
+            if binding:
+                identity.update(binding.identity())
+            try:
+                return workbench_native.context_view(identity, publication_index, binding)
+            except PublicationUnavailable as exc:
+                raise revision_unavailable(source_date) from exc
         scores = store.get_workbench_scores(source_date)
         return {**current_lineage(source_date, scores, revision), "workbench_count": len(scores),
                 "slot_executions": store.get_slot_executions(source_date), "RESEARCH_ONLY": True}
 
     @router.get("/workbench/days/{source_date}/company/{symbol}")
     def get_workbench_company(source_date: str, symbol: str, revision: str | None = Query(default=None)):
-        if default_ui_compat and _canonical_source_date(source_date):
-            record = workbench_native.read_workbench(publication_index, source_date, revision)
+        binding = composite_binding(source_date, revision)
+        if binding or (default_ui_compat and _canonical_source_date(source_date)):
+            record = daily_product(binding, source_date) if binding else workbench_native.read_workbench(publication_index, source_date, revision)
             if record is not None:
                 canon = stock_symbol(symbol)
-                return {"schema": "V4_RECEIVED_COMPANY_VIEW_V1", **workbench_native.day_identity(record),
+                return {"schema": "V4_RECEIVED_COMPANY_VIEW_V1", **workbench_native.day_identity(record, binding),
                         "symbol": canon, "display_name": record["payload"]["security_names"].get(canon),
                         "status": "CANNOT_CONFIRM", "business": {}, "facts": [],
                         "cannot_confirm": ["BOUND_COMPANY_EVIDENCE_UNAVAILABLE"], **workbench_native.SAFETY_FLAGS}
@@ -582,11 +663,12 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
 
     @router.get("/workbench/days/{source_date}/f10/{symbol}")
     def get_workbench_f10(source_date: str, symbol: str, revision: str | None = Query(default=None)):
-        if default_ui_compat and _canonical_source_date(source_date):
-            record = workbench_native.read_workbench(publication_index, source_date, revision)
+        binding = composite_binding(source_date, revision)
+        if binding or (default_ui_compat and _canonical_source_date(source_date)):
+            record = daily_product(binding, source_date) if binding else workbench_native.read_workbench(publication_index, source_date, revision)
             if record is not None:
                 canon = stock_symbol(symbol)
-                return {**workbench_native.day_identity(record), "symbol": canon,
+                return {**workbench_native.day_identity(record, binding), "symbol": canon,
                         "display_name": record["payload"]["security_names"].get(canon), "status": "CANNOT_CONFIRM",
                         "f10": None, "cannot_confirm": ["BOUND_F10_EVIDENCE_UNAVAILABLE"], **workbench_native.SAFETY_FLAGS}
         if native:
@@ -612,12 +694,16 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
     @router.get("/workbench/days/{source_date}/observations")
     def get_workbench_observations(source_date: str, observation_date: str | None = Query(None),
                                    revision: str | None = Query(None)):
-        if day := isolated_day(source_date, revision):
+        day, binding = isolated_day(source_date, revision)
+        if day:
             try:
                 requested = trade_date(observation_date) if observation_date is not None else None
             except ValueError as exc:
                 raise HTTPException(422, detail="WORKBENCH_OBSERVATION_DATE_INVALID") from exc
-            return workbench_native.observations_view(day, requested, index=publication_index)
+            try:
+                return workbench_native.observations_view(day, requested, index=publication_index, binding=binding)
+            except PublicationUnavailable as exc:
+                raise revision_unavailable(source_date) from exc
         scores = store.get_workbench_scores(source_date)
         lineage = current_lineage(source_date, scores, revision)
         if observation_date is not None and observation_date.replace("-", "") != lineage["observation_date"].replace("-", ""):
@@ -628,12 +714,23 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
 
     @router.get("/workbench/days/{source_date}/projections")
     def get_workbench_projections(source_date: str, revision: str | None = Query(None)):
+        if binding := composite_binding(source_date, revision):
+            record = daily_product(binding, source_date)
+            return {**workbench_native.day_identity(record, binding), "status": "CANNOT_CONFIRM", "rows": [], "count": 0,
+                    "cannot_confirm": ["BOUND_WORKBENCH_PROJECTION_UNAVAILABLE"],
+                    **workbench_native.SAFETY_FLAGS}
         scores = store.get_workbench_scores(source_date)
         return {**current_lineage(source_date, scores, revision), "status": "READY" if scores else "EMPTY",
                 "rows": scores, "count": len(scores)}
 
     @router.get("/workbench/days/{source_date}/v192")
     def get_workbench_v192(source_date: str, revision: str | None = Query(default=None)):
+        if binding := composite_binding(source_date, revision):
+            day = bound_day(binding)
+            return {**{key: day[key] for key in ("source_date", "observation_date", "generation", "input_sha256")},
+                    **binding.identity(), "schema": "V4_WORKBENCH_V192_GROUP_V1", "group_id": "v192",
+                    "label": "v1.9.2候选", "status": "CANNOT_CONFIRM", "count": 0, "symbols": [], "rows": [],
+                    "cannot_confirm": ["BOUND_V192_EVIDENCE_UNAVAILABLE"], **workbench_native.SAFETY_FLAGS}
         selections = store.get_workbench_selections(source_date)
         v192_syms = [s for s, g in selections.items() if g in {"192", "both"}]
         scores = store.get_workbench_scores(source_date)
@@ -658,6 +755,9 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
 
     @router.get("/workbench/days/{source_date}/versions")
     def get_workbench_versions(source_date: str, revision: str | None = Query(default=None)):
+        if binding := composite_binding(source_date, revision):
+            item = workbench_native.day_identity(daily_product(binding, source_date), binding)
+            return {"source_date": source_date, **binding.identity(), "current": item, "versions": [item]}
         scores = store.get_workbench_scores(source_date)
         lineage = compute_workbench_lineage(source_date, scores) if scores else None
         return {
@@ -669,10 +769,26 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
 
     @router.get("/workbench/history")
     def get_workbench_history():
+        if native_default and publication_index.native.manifests.claimed():
+            native = publication_index.native
+            try:
+                head = native.manifests.active()
+                suffix = f"/{workbench_native.KIND}/{workbench_native.SLOT}"
+                dates = sorted((key.split("/", 1)[0] for key in head.references if key.endswith(suffix)), reverse=True)
+                days = []
+                for day in dates:
+                    binding = workbench_native.bind_workbench(native, day, head=head)
+                    identity = workbench_native.day_identity(binding.record, binding)
+                    days.append({key: identity[key] for key in ("source_date", "observation_date", "revision", "generation")}
+                                | {"observation_date_basis": "PINNED_NATIVE_SESSION_INPUT"})
+                return {"dates": dates, "rows": [{"source_date": d} for d in dates], "count": len(dates), "days": days,
+                        "composite_publication_id": head.publication_id}
+            except PublicationUnavailable as exc:
+                raise revision_unavailable("history") from exc
         formula_days = list_formula_days(formula_root)
         sqlite_dates = {source_date for source_date in store.list_workbench_dates() if _canonical_source_date(source_date)}
         workbench_days = {}
-        if default_ui_compat:
+        if native_default:
             for day in publication_index.native.dates_for(workbench_native.KIND, workbench_native.SLOT):
                 if record := workbench_native.read_workbench(publication_index, day):
                     workbench_days[day] = workbench_native.day_identity(record)
@@ -708,7 +824,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         return {"market": market.upper(), "classifications": [], "status": "READY"}
 
     @router.get("/workbench/workflow-contract")
-    def get_workflow_contract(source_date: str | None = Query(default=None)):
+    def get_workflow_contract(source_date: str | None = Query(default=None), revision: str | None = None):
         target_date = source_date or (store.list_run_dates()[0] if store.list_run_dates() else date.today().isoformat())
         executed = {s["slot_id"]: s for s in store.get_slot_executions(target_date)}
         rows = []
@@ -727,11 +843,15 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         nodes = []
         if shared_pattern_root is not None and source_date and _canonical_source_date(source_date):
             try:
-                day = workbench_day(source_date, None)
+                binding = composite_binding(source_date, revision)
+                # An unpinned workflow request cannot decorate a different pinned day.
+                day = workbench_day(source_date, revision, binding) if (binding is None or revision is not None) else {}
             except HTTPException:
+                if revision is not None:
+                    raise
                 day = {}
             if observation := day.get("observation_date"):
-                material = perfect_pattern.material(shared_pattern_root, source_date, observation)
+                material = pattern_material(day, binding, revision)
                 nodes.append({
                     "id": "shared-perfect-pattern", "stage_index": 4, "label_zh": material["label"],
                     "rule_zh": f"共享研究资料，{source_date} 收盘、{observation} 观察",
@@ -834,7 +954,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
 
     @router.get("/a-share/top200-hit")
     def get_a_share_top200_hit(date: str | None = Query(default=None)):
-        if default_ui_compat:
+        if native_default:
             available = publication_index.native.dates_for("workbench", "daily")
             try:
                 day = trade_date(date) if date else (max(available) if available else None)

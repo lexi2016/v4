@@ -7,6 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable
 
+from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS
 from v4_core.runner.evidence import DatedInputs, EvidenceError, aware_time, iso_date, mapping, require
 from v4_core.runner.state import json_bytes
 
@@ -60,6 +61,34 @@ MAIN_STAGES = {
         FoldedTask("close_visibility_deadline", "15:55", "15:56", "15:56"),
     )),
 }
+
+
+DAILY_WINDOWS = dict(sorted({
+    (7, 0): ("slot_1_preopen_research", "preopen_research"),
+    **dict.fromkeys(MAIN_STAGES, ("slot_3_intraday_stage", "main_stage")),
+    (9, 25): ("slot_2_preopen_pool_freeze", "main_preopen"),
+    (15, 0): ("slot_3_intraday_stage", "main_stage7"),
+    (15, 40): ("slot_4_a_share_daily", "source_check"),
+    (16, 10): ("slot_4_a_share_daily", "a_daily"),
+    (17, 20): ("slot_5_hk_and_evening", "hk_ingest"),
+    (17, 30): ("slot_5_hk_and_evening", "hk_cache_write"),
+    (18, 0): ("slot_5_hk_and_evening", "hk_cache_read"),
+    (19, 0): ("slot_5_hk_and_evening", "evening"),
+    (21, 15): ("slot_6_review_and_maint", "review"),
+}.items()))
+
+
+def slot_clock(slot: str) -> tuple[int, int]:
+    return int(slot[:2]), int(slot[2:])
+
+
+NATIVE_WORKFLOW_WINDOWS = dict(sorted({
+    **dict.fromkeys((slot_clock(slot) for slot in HOURLY_RESEARCH_SLOTS if slot <= "2100"),
+                    ("slot_3_intraday_stage", "native_workflow")),
+    (11, 30): ("slot_3_intraday_stage", "native_workflow"),
+    (16, 30): ("slot_3_intraday_stage", "native_workflow"),
+    **DAILY_WINDOWS,
+}.items()))
 
 
 _SOURCE_WAIT_DEADLINES = {"a_daily": "16:20", "hk_cache_write": "17:45", "evening": "19:05"}

@@ -153,7 +153,7 @@ def create_app(
     # Four consolidated pure-V4 domain routers (92 kept URLs; pure V4 namespace only; 6 pruned routes excluded)
     app.include_router(build_workbench_router(store, index, native=native, default_ui_compat=default_ui_compat))
     app.include_router(build_top200_router(store, index if default_ui_compat else None))
-    app.include_router(build_sse_router(event_bus, store=store))
+    app.include_router(build_sse_router(event_bus, store=store, publication_index=index if native else None))
     docs = sop_root or Path(os.environ.get("V4_SOP_ROOT", Path(__file__).resolve().parents[3] / "docs"))
     app.include_router(build_stage_router(store, index, native=native, default_ui_compat=default_ui_compat))
     app.include_router(build_research_router(store, index, native=native))

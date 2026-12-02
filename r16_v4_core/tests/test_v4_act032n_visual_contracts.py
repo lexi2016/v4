@@ -136,6 +136,7 @@ def test_latest_materialized_workbench_excludes_prepared_pool_only_day(tmp_path)
         result = client.get("/api/v4/research/workbench/history").json()
         assert result["dates"] == [DAY]
         assert result["days"] == [{"source_date": DAY, "observation_date": target,
-                                   "revision": ready["publication_id"],
+                                   "revision": native.manifests.active().publication_id,
+                                   "generation": ready["publication_id"],
                                    "observation_date_basis": "PINNED_NATIVE_SESSION_INPUT"}]
         assert native.read(target, "pool", "d1")["publication_id"] == prepared["publication_id"]

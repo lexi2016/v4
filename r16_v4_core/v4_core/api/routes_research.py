@@ -11,6 +11,8 @@ from fastapi import APIRouter, Body, HTTPException, Query
 from v4_core.api.mapping_catalog import native_mapping_catalog
 from v4_core.api.workflows import manager_envelope, stock_symbol, workflow_reads
 from v4_core.api.vertical import publication_reads
+from v4_core.contracts.http_v1 import us_mapping_row_id_v1
+from v4_core.contracts.workflows import shanghai_request_date
 from v4_core.strategies.manager_us.common import membership
 from v4_core.storage.db import V4Store, normalize_compact_date, normalize_iso_date, normalize_symbol
 
@@ -69,6 +71,8 @@ def _manager_display_stock(row: dict, lane: str, *, date: str, cutoff: str | Non
                 and math.isfinite(change_pct)):
             changed = f"美股 {quote_date} 收盘 {change_pct:+.2f}%"
     projected = {**row, "decision": decision, "membership_status": membership_status, "changed": changed, "reason": reason}
+    if lane == "US_MAPPING":
+        projected["row_id"] = us_mapping_row_id_v1(row, trade_date=date)
     return {**projected, "market": "HK_CONNECT", "symbol": "HK." + code.removesuffix(".HK"),
             "lane_decisions": {lane: [projected]},
             "reasons": row.get("reasons", []), "conditions": row.get("conditions", []),
@@ -101,13 +105,21 @@ def _manager_display_day(item: dict, rows: list[dict], offset: int, limit: int) 
                     "observed_at": selected["observed_at"],
                     "context": {"market": "HK_CONNECT", "target_date": item["date"],
                                 "phase": selected["phase"], "cutoff": item.get("cutoff_at")}}
-    return {"snapshot": snapshot, "versions": versions, "stocks": rows[offset:offset + limit], "counts": None,
-            "pagination": {"total": len(rows), "offset": offset, "limit": limit}}
+    visible = rows[offset:offset + limit]
+    return {"snapshot": snapshot, "versions": versions, "stocks": visible, "counts": None,
+            "pagination": {"total": len(rows), "offset": offset, "limit": limit, "returned": len(visible)}}
+
+
+def _manager_match(row: dict, term: str, decision: str | None) -> bool:
+    fields = (row.get("symbol"), row.get("hk_symbol"), row.get("name"), row.get("us_symbol"))
+    return (not term or any(isinstance(field, str) and term in field.casefold() for field in fields)) and (
+        not decision or row.get("decision") == decision
+    )
 
 
 def _projection_date(store: V4Store, requested: str | None) -> str:
     dates = store.list_run_dates() if requested is None else []
-    compact = _evidence_date(requested if requested is not None else (dates[0] if dates else dt_date.today().isoformat()))
+    compact = _evidence_date(requested if requested is not None else (dates[0] if dates else shanghai_request_date().isoformat()))
     if compact is None:
         raise HTTPException(status_code=422, detail="Invalid research date")
     return compact
@@ -293,13 +305,13 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
                                           "计数限已核验正文。港股通资格按官方有效日证据确认，D-1 Top100 仅能确认正例。"],
                 }
             return {**manager_envelope({"status": data["state"], "target_date": read.day}, data), "gaps": gaps}
-        t_date = target_date or (store.list_run_dates()[0] if store.list_run_dates() else dt_date.today().isoformat())
+        t_date = target_date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().isoformat())
         rows = store.query_announcements(trade_date=t_date)
         return {"target_date": t_date, "data": {"items": rows, "count": len(rows)}, "gaps": []}
 
     @router.post("/manager-workbench/announcement-flash/update")
     def post_announcement_flash_update(body: dict[str, Any] = Body(default_factory=dict)):
-        target_date = str(body.get("target_date") or body.get("requested_target_date") or dt_date.today().isoformat())
+        target_date = str(body.get("target_date") or body.get("requested_target_date") or shanghai_request_date().isoformat())
         job_id = f"ann-{uuid.uuid4().hex[:8]}"
         job = store.upsert_announcement_job(job_id, target_date, "QUEUED", payload=body)
         return {"job_id": job_id, "requested_target_date": target_date, "data": job}
@@ -307,7 +319,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
     @router.post("/manager-workbench/announcement-flash/resume")
     def post_announcement_flash_resume(body: dict[str, Any] = Body(default_factory=dict)):
         source_job_id = str(body.get("source_job_id") or "")
-        target_date = str(body.get("target_date") or dt_date.today().isoformat())
+        target_date = str(body.get("target_date") or shanghai_request_date().isoformat())
         job_id = f"ann-resume-{uuid.uuid4().hex[:8]}"
         job = store.upsert_announcement_job(job_id, target_date, "RESUMED", source_job_id=source_job_id, payload=body)
         return {"job_id": job_id, "source_job_id": source_job_id, "data": job}
@@ -315,14 +327,14 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
     @router.post("/manager-workbench/announcement-flash/{job_id}/execute-preprocessed")
     def post_announcement_flash_execute(job_id: str):
         existing = store.get_announcement_job(job_id)
-        t_date = existing["target_date"] if existing else dt_date.today().isoformat()
+        t_date = existing["target_date"] if existing else shanghai_request_date().isoformat()
         job = store.upsert_announcement_job(job_id, t_date, "EXECUTED_PREPROCESSED")
         return {"job_id": job_id, "state": job["state"], "data": job}
 
     @router.post("/manager-workbench/announcement-flash/{job_id}/stop")
     def post_announcement_flash_stop(job_id: str):
         existing = store.get_announcement_job(job_id)
-        t_date = existing["target_date"] if existing else dt_date.today().isoformat()
+        t_date = existing["target_date"] if existing else shanghai_request_date().isoformat()
         job = store.upsert_announcement_job(job_id, t_date, "STOPPED")
         return {"job_id": job_id, "state": job["state"], "data": job}
 
@@ -333,15 +345,20 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         date: str,
         phase: str | None = Query(default=None),
         run_id: str | None = Query(default=None),
-        offset: int = Query(default=0),
-        limit: int = Query(default=100),
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=100, ge=1, le=200),
         decision: str | None = Query(default=None),
         lane: str | None = Query(default=None),
         q: str | None = Query(default=None),
     ):
         if native:
             item = workflow_reads(publication_index, date).manager(run_id=run_id, phase=phase, lane=lane)
-            return {**item, "data": item, "stocks": [row for group in item["lanes"].values() for row in group["rows"]],
+            term = q.strip().casefold() if q else ""
+            rows = [row for group in item["lanes"].values() for row in group["rows"]
+                    if _manager_match(row, term, decision)]
+            return {**item, "data": item, "stocks": rows[offset:offset + limit],
+                    "pagination": {"total": len(rows), "offset": offset, "limit": limit,
+                                   "returned": len(rows[offset:offset + limit])},
                     "snapshot": {"date": item["date"], "phase": item.get("phase"), "run_id": item.get("run_id")}}
         materials = store.query_research_materials(trade_date=date, q=q, limit=limit)
         scores = store.get_workbench_scores(date)
@@ -358,15 +375,15 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         lane: str,
         phase: str | None = Query(default=None),
         run_id: str | None = Query(default=None),
-        offset: int = Query(default=0),
-        limit: int = Query(default=100),
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=100, ge=1, le=200),
         decision: str | None = Query(default=None),
         q: str | None = Query(default=None),
         view: str | None = Query(default=None),
         projection: str | None = Query(default=None),
         symbol: str | None = Query(default=None),
-        relationship_offset: int = Query(default=0),
-        relationship_limit: int = Query(default=50),
+        relationship_offset: int = Query(default=0, ge=0),
+        relationship_limit: int = Query(default=50, ge=1, le=200),
     ):
         if native:
             if lane.upper() not in {"US_MAPPING", "OVERSOLD"}:
@@ -374,16 +391,33 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
             item = workflow_reads(publication_index, date).manager(run_id=run_id, phase=phase)
             group = item["lanes"].get(lane.lower(), {})
             term = q.strip().casefold() if q else ""
+            target = stock_symbol(symbol) if symbol else None
+            if view == "diagnostics":
+                if lane.upper() != "US_MAPPING" or not target:
+                    raise HTTPException(422, "INVALID_MANAGER_DIAGNOSTIC_SCOPE")
+                if not group.get("selection_identity"):
+                    raise HTTPException(409, {"code": "MANAGER_DIAGNOSTIC_SELECTION_IDENTITY_UNAVAILABLE"})
             rows = [
                 row for raw in group.get("rows", [])
-                if (row := _manager_display_stock(raw, lane.upper(), date=item["date"], cutoff=item.get("cutoff_at")))
-                and (not term or term in row["symbol"].casefold() or term in (row.get("name") or "").casefold())
-                and (not decision or row["decision"] == decision)
+                if (not target or raw["symbol"] == target)
+                and (row := _manager_display_stock(raw, lane.upper(), date=item["date"], cutoff=item.get("cutoff_at")))
+                and _manager_match(row, term, decision)
             ]
             raw_status = group.get("status", "CANNOT_CONFIRM")
             response = _manager_display_day(item, rows, offset, limit)
             response["counts"] = _manager_lane_counts(group)
             response["gaps"] = [{"code": code} for code in group.get("cannot_confirm", item.get("cannot_confirm", []))]
+            if view == "diagnostics":
+                response["selection_identity"] = group["selection_identity"]
+                for row in response["stocks"]:
+                    relationships = row.get("relationships")
+                    if not isinstance(relationships, list):
+                        raise HTTPException(409, {"code": "MANAGER_RELATIONSHIPS_UNAVAILABLE"})
+                    shown = relationships[relationship_offset:relationship_offset + relationship_limit]
+                    row.update(relationships=shown, relationship_pagination={
+                        "total": len(relationships), "offset": relationship_offset,
+                        "limit": relationship_limit, "returned": len(shown),
+                    })
             return {**manager_envelope(item, response, status=raw_status), "lane": lane, "status": raw_status}
         items = store.query_research_materials(trade_date=date, symbol=symbol, q=q, limit=limit)
         return {
@@ -452,18 +486,20 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
             reads = workflow_reads(publication_index, date)
             item = reads.manager(run_id=run_id, lane=lane)
             canon = stock_symbol(symbol)
-            matches = [
-                (key, row) for key, group in item["lanes"].items() for row in group["rows"]
-                if row["symbol"] == canon and (not row_id or row.get("row_id") == row_id)
-            ]
+            matches = []
+            for key, group in item["lanes"].items():
+                display_lane = _MANAGER_DISPLAY_LANES[key]
+                for row in group["rows"]:
+                    if row["symbol"] == canon:
+                        stock = _manager_display_stock(row, display_lane, date=item["date"], cutoff=item.get("cutoff_at"))
+                        if stock and (not row_id or stock.get("row_id") == row_id):
+                            matches.append((display_lane, row, stock))
             details = None
             if len(matches) == 1 and item.get("run_id"):
-                key, row = matches[0]
-                display_lane = _MANAGER_DISPLAY_LANES[key]
-                if stock := _manager_display_stock(row, display_lane, date=item["date"], cutoff=item.get("cutoff_at")):
-                    details = {"plan_run_id": item["run_id"], "stock": stock,
-                               "recommendation_lane": display_lane if display_lane in {"US_MAPPING", "OVERSOLD"} else None,
-                               "lane_details": [{"lane": display_lane, "rows": [row], "evidence_refs": []}]}
+                display_lane, row, stock = matches[0]
+                details = {"plan_run_id": item["run_id"], "stock": stock,
+                           "recommendation_lane": display_lane if display_lane in {"US_MAPPING", "OVERSOLD"} else None,
+                           "lane_details": [{"lane": display_lane, "rows": [row], "evidence_refs": []}]}
             if details is None:
                 item = {**item, "cannot_confirm": [*item.get("cannot_confirm", []), "MANAGER_STOCK_BINDING_UNAVAILABLE"]}
             return manager_envelope(item, details, status="READY" if details else "CANNOT_CONFIRM")
@@ -519,7 +555,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         issuer_codes: str | None = Query(default=None),
         resume: bool = Query(default=False),
     ):
-        t_date = target_trade_date or dt_date.today().isoformat()
+        t_date = target_trade_date or shanghai_request_date().isoformat()
         job_id = f"ann-ref-{uuid.uuid4().hex[:8]}"
         job = store.upsert_announcement_job(job_id, t_date, "REFRESH_QUEUED", payload={"issuer_codes": issuer_codes, "resume": resume})
         return {"ok": True, "job_id": job_id, "target_trade_date": t_date, "data": job}
@@ -529,7 +565,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
     @router.post("/manual-collection")
     def post_manual_collection(body: dict[str, Any] = Body(default_factory=dict)):
         job_id = uuid.uuid4().hex  # exact 32 lowercase hex chars matching /^[a-f0-9]{32}$/
-        req_date = str(body.get("date") or body.get("trade_date") or dt_date.today().strftime("%Y%m%d"))
+        req_date = str(body.get("date") or body.get("trade_date") or shanghai_request_date().strftime("%Y%m%d"))
         target = str(body.get("target") or "HK_STAGE")
         stage_id = body.get("stage_id")
         meta = {
@@ -557,7 +593,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
     def get_manual_collection(job_id: str):
         job = store.get_manual_collection_job(job_id)
         if not job:
-            fallback_date = normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else dt_date.today().strftime("%Y%m%d")
+            fallback_date = normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d")
             return {
                 "ok": True,
                 "job_id": job_id,
@@ -572,7 +608,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
                 "payload": {},
             }
         payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
-        t_date = str(payload.get("trade_date") or payload.get("date") or dt_date.today().strftime("%Y%m%d"))
+        t_date = str(payload.get("trade_date") or payload.get("date") or shanghai_request_date().strftime("%Y%m%d"))
         return {
             "ok": True,
             "job_id": job["job_id"],
@@ -622,7 +658,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
     @router.get("/research/day")
     def get_instruction_day(archive_date: str | None = Query(default=None)):
         endpoint_mode = "EXACT" if archive_date else "LATEST"
-        raw_date = archive_date or (store.list_run_dates()[0] if store.list_run_dates() else dt_date.today().strftime("%Y%m%d"))
+        raw_date = archive_date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
         compact_date = normalize_compact_date(raw_date)
         iso_date = normalize_iso_date(raw_date)
         scores = store.get_workbench_scores(iso_date) or store.get_workbench_scores(compact_date)
@@ -704,7 +740,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         publication_id: str | None = Query(default=None),
     ):
         endpoint_mode = "EXACT" if (research_date or date) else "LATEST"
-        raw_date = research_date or date or (store.list_run_dates()[0] if store.list_run_dates() else dt_date.today().strftime("%Y%m%d"))
+        raw_date = research_date or date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
         if not (research_date or date) and publication_index is not None:
             today = publication_index.clock().date().isoformat()
             if publication_index.owns(today):
@@ -807,6 +843,10 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         rec = store.get_research_material(document_id)
         # Echo exact research_date param when provided (matches research_lane.ts strict equality check)
         echo_date = research_date if research_date is not None else (normalize_compact_date(rec["trade_date"]) if rec else "")
+        if rec and research_date is not None:
+            requested = _evidence_date(research_date)
+            if requested is None or requested != _evidence_date(rec.get("trade_date")):
+                rec = None
         pages: list[dict[str, Any]] = []
         if rec and isinstance(rec.get("payload"), dict) and isinstance(rec["payload"].get("pages"), list):
             pages = [p for p in rec["payload"]["pages"] if isinstance(p, dict)]
@@ -924,7 +964,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
 
     @router.get("/research/us-market")
     def get_research_us_market(research_date: str | None = Query(default=None)):
-        target_date = research_date or (store.list_run_dates()[0] if store.list_run_dates() else dt_date.today().isoformat())
+        target_date = research_date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().isoformat())
         items = store.query_research_materials(source_type="us_market", trade_date=target_date, limit=50)
         return {"research_date": target_date, "status": "READY" if items else "EMPTY", "items": items}
 

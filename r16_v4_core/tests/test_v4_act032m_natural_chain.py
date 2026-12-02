@@ -1,6 +1,7 @@
 """ACT-032M: natural scheduling chain, writer-lock sequencing and error identity."""
 import fcntl
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from hashlib import sha256
 import json
 from pathlib import Path
 import runpy
@@ -14,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from v4_core.config import V4Config
+from v4_core.contracts.session_calendar import SessionCalendar
 from v4_core.contracts.workbench import CONTEXT_ROLE, HK_DAILY_SLOT, HK_HISTORY_BASIS, SAFETY_FLAGS
 from v4_core.publications import NativePublications
 from v4_core.runner import dispatch, native_capture, native_source_capture, native_workbench, schedule
@@ -30,13 +32,13 @@ def cfg_for(capture_home):
     return V4Config.from_env(capture_home, api_port=18874, enable_native_workflows=True)
 
 
-def pool_publication(home: Path, *, entry_sha="a" * 64):
+def pool_publication(home: Path, *, entry_sha="a" * 64, day=DAY, signal_date=PREVIOUS):
     native = NativePublications(home / "data", home / "logs")
     rows = [{"symbol": f"{i:05d}.HK", "name": f"TEST{i:05d}"} for i in range(1, 101)]
-    group = {"status": "READY", "source_binding": {"role": "HK_CONNECT_D1_TOP100_0_2", "signal_date": PREVIOUS},
+    group = {"status": "READY", "source_binding": {"role": "HK_CONNECT_D1_TOP100_0_2", "signal_date": signal_date},
              "rows": rows}
-    return native.publish(DAY, "pool", "d1", {"pools": {"hk_connect_pool": group}},
-                          input_sha256=entry_sha, observed_at=f"{DAY}T08:00:00+08:00",
+    return native.publish(day, "pool", "d1", {"pools": {"hk_connect_pool": group}},
+                          input_sha256=entry_sha, observed_at=f"{day}T08:00:00+08:00",
                           mode="NATURAL", run_id="pool")
 
 
@@ -359,8 +361,6 @@ def test_source_worker_executes_pinned_release_launcher(monkeypatch, tmp_path):
 
 def _tencent_fetch_factory(sessions):
     def fetch(url, cap, *, allowed, headers=None):
-        if url == native_source_capture.HK_CALENDAR_URL:
-            return b"%PDF-1.4 fake official calendar"
         query = parse_qs(urlparse(url).query)
         fields = query["param"][0].split(",")
         code = fields[0][2:]
@@ -371,17 +371,26 @@ def _tencent_fetch_factory(sessions):
     return fetch
 
 
-def test_hk_daily_capture_builds_tencent_qfq_payload(capture_home, monkeypatch):
-    now = datetime.fromisoformat(f"{DAY}T08:00:05+08:00")
-    pool_publication(capture_home)
-    source_date = PREVIOUS
-    sessions = native_source_capture._hk_sessions(source_date)
+@pytest.mark.parametrize(("day", "source_date", "signal_date"), [
+    (DAY, PREVIOUS, PREVIOUS),
+    ("2026-10-08", "2026-10-07", "2026-09-30"),
+])
+def test_hk_daily_capture_builds_tencent_qfq_payload(capture_home, monkeypatch, day, source_date, signal_date):
+    now = datetime.fromisoformat(f"{day}T08:00:05+08:00")
+    pool_publication(capture_home, day=day, signal_date=signal_date)
+    path = Path(__file__).resolve().parents[2] / "contracts" / "market_calendar_2026.json"
+    calendar = SessionCalendar.load(path, sha256(path.read_bytes()).hexdigest())
+    start = (date.fromisoformat(source_date) - timedelta(days=120)).isoformat()
+    sessions = calendar.session_window("HK", start, source_date)
     fake = _tencent_fetch_factory(sessions[-61:])
-    captured = native_source_capture.capture_hk_daily(DAY, home=capture_home, clock=lambda: now, fetch=fake)
+    captured = native_source_capture.capture_hk_daily(day, home=capture_home, clock=lambda: now,
+                                                     fetch=fake, calendar=calendar)
     assert captured["status"] == "READY"
     payload = json.loads(captured["payloads"]["workbench/hk-daily"])
-    assert payload["source_date"] == source_date and payload["observation_date"] == DAY
+    assert payload["source_date"] == source_date and payload["observation_date"] == day
     assert payload["calendar"]["sessions"][-1] == source_date
+    assert payload["date_context"]["HK"]["source_session"] == source_date
+    assert payload["date_context"]["HK_CONNECT"]["source_session"] == signal_date
     assert len(payload["securities"]) == 105
     assert all(item["adjustment"] == "TENCENT_QFQ_ASOF"
                and item["provider_series_key"] == "qfqday" and "reference_adjustment_invariant" not in item
@@ -390,7 +399,8 @@ def test_hk_daily_capture_builds_tencent_qfq_payload(capture_home, monkeypatch):
                           min_free_gib=0)
     monkeypatch.setattr(native_workbench, "require_capture_config", lambda *_a, **_k: None)
     built, details = native_workbench.build_hk_workbench(
-        cfg, DAY, payload, "a" * 64, datetime.fromisoformat(f"{DAY}T08:00:10+08:00"),
+        cfg, day, payload, "a" * 64, datetime.fromisoformat(f"{day}T08:00:10+08:00"),
+        sealed_calendar=calendar,
     )
     assert built["status"] == "READY"
     assert len(built["history"]) == 105

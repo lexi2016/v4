@@ -193,7 +193,8 @@ def test_legal_empty_and_unbound_sources_are_distinct(tmp_path):
         assert lane["source_verified"] and lane["zsxq_hourly"]["topic_count"] == 0
     with TestClient(app_fixture(tmp_path / "corrupt", corrupt=True, missing_research=True)) as client:
         stage = endpoint(client, "workbench/stage", date=DAY, stage=SLICE_STAGE).json()
-        assert stage["selected_a_rows"] is None and stage["selected_hk_rows"] == 1
+        assert stage["selected_a_rows"] == 0 and stage["selected_hk_rows"] == 1
+        assert stage["markets"]["A"]["selected_rows"] is None and not stage["markets"]["A"]["source_verified"]
         assert stage["selected_total_rows"] is None
         assert "STAGE_MARKET_BINDING_UNVERIFIED:A" in stage["cannot_confirm"]
         lane = endpoint(client, "research/lane", date=DAY).json()

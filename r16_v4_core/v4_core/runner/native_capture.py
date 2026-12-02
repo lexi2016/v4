@@ -9,9 +9,11 @@ import logging
 import math
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import re
 import stat
-from threading import Event, Lock
+from threading import Event, Lock, Thread
+from time import monotonic
 
 from v4_core.config import V4Config, assert_disk_space
 from v4_core.contracts.publication import trade_date
@@ -33,6 +35,7 @@ MAX_HK_UNIVERSE = 1800
 MIN_HK_UNIVERSE = 600
 STAGE_SNAPSHOT_A_LIMIT = 2500
 STAGE_SNAPSHOT_BATCH_SIZE = 200
+STAGE_SNAPSHOT_BUDGET_SECONDS = 12.0
 HK_CODE = re.compile(r"HK\.[0-9]{5}\Z")
 OWNER = re.compile(r"[A-Za-z0-9._-]{1,80}\Z")
 _FUTU_STAGE_ACTIVE = Event()
@@ -282,7 +285,47 @@ def _futu_stage_row(row: dict, source: dict, market: str, day: str, lower: datet
             "quote_source": "FUTU_OPENAPI_GET_MARKET_SNAPSHOT", "stage_window_complete": False, **SAFE}
 
 
-def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now, open_quote=_open_futu_stage_snapshot) -> dict:
+class _SnapshotBudgetExhausted(TimeoutError):
+    def __init__(self, worker_still_running: bool):
+        super().__init__("FUTU_STAGE_TOTAL_BUDGET_EXHAUSTED")
+        self.worker_still_running = worker_still_running
+
+
+def _bounded_snapshot_pull(budget: float, pull):
+    """Bound the caller's wait. A stalled SDK cannot stage or start a subsequent request."""
+    deadline = monotonic() + budget
+    cancelled = Event()
+    handoff = Queue(maxsize=1)
+
+    def ensure_budget() -> None:
+        if cancelled.is_set() or monotonic() >= deadline:
+            raise _SnapshotBudgetExhausted(False)
+
+    def acquire() -> None:
+        try:
+            ensure_budget()
+            outcome = pull(ensure_budget)
+            ensure_budget()
+        except Exception as exc:
+            handoff.put((None, exc))
+        else:
+            handoff.put((outcome, None))
+
+    worker = Thread(target=acquire, name="v4-stage-snapshot", daemon=True)
+    worker.start()
+    try:
+        value, failure = handoff.get(timeout=max(0, deadline - monotonic()))
+    except Empty as exc:
+        cancelled.set()
+        raise _SnapshotBudgetExhausted(worker.is_alive()) from exc
+    if failure is not None:
+        raise failure
+    ensure_budget()
+    return value
+
+
+def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
+                                open_quote=_open_futu_stage_snapshot, budget_seconds=STAGE_SNAPSHOT_BUDGET_SECONDS) -> dict:
     """Stage a bounded, unadjusted quote observation for the existing native stage owner."""
     from v4_core.publications import NativePublications
 
@@ -296,9 +339,13 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now, 
             raise ValueError("FUTU_STAGE_UNSCHEDULED_SCOPE")
         cutoff = role_cutoff(day, role)
         started = timestamp(clock().isoformat(), day)
-        if not start <= started <= cutoff + timedelta(seconds=119):
+        if not start <= started < cutoff + timedelta(seconds=119):
             raise ValueError("FUTU_STAGE_COLLECTION_OUTSIDE_WINDOW")
-        lower = max(start - timedelta(seconds=120), cutoff - timedelta(minutes=15))
+        stage_begin = role.rsplit("/", 1)[1].split("_")[1]
+        stage_start = datetime.combine(start.date(), time(int(stage_begin[:2]), int(stage_begin[2:])), ZONE)
+        lower = max(stage_start, start - timedelta(seconds=120), cutoff - timedelta(minutes=15))
+        if not isinstance(budget_seconds, (int, float)) or not 0 < budget_seconds <= STAGE_SNAPSHOT_BUDGET_SECONDS:
+            raise ValueError("FUTU_STAGE_TOTAL_BUDGET_INVALID")
         publications = NativePublications(cfg.data_dir, cfg.logs_dir)
         pool = publications.read(day, "pool", "d1")
         if not pool:
@@ -335,39 +382,55 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now, 
         if not any(candidates.values()):
             raise ValueError("FUTU_STAGE_NO_ELIGIBLE_D1_CANDIDATES")
         base["collector_invoked"] = True
-        markets, counts, batches = {}, {}, []
-        with _stage_snapshot_access(open_quote) as get_market_snapshot:
-            for market, wanted in candidates.items():
-                rows, seen, rejected = [], set(), 0
-                codes = list(wanted)
-                for offset in range(0, len(codes), STAGE_SNAPSHOT_BATCH_SIZE):
-                    batch = codes[offset:offset + STAGE_SNAPSHOT_BATCH_SIZE]
-                    status, frame = get_market_snapshot(batch)
-                    returned = frame.to_dict(orient="records") if status == 0 else []
-                    batch_captured = timestamp(clock().isoformat(), day)
-                    added = []
-                    for row in returned:
-                        code = row.get("code")
-                        if code not in batch or code in seen:
-                            continue
-                        seen.add(code)
-                        try:
-                            added.append(_futu_stage_row(row, wanted[code], market, day, lower, min(cutoff, batch_captured)))
-                        except (TypeError, ValueError, OverflowError):
-                            rejected += 1
-                    rows.extend(added)
-                    batches.append({"market": market, "requested": len(batch), "returned": len(returned),
-                                    "eligible": len(added), "provider_status": status,
-                                    "recorded_at": batch_captured.isoformat(), "eligible_rows_sha256": sha256(json_bytes(added)).hexdigest()})
-                counts[market] = {"eligible_d1_rows": totals[market], "requested": len(wanted),
-                                  "same_window_verified": len(rows), "out_of_window_or_invalid": rejected}
-                if rows:
-                    gaps = ["FUTU_SNAPSHOT_ONLY_NO_MINUTE_OR_ORDERBOOK_PROOF"]
-                    if market == "HK":
-                        gaps.append("HK_SCOPE_IS_D1_MODEL_TOP100_NOT_HK_CONNECT_UNIVERSE")
-                    if len(rows) != totals[market]:
-                        gaps.append(f"FUTU_STAGE_WINDOW_COVERAGE:{len(rows)}/{totals[market]}")
-                    markets[market] = {"status": "PARTIAL", "candidate_rows": rows, "gaps": gaps, **SAFE}
+        def pull(ensure_budget):
+            def ensure_window():
+                ensure_budget()
+                if timestamp(clock().isoformat(), day) >= cutoff + timedelta(seconds=119):
+                    raise ValueError("FUTU_STAGE_COLLECTION_OUTSIDE_WINDOW")
+
+            markets, counts, batches = {}, {}, []
+            ensure_window()
+            with _stage_snapshot_access(open_quote) as get_market_snapshot:
+                for market, wanted in candidates.items():
+                    rows, seen, rejected = [], set(), 0
+                    codes = list(wanted)
+                    for offset in range(0, len(codes), STAGE_SNAPSHOT_BATCH_SIZE):
+                        batch = codes[offset:offset + STAGE_SNAPSHOT_BATCH_SIZE]
+                        ensure_window()
+                        status, frame = get_market_snapshot(batch)
+                        ensure_window()
+                        returned = frame.to_dict(orient="records") if status == 0 else []
+                        batch_captured = timestamp(clock().isoformat(), day)
+                        added = []
+                        for row in returned:
+                            code = row.get("code")
+                            if code not in batch or code in seen:
+                                continue
+                            seen.add(code)
+                            try:
+                                added.append(_futu_stage_row(row, wanted[code], market, day, lower, min(cutoff, batch_captured)))
+                            except (TypeError, ValueError, OverflowError):
+                                rejected += 1
+                        rows.extend(added)
+                        batches.append({"market": market, "requested": len(batch), "returned": len(returned),
+                                        "eligible": len(added), "provider_status": status,
+                                        "recorded_at": batch_captured.isoformat(),
+                                        "eligible_rows_sha256": sha256(json_bytes(added)).hexdigest()})
+                    counts[market] = {"eligible_d1_rows": totals[market], "requested": len(wanted),
+                                      "same_window_verified": len(rows), "out_of_window_or_invalid": rejected}
+                    if rows:
+                        gaps = ["FUTU_SNAPSHOT_ONLY_NO_MINUTE_OR_ORDERBOOK_PROOF"]
+                        if market == "HK":
+                            gaps.append("HK_SCOPE_IS_D1_MODEL_TOP100_NOT_HK_CONNECT_UNIVERSE")
+                        if len(rows) != totals[market]:
+                            gaps.append(f"FUTU_STAGE_WINDOW_COVERAGE:{len(rows)}/{totals[market]}")
+                        markets[market] = {"status": "PARTIAL", "candidate_rows": rows, "gaps": gaps, **SAFE}
+            return markets, counts, batches
+
+        remaining = (cutoff + timedelta(seconds=119) - timestamp(clock().isoformat(), day)).total_seconds()
+        if remaining <= 0:
+            raise ValueError("FUTU_STAGE_COLLECTION_OUTSIDE_WINDOW")
+        markets, counts, batches = _bounded_snapshot_pull(min(budget_seconds, remaining), pull)
         base["capture_performed"] = True
         if not markets:
             return {**base, "status": "CANNOT_CONFIRM", "reason": "FUTU_STAGE_NO_QUALIFIED_WINDOW_QUOTES",
@@ -402,6 +465,10 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now, 
         return {**base, "status": "STAGED", "new_capture_verified": True, "stage_manifest_sha256": pin,
                 "source_sha256": source_sha, "market_counts": counts, "snapshot_requests": len(batches),
                 "a_source_only_excluded_count": excluded_source_only}
+    except _SnapshotBudgetExhausted as exc:
+        return {**base, "status": "CANNOT_CONFIRM", "reason": str(exc),
+                "sdk_worker_still_running": exc.worker_still_running,
+                "sdk_cancellation_confirmed": not exc.worker_still_running}
     except (OSError, TypeError, ValueError, KeyError, AttributeError, WriterBusy) as exc:
         return {**base, "status": "CANNOT_CONFIRM", "reason": bounded_error_reason(exc)}
 
@@ -597,39 +664,60 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     return result
 
 
-def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *, staged_pin: str | None = None) -> dict:
-    """Admit already collected, exact-window evidence from the existing staged intake."""
+def _native_window_roles(start: datetime) -> frozenset[str]:
     from v4_core.runner.workflow_owner import _INGRESS_ROLES, role_window
 
+    window = start.strftime("%H%M")
+    return frozenset(role for role in _INGRESS_ROLES if role_window(role) == window
+                     and role != "pool/d1" and not role.startswith("observation/"))
+
+
+def window_staged_pin(cfg: V4Config, start: datetime, *, roles: frozenset[str] | None = None,
+                      exclude: str | None = None) -> str | None:
+    """Read only the exact isolated staged index; never acquire or admit here."""
+    allowed = _native_window_roles(start)
+    roles = allowed if roles is None else roles
+    if not roles or not roles <= allowed:
+        raise ValueError("CAPTURE_WINDOW_ROLES_OUTSIDE_SCOPE")
+    day = start.date().isoformat()
+    require_capture_config(cfg, day, roles=roles)
+    folder = cfg.data_dir / "native_inputs" / day / "staged"
+    pins = []
+    if folder.is_dir():
+        for checked, path in enumerate(folder.iterdir(), start=1):
+            if checked > 512:
+                raise ValueError("CAPTURE_WINDOW_INDEX_SEARCH_LIMIT")
+            if (path.stem == exclude or path.suffix != ".json" or not SHA256.fullmatch(path.stem) or path.is_symlink()
+                    or not path.is_file() or path.stat().st_size > 64 * 1024):
+                continue
+            try:
+                index = _object(_read_local(folder, path.name, path.stem))
+            except (OSError, ValueError):
+                continue
+            if (index.get("schema") == STAGING_SCHEMA and isinstance(index.get("sources"), dict)
+                    and roles.intersection(index["sources"])):
+                pins.append(path.stem)
+    if len(pins) > 1:
+        raise ValueError("CAPTURE_WINDOW_STAGED_SOURCE_AMBIGUOUS")
+    return next(iter(pins), None)
+
+
+def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *, staged_pin: str | None = None,
+                          requested_roles: frozenset[str] | None = None) -> dict:
+    """Admit already collected, exact-window evidence from the existing staged intake."""
     day, window = start.date().isoformat(), start.strftime("%H%M")
-    roles = frozenset(role for role in _INGRESS_ROLES if role_window(role) == window
-                      and role != "pool/d1" and not role.startswith("observation/"))
+    allowed = _native_window_roles(start)
+    roles = allowed if requested_roles is None else requested_roles
     base = {"collector_invoked": bool(roles), "capture_performed": False, "new_capture_verified": False,
             "trade_date": day, "window": f"{window[:2]}:{window[2:]}", "expected_roles": sorted(roles), **SAFE}
     if not roles:
         return {**base, "status": "NO_ELIGIBLE_CAPTURE_ROLES"}
     try:
+        if not roles <= allowed:
+            raise ValueError("CAPTURE_WINDOW_ROLES_OUTSIDE_SCOPE")
         require_capture_config(cfg, day, roles=roles)
         if staged_pin is None:
-            folder = cfg.data_dir / "native_inputs" / day / "staged"
-            pins = []
-            if folder.is_dir():
-                for checked, path in enumerate(folder.iterdir(), start=1):
-                    if checked > 512:
-                        raise ValueError("CAPTURE_WINDOW_INDEX_SEARCH_LIMIT")
-                    if (path.suffix != ".json" or not SHA256.fullmatch(path.stem) or path.is_symlink()
-                            or not path.is_file() or path.stat().st_size > 64 * 1024):
-                        continue
-                    try:
-                        index = _object(_read_local(folder, path.name, path.stem))
-                    except (OSError, ValueError):
-                        continue
-                    if (index.get("schema") == STAGING_SCHEMA and isinstance(index.get("sources"), dict)
-                            and roles.intersection(index["sources"])):
-                        pins.append(path.stem)
-            if len(pins) > 1:
-                raise ValueError("CAPTURE_WINDOW_STAGED_SOURCE_AMBIGUOUS")
-            staged_pin = next(iter(pins), None)
+            staged_pin = window_staged_pin(cfg, start, roles=roles)
         if staged_pin is None:
             return {**base, "status": "CANNOT_CONFIRM", "reason": "CAPTURE_WINDOW_OWNER_DROP_UNAVAILABLE"}
         intake = collect_native_inputs(cfg, day, staged_pin=staged_pin, staged_roles=roles, admit=True,

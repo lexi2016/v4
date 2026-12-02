@@ -3,20 +3,24 @@
 from hashlib import sha256
 import json
 import math
+import os
 from pathlib import Path
 import re
 
-from v4_core.contracts.workbench import SAFETY_FLAGS
+from v4_core.contracts.workbench import FORMULA_LABELS, SAFETY_FLAGS
 from v4_core.contracts.workflows import SHA256
 from v4_core.publications import read_json_file
+from v4_core.read_models import perfect_pattern
 
 
+COVERAGE_SCHEMA = "v4.workbench_d35c_coverage.v1"
 ORIGINAL_MARK_SCHEMA = "V4_WORKBENCH_ORIGINAL_D35C_MARKS_V1"
 ORIGINAL_FORMULA_SHA256 = "d35c9a30d7133420272ee5a2014f67ce64c0c7cd5a5ef9c16b846c025e2a05ac"
 ORIGINAL_ENGINE_SHA256 = "ae4243ec9582055fb6f2ee796978ad20e17f9dee7a56388063cbdbcb56ef0d1c"
 CHART_FIELDS = ("open", "high", "low", "close", "volume")
 LINE_NAMES = {"白线", "黄线"}
 TEXT_STYLES = {"COLORRED", "COLORGREEN", "COLORYELLOW", "COLORFFFFFF", "COLORFF00FF"}
+_SYMBOL = re.compile(r"[0-9]{6}\.(SH|SZ|BJ)")
 _DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 
 
@@ -83,7 +87,73 @@ def _valid_lines(lines, dates):
     )
 
 
-def admit_original_d35c(data_root, day, refs, histories, candidates, price_basis, volume_basis):
+def _perfect_chart_group(day, observation, ref):
+    if ref is None:
+        return [], {"status": "CANNOT_CONFIRM", "reason": "WORKBENCH_D35C_PERFECT_PATTERN_REF_UNAVAILABLE"}, None
+    root = perfect_pattern.root_path(os.environ.get(perfect_pattern.ROOT_ENV))
+    if root is None or not perfect_pattern.valid_sha(ref.get("publication_version")):
+        return [], {"status": "CANNOT_CONFIRM", "reason": "WORKBENCH_D35C_PERFECT_PATTERN_REF_UNBOUND"}, None
+    try:
+        product = perfect_pattern.read(root, day, observation)
+    except perfect_pattern.Unavailable:
+        return [], {"status": "CANNOT_CONFIRM", "reason": "WORKBENCH_D35C_PERFECT_PATTERN_ORIGINAL_UNAVAILABLE"}, None
+    manifest = product["manifest"]
+    try:
+        binding = perfect_pattern.attest(product, ref)
+    except perfect_pattern.Unavailable:
+        return [], {"status": "CANNOT_CONFIRM", "reason": "WORKBENCH_D35C_PERFECT_PATTERN_REVISION_MISMATCH"}, None
+    tables = product["tables"]
+    symbols = [row["code"] for group in ("CORE_LE35", "RESERVE_GT35_LE45", "unknown") for row in tables[group]]
+    return symbols, {"status": manifest["view"]["status"], "count": len(symbols),
+                     "result_sha256": ref["sha256"], "publication_version": manifest["version"]}, binding
+
+
+def chart_universe(day, observation, rows, top200, refs, ready_groups):
+    """Build the chart scope from verified membership without changing any roster."""
+    coverage = {"schema": COVERAGE_SCHEMA, "groups": {}, "symbols": {}}
+    symbols, groups = coverage["symbols"], coverage["groups"]
+    for group in FORMULA_LABELS:
+        codes = [row["symbol"] for row in rows if row["group_states"][group] == "TRUE"]
+        evidence = {"status": "READY" if codes else "READY_EMPTY", "count": len(codes)}
+        if group not in ready_groups:
+            evidence = {"status": "CANNOT_CONFIRM", "reason": "WORKBENCH_D35C_FORMULA_GROUP_UNAVAILABLE"}
+        groups[group] = evidence
+        for code in codes:
+            symbols.setdefault(code, []).append(group)
+    groups["top200"] = {"status": "READY", "count": len(top200)}
+    for row in top200:
+        symbols.setdefault(row["symbol"], []).append("top200")
+    codes, groups["perfect_pattern"], pattern = _perfect_chart_group(day, observation, refs.get("perfect_pattern"))
+    if pattern is not None:
+        coverage["perfect_pattern_binding"] = pattern
+    for code in codes:
+        symbols.setdefault(code, []).append("perfect_pattern")
+    return coverage
+
+
+def chart_coverage(coverage, histories, outcomes, marks):
+    """Project each independent chart entry and state its missing proof explicitly."""
+    scope = {}
+    admitted = marks["charts"] if marks else {}
+    for symbol, groups in coverage["symbols"].items():
+        row = {"groups": groups}
+        if symbol in admitted and symbol in outcomes:
+            status = marks["chart_states"][symbol]
+            row.update(status=status, reason=None if status == "READY" else "WORKBENCH_D35C_UNRESOLVED_CONDITIONS",
+                       chart_rows_sha256=admitted[symbol])
+        else:
+            if not histories.get(symbol) or symbol not in outcomes:
+                reason = "WORKBENCH_D35C_HISTORY_UNAVAILABLE"
+            elif marks is None:
+                reason = "WORKBENCH_D35C_ORIGINAL_BUNDLE_UNAVAILABLE"
+            else:
+                reason = "WORKBENCH_D35C_CHART_UNBOUND"
+            row.update(status="CANNOT_CONFIRM", reason=reason)
+        scope[symbol] = row
+    return {**coverage, "symbols": scope}
+
+
+def admit_original_d35c(data_root, day, refs, histories, chart_symbols, price_basis, volume_basis):
     pin = refs["original_d35c"]["sha256"]
     bundle = read_original_bundle(data_root, day, pin)
     evaluation = refs.get("formula_evaluation", {})
@@ -107,12 +177,14 @@ def admit_original_d35c(data_root, day, refs, histories, candidates, price_basis
             or any(bundle.get(key) != value for key, value in expected.items())):
         raise ValueError("WORKBENCH_D35C_BUNDLE_IDENTITY_MISMATCH")
     items = bundle.get("items")
-    if (not isinstance(items, dict) or items.keys() != candidates
-            or bundle.get("roster_symbols_sha256") != _compact_sha(sorted(candidates))):
+    if (not isinstance(items, dict) or any(not isinstance(code, str) or not _SYMBOL.fullmatch(code) for code in items)
+            or bundle.get("roster_symbols_sha256") != _compact_sha(sorted(items))):
         raise ValueError("WORKBENCH_D35C_ROSTER_IDENTITY_MISMATCH")
 
-    accepted, gaps = {}, []
+    accepted, chart_states, gaps = {}, {}, []
     for symbol, item in items.items():
+        if symbol not in chart_symbols:
+            continue
         bars = histories.get(symbol, [])[-120:]
         dates = [bar["trade_date"].replace("-", "") for bar in bars]
         digest = chart_rows_sha256(bars)
@@ -129,7 +201,8 @@ def admit_original_d35c(data_root, day, refs, histories, candidates, price_basis
             gaps.append(f"WORKBENCH_D35C_CHART_UNBOUND:{symbol}")
         else:
             accepted[symbol] = digest
-    return {"bundle_sha256": pin, "charts": accepted}, gaps
+            chart_states[symbol] = status
+    return {"bundle_sha256": pin, "charts": accepted, "chart_states": chart_states}, gaps
 
 
 def original_chart_marks(data_root, day, binding, symbol, bars, display_rows):

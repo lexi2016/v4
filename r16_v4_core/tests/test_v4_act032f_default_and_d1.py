@@ -235,13 +235,16 @@ def test_prepared_d1_remains_preview_only_and_same_input_can_publish_at_open(cap
     (prior / "manifest.json").write_bytes(json_bytes({"schema": "v4.native_workflow_inputs.v1", "trade_date": PRIOR,
         "sources": {stage_role: {"path": "stage7.json", "sha256": digest(stage_raw)}}, **SAFE}))
     base = owner.publications.read(DAY, "pool", "d1")
-    pointer = config.data_dir / "publications" / DAY / "pool" / "d1" / "active.json"
-    before = (pointer.read_bytes(), pointer.stat().st_mtime_ns)
+    base_commit, _ = owner.publications.records(DAY)
+    immutable = config.data_dir / "publications" / DAY / "pool" / "d1" / (base["publication_id"] + ".json")
+    before = (immutable.read_bytes(), immutable.stat().st_mtime_ns)
     later = datetime.fromisoformat(DAY + "T10:00:00+08:00")
     replay = owner.run_date(DAY, asof=later, mode="BACKFILL", roles=frozenset({role}))
     assert [item["slot"] for item in replay["publications"]] == ["d1", "d1_stage7"], replay["cannot_confirm"]
     supplement_id = replay["publications"][1]["publication_id"]
-    assert before == (pointer.read_bytes(), pointer.stat().st_mtime_ns)
+    assert before == (immutable.read_bytes(), immutable.stat().st_mtime_ns)
+    assert base in owner.publications.records(DAY, publication_id=base_commit)[1]
+    assert replay["composite_publication_id"] != base_commit
     assert owner.publications.read(DAY, "pool", "d1") == base
     attached = client.get(path, params={"date": "20261201", "limit": 200}).json()
     lane = next(group for group in attached["pools"] if group["pool_id"] == STAGE7_POOL)

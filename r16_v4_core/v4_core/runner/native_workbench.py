@@ -1,6 +1,7 @@
 """Materialize a research-only daily workbench from pinned same-session inputs."""
 
-from datetime import datetime
+from dataclasses import asdict
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
 import math
@@ -10,21 +11,23 @@ from urllib.parse import parse_qs, urlsplit
 
 from v4_core.config import assert_disk_space
 from v4_core.contracts.publication import trade_date
+from v4_core.contracts.session_calendar import SessionCalendar
 from v4_core.contracts.workbench import (
     APPROVED_FORMULA_SHA256, FORMULA_LABELS, HK_DAILY_ROLE, HK_DAILY_SLOT,
     HK_HISTORY_BASIS, HK_TENCENT_HISTORY_BASIS, HK_TENCENT_NO_ADJUSTMENT_BASIS, KIND, ROLE, SAFETY_FLAGS, SLOT,
 )
-from v4_core.contracts.workflows import SHA256, ZONE, safe_record, timestamp
+from v4_core.contracts.workflows import SHA256, ZONE, aware_timestamp, safe_record, timestamp
 from v4_core.publications import NativePublications, read_json_file
 from v4_core.qfq.engine import ex_rights_reference_close
 from v4_core.runner.native_capture import _read_local
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.state import ConcurrentHistoryChange, file_identity, json_bytes, publish_json, writer_lease
-from v4_core.runner.workbench_original_chart import admit_original_d35c
+from v4_core.runner.workbench_original_chart import admit_original_d35c, chart_coverage, chart_universe
 from v4_core.strategies.workbench_score import score_symbol_from_bars
 
 INPUT_SCHEMA = "v4.native_workbench_session_input.v1"
 HK_INPUT_SCHEMA = "v4.native_workbench_hk_history_input.v1"
+HK_INPUT_SCHEMA_V2 = "v4.native_workbench_hk_history_input.v2"
 _SYMBOL = re.compile(r"\d{6}\.(SH|SZ|BJ)")
 _HK_SYMBOL = re.compile(r"\d{5}\.HK")
 _CJK = re.compile(r"[\u3400-\u9fff]")
@@ -125,6 +128,18 @@ def _validate_input(value, day):
         session_rows[symbol] = {"close": close, "amount_cny": amount, "group_states": states}
 
     counts = {group: sum(row["group_states"][group] == "TRUE" for row in candidates) for group in FORMULA_LABELS}
+    declared = (evaluator or {}).get("group_counts")
+    if declared is not None and (not isinstance(declared, dict) or declared.keys() != counts.keys()
+                                 or any(type(value) is not int for value in declared.values())
+                                 or declared != counts):
+        raise ValueError("WORKBENCH_FORMULA_GROUP_COUNT_UNBOUND")
+    # A legacy positive match proves evaluation for that group. An empty result
+    # additionally requires the evaluator's explicit zero and a known row state.
+    ready_groups = {
+        group for group, count in counts.items()
+        if count > 0 or (declared is not None and any(row["group_states"][group] == "FALSE"
+                                                    for row in session_rows.values()))
+    }
     if len(quote_rows) < 200:
         raise ValueError("WORKBENCH_FULL_TOP200_UNAVAILABLE")
     quote_rows.sort(key=lambda row: (-row["change_pct"], -row["amount_cny"], row["symbol"]))
@@ -133,7 +148,8 @@ def _validate_input(value, day):
               for rank, row in enumerate(quote_rows[:200], 1)]
     histories = {symbol: _validated_history(symbol, bars, session_rows[symbol], day)
                  for symbol, bars in value.get("history", {}).items()}
-    return observation, refs, candidates, counts, top200, names, histories, len(session_rows), len(quote_rows), close_reference
+    return (observation, refs, candidates, counts, ready_groups, top200, names, histories,
+            len(session_rows), len(quote_rows), close_reference)
 
 
 class HistoryDependencyMoved(ValueError):
@@ -199,15 +215,17 @@ def prepare_workbench_product(cfg, day, value, source_sha):
     require_capture_config(cfg, day, roles=frozenset({ROLE}))
     if not SHA256.fullmatch(str(source_sha)):
         raise ValueError("WORKBENCH_INPUT_SHA256_INVALID")
-    observation, refs, rows, counts, top200, names, histories, nominal, eligible, close_reference = _validate_input(value, day)
+    (observation, refs, rows, counts, ready_groups, top200, names, histories, nominal,
+     eligible, close_reference) = _validate_input(value, day)
     if value.get("history_price_basis", "RAW") != "RAW" and "history" not in refs:
         raise ValueError("WORKBENCH_ADJUSTED_HISTORY_SOURCE_UNBOUND")
     basis = value.get("history_price_basis", "RAW")
     volume_basis = value.get("history_volume_basis", "SHARES")
+    coverage = chart_universe(day, observation, rows, top200, refs, ready_groups)
     marks, mark_gaps = None, []
     if "original_d35c" in refs:
         marks, mark_gaps = admit_original_d35c(cfg.data_dir, day, refs, histories,
-                                             {row["symbol"] for row in rows}, basis, volume_basis)
+                                             coverage["symbols"], basis, volume_basis)
     assert_disk_space(cfg.base_dir, cfg.min_free_gib)
     checkpoint_root = cfg.data_dir / "workbench_history"
     lock = checkpoint_root / ".r16-writer.lock"
@@ -220,17 +238,25 @@ def prepare_workbench_product(cfg, day, value, source_sha):
                 outcomes[symbol] = _materialize_stock_checkpoint(checkpoint_root, day, symbol, bars, source_sha, lease)
             except HistoryDependencyMoved as exc:
                 history_gaps[symbol] = str(exc)
-    group_gaps = [] if all(counts.values()) else ["WORKBENCH_REQUIRED_FORMULA_GROUPS_UNAVAILABLE"]
+    formula_status = "CANNOT_CONFIRM_NOT_MATERIALIZED"
+    if ready_groups == FORMULA_LABELS.keys():
+        formula_status = "READY" if any(counts.values()) else "READY_EMPTY"
+    group_gaps = (["WORKBENCH_REQUIRED_FORMULA_GROUPS_UNAVAILABLE"]
+                  if formula_status == "CANNOT_CONFIRM_NOT_MATERIALIZED" else [])
     scores = (_materialize_scores(day, rows, histories, outcomes)
               if basis == f"QFQ_ASOF_{day.replace('-', '')}" and volume_basis == "QFQ_EVENT_VOLUME" else {})
     payload = {"schema": "v4.native_workbench_day.v1", "observation_date": observation, "rows": rows,
-               "group_counts": counts, "formula_sha256": APPROVED_FORMULA_SHA256, "top200": top200,
+               "group_counts": counts, "formula_group_status": formula_status,
+               "formula_sha256": APPROVED_FORMULA_SHA256, "top200": top200,
+               "d35c_coverage": chart_coverage(coverage, histories, outcomes, marks),
                "security_names": names, "history_sha256": {symbol: digest for symbol, (_, digest) in outcomes.items()},
                "history_price_basis": basis, "history_volume_basis": volume_basis,
                "close_reference": close_reference, "daily_scores": scores,
                "directory_count": nominal, "eligible_count": eligible, "source_refs": refs,
                "status": "PARTIAL" if group_gaps or history_gaps or mark_gaps else "READY",
                "cannot_confirm": group_gaps + list(history_gaps.values()) + mark_gaps, **SAFETY_FLAGS}
+    if "perfect_pattern_binding" in coverage:
+        payload["perfect_pattern_binding"] = coverage["perfect_pattern_binding"]
     if marks is not None:
         payload["original_d35c"] = {**marks, "charts": {symbol: digest for symbol, digest in marks["charts"].items()
                                                        if symbol in outcomes}}
@@ -246,7 +272,7 @@ def materialize_workbench(cfg, day, source_sha, *, clock=None):
     if observed_sha != source_sha:
         raise ValueError("WORKBENCH_INPUT_SHA256_MISMATCH")
     now = datetime.now(ZONE) if clock is None else clock
-    if value.get("schema") == HK_INPUT_SCHEMA:
+    if value.get("schema") in {HK_INPUT_SCHEMA, HK_INPUT_SCHEMA_V2}:
         return _materialize_hk_workbench(cfg, day, value, source_sha, now)
     source_close = datetime.fromisoformat(day + "T15:00:00+08:00")
     if now < source_close:
@@ -324,10 +350,11 @@ def _hk_source_profile(item, symbol, day):
     raise ValueError("HK_WORKBENCH_SOURCE_PROVENANCE_UNBOUND")
 
 
-def build_hk_workbench(cfg, day, source, source_sha, now):
+def build_hk_workbench(cfg, day, source, source_sha, now, *, sealed_calendar: SessionCalendar | None = None):
     """Publish HK bars through the same stock checkpoint owner as A-share bars."""
     require_capture_config(cfg, day, roles=frozenset({HK_DAILY_ROLE}))
     captured = timestamp(source["captured_at"], day)
+    now = aware_timestamp(now.isoformat())
     if (not safe_record(source) or source["observation_date"] != day
             or captured > now or now.date().isoformat() != day):
         raise ValueError("HK_WORKBENCH_CAPTURE_TIME_UNBOUND")
@@ -343,8 +370,25 @@ def build_hk_workbench(cfg, day, source, source_sha, now):
             or sessions != sorted({trade_date(session) for session in sessions})
             or sessions[-1] != source_date or source_date >= day):
         raise ValueError("HK_WORKBENCH_OFFICIAL_CALENDAR_UNBOUND")
-    if path := calendar_ref.get("path"):
-        _read_local(cfg.data_dir / "native_inputs" / day / "staged", path, calendar_ref["sha256"], suffixes=(".pdf",))
+    staged = cfg.data_dir / "native_inputs" / day / "staged"
+    signal_date = source_date
+    date_context = None
+    if source.get("schema") == HK_INPUT_SCHEMA_V2:
+        sealed_calendar = sealed_calendar if sealed_calendar is not None else SessionCalendar.from_runtime()
+        hk_scope = sealed_calendar.date_context("HK", captured, observation_session=day)
+        connect_scope = sealed_calendar.date_context("HK_CONNECT", captured, observation_session=day)
+        date_context = {"HK": asdict(hk_scope), "HK_CONNECT": asdict(connect_scope)}
+        raw = _read_local(staged, calendar_ref["path"], calendar_ref["sha256"], suffixes=(".json",))
+        start = (date.fromisoformat(hk_scope.source_session) - timedelta(days=120)).isoformat()
+        if (date_context != source.get("date_context") or source_date != hk_scope.source_session
+                or source.get("source_timestamp") != hk_scope.source_close_at
+                or calendar_url != sealed_calendar.authority_url("HK", source_date)
+                or sessions != sealed_calendar.session_window("HK", start, hk_scope.source_session)
+                or raw != sealed_calendar.raw or calendar["sha256"] != sealed_calendar.sha256):
+            raise ValueError("HK_WORKBENCH_SEALED_CALENDAR_UNBOUND")
+        signal_date = connect_scope.source_session
+    elif path := calendar_ref.get("path"):
+        _read_local(staged, path, calendar_ref["sha256"], suffixes=(".pdf",))
     publications = NativePublications(cfg.data_dir, cfg.logs_dir)
     pool = publications.read(day, "pool", "d1")
     pool_group = pool["payload"]["pools"].get("hk_connect_pool", {}) if pool else {}
@@ -352,7 +396,7 @@ def build_hk_workbench(cfg, day, source, source_sha, now):
     names = {row["symbol"]: row.get("name") for row in pool_rows}
     if (pool_group.get("status") != "READY" or pool_group.get("cannot_confirm")
             or pool_group.get("source_binding", {}).get("role") != "HK_CONNECT_D1_TOP100_0_2"
-            or pool_group["source_binding"].get("signal_date") != source_date
+            or pool_group["source_binding"].get("signal_date") != signal_date
             or len(pool_rows) != 100 or len(names) != 100
             or any(not _HK_SYMBOL.fullmatch(symbol) for symbol in names)):
         raise ValueError("HK_WORKBENCH_D1_CORE_SCOPE_UNBOUND")
@@ -402,6 +446,8 @@ def build_hk_workbench(cfg, day, source, source_sha, now):
                    "source_url": calendar_url, "sha256": calendar["sha256"]},
                "status": "PARTIAL" if errors or window_gaps or any(x["quarantined_dates"] for x in index.values()) else "READY",
                "gaps": errors, "window_gaps": window_gaps, **SAFETY_FLAGS}
+    if date_context:
+        payload["date_context"] = date_context
     details = {"status": payload["status"], "trade_date": day, "source_date": source_date,
                 "history_checkpoints": states, "chart_count": len(index),
                 "core_chart_count": len(names.keys() & index.keys()), "required_count": len(names),

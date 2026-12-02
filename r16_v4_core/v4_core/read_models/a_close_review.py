@@ -18,15 +18,16 @@ def _coverage(codes, truth):
             "top200_coverage_pct": hits / len(truth) * 100 if truth else None}
 
 
-def a_close_intersections(index, day):
-    top_record = index.native.read(day, KIND, SLOT)
+def a_close_intersections(index, day, *, read=None):
+    read = read if read is not None else index.native.read
+    top_record = read(day, KIND, SLOT)
     if not top_record or top_record["payload"].get("schema") != "v4.native_workbench_day.v1":
         return None
     top = top_record["payload"]["top200"]
     if len(top) != 200 or len({row["symbol"] for row in top}) != 200:
         return None
     truth = {row["symbol"] for row in top}
-    pool = index.native.read(day, "pool", "d1")
+    pool = read(day, "pool", "d1")
     pool_groups = pool["payload"]["pools"] if pool else {}
     pool_stats, pool_memberships = [], defaultdict(list)
     partial_pools, missing_pools = [], []
@@ -49,7 +50,7 @@ def a_close_intersections(index, day):
                            "source_binding": group.get("source_binding")})
     stage_stats, stage_memberships = {}, defaultdict(list)
     for stage in _A_STAGES:
-        record = index.native.read(day, "stage", stage)
+        record = read(day, "stage", stage)
         group = record["payload"]["markets"].get("A") if record else None
         if group is None:
             continue

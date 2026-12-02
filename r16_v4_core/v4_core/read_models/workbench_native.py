@@ -1,12 +1,14 @@
 """Read the isolated daily workbench revision consumed by the archived UI."""
 
-from hashlib import sha256
+from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 
-from v4_core.contracts.workbench import CONTEXT_SLOT, FORMULA_LABELS, KIND, SAFETY_FLAGS, SLOT
+from v4_core.composite_manifest import CompositeSnapshot, PublicationUnavailable
+from v4_core.contracts.workbench import CONTEXT_SLOT, FORMULA_LABELS, HK_DAILY_SLOT, KIND, SAFETY_FLAGS, SLOT
 from v4_core.contracts.workflows import ZONE
-from v4_core.publications import read_json_file
+from v4_core.publications import NativePublications, read_json_file
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workbench_original_chart import original_chart_marks
 
@@ -16,23 +18,75 @@ def read_workbench(index, source_date, revision=None):
     return record if record is not None and record["payload"].get("schema") == "v4.native_workbench_day.v1" else None
 
 
-def day_identity(record):
+@dataclass(frozen=True)
+class WorkbenchRead:
+    snapshot: CompositeSnapshot
+    record: dict
+    requested_owner_id: str | None = None
+
+    def __post_init__(self):
+        if (self.record["kind"] == KIND
+                and self.record["payload"].get("schema") != "v4.native_workbench_day.v1"):
+            raise PublicationUnavailable("NATIVE_COMPOSITE_WORKBENCH_SCHEMA_INVALID")
+
+    @property
+    def revision(self) -> str:
+        return self.requested_owner_id or self.snapshot.publication_id
+
+    def identity(self) -> dict:
+        if self.requested_owner_id is not None:
+            return {"revision": self.revision, "composite_publication_id": None, "revision_scope": "OWNER_ONLY"}
+        return {"revision": self.revision, "composite_publication_id": self.snapshot.publication_id}
+
+
+def bind_workbench(native: NativePublications, source_date: str, revision: str | None = None, *,
+                   head: CompositeSnapshot | None = None) -> WorkbenchRead | None:
+    """Capture one commit, or a single verified owner for a legacy owner-id URL."""
+    head = head if head is not None else native.manifests.active()
+    if head is None:
+        return None
+    products = ((KIND, SLOT), ("pool", "d1"))
+    if revision is not None:
+        try:
+            head = native.manifests.resolve(revision, head=head)
+        except PublicationUnavailable as original:
+            # Old, already-issued owner-id links can address only their one
+            # immutable owner. They never authorize any companion read.
+            for snapshot in native.manifests.history(head):
+                for kind, slot in products:
+                    if snapshot.references.get(f"{source_date}/{kind}/{slot}") == revision:
+                        record = native.read_pinned(snapshot, source_date, kind, slot)
+                        return WorkbenchRead(snapshot, record, revision)
+            raise original
+    for kind, slot in products:
+        if record := native.read_pinned(head, source_date, kind, slot):
+            return WorkbenchRead(head, record)
+    raise PublicationUnavailable("NATIVE_COMPOSITE_WORKBENCH_DATE_UNBOUND")
+
+
+def day_identity(record, binding=None):
     date, revision = record["trade_date"], record["publication_id"]
-    return {"source_date": date, "observation_date": record["payload"]["observation_date"], "generation": revision,
+    identity = {"source_date": date, "observation_date": record["payload"]["observation_date"], "generation": revision,
             "revision": revision, "input_sha256": record["input_sha256"],
             "numeric_manifest": {"path": f"v4_core://publications/{date}/{KIND}/{SLOT}/{revision}.json",
                                  "sha256": sha256(json_bytes(record)).hexdigest()}}
+    return {**identity, **binding.identity()} if binding else identity
 
 
-def day_view(record):
-    payload, identity = record["payload"], day_identity(record)
+def day_view(record, binding=None):
+    payload, identity = record["payload"], day_identity(record, binding)
     refs = payload["source_refs"]
     selector = {"path": f"v4_core://admitted/{identity['source_date']}/selector_close", "sha256": refs["selector_close"]["sha256"]}
     snapshot = {"path": f"v4_core://admitted/{identity['source_date']}/{record['input_sha256']}", "sha256": record["input_sha256"]}
-    complete = all(payload["group_counts"].values())
+    missing = "CANNOT_CONFIRM_NOT_MATERIALIZED"
+    formula_status = payload.get("formula_group_status")
+    if formula_status is None:
+        formula_status = "READY" if all(payload["group_counts"].values()) else missing
+    complete = formula_status in {"READY", "READY_EMPTY"} and "formula_evaluation" in refs
     rows = payload["rows"] if complete else []
     group_ref = {"path": f"v4_core://admitted/{identity['source_date']}/formula_evaluation",
                  "sha256": refs["formula_evaluation"]["sha256"]} if complete else None
+    coverage = payload.get("d35c_coverage")
     prices = payload.get("close_reference", {})
     price_basis = f"QFQ_ASOF_{identity['source_date'].replace('-', '')}"
     close_reference = {"source_date": identity["source_date"], "selector": selector, "snapshot": snapshot}
@@ -47,14 +101,22 @@ def day_view(record):
             "chart_review": "UNKNOWN_NOT_REVIEWED",
             "formula_groups": {"labels": FORMULA_LABELS,  "group_counts": payload["group_counts"] if complete else dict.fromkeys(FORMULA_LABELS),
                                "formula_sha256": payload["formula_sha256"],
-                               "status": "READY" if complete else "CANNOT_CONFIRM_NOT_MATERIALIZED", "artifact": group_ref},
+                               "status": formula_status if complete else missing, "artifact": group_ref},
+            **({"d35c_coverage": {**coverage,
+                                  "formula_group_sha256": refs.get("formula_evaluation", {}).get("sha256")}}
+               if coverage is not None else {}),
             "workflow": [], "materials": [], "reference_links": [],
             "source_close_reference": close_reference,
             "native_evidence": {"input_refs": refs, "execution_mode": record["execution_mode"]}, **SAFETY_FLAGS}
 
 
-def _read_market_context(index, day):
-    record = index.native.read(day["observation_date"], KIND, CONTEXT_SLOT)
+def _read_market_context(index, day, binding=None):
+    if binding and binding.requested_owner_id is not None:
+        return None
+    if binding:
+        record = index.native.read_pinned(binding.snapshot, day["observation_date"], KIND, CONTEXT_SLOT)
+    else:
+        record = index.native.read(day["observation_date"], KIND, CONTEXT_SLOT)
     if record:
         body = record["payload"]
         if (body.get("schema") == "v4.native_workbench_market_context.v1"
@@ -64,10 +126,10 @@ def _read_market_context(index, day):
     return None
 
 
-def context_view(day, index):
+def context_view(day, index, binding=None):
     markets = {name: {"status": "UNKNOWN", "summary": "当日市场来源未绑定 · CANNOT_CONFIRM"}
                for name in ("US", "JP", "KR")}
-    record = _read_market_context(index, day)
+    record = _read_market_context(index, day, binding)
     us_context = {"status": "US_SESSION_UNBOUND", "benchmark_reason": "FUTU_DATED_CLOSE_SOURCE_UNAVAILABLE"}
     us = None
     if record:
@@ -95,16 +157,20 @@ def context_view(day, index):
                              "source": {"path": f"/publications/{day['observation_date']}/{KIND}/{CONTEXT_SLOT}/{record['publication_id']}.json",
                                         "sha256": sha256(json_bytes(record)).hexdigest()}, **SAFETY_FLAGS}
     issuers = record["payload"].get("us_issuer_observations") if record else None
+    owner_only = bool(binding and binding.requested_owner_id is not None)
     return {**day, "markets": markets, "us_context": us_context,
+            **({"cannot_confirm": ["WORKBENCH_COMPOSITE_PIN_REQUIRED"]} if owner_only else {}),
             **({"us_issuer_observations": issuers} if issuers else {}),
             **({"us_benchmarks": us} if us else {}), **SAFETY_FLAGS}
 
 
-def observations_view(day, requested=None, *, index=None):
+def observations_view(day, requested=None, *, index=None, binding=None):
     keys = ("source_date", "observation_date", "generation", "input_sha256", "numeric_manifest")
     identity = {k: day.get(k) for k in keys}
+    if binding:
+        identity.update(binding.identity())
     exact = requested in (None, day.get("observation_date"))
-    record = _read_market_context(index, day) if exact and index is not None else None
+    record = _read_market_context(index, day, binding) if exact and index is not None else None
     observation = record["payload"]["a_observation"] if record else None
     if observation:
         rows = [
@@ -126,7 +192,10 @@ def observations_view(day, requested=None, *, index=None):
                     "observed_count": observed, "valid_count": observed, "missing_count": missing,
                     "reasons": ["BOUNDED_NATIVE_FUTU_CAPTURE"] if missing else [], **SAFETY_FLAGS}
         return {**identity, "status": "STORED_ONLY", "latest": snapshot, "count": observed, "coverage": coverage, **SAFETY_FLAGS}
-    reasons = ["NO_BOUND_INTRADAY_SNAPSHOT" if exact else "OBSERVATION_DATE_NOT_MATERIALIZED"]
+    if binding and binding.requested_owner_id is not None and exact:
+        reasons = ["WORKBENCH_COMPOSITE_PIN_REQUIRED"]
+    else:
+        reasons = ["NO_BOUND_INTRADAY_SNAPSHOT" if exact else "OBSERVATION_DATE_NOT_MATERIALIZED"]
     return {**identity, "status": "UNKNOWN_NO_BOUND_INTRADAY_SNAPSHOT", "latest": None, "count": None,
             "coverage": {"schema": "V4_WORKBENCH_OBSERVATION_COVERAGE_V1", "scope_kind": "SOURCE_PRODUCT",
                          **identity, "status": "UNKNOWN_MISSING", "expected_count": day.get("scope_count"),
@@ -134,9 +203,9 @@ def observations_view(day, requested=None, *, index=None):
                          **SAFETY_FLAGS}, **SAFETY_FLAGS}
 
 
-def top200_view(record):
+def top200_view(record, binding=None):
     payload = record["payload"]
-    return {**day_identity(record), "status": "READY", "data_date": record["trade_date"].replace("-", ""),
+    return {**day_identity(record, binding), "status": "READY", "data_date": record["trade_date"].replace("-", ""),
             "source_generation": record["publication_id"], "top200": payload["top200"],
             "top200_count": len(payload["top200"]), "directory_count": payload["directory_count"],
             "valid_quote_count": payload["eligible_count"],
@@ -144,9 +213,9 @@ def top200_view(record):
             "historical_PIT": False, **SAFETY_FLAGS}
 
 
-def single_research_view(record, symbol):
+def single_research_view(record, symbol, binding=None):
     payload = record["payload"]
-    identity = {**day_identity(record), "schema": "v4.workbench.daily_kb_research.v1", "symbol": symbol,
+    identity = {**day_identity(record, binding), "schema": "v4.workbench.daily_kb_research.v1", "symbol": symbol,
                 "name": payload["security_names"].get(symbol), "historical_PIT": False, **SAFETY_FLAGS}
     row = payload.get("daily_scores", {}).get(symbol)
     if not row or row["cache_identity"]["history_sha256"] != payload["history_sha256"].get(symbol):
@@ -157,15 +226,23 @@ def single_research_view(record, symbol):
             "score_row_sha256": sha256(json_bytes(row)).hexdigest()}
 
 
-def native_daily_chart(index, record, symbol, limit):
+def native_daily_chart(index, record, symbol, limit, binding=None):
     payload = record["payload"]
-    day = day_view(record)
-    identity = day_identity(record)
+    day = day_view(record, binding)
+    identity = day_identity(record, binding)
+    unavailable = {"status": "CANNOT_CONFIRM", "groups": [],
+                   "reason": "WORKBENCH_D35C_COVERAGE_UNATTESTED"}
+    coverage = payload.get("d35c_coverage", {}).get("symbols", {}).get(symbol, unavailable)
+    groups = coverage["groups"]
     result = {**identity, "symbol": symbol, "status": "CANNOT_CONFIRM", "rows": [],
-              "cannot_confirm": ["BOUND_QFQ_DAILY_CHART_UNAVAILABLE"], **SAFETY_FLAGS}
+              "cannot_confirm": ["BOUND_QFQ_DAILY_CHART_UNAVAILABLE"],
+              "d35c_coverage": {"status": "CANNOT_CONFIRM", "groups": groups,
+                                "reason": "WORKBENCH_D35C_HISTORY_UNAVAILABLE"}, **SAFETY_FLAGS}
     basis = f"QFQ_ASOF_{record['trade_date'].replace('-', '')}"
     digest = payload["history_sha256"].get(symbol)
-    if (day["formula_groups"]["artifact"] is None or not digest or payload["history_price_basis"] != basis
+    evaluation = payload["source_refs"].get("formula_evaluation")
+    if (not evaluation or not digest or payload["history_price_basis"] != basis
+            or ("d35c_coverage" in payload and symbol not in payload["d35c_coverage"]["symbols"])
             or payload["history_volume_basis"] != "QFQ_EVENT_VOLUME"):
         return result
     filename = f"{record['trade_date']}-{record['input_sha256']}.json"
@@ -180,11 +257,17 @@ def native_daily_chart(index, record, symbol, limit):
                     for row in full_rows[-max(1, min(120, limit)):]]
     chart_bindings = {"symbol": symbol, "selector": day["source_close_reference"]["selector"],
                       "snapshot": day["source_close_reference"]["snapshot"],
-                      "formula_group_sha256": day["formula_groups"]["artifact"]["sha256"], "price_basis": basis,
+                      "formula_group_sha256": evaluation["sha256"], "price_basis": basis,
                       "volume_basis": "QFQ_EVENT_VOLUME"}
     original = original_chart_marks(index.native.root, record["trade_date"], payload.get("original_d35c"),
                                     symbol, full_rows, display_rows)
+    if original is not None:
+        coverage = {**coverage, "status": original["status"], "chart_rows_sha256": original["chart_rows_sha256"],
+                    "reason": None if original["status"] == "READY" else "WORKBENCH_D35C_UNRESOLVED_CONDITIONS"}
+    elif coverage["status"] in {"READY", "PARTIAL_WITH_UNKNOWN"}:
+        coverage = {"groups": groups, "status": "CANNOT_CONFIRM", "reason": "WORKBENCH_D35C_EXACT_VIEWPORT_UNAVAILABLE"}
     return {**identity, **chart_bindings, "schema": "V4_WORKBENCH_DAILY_K_V1", "status": "READY",
+            "d35c_coverage": coverage,
             "historical_PIT": False, "rows": display_rows,
             **({"original_marks": {**identity, **chart_bindings, **original}} if original else {}), **SAFETY_FLAGS}
 
@@ -208,18 +291,43 @@ def read_hk_checkpoint(native, record, symbol):
 
 
 def native_hk_daily_chart(index, source_date, symbol, limit, revision=None):
-    from v4_core.contracts.workbench import HK_DAILY_SLOT
-
     result = {"schema": "v4.native_workbench_hk_daily_chart.v1", "source_date": source_date,
               "symbol": symbol, "market": "HK", "status": "CANNOT_CONFIRM", "rows": [],
               "cannot_confirm": ["BOUND_HK_DAILY_CHART_UNAVAILABLE"], **SAFETY_FLAGS}
     if index is None:
         return result
     native = index.native
-    for observation in native.dates_for(KIND, HK_DAILY_SLOT):
-        record = native.read(observation, KIND, HK_DAILY_SLOT, publication_id=revision)
+    head = native.manifests.active()
+    suffix = f"/{KIND}/{HK_DAILY_SLOT}"
+    owner_date = None
+    if head and revision is not None:
+        try:
+            head = native.manifests.resolve(revision, head=head)
+        except PublicationUnavailable as original:
+            for snapshot in native.manifests.history(head):
+                owner_date = next((key.split("/", 1)[0] for key, identifier in snapshot.references.items()
+                                   if key.endswith(suffix) and identifier == revision), None)
+                if owner_date is not None:
+                    head = snapshot
+                    break
+            if owner_date is None:
+                raise original
+    if head:
+        if owner_date:
+            dates = [owner_date]
+            result.update({"revision": revision, "revision_scope": "OWNER_ONLY", "composite_publication_id": None})
+        else:
+            dates = sorted((key.split("/", 1)[0] for key in head.references if key.endswith(suffix)), reverse=True)
+            result.update({"revision": head.publication_id, "composite_publication_id": head.publication_id})
+    else:
+        dates = native.dates_for(KIND, HK_DAILY_SLOT)
+    source_bound = False
+    for observation in dates:
+        record = (native.read_pinned(head, observation, KIND, HK_DAILY_SLOT) if head else
+                  native.read(observation, KIND, HK_DAILY_SLOT, publication_id=revision))
         if not record or record["payload"].get("source_date") != source_date:
             continue
+        source_bound = True
         bars = read_hk_checkpoint(native, record, symbol)
         if bars:
             body = record["payload"]
@@ -231,4 +339,6 @@ def native_hk_daily_chart(index, source_date, symbol, limit, revision=None):
                     "input_sha256": record["input_sha256"], "price_basis": entry["price_basis"],
                     "volume_basis": entry["volume_basis"], "currency": "HKD", "historical_PIT": False,
                     "history": entry, "window_limit": body["window_gaps"].get(symbol)}
+    if head and revision is not None and not source_bound:
+        raise PublicationUnavailable("NATIVE_COMPOSITE_HK_DATE_UNBOUND")
     return result

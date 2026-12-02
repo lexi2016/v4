@@ -1,5 +1,6 @@
 """Attach exact observation-day market evidence to an isolated workbench input."""
 
+from dataclasses import asdict
 from datetime import datetime, time, timedelta
 import json
 import math
@@ -9,6 +10,7 @@ from urllib.parse import unquote, urlparse
 from zoneinfo import ZoneInfo
 
 from v4_core.contracts.publication import trade_date
+from v4_core.contracts.session_calendar import SessionCalendar, US_CALENDAR_URL, US_ZONE
 from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, KIND, ROLE, SAFETY_FLAGS, SLOT
 from v4_core.contracts.workflows import SHA256, ZONE, aware_timestamp, safe_record
 from v4_core.publications import NativePublications
@@ -18,8 +20,6 @@ from v4_core.runner.native_workbench import _number
 
 _ASIA_ZONES = {"^N225": "Asia/Tokyo", "^KS11": "Asia/Seoul", "^KQ11": "Asia/Seoul"}
 _US_SYMBOLS = (".DJI", ".SPX", ".IXIC")
-_US_ZONE = ZoneInfo("America/New_York")
-_NYSE_CALENDAR = "https://www.nyse.com/trade/hours-calendars"
 _ISSUER_RELATION_HOSTS = {
     "data.alibabagroup.com", "www.prnewswire.com", "ir.baidu.com", "ir.jd.com",
     "ir.trip.com", "www.sec.gov", "www.hkexnews.hk", "www1.hkexnews.hk",
@@ -39,22 +39,30 @@ def _read_source(root, day, ref):
     return _object(source), artifact
 
 
-def _us_benchmarks(root, day, source, now, input_artifact):
+def _us_benchmarks(root, day, source, now, input_artifact, *, sealed_calendar: SessionCalendar | None = None):
     calendar = source["calendar"]
     raw_calendar, calendar_ref = _read_source_bytes(root, day, calendar)
     closed = datetime.fromisoformat(calendar["session_close_at"])
     calendar_at = aware_timestamp(calendar["recorded_at"])
-    if (calendar.get("source_url") != _NYSE_CALENDAR or closed.utcoffset() is None
-            or closed.astimezone(_US_ZONE).isoformat() != closed.isoformat()
-            or closed.time() != time(16) or closed.weekday() > 4
-            or (closed + timedelta(minutes=15)).astimezone(ZONE).date().isoformat() != day
-            or not closed <= calendar_at <= now or calendar_at.date().isoformat() != day
-            or b"Core Trading Session: 9:30 a.m. to 4:00 p.m. ET" not in raw_calendar
-            or b"hours-calendars" not in raw_calendar):
+    if (calendar.get("source_url") != US_CALENDAR_URL or closed.utcoffset() is None
+            or closed.astimezone(US_ZONE).isoformat() != closed.isoformat()
+            or not closed <= calendar_at <= now or calendar_at.date().isoformat() != day):
+        raise ValueError("MARKET_CONTEXT_US_CALENDAR_UNBOUND")
+    if sealed_calendar is not None:
+        session = sealed_calendar.latest_completed("US", calendar_at)
+        if (calendar_ref["sha256"] != sealed_calendar.sha256 or raw_calendar != sealed_calendar.raw
+                or closed != session.close_at):
+            raise ValueError("MARKET_CONTEXT_US_SEALED_SESSION_UNBOUND")
+    elif (closed.time() != time(16) or closed.weekday() > 4
+          or (closed + timedelta(minutes=15)).astimezone(ZONE).date().isoformat() != day
+          or b"Core Trading Session: 9:30 a.m. to 4:00 p.m. ET" not in raw_calendar
+          or b"hours-calendars" not in raw_calendar):
+        # Historical v1 packets predate sealed multi-year evidence.
         raise ValueError("MARKET_CONTEXT_US_CALENDAR_UNBOUND")
     benchmarks = source["benchmarks"]
     if set(benchmarks) != set(_US_SYMBOLS):
         raise ValueError("MARKET_CONTEXT_US_BENCHMARK_SCOPE_INVALID")
+    earliest_capture = calendar_at if sealed_calendar is not None else closed
     rows = []
     for symbol in _US_SYMBOLS:
         ref = benchmarks[symbol]
@@ -64,7 +72,7 @@ def _us_benchmarks(root, day, source, now, input_artifact):
         marker = "window.__INITIAL_STATE__="
         html = raw.decode("utf-8")
         if (ref.get("source_url") != source_url or "已收盘" not in html or marker not in html
-                or not closed <= captured <= now or captured.date().isoformat() != day):
+                or not earliest_capture <= captured <= now or captured.date().isoformat() != day):
             raise ValueError("MARKET_CONTEXT_US_FUTU_SOURCE_INVALID")
         state, _ = json.JSONDecoder().raw_decode(html.split(marker, 1)[1].lstrip())
         stock = state["stock_info"]
@@ -73,7 +81,7 @@ def _us_benchmarks(root, day, source, now, input_artifact):
                 or matches[0].get("marketLabel") != "US" or type(matches[0].get("time")) is not int):
             raise ValueError("MARKET_CONTEXT_US_FUTU_IDENTITY_MISMATCH")
         row = matches[0]
-        stamp = datetime.fromtimestamp(row["time"] / 1000, _US_ZONE)
+        stamp = datetime.fromtimestamp(row["time"] / 1000, US_ZONE)
         value = _number(float(row["priceNominal"]), positive=True)
         previous = _number(float(row["priceLastClose"]), positive=True)
         change = _number(float(row["changeRatio"].removesuffix("%")))
@@ -81,14 +89,14 @@ def _us_benchmarks(root, day, source, now, input_artifact):
             raise ValueError("MARKET_CONTEXT_US_FUTU_CLOSE_MISMATCH")
         rows.append({"symbol": symbol, "status": "DATED_CLOSE", "provider": "Futunn", "value": value,
                      "previous_close": previous, "change_pct": change, "source_url": source_url,
-                     "session_date": closed.strftime("%Y%m%d"), "timezone": _US_ZONE.key,
+                     "session_date": closed.strftime("%Y%m%d"), "timezone": US_ZONE.key,
                      "source_asof": closed.isoformat(), "read_at": captured.isoformat(),
                      "raw_sha256": artifact["sha256"], "raw_ref": artifact})
     recorded = max([calendar_at, *(aware_timestamp(row["read_at"]) for row in rows)]).isoformat()
     return {"schema": "V4_WORKBENCH_US_BENCHMARKS_V1", "status": "DATED_US_BENCHMARKS", "observation_date": day,
             "us_session_date": closed.strftime("%Y%m%d"), "session_close_at": closed.isoformat(),
             "provider": "Futunn", "recorded_at": recorded, "market_context_research_date": day.replace("-", ""),
-            "rows": rows, "calendar_ref": {**calendar_ref, "source_url": _NYSE_CALENDAR},
+            "rows": rows, "calendar_ref": {**calendar_ref, "source_url": US_CALENDAR_URL},
             "raw_ref": input_artifact, **SAFETY_FLAGS}
 
 
@@ -137,7 +145,7 @@ def _a_quotes(root, day, ref, symbols, now):
     return {"rows": list(quotes.values()), "recorded_at": observed.isoformat(), "source_ref": artifact}
 
 
-def _issuer_observations(root, day, source, benchmarks, now):
+def _issuer_observations(root, day, source, benchmarks, now, *, sealed_calendar: SessionCalendar | None = None):
     """Bind quoted US issuers to the same completed US session as the panel."""
     if not benchmarks or source.get("session_date", "").replace("-", "") != benchmarks["us_session_date"]:
         raise ValueError("WORKBENCH_ISSUER_US_SESSION_UNBOUND")
@@ -170,14 +178,22 @@ def _issuer_observations(root, day, source, benchmarks, now):
             raise ValueError("WORKBENCH_ISSUER_RELATION_SOURCE_EMPTY")
         encoded = raw_quote["chart"]["result"][0]
         meta = encoded["meta"]
-        if meta.get("symbol") != us or meta.get("currency") != "USD" or meta.get("exchangeTimezoneName") != _US_ZONE.key:
+        if meta.get("symbol") != us or meta.get("currency") != "USD" or meta.get("exchangeTimezoneName") != US_ZONE.key:
             raise ValueError("WORKBENCH_ISSUER_QUOTE_IDENTITY_INVALID")
         closes = encoded["indicators"]["quote"][0]["close"]
-        stamped = [(datetime.fromtimestamp(t, _US_ZONE).date().isoformat(), close)
+        stamped = [(datetime.fromtimestamp(t, US_ZONE).date().isoformat(), close)
                    for t, close in zip(encoded["timestamp"], closes, strict=True)]
         if (len(stamped) < 2 or [x[0] for x in stamped] != sorted({x[0] for x in stamped})
                 or stamped[-1][0] != session):
             raise ValueError("WORKBENCH_ISSUER_QUOTE_DATE_UNBOUND")
+        if sealed_calendar is not None:
+            previous_session = sealed_calendar.previous_session("US", session)
+            quote_at = aware_timestamp(quote["recorded_at"])
+            if ([stamp for stamp, _ in stamped] != [previous_session.date, session]
+                    or not aware_timestamp(benchmarks["session_close_at"]) <= quote_at <= captured
+                    or quote_at.date().isoformat() != day):
+                raise ValueError("WORKBENCH_ISSUER_QUOTE_SESSION_UNBOUND")
+            quote_ref["recorded_at"] = quote["recorded_at"]
         close = _number(stamped[-1][1], positive=True)
         previous = _number(stamped[-2][1], positive=True)
         declared = row["quote"]
@@ -196,15 +212,18 @@ def _issuer_observations(root, day, source, benchmarks, now):
             "rows": rows, **SAFETY_FLAGS}
 
 
-def build_market_context_payload(cfg, day, source, input_sha, now):
+def build_market_context_payload(cfg, day, source, input_sha, now, *, calendar: SessionCalendar | None = None):
     """Validate one market-context source and return its publication payload."""
     day = trade_date(day)
     require_capture_config(cfg, day, roles=frozenset({CONTEXT_ROLE}))
     if not isinstance(input_sha, str) or not SHA256.fullmatch(input_sha):
         raise ValueError("MARKET_CONTEXT_INPUT_SHA256_INVALID")
     root = cfg.data_dir / "native_inputs" / day / "staged"
-    if (source.get("schema") != "v4.native_workbench_market_context_input.v1" or source.get("trade_date") != day
-            or source.get("RESEARCH_ONLY") is not True or not safe_record(source) or now.date().isoformat() != day):
+    legacy = source.get("schema") == "v4.native_workbench_market_context_input.v1"
+    now = aware_timestamp(now.isoformat())
+    if ((not legacy and source.get("schema") != "v4.native_workbench_market_context_input.v2")
+            or source.get("trade_date") != day or source.get("RESEARCH_ONLY") is not True
+            or not safe_record(source) or now.date().isoformat() != day):
         raise ValueError("MARKET_CONTEXT_INPUT_SCOPE_INVALID")
     source_date = trade_date(source["source_date"])
     publications = NativePublications(cfg.data_dir, cfg.logs_dir)
@@ -217,12 +236,31 @@ def build_market_context_payload(cfg, day, source, input_sha, now):
         raise ValueError("MARKET_CONTEXT_ASIA_SCOPE_INVALID")
     quotes = {code: _asia_quote(root, day, code, ref, now) for code, ref in asia.items()}
     us = None
-    if ref := source.get("us"):
+    date_context = None
+    ref = source.get("us")
+    if not legacy:
+        if not isinstance(ref, dict):
+            raise ValueError("MARKET_CONTEXT_DATE_CONTEXT_UNBOUND")
+        calendar = calendar if calendar is not None else SessionCalendar.from_runtime()
+        observed = aware_timestamp(ref["calendar"]["recorded_at"])
+        us_session = calendar.latest_completed("US", observed)
+        next_us = calendar.next_session("US", us_session.date)
+        a_context = calendar.date_context("A", observed, observation_session=day)
+        us_context = calendar.date_context("US", observed, observation_session=next_us.date)
+        date_context = {"A": asdict(a_context), "US": asdict(us_context)}
+        if source.get("date_context") != date_context or a_context.source_session != source_date:
+            raise ValueError("MARKET_CONTEXT_DATE_CONTEXT_UNBOUND")
+    if ref:
         us = _us_benchmarks(root, day, ref, now, {"path": f"/native_inputs/{day}/staged/{input_sha}.json",
-                                                "sha256": input_sha})
+                                                "sha256": input_sha},
+                            sealed_calendar=None if legacy else calendar)
     issuers = None
     if ref := source.get("us_issuer_observations"):
-        issuers = _issuer_observations(root, day, ref, us, now)
+        if not legacy or "path" in ref:
+            ref, _ = _read_source(root, day, ref)
+            if ref.get("schema") != "v4.native_workbench_us_issuer_observations_input.v1" or not safe_record(ref):
+                raise ValueError("WORKBENCH_ISSUER_INPUT_CONTRACT_INVALID")
+        issuers = _issuer_observations(root, day, ref, us, now, sealed_calendar=None if legacy else calendar)
     observation = None
     if ref := source.get("a_quotes"):
         observation = _a_quotes(root, day, ref, {row["symbol"] for row in workbench["payload"]["rows"]}, now)
@@ -239,6 +277,8 @@ def build_market_context_payload(cfg, day, source, input_sha, now):
     payload = {"schema": "v4.native_workbench_market_context.v1", "source_date": source_date, "observation_date": day,
                "workbench_input_sha256": workbench["input_sha256"], "asia": quotes, "a_observation": observation,
                **SAFETY_FLAGS}
+    if date_context:
+        payload["date_context"] = date_context
     if us:
         payload["us_benchmarks"] = us
     if issuers:
