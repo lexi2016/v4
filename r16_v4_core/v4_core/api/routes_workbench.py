@@ -114,10 +114,20 @@ def _build_hold_score_dict(item: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def workbench_revision_unavailable(source_date: str, revision: str | None = None, *,
+                                   reason: str = "WORKBENCH_REVISION_NOT_MATERIALIZED") -> HTTPException:
+    if revision is None:
+        return HTTPException(404, detail=f"{reason}:{source_date}")
+    return HTTPException(404, detail={
+        "status": "CANNOT_CONFIRM", "source_date": source_date, "requested_revision": revision,
+        "reason": reason, "reason_code": "INPUT_PIN_UNKNOWN",
+    })
+
+
 def require_current_workbench_revision(source_date: str, revision: str | None) -> str:
     """A mutable SQLite view has one selector; immutable pins never select it."""
     if revision not in (None, SQLITE_CURRENT_REVISION):
-        raise HTTPException(404, detail=f"WORKBENCH_REVISION_NOT_MATERIALIZED:{source_date}")
+        raise workbench_revision_unavailable(source_date, revision)
     return SQLITE_CURRENT_REVISION
 
 
@@ -244,25 +254,22 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
     shared_pattern_root = perfect_pattern.root_path(os.environ.get(perfect_pattern.ROOT_ENV)) if default_ui_compat else None
     native_default = default_ui_compat and publication_index is not None
 
-    def revision_unavailable(source_date):
-        return HTTPException(404, detail=f"WORKBENCH_REVISION_NOT_MATERIALIZED:{source_date}")
-
     def composite_binding(source_date, revision=None):
         if not native_default or not publication_index.native.manifests.claimed():
             return None
         if not _canonical_source_date(source_date):
-            raise revision_unavailable(source_date)
+            raise workbench_revision_unavailable(source_date, revision)
         try:
             return workbench_native.bind_workbench(publication_index.native, source_date, revision)
         except PublicationUnavailable as exc:
-            raise revision_unavailable(source_date) from exc
+            raise workbench_revision_unavailable(source_date, revision) from exc
 
     def a_share_binding(date_value, publication_id=None, *, generation=None, input_sha256=None):
         composite = publication_index is not None and native and publication_index.native.manifests.claimed()
         pinned = any(value is not None for value in (publication_id, generation, input_sha256))
         if not composite:
             if publication_id is not None:
-                raise revision_unavailable(date_value)
+                raise workbench_revision_unavailable(date_value)
             return pinned, None
         if date_value is None:
             if pinned:
@@ -277,7 +284,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             binding = workbench_native.bind_workbench(publication_index.native, day, selector)
         except PublicationUnavailable as exc:
             if pinned:
-                raise revision_unavailable(day) from exc
+                raise workbench_revision_unavailable(day) from exc
             return True, None
         if binding and ((generation is not None and generation != binding.record["publication_id"])
                         or (input_sha256 is not None and input_sha256 != binding.record["input_sha256"])):
@@ -297,7 +304,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
 
     def daily_product(binding, source_date):
         if binding.record["kind"] != workbench_native.KIND:
-            raise revision_unavailable(source_date)
+            raise workbench_revision_unavailable(source_date)
         return binding.record
 
     def isolated_day(source_date, revision=None):
@@ -323,14 +330,14 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         formula_day = read_formula_day(formula_root, source_date)
         if formula_day is not None:
             if revision is not None and revision != formula_day["revision"]:
-                raise HTTPException(status_code=404, detail=f"WORKBENCH_REVISION_NOT_MATERIALIZED:{source_date}")
+                raise workbench_revision_unavailable(source_date, revision)
             return formula_day
         if revision not in (None, SQLITE_CURRENT_REVISION):
             if native_default:
                 record = publication_index.native.read(source_date, "pool", "d1", publication_id=revision)
                 if record is not None:
                     return _native_workbench_day(record, store.get_slot_executions(source_date))
-            raise HTTPException(status_code=404, detail=f"WORKBENCH_REVISION_NOT_MATERIALIZED:{source_date}")
+            raise workbench_revision_unavailable(source_date, revision)
         scores = store.get_workbench_scores(source_date)
         if not scores and native_default and revision is None:
             record = publication_index.native.read(source_date, "pool", "d1")
@@ -550,14 +557,14 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         limit: int = Query(default=120),
     ):
         if native_default and not _canonical_source_date(source_date) and publication_index.native.manifests.claimed():
-            raise revision_unavailable(source_date)
+            raise workbench_revision_unavailable(source_date, revision)
         if default_ui_compat and _canonical_source_date(source_date):
             canon = stock_symbol(symbol)
             if canon.endswith(".HK"):
                 try:
                     return workbench_native.native_hk_daily_chart(publication_index, source_date, canon, limit, revision)
                 except PublicationUnavailable as exc:
-                    raise revision_unavailable(source_date) from exc
+                    raise workbench_revision_unavailable(source_date, revision) from exc
             if binding := composite_binding(source_date, revision):
                 return workbench_native.native_daily_chart(publication_index.native.root, daily_product(binding, source_date),
                                                           canon, limit, binding)
@@ -694,7 +701,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             try:
                 return workbench_native.context_view(identity, publication_index, binding)
             except PublicationUnavailable as exc:
-                raise revision_unavailable(source_date) from exc
+                raise workbench_revision_unavailable(source_date) from exc
         scores = store.get_workbench_scores(source_date)
         return {**current_lineage(source_date, scores, revision), "workbench_count": len(scores),
                 "slot_executions": store.get_slot_executions(source_date), "RESEARCH_ONLY": True}
@@ -768,7 +775,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             try:
                 return workbench_native.observations_view(day, requested, index=publication_index, binding=binding)
             except PublicationUnavailable as exc:
-                raise revision_unavailable(source_date) from exc
+                raise workbench_revision_unavailable(source_date) from exc
         scores = store.get_workbench_scores(source_date)
         lineage = current_lineage(source_date, scores, revision)
         if observation_date is not None and observation_date.replace("-", "") != lineage["observation_date"].replace("-", ""):
@@ -851,7 +858,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                 return {"dates": dates, "rows": [{"source_date": d} for d in dates], "count": len(dates), "days": days,
                         "composite_publication_id": head.publication_id}
             except PublicationUnavailable as exc:
-                raise revision_unavailable("history") from exc
+                raise workbench_revision_unavailable("history") from exc
         formula_days = list_formula_days(formula_root)
         sqlite_dates = {source_date for source_date in store.list_workbench_dates() if _canonical_source_date(source_date)}
         workbench_days = {}
@@ -911,8 +918,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             executed = {}
         else:
             target_date = source_date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().isoformat())
-            if revision is not None and revision != SQLITE_CURRENT_REVISION:
-                raise revision_unavailable(target_date)
+            require_current_workbench_revision(target_date, revision)
             fixed = None
             executed = {s["slot_id"]: s for s in store.get_slot_executions(target_date)}
         rows = []
@@ -1092,7 +1098,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             try:
                 snapshot = native_store.manifests.resolve(publication_id) if publication_id is not None else native_store.manifests.active()
             except PublicationUnavailable as exc:
-                raise revision_unavailable(date) from exc
+                raise workbench_revision_unavailable(date) from exc
             if snapshot:
                 available = [key.split("/", 1)[0] for key in snapshot.references if key.endswith("/workbench/daily")]
             else:
@@ -1102,19 +1108,19 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             except ValueError as exc:
                 raise HTTPException(422, "A_CLOSE_REVIEW_DATE_INVALID") from exc
             if publication_id is not None and day not in available:
-                raise revision_unavailable(day)
+                raise workbench_revision_unavailable(day)
             read = (lambda business_day, kind, slot: native_store.read_pinned(snapshot, business_day, kind, slot)) if snapshot else None
             try:
                 entry = a_close_intersections(publication_index, day, read=read) if day else None
             except PublicationUnavailable as exc:
-                raise revision_unavailable(day) from exc
+                raise workbench_revision_unavailable(day) from exc
             return {"schema_version": "v4.research.a_share_pool_top200.v1", "requested_date": day.replace("-", "") if day else None,
                     "selected_source_status": entry["status"] if entry else "CANNOT_CONFIRM", "dates": [entry] if entry else [],
                     "latest_available_date": max(available).replace("-", "") if available else None,
                     "archive_source": "V4_CORE_ISOLATED_NATIVE_PUBLICATIONS",
                     **({"publication_id": snapshot.publication_id} if snapshot else {}), **workbench_native.SAFETY_FLAGS}
         if publication_id is not None:
-            raise revision_unavailable(date)
+            raise workbench_revision_unavailable(date)
         target_date = date or (store.list_workbench_dates()[0] if store.list_workbench_dates() else "")
         top_rows = store.get_top200(target_date) if target_date else []
         return {"status": "READY" if top_rows else "EMPTY", "date": target_date, "top200": top_rows, "rows": top_rows}
@@ -1136,7 +1142,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                                           asof: str | None = Query(None), ts_code: str | None = Query(None),
                                           publication_id: str | None = None):
         if publication_id is not None and not native:
-            raise revision_unavailable(asof or date)
+            raise workbench_revision_unavailable(asof or date)
         if native or asof is not None or ts_code is not None:
             try:
                 requested_date = trade_date(asof or date) if (asof or date) else None
@@ -1158,7 +1164,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                     try:
                         snapshot = manifests.resolve(publication_id) if publication_id is not None else manifests.active()
                     except PublicationUnavailable as exc:
-                        raise revision_unavailable(requested_date) from exc
+                        raise workbench_revision_unavailable(requested_date) from exc
                 lineage = {"publication_id": snapshot.publication_id} if snapshot else {}
                 return {**unavailable, **lineage, "schema_version": "v4.research.zero_to_history_high_position.v1",
                         "ts_code": symbol, "asof": requested_date.replace("-", ""),

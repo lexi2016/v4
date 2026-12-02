@@ -194,4 +194,7 @@ def test_sqlite_compat_never_echoes_an_unknown_revision_and_hashes_visible_score
             for revision in ("f" * 64, after_action["generation"]):
                 unknown = client.get(path + suffix, params={"revision": revision})
                 assert unknown.status_code == 404, suffix
-                assert "WORKBENCH_REVISION_NOT_MATERIALIZED" in unknown.json()["detail"], suffix
+                assert unknown.json()["detail"] == {
+                    "status": "CANNOT_CONFIRM", "source_date": SOURCE, "requested_revision": revision,
+                    "reason": "WORKBENCH_REVISION_NOT_MATERIALIZED", "reason_code": "INPUT_PIN_UNKNOWN",
+                }, suffix

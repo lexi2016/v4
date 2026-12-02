@@ -6,7 +6,7 @@ import json
 
 from fastapi import APIRouter, HTTPException, Query
 
-from v4_core.api.routes_workbench import require_current_workbench_revision
+from v4_core.api.routes_workbench import require_current_workbench_revision, workbench_revision_unavailable
 from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.read_models.workbench_native import KIND, bind_workbench, read_workbench, top200_view
 from v4_core.contracts.publication import trade_date
@@ -34,11 +34,11 @@ def build_top200_router(store: V4Store, publication_index=None) -> APIRouter:
                 exact = False
             if publication_index.native.manifests.claimed():
                 if not exact:
-                    raise HTTPException(404, f"TOP200_REVISION_NOT_MATERIALIZED:{source_date}")
+                    raise workbench_revision_unavailable(source_date, revision, reason="TOP200_REVISION_NOT_MATERIALIZED")
                 try:
                     binding = bind_workbench(publication_index.native, source_date, revision)
                 except PublicationUnavailable as exc:
-                    raise HTTPException(404, f"TOP200_REVISION_NOT_MATERIALIZED:{source_date}") from exc
+                    raise workbench_revision_unavailable(source_date, revision, reason="TOP200_REVISION_NOT_MATERIALIZED") from exc
                 if binding.record["kind"] == KIND:
                     return top200_view(binding.record, binding)
                 return {"source_date": source_date, **binding.identity(), "status": "CANNOT_CONFIRM_NOT_MATERIALIZED",

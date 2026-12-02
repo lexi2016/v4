@@ -358,7 +358,10 @@ def test_workbench_routes_use_one_pin_and_do_not_fall_back_to_sqlite(exact_app):
         for suffix in ("", "/context", "/top200", "/projections", "/charts", "/v192", "/versions",
                        "/observations", "/formula-daily-k/600001.SH", "/f10/600001.SH", "/company/600001.SH",
                        "/single-research/600001.SH"):
-            assert client.get(base + suffix, params={"revision": "0" * 64}).status_code == 404, suffix
+            unknown = client.get(base + suffix, params={"revision": "0" * 64})
+            assert unknown.status_code == 404, suffix
+            assert unknown.json()["detail"]["status"] == "CANNOT_CONFIRM", suffix
+            assert unknown.json()["detail"]["reason_code"] == "INPUT_PIN_UNKNOWN", suffix
 
 
 def frames(response):
