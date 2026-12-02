@@ -445,7 +445,7 @@ def read_sop(root: Path, document: str) -> dict:
             "updated_at": datetime.fromtimestamp(path.stat().st_mtime, ZONE).isoformat()}
 
 
-def _native_window_row(index, day: str, clock: str, phase: str, run: dict, origins: dict) -> dict:
+def _native_window_row(index, day: str, clock: str, phase: str, run: dict, origins: dict, *, snapshot=None) -> dict:
     status = run.get("schedule_status", "SCHEDULED")
     finished = run.get("completed_at") or run.get("evidence_observed_through")
     capture = run.get("native_capture") or {}
@@ -461,7 +461,12 @@ def _native_window_row(index, day: str, clock: str, phase: str, run: dict, origi
                                             "review", "announcements", "preopen", "stocks"}):
             continue
         try:
-            record = index.native.read(day, item["kind"], item["slot"], publication_id=item["publication_id"])
+            if snapshot is None:
+                record = index.native.read(day, item["kind"], item["slot"], publication_id=item["publication_id"])
+            else:
+                record = index.native.read_pinned(snapshot, day, item["kind"], item["slot"])
+                if not record or record["publication_id"] != item["publication_id"]:
+                    continue
             observed = timestamp(record["observed_at"], day) if record else None
             if (observed is None or not timestamp(run["scheduled_for"], day) <= observed <= timestamp(finished, day)
                     or record["run_id"] != item["run_id"] or record["input_sha256"] != item["input_sha256"]
@@ -517,8 +522,8 @@ def _native_window_row(index, day: str, clock: str, phase: str, run: dict, origi
     }
 
 
-def schedule_registrations(logs: Path, day: str, index) -> dict:
-    """Logical rows carry same-window receipts. Host process health stays independently unknown."""
+def schedule_registrations(logs: Path, day: str, index, *, snapshot=None) -> dict:
+    """Project same-window receipts and verify product evidence under the supplied snapshot."""
     from v4_core.runner.cli import NATIVE_WORKFLOW_WINDOWS
     from v4_core.runner.state import last_window_record
 
@@ -561,7 +566,7 @@ def schedule_registrations(logs: Path, day: str, index) -> dict:
         clock = f"{hour:02d}:{minute:02d}"
         run = timeline.get(clock, {})
         phase = NATIVE_WORKFLOW_WINDOWS[(hour, minute)][1]
-        facts = _native_window_row(index, safe_day, clock, phase, run, origins)
+        facts = _native_window_row(index, safe_day, clock, phase, run, origins, snapshot=snapshot)
         registrations[stage.stage_id] = {
             "workload_id": stage.stage_id, "enabled": True, "stage_id": stage.stage_id,
             "graph_task_spec_id": stage.stage_id, "legacy_task_id": stage.stage_id, "execution_allowed": True,
@@ -588,6 +593,6 @@ def schedule_registrations(logs: Path, day: str, index) -> dict:
             "workload_id": work_id, "enabled": True, "stage_id": None,
             "graph_task_spec_id": work_id, "legacy_task_id": work_id, "execution_allowed": True,
             "owner": "v4_core.workflow_owner", "next_due": clock,
-            **_native_window_row(index, safe_day, clock, record["phase"], record, origins),
+            **_native_window_row(index, safe_day, clock, record["phase"], record, origins, snapshot=snapshot),
         }
     return {"registrations": list(registrations.values()), "timeline": timeline}

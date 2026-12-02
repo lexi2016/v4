@@ -49,7 +49,11 @@ def test_native_task_row_requires_exact_same_attempt_research_publication(tmp_pa
     cfg = V4Config.from_env(tmp_path, api_port=18874, enable_native_workflows=True)
     source = "c" * 64
     token = "d" * 32
-    publication = NativePublications(cfg.data_dir, cfg.logs_dir).publish(
+    native = NativePublications(cfg.data_dir, cfg.logs_dir)
+    native.publish(day, "research", "0900", {**SAFE}, input_sha256=source,
+                   observed_at=f"{day}T09:00:04+08:00", mode="NATURAL", run_id="earlier")
+    prior_pin = native.manifests.active().publication_id
+    publication = native.publish(
         day, "research", "1000", {"article_count": 2, "stock_pool_count": 1, "status": "PARTIAL", **SAFE}, input_sha256=source,
         observed_at=f"{day}T10:00:04+08:00", mode="NATURAL", run_id=token,
     )
@@ -72,6 +76,7 @@ def test_native_task_row_requires_exact_same_attempt_research_publication(tmp_pa
                  "stage_manifest_sha256": intake_pin, "source_sha256": source,
              }}}
     (journal.parent / f"{day}_0900.jsonl").write_bytes(json_bytes(prior))
+    exact_pin = native.manifests.active().publication_id
     with TestClient(create_app(cfg)) as client:
         tasks = client.get("/api/v4/tasks/status?date=20261201").json()
         row = next(row for row in tasks["groups"]["logical"] if row["workload_id"] == "research/1000")
@@ -83,6 +88,14 @@ def test_native_task_row_requires_exact_same_attempt_research_publication(tmp_pa
         assert row["business_evidence_status"] == "NATIVE_PUBLICATION_BOUND"
         assert row["data_update_status"] == "PARTIAL"
         assert row["capture_origin"]["pid"] == 12344 and "归档文章 2 篇" in row["business_message"]
+        assert len(tasks["slots"]) == 6
+        for pin, expected_status in ((prior_pin, "CANNOT_CONFIRM"), (exact_pin, "NATIVE_PUBLICATION_BOUND")):
+            pinned = client.get("/api/v4/tasks/status", params={"date": day, "publication_id": pin}).json()
+            exact_row = next(row for row in pinned["groups"]["logical"] if row["workload_id"] == "research/1000")
+            assert pinned["publication_id"] == pin and len(pinned["slots"]) == 6
+            assert exact_row["business_evidence_status"] == expected_status
+            assert exact_row["native_publications"] == ([entry] if pin == exact_pin else [])
+            assert pinned["scheduler_observation"]["executed_slots"] == 0
         journal.write_bytes(json_bytes({**receipt, "lease_token": "z" * 32}))
         tasks = client.get("/api/v4/tasks/status?date=20261201").json()
         row = next(row for row in tasks["groups"]["logical"] if row["workload_id"] == "research/1000")

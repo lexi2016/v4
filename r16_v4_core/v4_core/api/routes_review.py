@@ -330,8 +330,9 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         pin = body.get("publication_id")
         if pin is not None and (not isinstance(pin, str) or not requested_date):
             raise HTTPException(422, "REVIEW_EXACT_DATE_AND_PUBLICATION_REQUIRED")
-        target_date = request_day(str(requested_date or shanghai_request_date(publication_index.clock() if native else None).isoformat()))
-        report = get_review(date=target_date, publication_id=pin)
+        served_trade_date = str(requested_date or shanghai_request_date(
+            publication_index.clock() if native else None).isoformat())
+        report = get_review(date=request_day(served_trade_date), publication_id=pin)
         payload = report.get("data") or {}
         # A stage scaffold alone is not a close review.
         existing = bool(payload) or report["status"] in {"READY", "GENERATED"}
@@ -339,7 +340,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         return {"code": "OK" if existing else "CANNOT_CONFIRM",
                 "status": "ALREADY_EXISTS" if existing else "CANNOT_CONFIRM",
                 "operation": "READ_ONLY_REVIEW_READBACK", "detail": "EXACT_REVIEW_READBACK" if existing else gap[0],
-                "trade_date": report["trade_date"], "publication_id": report.get("publication_id"),
+                "trade_date": served_trade_date, "publication_id": report.get("publication_id"),
                 "plan_run_id": report.get("plan_run_id"),
                 "execution_ref": payload.get("execution_ref"),
                 "data": report, "cannot_confirm": gap, "write_performed": False, "write_policy": "read_only",
@@ -507,10 +508,16 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
                 }
             )
         uses_plan = bool(plan and (bound or plan["status"] == "PLAN_LEDGER_READ"))
-        scopes = (plan if uses_plan else schedule_registrations(
-            request.app.state.config.logs_dir, iso_date, publication_index
-        )) if native else {}
-        active_registrations = scopes.get("registrations", [])
+        historical = schedule_registrations(
+            request.app.state.config.logs_dir, iso_date, publication_index, snapshot=bound
+        ) if native else {}
+        historical_count = len(historical.get("timeline", {}))
+        historical_rows = historical.get("registrations", [])
+        active_registrations = (
+            [*plan["registrations"], *(row for row in historical_rows if row.get("receipt_path"))]
+            if uses_plan else historical_rows
+        )
+        plan_observation = uses_plan and (plan["status"] == "PLAN_LEDGER_READ" or not historical_count)
         logical_rows.extend(active_registrations)
         recorded = [node for node in timeline_nodes if node["execution_ref"]]
         finished_count = sum(bool(node["finished_at"]) for node in recorded)
@@ -557,13 +564,13 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             "scheduler_observation": {
                 "status": "VERIFIED" if host_verified else "CANNOT_CONFIRM",
                 "mode": "v4_core_single_root_6_slots",
-                "receipt_count": scopes["recorded_window_count"] if uses_plan
-                else len(scopes.get("timeline", {})) if native else len(recorded),
+                "receipt_count": plan["recorded_window_count"] if plan_observation
+                else historical_count if native else len(recorded),
                 "process_status": identity["process_status"],
-                "logical_row_evidence": plan["status"] if uses_plan else
-                ("NATIVE_DAILY_WINDOW_RECEIPTS" if scopes.get("timeline") else "NO_NATIVE_DAILY_WINDOW_RECEIPTS")
+                "logical_row_evidence": plan["status"] if plan_observation else
+                ("NATIVE_DAILY_WINDOW_RECEIPTS" if historical_count else "NO_NATIVE_DAILY_WINDOW_RECEIPTS")
                 if native else ("SQLITE_SLOT_EXECUTIONS" if recorded else "NO_SQLITE_SLOT_EXECUTIONS"),
-                "receipt_namespace": "plan_ledger" if uses_plan else "daily_windows" if native else None,
+                "receipt_namespace": "plan_ledger" if plan_observation else "daily_windows" if native else None,
                 "message": message,
                 "slot_count": len(timeline_nodes),
                 "executed_slots": finished_count,
