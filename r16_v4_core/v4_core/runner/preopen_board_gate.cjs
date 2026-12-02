@@ -172,7 +172,7 @@ async function verifyStage7(page, read, source, target, pin) {
           source_sha256:evidence.source_sha256, other_effective_pools:other};
 }
 
-async function run(target, playwrightPath, read) {
+async function verifyBrowser(target, browser, read) {
   const catalog=await json(read, WORKBENCH+'/history');
   const targets=catalog.days?.filter(item=>item.observation_date===target && item.source_date<target)??[];
   const pin=catalog.composite_publication_id;
@@ -186,11 +186,9 @@ async function run(target, playwrightPath, read) {
   const symbol=day.rows?.find(item=>item.symbol==='002014.SZ')?.symbol ?? day.rows?.[0]?.symbol;
   requireValue(/^[0-9]{6}\.(SH|SZ|BJ)$/.test(symbol??''),'WORKBENCH_SAMPLE_UNAVAILABLE');
 
-  const {chromium}=require(playwrightPath);
-  const browser=await chromium.launch({channel:'chrome',headless:true});
   const checks={};
+  const context=await browser.newContext({viewport:{width:1100,height:940},serviceWorkers:'block'});
   try{
-    const context=await browser.newContext({viewport:{width:1100,height:940},serviceWorkers:'block'});
     await installReadOnlyRoutes(context,ORIGIN,async (route,request)=>{
       const reply=await read(request.method(),request.url());
       if(!reply.ok)return route.abort();
@@ -209,20 +207,16 @@ async function run(target, playwrightPath, read) {
       return verifyGroup(page,read,manifest,day);
     });
     await measure(checks,'stage7',()=>verifyStage7(page,read,source,target,pin));
-  }finally{await browser.close();}
-  const status=Object.values(checks).some(check=>check.status==='BLOCKED')?'BLOCKED':
-    checks.stage7.status==='GAP_ONLY'?'PASS_WITH_STAGE7_GAP':'PASS';
-  return {status,source_date:source,observation_date:target,composite_publication_id:pin,checks};
+    const status=Object.values(checks).some(check=>check.status==='BLOCKED')?'BLOCKED':
+      checks.stage7.status==='GAP_ONLY'?'PASS_WITH_STAGE7_GAP':'PASS';
+    return {status,source_date:source,observation_date:target,composite_publication_id:pin,checks};
+  }finally{await context.close();}
 }
 
-module.exports = {createPipeTransport,installReadOnlyRoutes};
+module.exports = {createPipeTransport,installReadOnlyRoutes,verifyBrowser};
 
 if (require.main === module) {
-  const transport=createPipeTransport();
-  const target=process.argv[2];
-  const output=result=>console.log(JSON.stringify({type:'result',result}));
-  run(target,process.argv[3],transport.read).then(output).catch(error=>{
-    const reason=/^[A-Z_]+$/.test(error.message)?error.message:'CHROME_CHECK_FAILED';
-    output({status:'BLOCKED',observation_date:target,reason});
-  }).finally(transport.close);
+  console.log(JSON.stringify({type:'result',result:{status:'BLOCKED',observation_date:process.argv[2],
+    reason:'PREOPEN_CHROME_CRASHPAD_PROCESS_UNADMITTED'}}));
+  process.exitCode=1;
 }

@@ -150,3 +150,15 @@ def test_controlled_scope_preserves_blocked_plan_reason_without_natural_receipt(
     assert attempt["reason"] == "BLOCKED:PREOPEN_BROWSER_CAPABILITY_UNBOUND"
     assert not attempt["refs"]
     assert gate.read_gate(logs, DAY, release_seal=SEAL)["status"] == "NOT_RUN"
+
+
+
+def test_controlled_browser_cli_stops_before_loading_release_or_runtime():
+    entry = Path(LAUNCH["__file__"])
+    result = subprocess.run([sys.executable, "-IBS", str(entry), "--owner-mode", "admitted", "verify-preopen",
+                             "--observation-date", DAY], env={"V4_G11_REAL_CHROME": "1"},
+                            capture_output=True, text=True, timeout=5)
+    assert result.returncode == 1 and not result.stderr
+    receipt = json.loads(result.stdout)
+    assert (receipt["status"], receipt["reason"]) == ("BLOCKED", "PREOPEN_CHROME_CRASHPAD_PROCESS_UNADMITTED")
+    assert receipt["seal_verified"] is False and receipt["browser_started"] is False

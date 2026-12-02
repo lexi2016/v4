@@ -1,7 +1,10 @@
 """Pure V4 modular FastAPI app on port 8873 with 4-domain consolidated routers & cold-start SSE replay."""
 from __future__ import annotations
 
+from hashlib import file_digest
+from html.parser import HTMLParser
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -17,7 +20,7 @@ from v4_core.api.routes_top200 import build_top200_router
 from v4_core.api.routes_workbench import build_workbench_router
 from v4_core.api.workflows import build_workflow_router
 from v4_core.config import V4Config
-from v4_core.contracts.workflows import ALIASES
+from v4_core.contracts.workflows import ALIASES, SHA256
 from v4_core.storage.db import V4Store
 from v4_core.publication_index import PublicationIndex
 
@@ -45,6 +48,46 @@ def _read_html_or_default(path: Path | None, fallback: str) -> str:
     if path and path.exists():
         return path.read_text(encoding="utf-8")
     return fallback
+
+
+class _FrontendEntry(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.scripts = []
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if tag == "script" and attributes.get("type") == "module" and attributes.get("src"):
+            self.scripts.append(attributes["src"])
+
+
+def _frontend_build(dist, facts):
+    if (dist is None or not facts or facts.get("status") != "MANIFEST_EXECUTION_FILES_VERIFIED"
+            or facts.get("pid") != os.getpid()):
+        return None
+    path, digest, seal, commit = (facts.get(key) for key in (
+        "script_path", "bundle_sha256", "release_manifest_sha256", "candidate_commit_sha",
+    ))
+    if (not isinstance(path, str) or not re.fullmatch(r"/assets/[A-Za-z0-9_.-]+[.]js", path)
+            or any(not isinstance(v, str) or not SHA256.fullmatch(v) for v in (digest, seal))
+            or not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit)):
+        return None
+    bundle = dist.absolute() / path.lstrip("/")
+    index = dist.absolute() / "index.html"
+    if bundle.resolve() != bundle or index.resolve() != index:
+        return None
+    entry = _FrontendEntry()
+    try:
+        entry.feed(index.read_text(encoding="utf-8"))
+        if entry.scripts != [path]:
+            return None
+        with bundle.open("rb") as target:
+            if file_digest(target, "sha256").hexdigest() != digest:
+                return None
+    except (OSError, UnicodeError):
+        return None
+    return {"status": "VERIFIED", "script_path": path, "bundle_sha256": digest,
+            "api_manifest_sha256": seal, "api_release_id": commit[:12]}
 
 
 def create_app(
@@ -82,6 +125,7 @@ def create_app(
     app.state.publication_index = index
     native = cfg.native_workflows and not index.reference
     app.state.runtime_identity = runtime_identity if default_ui_compat else None
+    app.state.frontend_build_identity = lambda: _frontend_build(dist_dir, app.state.runtime_identity)
     app.state.scheduler_registration = scheduler_registration if default_ui_compat else None
 
     @app.get("/healthz")

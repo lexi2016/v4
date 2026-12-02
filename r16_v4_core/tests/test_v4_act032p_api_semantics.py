@@ -85,11 +85,12 @@ SEMANTICS = {
 
 READBACK_POSTS = {
     "/api/v4/workbench/stage/ensure", "/api/v4/stage-center/selection/ensure", "/api/v4/review/generate",
+    "/api/v4/manager/research/announcements/refresh",
 }
 LEDGER_POSTS = {
     f"{MANAGER}/announcement-flash/update", f"{MANAGER}/announcement-flash/resume",
     f"{MANAGER}/announcement-flash/{{job_id}}/execute-preprocessed", f"{MANAGER}/announcement-flash/{{job_id}}/stop",
-    "/api/v4/manager/research/announcements/refresh", "/api/v4/manual-collection",
+    "/api/v4/manual-collection",
     f"{MANAGER}/runs", f"{MANAGER}/runs/{{id}}/retry",
 }
 for suffix in ("", "/context", "/top200", "/projections"):
@@ -106,11 +107,46 @@ PATH_VALUES = {
     "asset": "D35C", "kind": "original", "id": "absent", "job_id": "absent", "document_id": "absent",
     "record_id": "absent", "artifact_id": "absent",
 }
-ACTIVE_REMAINING = {
-    f"{RESEARCH}/pdf-relations": "SQLite PDF evidence remains reachable for an explicit research_date; no immutable corpus cross-reference",
-    f"{RESEARCH}/us-market": "SQLite legacy US market rows remain reachable for explicit research_date; official dated sector-board body unavailable",
-    f"{RESEARCH}/wechat/materials": "SQLite WeChat materials remain reachable for an explicit date; Stage A response and cursor proof unresolved (API06)",
-    "/api/v4/runtime-graph/frontend-build": "Served bundle SHA and API publication seal not bound into this frozen consumer identity (G12)",
+SEMANTICS.update({
+    "/api/v4/baimao/observations": ("test_remaining_material_reads_bind_one_snapshot", "CS01/CS06"),
+    "/api/v4/baimao/x/latest": ("test_remaining_material_reads_bind_one_snapshot", "CS01/CS06"),
+    f"{RESEARCH}/articles": ("test_remaining_material_reads_bind_one_snapshot", "CS01/CS06"),
+    f"{RESEARCH}/articles/latest": ("test_remaining_material_reads_bind_one_snapshot", "CS01/CS06"),
+    f"{RESEARCH}/authoritative": ("test_remaining_material_reads_bind_one_snapshot", "CS01/CS06"),
+    f"{RESEARCH}/hourly": ("test_hourly_owner_status_survives_exact_and_latest", "API08/CS01/CS06"),
+    f"{RESEARCH}/hourly/latest": ("test_hourly_owner_status_survives_exact_and_latest", "API08/CS01/CS06"),
+    f"{RESEARCH}/pdf-relations": ("test_remaining_material_reads_bind_one_snapshot", "API09/API10/CS01/CS06"),
+    f"{RESEARCH}/us-market": ("test_remaining_material_reads_bind_one_snapshot", "CS01/CS06"),
+    f"{RESEARCH}/wechat/materials": ("test_remaining_material_reads_bind_one_snapshot", "API06/CS01/CS06"),
+    f"{RESEARCH}/wechat/materials/{{record_id}}": ("test_remaining_material_reads_bind_one_snapshot", "API06/CS01/CS06"),
+    f"{RESEARCH}/wechat/materials/{{record_id}}/artifacts/{{artifact_id}}":
+        ("test_remaining_material_reads_bind_one_snapshot", "API06/CS01/CS06"),
+    f"{RESEARCH}/wechat/materials/{{record_id}}/mentions":
+        ("test_remaining_material_reads_bind_one_snapshot", "API06/CS01/CS06"),
+    "/api/v4/manager/research/announcements": ("test_manager_announcement_review_matches_frozen_date_and_owner", "CS01/CS06"),
+    "/api/v4/manager/research/announcements/body": ("test_remaining_material_reads_bind_one_snapshot", "CS01/CS06"),
+    "/api/v4/manager/stage-selection": ("test_remaining_stage_selectors_and_true_missing_product", "MGR06/CS01"),
+    "/api/v4/stage-center/selection": ("test_remaining_stage_selectors_and_true_missing_product", "CS01/CS06"),
+    f"{RESEARCH}/opening-observation": ("test_remaining_stage_selectors_and_true_missing_product", "CS01/CS06"),
+    f"{RESEARCH}/selection": ("test_remaining_stage_selectors_and_true_missing_product", "MGR04/CS01/CS06"),
+    f"{RESEARCH}/selection/manager-decision": ("test_remaining_stage_selectors_and_true_missing_product", "MGR05/CS01/CS06"),
+    f"{WB}/classifications/{{market}}": ("test_remaining_runtime_and_static_contracts", "CS01"),
+    "/api/v4/meta/stages": ("test_remaining_runtime_and_static_contracts", None),
+    "/api/v4/runtime-graph/frontend-build": ("test_remaining_runtime_and_static_contracts", "CS04"),
+    "/healthz": ("test_remaining_runtime_and_static_contracts", None),
+    "/readyz": ("test_remaining_runtime_and_static_contracts", None),
+})
+
+# A verified negative DTO is useful API proof, but does not certify an absent owner.
+BOUNDED_MISSING_OWNER = {
+    f"{RESEARCH}/pdf-relations": "Native PDF relationship corpus and exact identity index unavailable",
+    f"{RESEARCH}/us-market": "Official dated US sector-board archive and owner source date unavailable",
+    f"{RESEARCH}/wechat/materials": "Original WeChat Stage A archive/index and cursor unavailable",
+    f"{RESEARCH}/wechat/materials/{{record_id}}": "Original WeChat Stage A archive unavailable",
+    f"{RESEARCH}/wechat/materials/{{record_id}}/artifacts/{{artifact_id}}": "Original WeChat Stage A artifact unavailable",
+    f"{RESEARCH}/wechat/materials/{{record_id}}/mentions": "Original WeChat per-record mentions unavailable",
+    f"{RESEARCH}/selection": "Formal matching-native selection product unavailable",
+    f"{RESEARCH}/selection/manager-decision": "Independent manager decision publication unavailable",
 }
 
 QUERY = {
@@ -127,6 +163,7 @@ def test_r9_response_semantic_evidence_matrix(exact_app):
     app = create_app(config=cfg, default_ui_compat=True)
     registered = {(method.upper(), path) for path, operations in app.openapi()["paths"].items() for method in operations}
     assert len(KEPT_92_ROUTES) == 92
+    assert set(SEMANTICS) >= {path for method, path in KEPT_92_ROUTES if method == "GET"}
     assert READBACK_POSTS | LEDGER_POSTS == {path for method, path in KEPT_92_ROUTES if method == "POST"}
     audit_file = os.environ.get("V4_R9_AUDIT_ORIGINAL")
     caller_file = os.environ.get("V4_R9_CALLER_BASELINE")
@@ -162,16 +199,21 @@ def test_r9_response_semantic_evidence_matrix(exact_app):
                 assert response.status_code < 500, (path, response.status_code)
             if method == "POST":
                 row["evidence"] = "PUBLICATION_READBACK" if path in READBACK_POSTS else "SCRATCH_SQLITE_JOB_LEDGER_ONLY"
-                row["assertion"] = "test_post_readbacks_are_bound_and_job_mutations_are_local"
+                row["assertion"] = ("test_manager_announcement_review_matches_frozen_date_and_owner"
+                                   if path == "/api/v4/manager/research/announcements/refresh"
+                                   else "test_post_readbacks_are_bound_and_job_mutations_are_local")
             else:
                 row["evidence"] = "SCOPED_ASSERTIONS" if case else "SCRATCH_TRANSPORT_ONLY"
                 if not case:
                     status = callers.get(key)
-                    row["remaining_proof"] = ACTIVE_REMAINING.get(path) or {
+                    row["remaining_proof"] = {
                         "ACTIVE_UI": "FROZEN_CONSUMER_AND_EXACT_OWNER_DTO_NOT_EXERCISED",
                         "ZERO_CALLER": "NO_MATCHING_FROZEN_CONSUMER_IDENTIFIED",
                         "INTERNAL_OR_SCRIPT_ONLY": "INTERNAL_OWNER_CONTRACT_NOT_EXERCISED",
                     }.get(status, "CALLER_OR_OWNER_CONTRACT_CANNOT_CONFIRM")
+            if path in BOUNDED_MISSING_OWNER:
+                row["owner_body_scope"] = "CANNOT_CONFIRM"
+                row["remaining_proof"] = BOUNDED_MISSING_OWNER[path]
             records.append(row)
 
     matrix_path = os.environ.get("V4_R9_SEMANTICS_OUTPUT")
@@ -338,7 +380,7 @@ def test_post_readbacks_are_bound_and_job_mutations_are_local(exact_app, monkeyp
     monkeypatch.setattr(subprocess, "Popen", deny_external)
     flash = f"{MANAGER}/announcement-flash"
     with TestClient(app) as client:
-        for path in READBACK_POSTS - {"/api/v4/review/generate"}:
+        for path in READBACK_POSTS - {"/api/v4/review/generate", "/api/v4/manager/research/announcements/refresh"}:
             query = {"date": COMPACT, "stage": "STAGE_0930_0935", "publication_id": pin, "force": True}
             result = client.post(path, params=query).json()
             assert result["stage_id"] == query["stage"] and result["trade_date"] == COMPACT
@@ -364,9 +406,10 @@ def test_post_readbacks_are_bound_and_job_mutations_are_local(exact_app, monkeyp
         refresh = client.post("/api/v4/manager/research/announcements/refresh", params={
             "target_trade_date": DAY, "issuer_codes": "00700", "resume": "true",
         }).json()
-        refresh_row = sqlite.get_announcement_job(refresh["job_id"])
-        assert refresh_row["target_date"] == DAY and refresh_row["state"] == "REFRESH_QUEUED"
-        assert refresh_row["payload"] == {"issuer_codes": "00700", "resume": True}
+        assert refresh["target_trade_date"] == COMPACT and refresh["status"] == "READBACK_FAILED"
+        assert refresh["refresh_performed"] is False and refresh["write_performed"] is False
+        assert refresh["official_documents"] == [] and refresh["resume_requested"] is True
+        assert "BOUND_ANNOUNCEMENT_SCOPE_UNAVAILABLE" in refresh["gaps"] and "job_id" not in refresh
         queued = client.post("/api/v4/manual-collection", json={"trade_date": COMPACT, "target": "HK_STAGE"}).json()
         assert re.fullmatch(r"[a-f0-9]{32}", queued["job_id"]) and queued["step"] == "QUEUED"
         assert sqlite.get_manual_collection_job(queued["job_id"])["payload"]["trade_date"] == COMPACT
@@ -526,3 +569,312 @@ def test_hk_history_never_mixes_sqlite_and_composite(exact_app):
         assert client.get(url, params={**query, "publication_id": ""}).status_code == 404
         for invalid in ({"start": NEXT}, {"symbol": "600001.SH"}, {"fields": "xyz"}, {"mode": "any"}):
             assert client.get(url, params={**pinned, **invalid}).status_code == 422
+
+
+def test_remaining_material_reads_bind_one_snapshot(exact_app, monkeypatch):
+    from datetime import datetime
+
+    cfg, native = exact_app
+    app = create_app(config=cfg, default_ui_compat=True)
+    workbench(native)
+    record_id = "a" * 64
+    now = DAY + "T10:00:00+08:00"
+    monkeypatch.setattr(app.state.publication_index, "clock", lambda: datetime.fromisoformat(now))
+
+    def publish(body, when, run):
+        native.publish(DAY, "research", "1000", {"articles": [{"article_id": body, "title": body}],
+            "market_articles": [], "stock_pool": [], "machine_cards": [], "cannot_confirm": [], "status": "READY"},
+            input_sha256=sha256(run.encode()).hexdigest(), observed_at=f"{DAY}T{when}+08:00",
+            mode="NATURAL", run_id=run)
+
+    publish("first material", "10:00:00", "first")
+    native.publish(DAY, "announcements", "exact", {"documents": [{
+        "event_id": "official-1", "stock_symbols": ["00001.HK"], "body_text": "original body",
+        "title": "日内公告", "source_url": "https://www.hkexnews.hk/listedco/example.pdf",
+        "published_at": DAY + "T08:00:00+08:00", "retrieved_at": DAY + "T09:00:00+08:00",
+        "document_sha256": "d" * 64,
+    }], "provider": "HKEX_OFFICIAL_TITLE_SEARCH", "directory_sha256": "b" * 64, "status": "READY",
+        "publication_cutoff_at": now, "directory_rows": 1, "pdf_candidates": 1, "body_count": 1,
+        "cannot_confirm": []}, input_sha256="c" * 64, observed_at=now, mode="NATURAL", run_id="hkex-fixture")
+    pin = native.manifests.active().publication_id
+    apps = {
+        "/api/v4/baimao/observations": ({"source_date": COMPACT}, "NOT_MATERIALIZED"),
+        "/api/v4/baimao/x/latest": ({}, "NOT_MATERIALIZED"),
+        f"{RESEARCH}/articles": ({"archive_date": COMPACT}, "NOT_MATERIALIZED"),
+        f"{RESEARCH}/articles/latest": ({}, "NOT_MATERIALIZED"),
+        f"{RESEARCH}/authoritative": ({"archive_date": COMPACT}, "NOT_MATERIALIZED"),
+        f"{RESEARCH}/hourly": ({"archive_date": COMPACT, "slot": "1000"}, "READY"),
+        f"{RESEARCH}/hourly/latest": ({}, "READY"),
+        f"{RESEARCH}/pdf-relations": ({"identity_date": COMPACT, "symbols": "600001.SH"}, "CANNOT_CONFIRM"),
+        f"{RESEARCH}/us-market": ({"research_date": COMPACT}, "CANNOT_CONFIRM"),
+        f"{RESEARCH}/wechat/materials": ({"date": COMPACT, "date_basis": "received", "q": "  sample  ", "limit": 7}, "NOT_INDEXED"),
+        "/api/v4/manager/research/announcements": ({"target_trade_date": DAY}, "PARTIAL"),
+        "/api/v4/manager/research/announcements/body": ({"target_trade_date": DAY, "event_id": "official-1"}, "READY"),
+    }
+    artifacts = {f"{RESEARCH}/wechat/materials/{record_id}{part}" for part in ("", "/artifacts/report", "/mentions")}
+    with TestClient(app) as client:
+        old = {}
+        for path, (query, state) in apps.items():
+            resp = client.get(path, params={**query, "publication_id": pin})
+            assert resp.status_code == 200, (path, resp.text)
+            body = resp.json()
+            assert body["status"] == state and body["publication_id"] == pin, path
+            old[path] = body
+        for path in artifacts:
+            resp = client.get(path, params={"publication_id": pin})
+            assert resp.status_code == 404 and resp.json()["detail"]["publication_id"] == pin
+            assert resp.json()["detail"]["record_id"] == record_id
+        app.state.store.upsert_research_materials([
+            {"record_id": record_id if kind == "wechat" else kind, "source_type": kind, "trade_date": DAY,
+             "title": "uncommitted poison"} for kind in ("baimao", "baimao_x", "article", "authoritative", "hourly",
+                                                       "pdf", "us_market", "wechat")])
+        publish("next material", "10:01:00", "second")
+        for path, (query, _) in apps.items():
+            assert client.get(path, params={**query, "publication_id": pin}).json() == old[path], path
+            assert client.get(path, params={**query, "publication_id": "0" * 64}).status_code == 404, path
+        for path in artifacts:
+            assert client.get(path, params={"publication_id": pin}).json()["detail"]["publication_id"] == pin
+            assert client.get(path, params={"publication_id": "0" * 64}).json()["detail"] == "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE"
+        assert old[f"{RESEARCH}/pdf-relations"]["coverage"]["matched_documents"] is None
+        assert old[f"{RESEARCH}/us-market"]["source_date"] is None
+        assert old[f"{RESEARCH}/hourly"]["items"][0]["title"] == "first material"
+        assert client.get(f"{RESEARCH}/hourly/latest").json()["items"][0]["title"] == "next material"
+        assert old["/api/v4/manager/research/announcements/body"]["body"] == "original body"
+        assert old["/api/v4/manager/research/announcements"]["official_documents"][0]["source_event_id"] == "official-1"
+        assert client.get(f"{RESEARCH}/wechat/materials", params={"cursor": "invalid"}).status_code == 422
+        assert client.get(f"{RESEARCH}/pdf-relations", params={"identity_date": "bad"}).status_code == 422
+
+    if os.environ.get("V4_R9_VALIDATE_BROWSER_DTOS"):
+        module = Path(__file__).resolve().parents[2] / "apps/web/src/api/wechat_research.ts"
+        script = """
+            import fs from 'node:fs';
+            const value = JSON.parse(fs.readFileSync(0, 'utf8'));
+            globalThis.fetch = async () => new Response(JSON.stringify(value), {headers: {'content-type': 'application/json'}});
+            const {loadWechatMaterials} = await import(process.argv[1]);
+            const result = await loadWechatMaterials({date: value.query.date, date_basis: 'received', q: '  sample  ', limit: 7});
+            if (result.status !== 'NOT_INDEXED' || result.next_cursor !== null) process.exit(1);
+        """
+        subprocess.run(["node", "--input-type=module", "-e", script, module.as_uri()],
+                       input=json.dumps(old[f"{RESEARCH}/wechat/materials"]), text=True, check=True, timeout=10)
+
+
+def test_remaining_stage_selectors_and_true_missing_product(exact_app):
+    from test_v4_native_workflows import seed_workflows
+
+    cfg, native = exact_app
+    seed_workflows(cfg.base_dir, DAY)
+    pin = native.manifests.active().publication_id
+    app = create_app(config=cfg, default_ui_compat=True)
+    query = {"date": DAY, "stage": "STAGE_0935_0940", "publication_id": pin}
+    with TestClient(app) as client:
+        manager = "/api/v4/manager/stage-selection"
+        center = "/api/v4/stage-center/selection"
+        hk = client.get(manager, params={**query, "market": "HK_CONNECT", "limit": 1}).json()
+        assert hk["publication_id"] == pin and hk["market"] == "HK_CONNECT"
+        assert hk["rows"][0]["market"] == "HK_CONNECT" and hk["rows"][0]["symbol"] == "07688.HK"
+        assert hk["pagination"] == {"limit": 1, "total": 1, "returned": 1}
+        all_rows = client.get(center, params=query).json()
+        assert all_rows["publication_id"] == pin
+        assert {r["symbol"] for r in all_rows["rows"]} == {"07688.HK", "920298.BJ", "301391.SZ"}
+        opening = client.get(f"{RESEARCH}/opening-observation", params={**query, "symbol": "301391.SZ"}).json()
+        assert opening["publication_id"] == pin and opening["date"] == COMPACT
+        assert [row["symbol"] for row in opening["rows"]] == ["301391.SZ"] and opening["natural_verified"] is False
+        request = {"target_trade_date": DAY, "publication_id": pin}
+        selection = client.get(f"{RESEARCH}/selection", params=request)
+        decision = client.get(f"{RESEARCH}/selection/manager-decision", params=request)
+        assert selection.headers["x-v4-publication-id"] == decision.headers["x-v4-publication-id"] == pin
+        assert selection.json()["formal_shortlist"] == selection.json()["research_candidates"] == []
+        assert decision.json()["source_date"] is None and decision.json()["core"] == []
+        assert selection.json()["requested_date"] == decision.json()["requested_date"] == COMPACT
+        app.state.store.upsert_stage_selections([{"trade_date": DAY, "stage": "STAGE_0930_0935", "market": "A",
+                                                   "symbol": "600999.SH", "name": "uncommitted"}])
+        assert client.get(center, params=query).json() == all_rows
+        assert client.get(f"{RESEARCH}/opening-observation", params={**query, "symbol": "301391.SZ"}).json() == opening
+        for path in (manager, center, f"{RESEARCH}/opening-observation"):
+            assert client.get(path, params={**query, "publication_id": "0" * 64}).status_code == 404
+        for path in (f"{RESEARCH}/selection", f"{RESEARCH}/selection/manager-decision"):
+            assert client.get(path, params={**request, "publication_id": "0" * 64}).status_code == 404
+            assert client.get(path, params={**request, "target_trade_date": "bad"}).status_code == 422
+
+    if os.environ.get("V4_R9_VALIDATE_BROWSER_DTOS"):
+        mod = Path(__file__).resolve().parents[2] / "apps/web/src/contracts"
+        script = """
+            import fs from 'node:fs';
+            const {selection, decision, day} = JSON.parse(fs.readFileSync(0, 'utf8'));
+            const sel = await import(process.argv[1]);
+            const dec = await import(process.argv[2]);
+            const errors = [await sel.validateSelectionProduct(selection, day), dec.validateManagerDecisionResponse(decision, day)].filter(Boolean);
+            if (errors.length) throw new Error(JSON.stringify(errors));
+        """
+        subprocess.run(["node", "--input-type=module", "-e", script,
+                        (mod / "selection.ts").as_uri(), (mod / "managerDecision.ts").as_uri()],
+                       input=json.dumps({"selection": selection.json(), "decision": decision.json(), "day": COMPACT}),
+                       text=True, check=True, timeout=10)
+
+
+def test_remaining_runtime_and_static_contracts(exact_app, tmp_path):
+    cfg, _ = exact_app
+    dist = tmp_path / "dist"
+    assets = dist / "assets"
+    assets.mkdir(parents=True)
+    (dist / "index.html").write_text('<script type="module" src="/assets/main-test.js"></script>', encoding="utf-8")
+    module = assets / "main-test.js"
+    module.write_bytes(b"export const build = 'exact';")
+    sha = sha256(module.read_bytes()).hexdigest()
+    runtime = {"status": "MANIFEST_EXECUTION_FILES_VERIFIED", "pid": os.getpid(), "script_path": "/assets/main-test.js",
+               "bundle_sha256": sha, "release_manifest_sha256": "e" * 64, "candidate_commit_sha": "f" * 40}
+    app = create_app(config=cfg, web_dist=dist, default_ui_compat=True, runtime_identity=runtime)
+    with TestClient(app) as client:
+        health = client.get("/healthz").json()
+        ready = client.get("/readyz").json()
+        assert health == {"status": "ok", "mode": "v4_core_single_root", "version": "4.0.0", "port": cfg.api_port}
+        assert ready == {"status": "ready", "mode": health["mode"], "version": health["version"]}
+        assert app.state.publication_index.native.manifests.active() is None
+        static = client.get("/api/v4/meta/stages").json()
+        assert static["count"] == len(static["stages"]) == len(static["definitions"]) == 8
+        assert static["stages"] == [row["stage_id"] for row in static["definitions"]]
+        assert static["definitions"][0]["cutoff"] == "09:25:05"
+        classifications = f"{WB}/classifications"
+        for market in ("A", "HK", "BJ"):
+            payload = client.get(f"{classifications}/{market}").json()
+            assert payload["market"] == market and payload["status"] == "CANNOT_CONFIRM"
+            assert payload["classifications"] == [] and payload["orders_sent"] is False
+        assert client.get(f"{classifications}/invalid").status_code == 422
+        verify = "/api/v4/runtime-graph/frontend-build"
+        verified = client.get(verify).json()
+        assert verified == {"status": "VERIFIED", "script_path": "/assets/main-test.js", "bundle_sha256": sha,
+                            "api_manifest_sha256": "e" * 64, "api_release_id": "f" * 12}
+        assert sha256(client.get(verified["script_path"]).content).hexdigest() == sha
+        module.write_bytes(b"export const build = 'tampered';")
+        assert client.get(verify).json()["status"] == "CANNOT_CONFIRM"
+    with TestClient(create_app(config=cfg, web_dist=dist, default_ui_compat=True)) as unsealed:
+        assert unsealed.get("/api/v4/runtime-graph/frontend-build").json()["status"] == "CANNOT_CONFIRM"
+
+
+def test_hourly_owner_status_survives_exact_and_latest(exact_app, monkeypatch):
+    from datetime import datetime
+
+    cfg, native = exact_app
+    app = create_app(config=cfg, default_ui_compat=True)
+    monkeypatch.setattr(app.state.publication_index, "clock", lambda: datetime.fromisoformat(NEXT + "T18:00:00+08:00"))
+
+    def publish(day, status, articles, reason):
+        native.publish(day, "research", "1000", {"articles": articles, "status": status, "cannot_confirm": [reason],
+                       "stock_pool": [], "market_articles": [], "machine_cards": []},
+                       input_sha256=sha256(status.encode()).hexdigest(), observed_at=f"{day}T10:00:05+08:00",
+                       mode="BACKFILL", run_id=status.lower())
+        return native.manifests.active().publication_id
+
+    article = {"article_id": "saved", "source_title": "原生部分证据"}
+    old = publish(DAY, "PARTIAL_WITH_ROWS", [article], "ONE_PROVIDER_MISSING")
+    workbench(native, day=NEXT, observation="2026-12-03")
+    with TestClient(app) as client:
+        exact = f"{RESEARCH}/hourly"
+        latest = exact + "/latest"
+        historic = {"archive_date": DAY, "slot": "1000", "publication_id": old}
+        payload = client.get(exact, params=historic).json()
+        assert payload["status"] == "PARTIAL_WITH_ROWS" and payload["items"] == [article]
+        assert payload["cannot_confirm"] == ["ONE_PROVIDER_MISSING"] and payload["count"] == 1
+        assert client.get(latest, params={"publication_id": old}).json() == payload
+        absent = client.get(exact, params={"archive_date": NEXT, "slot": "1000"}).json()
+        assert absent["status"] == "NOT_MATERIALIZED" and absent["count"] is None
+        new = publish(NEXT, "CANNOT_CONFIRM", [], "COLLECTOR_UNAVAILABLE")
+        current = client.get(latest).json()
+        assert current["publication_id"] == new and current["archive_date"] == NEXT
+        assert current["status"] == "CANNOT_CONFIRM" and current["count"] is None and current["items"] == []
+        assert current["cannot_confirm"] == ["COLLECTOR_UNAVAILABLE"]
+        assert client.get(exact, params={"archive_date": NEXT, "slot": "1000", "publication_id": new}).json() == current
+        assert client.get(exact, params=historic).json() == payload
+        assert client.get(latest, params={"publication_id": "0" * 64}).status_code == 404
+
+
+def test_manager_announcement_review_matches_frozen_date_and_owner(exact_app, monkeypatch, tmp_path):
+    from datetime import datetime
+
+    cfg, native = exact_app
+    workbench(native, day=NEXT, observation="2026-12-03")
+    app = create_app(config=cfg, default_ui_compat=True)
+    monkeypatch.setattr(app.state.publication_index, "clock", lambda: datetime.fromisoformat(NEXT + "T15:00:00+08:00"))
+
+    def announce(day, title, run_id, cutoff):
+        return native.publish(day, "announcements", "exact", {
+            "documents": [{"event_id": "official-1", "stock_symbols": ["00001.HK"], "body_text": "原件正文",
+                           "title": title, "issuer_name": "上市公司", "source_url": "https://www.hkexnews.hk/listedco/example.pdf",
+                           "published_at": f"{day}T08:00:00+08:00", "retrieved_at": f"{day}T09:00:00+08:00",
+                           "document_sha256": "d" * 64}],
+            "provider": "HKEX_OFFICIAL_TITLE_SEARCH", "directory_sha256": "b" * 64, "status": "PARTIAL",
+            "publication_cutoff_at": f"{day}T{cutoff}+08:00", "directory_rows": 3, "pdf_candidates": 2, "body_count": 1,
+            "cannot_confirm": {"HKEX_PDF_FETCH_UNAVAILABLE": 1},
+        }, input_sha256=sha256(run_id.encode()).hexdigest(), observed_at=f"{day}T{cutoff}+08:00",
+            mode="NATURAL", run_id=run_id)
+
+    historic = announce(DAY, "首代原件", "first", "10:00:00")
+    pin = native.manifests.active().publication_id
+    announce(NEXT, "次日原件", "next-day", "10:00:00")
+    announce(DAY, "新版原件", "second", "11:00:00")
+    path = "/api/v4/manager/research/announcements"
+    args = {"date": COMPACT, "publication_id": pin}
+    with TestClient(app) as client:
+        selected = client.get(path, params=args).json()
+        assert selected["schema_version"] == "v4.manager_research.announcement_review.v1"
+        assert selected["target_trade_date"] == selected["daily_publication_date"] == COMPACT
+        assert selected["publication_timezone"] == "Asia/Hong_Kong" and selected["publication_id"] == pin
+        assert selected["status"] == "PARTIAL" and selected["count_known"] is True
+        assert selected["official_documents"][0]["title"] == "首代原件"
+        assert selected["official_documents"][0]["symbol"] == "HK.00001"
+        assert selected["coverage"]["observed_document_count"] == 1
+        assert selected["capture_runs"][0]["source_publication_id"] == historic["publication_id"]
+        assert selected["retained_cross_day"] == {"counts_by_publication_date": {}, "source_products": []}
+        assert selected == client.get(path, params={"target_trade_date": DAY, "publication_id": pin}).json()
+        assert selected == client.get(path, params={**args, "target_trade_date": DAY}).json()
+        assert client.get(path, params={"date": COMPACT}).json()["official_documents"][0]["title"] == "新版原件"
+        assert client.get(path, params={"date": NEXT.replace("-", "")}).json()["official_documents"][0]["title"] == "次日原件"
+        missing = client.get(path, params={"date": "20261130"}).json()
+        assert missing["status"] == "NOT_RUN" and missing["count_known"] is False
+        assert missing["daily_publication_date"] == "20261130" and missing["official_documents"] == []
+        unknown_scope = client.get(path, params={**args, "scope_id": "a" * 64}).json()
+        assert unknown_scope["status"] == "READBACK_FAILED" and unknown_scope["count_known"] is False
+        assert unknown_scope["official_documents"] == [] and unknown_scope["scope_id"] is None
+        assert client.get(path, params={**args, "target_trade_date": NEXT}).status_code == 422
+        assert client.get(path, params={**args, "publication_id": "0" * 64}).status_code == 404
+        body = client.get(path + "/body", params={**args, "event_id": "official-1", "scope_id": "a" * 64}).json()
+        assert body["body"] == "" and body["status"] == "CANNOT_CONFIRM"
+        before = native.manifests.active().publication_id
+        with app.state.store.connect() as connection:
+            queued_before = connection.execute("SELECT COUNT(*) FROM announcement_jobs").fetchone()[0]
+        posted = client.post(path + "/refresh", params=args).json()
+        assert posted["target_trade_date"] == COMPACT and posted["official_documents"] == selected["official_documents"]
+        assert posted["refresh_performed"] is False and posted["write_performed"] is False
+        assert "ANNOUNCEMENT_REFRESH_OWNER_UNAVAILABLE" in posted["gaps"]
+        assert client.post(path + "/refresh", params={"target_trade_date": DAY, "publication_id": pin}).json() == posted
+        assert client.post(path + "/refresh", params={**args, "target_trade_date": NEXT}).status_code == 422
+        assert client.post(path + "/refresh", params={**args, "publication_id": "0" * 64}).status_code == 404
+        assert native.manifests.active().publication_id == before
+        with app.state.store.connect() as connection:
+            assert connection.execute("SELECT COUNT(*) FROM announcement_jobs").fetchone()[0] == queued_before
+
+    if os.environ.get("V4_R9_VALIDATE_BROWSER_DTOS"):
+        web = Path(__file__).resolve().parents[2] / "apps/web"
+        bundled = tmp_path / "announcement-validator.mjs"
+        subprocess.run([str(web / "node_modules/.bin/esbuild"), str(web / "src/api/managerWorkspace.ts"),
+                        "--bundle", "--platform=node", "--format=esm", f"--outfile={bundled}", "--log-level=error"],
+                       check=True, timeout=10)
+        script = """
+            import fs from 'node:fs';
+            const rows = JSON.parse(fs.readFileSync(0, 'utf8'));
+            const v = await import(process.argv[1]);
+            for (const row of rows) v.validateAnnouncementReview(row, row.daily_publication_date);
+            let calls = [];
+            globalThis.fetch = async (url, options) => {
+              calls.push([url, options.method]);
+              return new Response(JSON.stringify(options.method === 'POST' ? rows[1] : rows[0]));
+            };
+            const date = rows[0].daily_publication_date;
+            const signal = new AbortController().signal;
+            await v.requestManagerAnnouncements(date, signal);
+            await v.refreshManagerAnnouncements(date, signal);
+            if (calls[0][0] !== '/api/v4/manager/research/announcements?date=' + date ||
+                calls[1][0] !== '/api/v4/manager/research/announcements/refresh?date=' + date) process.exit(1);
+        """
+        subprocess.run(["node", "--input-type=module", "-e", script, bundled.as_uri()],
+                       input=json.dumps([selected, posted, unknown_scope, missing]), text=True, check=True, timeout=10)

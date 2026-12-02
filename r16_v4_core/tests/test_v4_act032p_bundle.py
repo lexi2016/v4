@@ -208,3 +208,12 @@ def test_bundle_recurring_plist_and_controlled_admitted_owner(tmp_path, bundle_i
     assert row["refs"][0].startswith("native:research/2200:")
     assert (home / "logs" / "plan_ledger" / day / "plan.json").is_file()
     assert not (workspace / "plan_natural_admitted_home").exists()
+
+
+
+def test_bundle_refuses_direct_browser_opt_in_before_reading_the_pin(tmp_path, bundle_input):
+    output = tmp_path / "candidate-would-not-be-written"
+    with pytest.raises(ValueError, match="PREOPEN_CHROME_CRASHPAD_PROCESS_UNADMITTED"):
+        BUILDER["build_bundle"](output=output, browser_runtime_manifest=tmp_path / "missing-browser.json",
+                                  browser_runtime_sha256="b" * 64, **bundle_input)
+    assert not output.exists()

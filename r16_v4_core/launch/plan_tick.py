@@ -27,6 +27,8 @@ SEAL_ENV = "V4_RELEASE_MANIFEST_SHA256"
 COMMIT_ENV = "V4_CANDIDATE_COMMIT_SHA"
 STATE_DIR = "plan_dry_run_state"
 _PREOPEN_SCRIPT = "v4_core/runner/preopen_board_gate.cjs"
+_BROWSER_RUNTIME = "pins/controlled-browser.json"
+_DIRECT_CHROME_BLOCK_REASON = "PREOPEN_CHROME_CRASHPAD_PROCESS_UNADMITTED"
 _PREOPEN_BROWSER_GAPS = (
     "EXACT_SUBPROCESS_AND_SUPERVISED_KILL_CAPABILITY_UNBOUND",
     "NODE_EXECUTABLE_SHA_UNBOUND",
@@ -100,12 +102,13 @@ def pin_release(root: Path, seal: str, commit: str) -> dict:
                  "runtime_dependency_manifest"):
         if release.get(role) is not None and release[role] not in files:
             raise ValueError("PLAN_RELEASE_CONFIG_NOT_PINNED")
-    # A path pair or a script hash does not pin the browser process tree.
+    # A controlled capability cannot be incorporated into a natural attempt.
     capability = release.get("preopen_browser_capability")
+    expected = {"status": "BLOCKED", "script": _PREOPEN_SCRIPT, "script_sha256": files.get(_PREOPEN_SCRIPT)}
+    if isinstance(capability, dict) and capability.get("status") == "CONTROLLED_ONLY" and _BROWSER_RUNTIME in files:
+        expected = {**expected, "status": "CONTROLLED_ONLY", "runtime_manifest": _BROWSER_RUNTIME}
     if release.get("preopen_browser") is not None or (capability is not None and (
-        _PREOPEN_SCRIPT not in files or capability != {
-            "status": "BLOCKED", "script": _PREOPEN_SCRIPT, "script_sha256": files[_PREOPEN_SCRIPT],
-        }
+        _PREOPEN_SCRIPT not in files or capability != expected
     )):
         raise ValueError("PLAN_PREOPEN_BROWSER_CAPABILITY_UNATTESTED")
     return release
@@ -359,21 +362,33 @@ def _inventory(root: Path, calendar, release: dict) -> dict:
             "preopen_browser_script_sha256": release["files"].get(_PREOPEN_SCRIPT),
             "preopen_browser_capability_gaps": _PREOPEN_BROWSER_GAPS,
             "preopen_browser_evidence_scope": "SEALED_NATURAL_ATTEMPT",
+            "controlled_preopen_browser": "BLOCKED",
+            "controlled_preopen_browser_reason": _DIRECT_CHROME_BLOCK_REASON,
             **_io_report(None), **_SAFE}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["tick", "daemon", "render-plist", "inventory"])
+    parser.add_argument("action", choices=["tick", "daemon", "render-plist", "inventory", "verify-preopen"])
+    parser.add_argument("--observation-date", help="Exact date for a sealed controlled browser rehearsal")
     parser.add_argument("--at", help="A timezone-bearing clock for a candidate dry-run")
     parser.add_argument("--owner-mode", choices=["synthetic", "admitted", "natural"], default="synthetic")
     args = parser.parse_args()
     if args.at and args.action != "tick":
         parser.error("--at is only available for a controlled tick")
-    if args.owner_mode == "admitted" and args.action != "tick":
-        parser.error("controlled admitted owners require a one-shot tick")
+    if args.owner_mode == "admitted" and args.action not in {"tick", "verify-preopen"}:
+        parser.error("controlled admitted owners require a one-shot action")
     if args.owner_mode == "natural" and args.action == "tick":
         parser.error("native natural owner is not available for controlled ticks")
+    verify_preopen = args.action == "verify-preopen"
+    if verify_preopen != (args.observation_date is not None) or (verify_preopen and args.owner_mode != "admitted"):
+        parser.error("verify-preopen requires controlled admitted mode and --observation-date")
+    if verify_preopen:
+        # Reject even historical controlled seals before reading or hashing runtime dependencies.
+        print(json.dumps({"status": "BLOCKED", "reason": _DIRECT_CHROME_BLOCK_REASON,
+                          "observation_date": args.observation_date, "origin": "CONTROLLED_REHEARSAL_REJECTED",
+                          "seal_verified": False, "browser_started": False, **_SAFE}, sort_keys=True))
+        raise SystemExit(1)
     root = Path(__file__).absolute().parent.parent
     seal, commit = os.environ[SEAL_ENV], os.environ[COMMIT_ENV]
     release = pin_release(root, seal, commit)

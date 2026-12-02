@@ -4,8 +4,6 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
-import signal
-import subprocess
 from threading import Event
 
 import pytest
@@ -314,55 +312,16 @@ def test_browser_process_boundary_failure_records_natural_block(tmp_path, monkey
     assert gate.read_gate(logs, DAY, release_seal=SEAL) == _receipt_for_ref(logs, result.refs[0])
 
 
-def test_chrome_passes_18874_sandbox_policy_and_bounded_group_cleanup(tmp_path, monkeypatch):
-    root = tmp_path.resolve()
-    node, playwright = root / "node", root / "playwright.js"
-    node.touch()
-    playwright.touch()
-    calls = []
+def test_chrome_blocks_before_direct_browser_io(monkeypatch):
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("direct Chrome must block before process, socket or runtime I/O")
 
-    class ChildFixture:
-        pid = 12345
-        stdin = stdout = None
-
-        def poll(self):
-            return None
-
-        def wait(self, timeout=None):
-            calls.append(("wait", timeout))
-
-    class Pipe:
-        def close(self):
-            pass
-
-    def spawn(argv, **kwargs):
-        calls.append(("spawn", argv, kwargs))
-        child = ChildFixture()
-        child.stdin, child.stdout = Pipe(), Pipe()
-        return child
-
-    def exchange(child, broker, deadline):
-        calls.append(("exchange", broker.day, deadline))
-        raise subprocess.TimeoutExpired("broker", 4.0)
-
-    monkeypatch.setattr(gate, "monotonic", lambda: 10.0)
-    monkeypatch.setattr(gate, "_broker_exchange", exchange)
-    monkeypatch.setattr(gate.subprocess, "Popen", spawn)
-    monkeypatch.setattr(gate.os, "killpg", lambda pid, sig: calls.append(("kill_group", pid, sig)))
-    with pytest.raises(subprocess.TimeoutExpired):
-        gate._chrome(DAY, {"node":str(node), "playwright":str(playwright)}, _PROTECTED, timeout=4.0)
-    _, argv, params = calls[0]
-    assert argv[:2] == ("/usr/bin/sandbox-exec", "-p")
-    assert '(deny network*)' in argv[2]
-    assert "network-outbound" not in argv[2]
-    assert "(deny file-read* file-write*" in argv[2]
-    assert _PROTECTED[0] in argv[2]
-    assert params["start_new_session"] is True
-    assert set(params["env"]) == {"HOME", "PATH", "TMPDIR"}
-    assert params["env"]["HOME"] == params["env"]["TMPDIR"]
-    assert params["env"]["HOME"] != str(Path.home())
-    assert params["env"]["PATH"] == "/usr/bin:/bin"
-    assert calls[1:] == [("exchange", DAY, 14.0), ("kill_group", 12345, signal.SIGKILL), ("wait", 2)]
+    monkeypatch.setattr(gate.subprocess, "Popen", unexpected)
+    monkeypatch.setattr(gate, "_read_http", unexpected)
+    monkeypatch.setattr(gate, "_sandbox_profile", unexpected)
+    result = gate._chrome(DAY, {"node": "/unread-node", "playwright": "/unread-entry"}, _PROTECTED)
+    assert result == {"status": "BLOCKED", "observation_date": DAY,
+                      "reason": "PREOPEN_CHROME_CRASHPAD_PROCESS_UNADMITTED"}
 
 
 def test_broker_uses_one_composite_for_artifacts_and_stage7_before_any_connection():
@@ -410,3 +369,26 @@ def test_broker_uses_one_composite_for_artifacts_and_stage7_before_any_connectio
     ):
         assert receive("GET", path)["ok"]
         assert parse_qs(urlsplit(responses[-1][1]).query) == query
+
+
+def test_sealed_broker_rejects_wrong_history_identity_before_further_connections():
+    from v4_core.runner.preopen_board_gate import _GateReadBroker, _ORIGIN, _HISTORY
+
+    contacted = []
+
+    def transfer(method, path, deadline):
+        contacted.append((method, path))
+        old = "a" * 64
+        return 200, {}, json.dumps({"composite_publication_id": old, "days": [
+            {"source_date": "2026-12-01", "observation_date": "2026-12-02", "revision": old,
+             "generation": "b" * 64},
+        ]}).encode()
+
+    broker = _GateReadBroker("2026-12-02", transfer, expected_pin="c" * 64)
+    assert broker.reply({"method": "GET", "url": _ORIGIN + _HISTORY}, 100) == {
+        "ok": False, "reason": "HISTORY_COMPOSITE_MISMATCH",
+    }
+    wrong_day = _ORIGIN + "/api/v4/research/workbench/days/2026-12-01?revision=" + "a" * 64
+    assert broker.reply({"method": "GET", "url": wrong_day}, 100) == {"ok": False, "reason": "SCOPE_DENIED"}
+    assert contacted == [("GET", _HISTORY)]
+    assert broker.refused == broker.provenance_rejections == 1

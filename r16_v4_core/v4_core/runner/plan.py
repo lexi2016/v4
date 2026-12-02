@@ -21,6 +21,12 @@ _EXTRA_WINDOWS = {
     (8, 10): (_PREOPEN, "formal_preopen_publish"),
     (8, 50): ("slot_2_preopen_pool_freeze", "preopen_pool_freeze"),
 }
+OVERNIGHT_PREREQUISITES = {
+    "overnight_materials": ("T1_PREPARED_D1", "ASOF_MATERIAL_SECURITY_IDENTITY_AND_LOGIC"),
+    "overnight_industry_mapping": ("ASOF_0100_MATERIAL_INDEX", "ASOF_ATTRIBUTED_INDUSTRY_BUSINESS_MAPPING"),
+    "preopen_cross_check": ("T1_PREPARED_D1", "ASOF_0100_MATERIAL_INDEX", "ASOF_0200_INDUSTRY_BUSINESS_MAPPING",
+                           "COMPLETED_US_SESSION_CONTEXT"),
+}
 _RESEARCH_CLOCKS = frozenset(map(slot_clock, HOURLY_RESEARCH_SLOTS))
 _FIXED_WINDOWS = dict(sorted({
     **dict.fromkeys(_RESEARCH_CLOCKS - NATIVE_WORKFLOW_WINDOWS.keys(), (_REVIEW, "native_workflow")),

@@ -189,9 +189,14 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         }
 
     @router.get("/api/v4/runtime-graph/frontend-build")
-    def get_frontend_build_identity():
+    def get_frontend_build_identity(request: Request):
+        identify = getattr(request.app.state, "frontend_build_identity", None)
+        bound = identify() if identify else None
+        if bound is not None:
+            return bound
         return {
-            "status": "READY",
+            "status": "CANNOT_CONFIRM",
+            "cannot_confirm": ["FRONTEND_ASSET_OR_API_SEAL_UNAVAILABLE"],
             "mode": "v4_core_single_root",
             "version": "4.0.0-r10",
             "ui_contract_frozen": True,

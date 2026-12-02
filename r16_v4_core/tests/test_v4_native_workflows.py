@@ -109,8 +109,10 @@ def test_native_assembled_workflows_and_aliases(tmp_path):
             alias = client.get(path, params={"date": same_day, "stage": "STAGE_0935_0940"})
             assert alias.status_code == 200 and alias.json() == stage
     ledger = client.get("/api/v4/research/selection", params={"target_trade_date": day}).json()
-    assert ledger["formal_shortlist"] == []
-    assert next(x for x in ledger["research_candidates"] if x["symbol"] == "920298.BJ")["display_name"] is None
+    assert ledger["target_trade_date"] == "20261130" and ledger["status"] == "NOT_MATERIALIZED"
+    assert ledger["formal_shortlist"] == ledger["research_candidates"] == []
+    assert ledger["counts"]["research_candidates"] == 0 and ledger["RESEARCH_ONLY"] is True
+    assert rows["920298.BJ"]["name"] is None
     foreign = client.get("/api/v4/workbench/stage", params={"date": day, "stage": "STAGE_0940_0945"}).json()
     assert foreign["publication_id"] == stage["publication_id"] and foreign["selected_hk_rows"] == 1
     late = client.get("/api/v4/workbench/stage", params={"date": day, "stage": "STAGE_0945_1030"}).json()

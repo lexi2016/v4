@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Callable, Mapping
 
-from v4_core.runner.plan import PlanEvent, SessionScope, beijing_time, plan_for_date
+from v4_core.runner.plan import OVERNIGHT_PREREQUISITES, PlanEvent, SessionScope, beijing_time, plan_for_date
 from v4_core.runner.plan_dynamic_events import CalendarPlanEvents, SourceEvents
 from v4_core.runner.plan_ledger import CaptureEvidence, ClaimExpectation, PlanConflict, PlanDamaged, PlanLedger
 from v4_core.runner.state import WriterBusy
@@ -191,7 +191,12 @@ class PlanDispatcher:
         task = spec["task"]
         expected = ClaimExpectation.from_event(event)
         if task not in self.owners:
-            decision = SourceDecision("BLOCKED", "OWNER_ADAPTER_UNBOUND")
+            prerequisites = OVERNIGHT_PREREQUISITES.get(task)
+            if prerequisites and expected.mode == "NATURAL":
+                decision = SourceDecision("WAITING_INPUT", "VERIFIED_INPUTS_UNCONFIRMED:"
+                                          + ",".join(prerequisites) + "|OWNER_ADAPTER_UNBOUND")
+            else:
+                decision = SourceDecision("BLOCKED", "OWNER_ADAPTER_UNBOUND")
         else:
             try:
                 evidence_scope = deepcopy({**spec, "recovery_input": event["pending_recovery"]})

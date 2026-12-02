@@ -85,6 +85,31 @@ def test_midnight_wake_missed_then_late_recovery_and_blocked(tmp_path):
     assert attempt["session_scopes"] == [{"market": "A", "source_session": DAY, "observation_date": NEXT}]
 
 
+def test_overnight_missing_owner_waits_with_prerequisites_and_never_publishes(tmp_path):
+    clock = Clock(f"{DAY}T01:00:00+08:00")
+    ledger = PlanLedger(tmp_path)
+    dispatch = dispatcher(ledger, clock, {})
+    cases = [
+        ("01:00", "overnight_materials", "T1_PREPARED_D1,ASOF_MATERIAL_SECURITY_IDENTITY_AND_LOGIC"),
+        ("02:00", "overnight_industry_mapping", "ASOF_0100_MATERIAL_INDEX,ASOF_ATTRIBUTED_INDUSTRY_BUSINESS_MAPPING"),
+        ("06:30", "preopen_cross_check", "T1_PREPARED_D1,ASOF_0100_MATERIAL_INDEX,"
+         "ASOF_0200_INDUSTRY_BUSINESS_MAPPING,COMPLETED_US_SESSION_CONTEXT"),
+    ]
+    for due, task, prerequisites in cases:
+        key = f"fixed:{due.replace(':', '')}:{task}"
+        clock.set(f"{DAY}T{due}:00+08:00")
+        assert dispatch.tick()["events"][f"{DAY}/{key}"] == {"status": "WAITING_INPUT"}
+        event = ledger.read(DAY)["events"][key]
+        assert event["history"][-1]["reason"] == f"VERIFIED_INPUTS_UNCONFIRMED:{prerequisites}|OWNER_ADAPTER_UNBOUND"
+        assert event["attempts"] == []
+    clock.set(f"{DAY}T06:32:00+08:00")
+    assert dispatch.tick()["reconciled"][f"{DAY}/fixed:0630:preopen_cross_check"] == "MISSED"
+    for due, task, _ in cases:
+        key = f"fixed:{due.replace(':', '')}:{task}"
+        event = ledger.read(DAY)["events"][key]
+        assert event["state"] == "MISSED" and event["attempts"] == []
+
+
 def test_duplicate_worker_and_aux_failure_do_not_overwrite_primary(tmp_path):
     ledger = PlanLedger(tmp_path)
     clock = Clock(f"{DAY}T21:15:00+08:00")

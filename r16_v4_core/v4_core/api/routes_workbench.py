@@ -857,7 +857,12 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
 
     @router.get("/workbench/classifications/{market}")
     def get_workbench_classifications(market: str):
-        return {"market": market.upper(), "classifications": [], "status": "READY"}
+        selected = market.upper()
+        if selected not in {"A", "HK", "BJ"}:
+            raise HTTPException(422, "WORKBENCH_CLASSIFICATION_MARKET_INVALID")
+        return {"market": selected, "classifications": [], "status": "CANNOT_CONFIRM",
+                "cannot_confirm": ["WORKBENCH_CLASSIFICATION_ARCHIVE_UNAVAILABLE"],
+                **workbench_native.SAFETY_FLAGS}
 
     @router.get("/workbench/workflow-contract")
     def get_workflow_contract(source_date: str | None = Query(default=None), revision: str | None = None):

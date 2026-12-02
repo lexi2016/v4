@@ -3,12 +3,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
 
 from v4_core.api.default_ui import default_ui_pool_payload
 from v4_core.api.workflows import stock_symbol, workflow_reads
 from v4_core.contracts.http_v1 import InvalidStageEnvelope, stage_timeline_summary_v1
-from v4_core.contracts.workflows import STAGE_CLOCKS, shanghai_request_date
+from v4_core.contracts.workflows import SAFE, STAGE_CLOCKS, shanghai_request_date
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.publication_index import SLICE_STAGE
 from v4_core.runner.cache_lanes import STAGE7_ID, read_stage7
@@ -556,34 +556,41 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
             "write_performed": False,
         }
 
+    def stage_alias(date, stage, market, limit, publication_id):
+        if not native:
+            if publication_id is not None:
+                raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
+            target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates()
+                                   else shanghai_request_date().strftime("%Y%m%d"))
+            return _build_stage_payload(store, target_date, stage, market, limit)
+        target_date = date or shanghai_request_date().isoformat()
+        if stage and ":" in stage:
+            stage = "STAGE_" + stage.replace(":", "").replace("-", "_")
+        if not 1 <= limit <= 200 or (market and market.upper() not in {"A", "HK", "A_SHARE", "HK_CONNECT"}):
+            raise HTTPException(422, "STAGE_ALIAS_QUERY_INVALID")
+        return get_workbench_stage(date=target_date, stage=stage, market=market, limit=limit,
+                                   backfill_run_id=None, source_date=None, publication_id=publication_id)
+
     @router.get("/manager/stage-selection")
     def get_manager_stage_selection(
-        date: str | None = Query(default=None),
-        stage: str | None = Query(default=None),
-        market: str | None = Query(default=None),
-        limit: int = Query(default=50),
+        date: str | None = Query(default=None), stage: str | None = Query(default=None),
+        market: str | None = Query(default=None), limit: int = Query(default=50),
+        publication_id: str | None = None,
     ):
-        if native:
-            return get_workbench_stage(
-                date=date, stage=stage, market=market, limit=limit,
-                backfill_run_id=None, source_date=None, publication_id=None,
-            )
-        target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
-        return _build_stage_payload(store, target_date, stage, market, limit)
+        result = stage_alias(date, stage, market, limit, publication_id)
+        if native and market and market.upper() == "HK_CONNECT":
+            rows = [{**row, "market": "HK_CONNECT"} for row in result["rows"]]
+            return {**result, "rows": rows, "unified_rows": rows, "items": rows,
+                    "market": "HK_CONNECT", "pagination": {"total": result["selected_total_rows"],
+                                                            "returned": len(rows), "limit": limit}}
+        return result
 
     @router.get("/stage-center/selection")
     def get_stage_center_selection(
-        date: str | None = Query(default=None),
-        stage: str | None = Query(default=None),
-        limit: int = Query(default=50),
+        date: str | None = Query(default=None), stage: str | None = Query(default=None),
+        limit: int = Query(default=50), publication_id: str | None = None,
     ):
-        if native:
-            return get_workbench_stage(
-                date=date, stage=stage, market=None, limit=limit,
-                backfill_run_id=None, source_date=None, publication_id=None,
-            )
-        target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
-        return _build_stage_payload(store, target_date, stage, None, limit)
+        return stage_alias(date, stage, None, limit, publication_id)
 
     @router.post("/stage-center/selection/ensure")
     def post_stage_center_selection_ensure(
@@ -599,7 +606,25 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
         date: str | None = Query(default=None),
         symbol: str | None = Query(default=None),
         candidate_source_date: str | None = Query(default=None),
+        publication_id: str | None = None,
     ):
+        composite = native and publication_index.native.manifests.claimed()
+        if publication_id is not None and not composite:
+            raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
+        if composite:
+            requested = date or shanghai_request_date().isoformat()
+            reads = workflow_reads(publication_index, requested, publication_id)
+            result = reads.stage("STAGE_0930_0935", limit=0)
+            target = stock_symbol(symbol) if symbol else None
+            rows = [row for row in result["rows"] if target is None or row["symbol"] == target]
+            gaps = []
+            if candidate_source_date is not None:
+                request_day(candidate_source_date)
+                rows = []
+                gaps.append("BOUND_OPENING_CANDIDATE_SOURCE_DATE_UNAVAILABLE")
+            return {**reads.metadata, "date": reads.compact, "candidate_source_date": candidate_source_date,
+                    "symbol": target, "status": result["status"] if rows else "CANNOT_CONFIRM",
+                    "natural_verified": False, "rows": rows, "cannot_confirm": gaps}
         target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
         rows = store.get_stage_selections(target_date, stage="STAGE_0930_0935")
         if symbol:
@@ -616,54 +641,51 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
             "rows": enriched,
         }
 
+    def selection_date(response, target, publication_id):
+        day = request_day(target).replace("-", "")
+        if native and publication_index.native.manifests.claimed():
+            reads = workflow_reads(publication_index, day, publication_id)
+            response.headers["X-V4-Publication-ID"] = reads.metadata["publication_id"]
+        elif publication_id is not None:
+            raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
+        return day
+
     @router.get("/research/selection")
-    def get_research_selection(
-        target_trade_date: str = Query(...),
-        market_focus: str | None = Query(default=None),
-    ):
-        if native:
-            reads = workflow_reads(publication_index, target_trade_date)
-            stage = reads.stage(None, market_focus.upper() if market_focus else None, 0)
-            rows = [{**row, "display_name": row["name"]} for row in stage["unified_rows"]]
-            return {
-                **reads.metadata, "status": "RESEARCH_ONLY" if rows else "CANNOT_CONFIRM",
-                "requested_date": reads.compact, "market_focus": market_focus, "formal_shortlist": [],
-                "research_candidates": rows, "counts": {"total": 0, "research": len(rows) if rows else None},
-                "lineage": {"engine": "v4_core", "publication_id": stage["publication_id"]},
-                "cannot_confirm": ["NATIVE_FORMAL_SHORTLIST_NOT_AUTHORIZED"],
-            }
-        selections = store.get_workbench_selections(target_trade_date)
-        status = "MATERIALIZED" if selections else "NOT_MATERIALIZED"
-        shortlist = [
-            {
-                "symbol": sym,
-                "display_name": store.resolve_security_name(target_trade_date, sym) or sym,
-                "selection_group": grp,
-            }
-            for sym, grp in selections.items()
-        ]
-        return {
-            "status": status,
-            "requested_date": target_trade_date,
-            "market_focus": market_focus,
-            "formal_shortlist": shortlist,
-            "counts": {"total": len(shortlist)},
-            "lineage": {"engine": "v4_core"},
-            "cannot_confirm": [] if shortlist else [f"SELECTION_NOT_MATERIALIZED:{target_trade_date}"],
-            "RESEARCH_ONLY": True,
-        }
+    def get_research_selection(response: Response, target_trade_date: str = Query(...),
+                               market_focus: str | None = None, publication_id: str | None = None):
+        day = selection_date(response, target_trade_date, publication_id)
+        phases = ("2200", "0830", "0935", "1620")
+        unavailable = "NOT_MATERIALIZED"
+        product = "v3_5.selection_research_product.v1"
+        reason = "BOUND_SELECTION_RESEARCH_PRODUCT_UNAVAILABLE"
+        return {"schema_version": product, "contract_id": product, "workflow_name": "V4_SELECTION_RESEARCH_PRODUCT",
+                "pass_signal": "V4_SELECTION_RESEARCH_VERTICAL_SLICE_VERIFIED", "source_date": None,
+                "status": unavailable, "acceptance": unavailable, "target_trade_date": day, "requested_date": day,
+                "timezone": "Asia/Shanghai", "endpoint_mode": "EXACT", "lineage": None,
+                "run_id": None, "origin": None, "generated_at": None, "cutoff_at": None,
+                "research_candidates": [], "formal_shortlist": [], "intraday_observations": [], "outcomes": [],
+                "snapshots": {phase: {"phase": phase, "status": unavailable, "run_id": None, "event_at": None,
+                                      "artifact_sha256": None, "candidate_ids": [], "changes": [], "freeze_run_id": None,
+                                      "freeze_snapshot_sha256": None, "snapshot_sha256": None} for phase in phases},
+                "counts": {"research_candidates": 0, "formal_shortlist": 0, "snapshots": len(phases),
+                           "intraday_observations": 0, "outcomes": 0},
+                "route_status": dict.fromkeys(("R1", "R2", "R6", "GEMINI"), unavailable), "gemini_status": unavailable,
+                "formal_authority": {"status": unavailable, "target_trade_date": day, "pit_status": "CANNOT_CONFIRM",
+                                     "selector_status": unavailable, "research_evidence": False, "manager_decision": False,
+                                     "source_sha256": None, "evidence_refs": [], "manager_decision_ref": None},
+                "first_failed_layer": reason, "cannot_confirm": [reason], "source_refs": [],
+                "RESEARCH_ONLY": True, **SAFE}
 
     @router.get("/research/selection/manager-decision")
-    def get_manager_decision(target_trade_date: str = Query(...)):
-        return {
-            "status": "NOT_MATERIALIZED",
-            "requested_date": target_trade_date,
-            "decision_state": "PENDING",
-            "lineage": {"engine": "v4_core"},
-            "ADD": [],
-            "KEEP": [],
-            "REMOVE": [],
-            "RESEARCH_ONLY": True,
-        }
+    def get_manager_decision(response: Response, target_trade_date: str = Query(...), publication_id: str | None = None):
+        day = selection_date(response, target_trade_date, publication_id)
+        return {"schema_version": "v3_5.manager_research_decision_read.v1",
+                "document_schema_version": "v3_5.manager_research_decision.v1",
+                "endpoint_mode": "EXACT", "status": "NOT_MATERIALIZED", "target_trade_date": day, "requested_date": day,
+                "reason": "SELECTION_PRODUCT_NOT_MATERIALIZED", "lineage": None, "cannot_confirm": [],
+                "source_date": None, "phase": None, "decision_state": None, "run_id": None,
+                "generated_at": None, "cutoff_at": None,
+                "core": [], "conditional": [], "KEEP": [], "ADD": [], "REMOVE": [], "qualification_refs": [],
+                "safety": {"RESEARCH_ONLY": True, "WATCH_ONLY": True, **SAFE}}
 
     return router

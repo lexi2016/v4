@@ -12,9 +12,7 @@ import os
 from pathlib import Path
 import re
 from selectors import DefaultSelector, EVENT_READ, EVENT_WRITE
-import signal
 import subprocess
-from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Callable
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -40,6 +38,7 @@ _ATTEMPT_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
 _WINDOW = re.compile(r"(?:[01][0-9]|2[0-3])[0-5][0-9]")
 _SEAL = re.compile(r"[0-9a-f]{64}")
 STATUSES = {"PASS", "PASS_WITH_STAGE7_GAP", "BLOCKED"}
+_DIRECT_CHROME_BLOCK_REASON = "PREOPEN_CHROME_CRASHPAD_PROCESS_UNADMITTED"
 _SANDBOX = (
     '(version 1)(allow default)(deny network*)'
     '(allow network-bind network-inbound (local unix-socket (path-regex #"/SingletonSocket$")))'
@@ -206,10 +205,13 @@ def read_gate(logs: Path, day: str, *, release_seal: str | None = None, commit: 
         return {**empty, "reason": "PREOPEN_GATE_RECEIPT_INVALID"}
 
 
-def _sandbox_profile(protected_roots: tuple[str, ...]) -> str:
+def _sandbox_profile(protected_roots: tuple[str, ...], executables: tuple[str, ...] = ()) -> str:
     restrictions = "(deny file-read* file-write* " + " ".join(
         f"(subpath {json.dumps(str(Path(path)), ensure_ascii=False)})" for path in protected_roots
     ) + ")" if protected_roots else ""
+    if executables:
+        permissions = " ".join(f"(literal {json.dumps(path, ensure_ascii=False)})" for path in executables)
+        restrictions += f"(deny process-exec)(allow process-exec {permissions})"
     return _SANDBOX + restrictions
 
 
@@ -254,14 +256,15 @@ def _read_http(method: str, target: str, deadline: float, *, port: int = 18874) 
 class _GateReadBroker:
     """Authorize immutable same-session reads before any connection."""
 
-    def __init__(self, day: str, transfer: Callable = _read_http):
+    def __init__(self, day: str, transfer: Callable = _read_http, *, expected_pin: str | None = None):
         self.day = trade_date(day)
+        self.expected_pin = expected_pin
         self.source: str | None = None
         self.pin: str | None = None
         self.transfer = transfer
         self.history: tuple[int, dict, bytes] | None = None
         self.forwarded = self.refused = self.received = self.size = 0
-        self.responses = self.redirects = 0
+        self.responses = self.redirects = self.provenance_rejections = 0
 
     def _address(self, url: str) -> tuple[str, dict]:
         if (not isinstance(url, str) or len(url) > 2048 or any(ord(c) < 33 for c in url)):
@@ -377,8 +380,12 @@ class _GateReadBroker:
                 self.redirects += 1
                 return {"ok": False, "reason": "REDIRECT_DENIED"}
             if path == _HISTORY and method == "GET" and status == 200:
-                self.history = status, headers, body
                 self._learn_history(body)
+                if self.expected_pin is not None and self.pin != self.expected_pin:
+                    self.provenance_rejections += 1
+                    self.source = self.pin = None
+                    return {"ok": False, "reason": "HISTORY_COMPOSITE_MISMATCH"}
+                self.history = status, headers, body
         self.size += len(body)
         if len(body) > _BODY_LIMIT or self.size > _BROKER_TOTAL:
             raise ValueError("PREOPEN_GATE_BROKER_RESPONSE_LIMIT")
@@ -422,41 +429,9 @@ def _broker_exchange(child, broker: _GateReadBroker, deadline: float) -> dict:
                 continue
 
 
-def _chrome(day: str, config: dict, protected_roots: tuple[str, ...], *, timeout: float = _CHROME_TIMEOUT) -> dict:
-    deadline = monotonic() + timeout
-    node, playwright = (Path(config[key]) for key in ("node", "playwright"))
-    if not all(path.is_absolute() and path.resolve() == path and path.is_file() for path in (node, playwright)):
-        raise ValueError("INVALID_BROWSER_TOOL_PATH")
-    profile = _sandbox_profile(protected_roots)
-    script = Path(__file__).with_name("preopen_board_gate.cjs")
-    broker = _GateReadBroker(day)
-    with TemporaryDirectory(prefix="v4-preopen-chrome-") as scratch:
-        child = subprocess.Popen(
-            ("/usr/bin/sandbox-exec", "-p", profile, str(node), str(script), day, str(playwright)),
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
-            env=_browser_environment(scratch),
-        )
-        try:
-            result = _broker_exchange(child, broker, deadline)
-            child.wait(timeout=_remaining(deadline))
-            if child.returncode:
-                raise ValueError("INVALID_BROWSER_GATE_OUTPUT")
-        finally:
-            if child.poll() is None:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                child.wait(timeout=2)
-            child.stdin.close()
-            child.stdout.close()
-    result["browser_broker"] = {
-        "observation_scope": "BROWSER_PIPE_TO_ISOLATED_18874", "child_policy_configured": "DENY_ALL_TCP",
-        "parent_http_attempts": broker.forwarded, "upstream_http_responses": broker.responses,
-        "requests_refused_before_connect": broker.refused, "redirects_refused": broker.redirects,
-        "response_bytes": broker.size, "composite_publication_id": broker.pin,
-    }
-    return result
+def _chrome(day: str, _config: dict, _protected_roots: tuple[str, ...], *, timeout: float = _CHROME_TIMEOUT) -> dict:
+    # Host Chrome requires crashpad, which this release does not admit.
+    return {"status": "BLOCKED", "observation_date": day, "reason": _DIRECT_CHROME_BLOCK_REASON}
 
 
 def _gate_result(result: dict, day: str) -> None:

@@ -145,8 +145,11 @@ def build_bundle(repo: Path, commit: str, output: Path, *, archived_static: tupl
                  protection_sha256: str, operation_policy: Path, operation_sha256: str,
                  overlay_pins: dict[str, str], frozen_sha256: str = BASELINE_SHA256,
                  frozen_count: int = BASELINE_COUNT, runtime_dependency_manifest: Path | None = None,
-                 runtime_dependency_sha256: str | None = None) -> dict:
+                 runtime_dependency_sha256: str | None = None, browser_runtime_manifest: Path | None = None,
+                 browser_runtime_sha256: str | None = None) -> dict:
     """Verify everything before creating a fresh candidate output directory."""
+    if browser_runtime_manifest is not None or browser_runtime_sha256 is not None:
+        raise ValueError("PREOPEN_CHROME_CRASHPAD_PROCESS_UNADMITTED")
     if output.exists() or output.is_symlink() or output.parent.resolve() != output.parent:
         raise ValueError("CANDIDATE_OUTPUT_MUST_BE_FRESH")
     policy_raw = pinned(protection_manifest, protection_sha256)
@@ -257,6 +260,8 @@ def main():
     parser.add_argument("--overlay-pins", type=Path, required=True)
     parser.add_argument("--runtime-dependency-manifest", type=Path)
     parser.add_argument("--runtime-dependency-sha256")
+    parser.add_argument("--browser-runtime-manifest", type=Path)
+    parser.add_argument("--browser-runtime-sha256")
     raw = vars(parser.parse_args())
     overlay = json.loads(member(raw.pop("overlay_pins").absolute()))
     roots = tuple((prefix, Path(root).absolute()) for prefix, root in
