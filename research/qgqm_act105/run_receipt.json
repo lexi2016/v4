@@ -1,0 +1,68 @@
+{
+  "task": "ACT-105",
+  "baseline": "b4719b0f36fcaec237f34c88aaab56a6996a0296",
+  "status": "SUCCESS",
+  "gates": 3,
+  "governance": {
+    "FIT": 0,
+    "cumulative_FIT_frozen": 291,
+    "2024_plus_decoded_bytes": 0,
+    "later_market_rows_decoded": 0,
+    "PFT_contact": false,
+    "PFT_V4_ZERO_CONTACT": true,
+    "minute_payloads_read": 0,
+    "RESEARCH_ONLY": true,
+    "production_allowed": false,
+    "buy_gate_updated": false,
+    "orders_sent": false,
+    "OOS_UNLOCK_ALLOWED": false
+  },
+  "universe_size": 3875,
+  "verified_hfq_symbols": 3704,
+  "known_industry_symbols": 3698,
+  "executed_events": 37273,
+  "window_2020_2023_matched_events": 31140,
+  "results_2020_2023_40bps": {
+    "E0_STATIC_T10": {
+      "mean_net": -2.602087794220244e-05,
+      "ES05": -0.17766047747016553
+    },
+    "E1_STATIC_S1": {
+      "mean_net": -0.0029220683518985466,
+      "ES05": -0.13401019706839748
+    },
+    "E2_REGIME_EXIT": {
+      "mean_net": -0.0023356332827692127,
+      "ES05": -0.13197034596879248
+    },
+    "E3_INDUSTRY_EXIT": {
+      "mean_net": -0.0038747521384230347,
+      "ES05": -0.11092971915859445
+    },
+    "E4_PERSONALITY": {
+      "mean_net": -0.002825614536397686,
+      "ES05": -0.11864690328914877
+    },
+    "E5_UNIFIED_QGQM": {
+      "mean_net": -0.0037366838640040872,
+      "ES05": -0.098968203498523
+    }
+  },
+  "artifacts": {
+    "summary_json": {
+      "name": "ACT105_QGQM_V31_DYNAMIC_EXIT_SUMMARY_20261202.json",
+      "bytes": 303799,
+      "sha256": "7cb6d049694707c9e0fe2ab8de2f86283c3394c12bb4570707b927b64ac0c61a"
+    },
+    "events_csv": {
+      "name": "ACT105_QGQM_V31_DYNAMIC_EXIT_EVENTS_20261202.csv",
+      "bytes": 39806039,
+      "sha256": "fe12a688d8112402857d746f7893c990fbb6e4bd78cbf12b6b2f743bf0be49bd"
+    },
+    "report_md": {
+      "name": "ACT105_QGQM_V31_DYNAMIC_EXIT_REPORT_20261202.md",
+      "bytes": 27669,
+      "sha256": "1c1a051450b8a0e01bf71634c98da02c88ebf2343e6bbad1cbb11b1af2f28de5"
+    }
+  }
+}
