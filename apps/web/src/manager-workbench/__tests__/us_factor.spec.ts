@@ -144,7 +144,7 @@ describe("US daily-return factor fixture", () => {
     });
     const row = (symbol: string, decision: "BENEFIT" | "RISK" | "CONFLICT" | "OBSERVATION" | "UNMAPPED" | "UNASSESSED", mapping_grade: "A" | "B" | "C" | null,
       primary_signed_return_pct: string | null, mapping_paths: ReturnType<typeof path>[], reason: string) => ({
-        symbol, name: symbol + "样本", in_monthly_pool: true, decision, mapping_grade,
+        symbol, name: symbol + "样本", in_monthly_pool: true as const, decision, mapping_grade,
         primary_proxy: mapping_paths[0]?.proxy_symbol || null, primary_us_symbol: mapping_paths[0]?.us_symbol || null,
         primary_signed_return_pct, primary_status: mapping_paths[0]?.status || null,
         mapping_paths, conflict_paths: decision === "CONFLICT" ? mapping_paths.slice(1) : [],

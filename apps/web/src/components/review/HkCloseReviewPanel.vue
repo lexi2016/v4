@@ -22,7 +22,7 @@ function percent(value?: number) {
   return typeof value === "number" ? `${value.toFixed(3).replace(/\.?0+$/, "")}%` : "缺证";
 }
 
-function classification(value?: string) {
+function classification(value?: string | null) {
   return ({ shared: "共同命中", model_only: "仅0.2", stage_only: "仅阶段", neither: "均未命中" } as Record<string, string>)[value ?? ""] ?? value ?? "缺证";
 }
 

@@ -4,7 +4,6 @@ import type {
   HkAttributionRow,
   HkModelSelectionReview,
   ReviewMetric as ContractReviewMetric,
-  ReviewResponse as ContractReviewResponse,
 } from "../contracts/review";
 
 
@@ -198,7 +197,6 @@ export type StageTimelineSnapshot = {
 export type ReviewMetric = ContractReviewMetric;
 export type ReviewAttributionRow = HkAttributionRow;
 export type ModelSelectionReview = HkModelSelectionReview;
-export type ReviewResponse = ContractReviewResponse;
 export type NavigationUrlState = {
   view?: string | null;
   stage?: string | null;

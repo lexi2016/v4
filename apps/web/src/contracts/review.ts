@@ -201,12 +201,9 @@ export type HkAttributionRow = {
   classification?: string | null;
 };
 
-export type HkObservedStageUnion = {
-  evidence_status?: string;
+export type HkObservedStageUnion = ReviewMetric & {
   selected_codes?: readonly string[];
-  selected_count?: number | null;
   hit_codes?: readonly string[];
-  hit_count?: number | null;
   stage_ids?: readonly string[];
   backfill_run_ids?: readonly string[];
   cannot_confirm?: readonly string[];
@@ -226,6 +223,17 @@ export type HkObservedModelMetric = HkObservedStageUnion & {
   unique_score_codes?: number | null;
 };
 
+type HkStageInputEvidence = {
+  source_evidence?: readonly string[];
+  cannot_confirm?: readonly string[];
+  input_count_correction?: string;
+  row_count?: number | null;
+  review_source_rows?: number | null;
+  review_expected_rows?: number | null;
+  source_rows?: number | null;
+  requested_rows?: number | null;
+};
+
 export type HkModelSelectionReview = {
   schema_version?: string;
   status?: string;
@@ -234,9 +242,11 @@ export type HkModelSelectionReview = {
   evidence_mode?: string;
   reference_snapshot?: boolean;
   close_source_sha256?: string;
-  models?: Record<string, ReviewMetric | HkObservedModelMetric>;
+  models?: Record<string, ReviewMetric> & { "observed_0.2_prob_active"?: HkObservedModelMetric };
   stage_union?: ReviewMetric;
   observed_stage_union?: HkObservedStageUnion | null;
+  stages?: Record<string, ReviewMetric>;
+  stage_input_evidence?: Record<string, HkStageInputEvidence>;
   row_counts?: Record<string, number>;
   close_top20?: readonly HkAttributionRow[];
   top20_attribution?: readonly HkAttributionRow[];
@@ -245,6 +255,44 @@ export type HkModelSelectionReview = {
 };
 
 export type HkReview = { market?: string; status?: string; model_selection_review?: HkModelSelectionReview };
+
+export type HkPrefixResearch = {
+  status?: string;
+  cannot_confirm?: readonly string[];
+  export?: {
+    series_count?: number;
+    rows_per_series?: number;
+    total_rows?: number;
+    coverage_fraction?: string;
+    complete_terminal_pairs?: number;
+    required_complete_pairs?: number;
+    coverage_status?: string;
+    unknown_series_count?: number;
+    unknown_row_count?: number;
+    terminal_indeterminate_series_count?: number;
+    state_distribution?: Record<string, number>;
+    state_distribution_by_event_type?: Record<string, Record<string, number>>;
+  };
+  binding?: { groups?: number; controls?: number; series_count?: number };
+  source?: {
+    symbols?: number;
+    rows?: number;
+    date_range?: readonly string[];
+    volume_source_column?: string;
+    volume_unit?: string;
+    price_basis_status?: string;
+  };
+  calendar?: { market_day_count?: number; certification?: string };
+  scope?: { event_date_range?: readonly string[]; max_event_year?: number };
+  acceptance?: {
+    field_isolation?: string;
+    future_isolation?: string;
+    past_positive_control?: string;
+    csv_replay?: string;
+  };
+  review?: { conclusion?: string; manual_review_status?: string; comparison_status?: string };
+  evidence?: readonly { label?: string; ref?: string; sha256?: string }[];
+};
 
 export type DailyResearchReviewSection = Readonly<Record<string, unknown>>;
 

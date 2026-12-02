@@ -249,7 +249,7 @@ export function rowMissingFields(row: StageRow) {
 export function hitTop20(metric: ReviewMetric) {
   return typeof metric.hit_count === "number" ? `${metric.hit_count}/20` : "不可用";
 }
-export function reviewClassification(value?: string) {
+export function reviewClassification(value?: string | null) {
   return ({
     shared: "共同命中",
     model_only: "仅0.2",
