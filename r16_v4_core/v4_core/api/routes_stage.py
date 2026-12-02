@@ -435,14 +435,24 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
     def get_workbench_stage_batch(
         date: str | None = Query(default=None),
         stages: str | None = Query(default=None),
+        publication_id: str | None = None,
     ):
-        target_date = date or (normalize_compact_date(store.list_run_dates()[0]) if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
-        target_date = request_day(target_date).replace("-", "")
+        composite = native and publication_index.native.manifests.claimed()
+        target_date = date
+        if target_date is None and publication_id is not None:
+            raise HTTPException(422, "STAGE_BATCH_EXACT_DATE_REQUIRED")
+        if target_date is None and not composite:
+            stored_dates = store.list_run_dates()
+            target_date = stored_dates[0] if stored_dates else None
+        target_date = request_day(target_date or shanghai_request_date().isoformat()).replace("-", "")
         stage_list = [s.strip() for s in (stages or "").split(",") if s.strip()] or list(STAGE_IDS)
         if any(stage_id not in STAGE_IDS and stage_id not in STAGE_CLOCKS for stage_id in stage_list):
             raise HTTPException(422, "UNKNOWN_STAGE")
-        reads = publication_reads(publication_index, target_date) if SLICE_STAGE in stage_list else None
-        workflow = workflow_reads(publication_index, target_date) if native else None
+        workflow = workflow_reads(publication_index, target_date, publication_id) if native else None
+        reads = publication_reads(publication_index, target_date, publication_id) if not native and (
+            publication_id is not None or SLICE_STAGE in stage_list) else None
+        if reads and publication_id is not None and any(stage != SLICE_STAGE for stage in stage_list):
+            raise HTTPException(412, "STAGE_BATCH_PIN_DOES_NOT_COVER_REQUESTED_STAGES")
         results, summaries = [], {}
         for stage_id in stage_list:
             bound = bool((workflow and stage_id in STAGE_CLOCKS) or (reads and stage_id == SLICE_STAGE))
@@ -490,6 +500,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
             "date": target_date,
             "trade_date": target_date,
             "stage_ids": stage_list,
+            **({"publication_id": workflow.metadata["publication_id"]} if workflow and workflow.snapshot else {}),
             "stages": summaries,
             "items": results,
             "status": status,
@@ -507,21 +518,40 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
         date: str | None = Query(default=None),
         stage: str | None = Query(default=None),
         force: bool = Query(default=False),
+        publication_id: str | None = None,
     ):
+        if publication_id is not None and date is None:
+            raise HTTPException(422, "STAGE_ENSURE_EXACT_DATE_REQUIRED")
         target_date = date or shanghai_request_date().strftime("%Y%m%d")
         target_stage = stage or "STAGE_0930_0935"
-        existing = store.get_stage_selections(target_date, stage=target_stage)
-        refs = {row["execution_ref"] for row in existing if row.get("execution_ref")}
+        stage_id = target_stage
+        if ":" in stage_id:
+            stage_id = "STAGE_" + stage_id.replace(":", "").replace("-", "_")
+        if stage_id not in STAGE_IDS and stage_id not in STAGE_CLOCKS:
+            raise HTTPException(422, "UNKNOWN_STAGE")
+        result = None
+        if native and publication_index.native.manifests.claimed():
+            result = workflow_reads(publication_index, target_date, publication_id).stage(stage_id, limit=0)
+        elif publication_id is not None:
+            raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
+        if result is None:
+            existing = store.get_stage_selections(target_date, stage=stage_id)
+            refs = {row["execution_ref"] for row in existing if row.get("execution_ref")}
+            materialized, count = bool(refs), len(existing)
+        else:
+            refs = set()
+            materialized, count = result["source_verified"], result["count"]
         return {
             "ok": True,
-            "ensure_status": "MATERIALIZED" if refs else "CANNOT_CONFIRM",
+            "ensure_status": "MATERIALIZED" if materialized else "CANNOT_CONFIRM",
             "trade_date": target_date,
             "date": target_date,
             "stage": target_stage,
-            "stage_id": target_stage,
+            "stage_id": stage_id,
             "force": force,
-            "count": len(existing),
+            "count": count,
             "execution_ref": next(iter(refs)) if len(refs) == 1 else None,
+            **({"publication_id": result["publication_id"]} if result is not None else {}),
             "message": f"Stage {target_stage} readback for {target_date}",
             "write_performed": False,
         }
@@ -560,8 +590,9 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
         date: str | None = Query(default=None),
         stage: str | None = Query(default=None),
         force: bool = Query(default=False),
+        publication_id: str | None = None,
     ):
-        return post_workbench_stage_ensure(date=date, stage=stage, force=force)
+        return post_workbench_stage_ensure(date=date, stage=stage, force=force, publication_id=publication_id)
 
     @router.get("/research/opening-observation")
     def get_opening_observation(

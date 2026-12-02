@@ -18,6 +18,7 @@ from v4_core.read_models.a_close_review import a_close_intersections
 from v4_core.runner.slots import SIX_SLOT_DEFS
 from v4_core.runner.state import json_bytes
 from v4_core.contracts.publication import trade_date
+from v4_core.contracts.workflows import shanghai_request_date
 from v4_core.storage.db import V4Store, normalize_symbol
 from v4_core.strategies.indicators import compute_zhixing_lines
 
@@ -27,6 +28,10 @@ SIX_SLOT_CONTRACT = [
 ]
 # The SQLite store exposes one current day per source date. This selector is not a frozen revision.
 SQLITE_CURRENT_REVISION = "sqlite-current"
+_ORIGINAL_HISTORY_PROFILE = "ACTIVE_MA_USER_20261021_V1"
+_SINGLE_STOCK_SOP_PATH = (
+    "/Users/lexi/Desktop/学习/因子工厂/research/a_share_local_panel_completion_20261024/SOP_SINGLE_STOCK_REPAIR.md"
+)
 
 
 def _stable_hash(payload: Any) -> str:
@@ -241,6 +246,37 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             return workbench_native.bind_workbench(publication_index.native, source_date, revision)
         except PublicationUnavailable as exc:
             raise revision_unavailable(source_date) from exc
+
+    def a_share_binding(date_value, publication_id=None, *, generation=None, input_sha256=None):
+        composite = publication_index is not None and native and publication_index.native.manifests.claimed()
+        pinned = any(value is not None for value in (publication_id, generation, input_sha256))
+        if not composite:
+            if publication_id is not None:
+                raise revision_unavailable(date_value)
+            return pinned, None
+        if date_value is None:
+            if pinned:
+                raise HTTPException(422, "A_SHARE_EXACT_DATE_REQUIRED")
+            return True, None
+        try:
+            day = trade_date(date_value)
+        except ValueError as exc:
+            raise HTTPException(422, "A_SHARE_EXACT_DATE_INVALID") from exc
+        try:
+            selector = publication_id if publication_id is not None else generation
+            binding = workbench_native.bind_workbench(publication_index.native, day, selector)
+        except PublicationUnavailable as exc:
+            if pinned:
+                raise revision_unavailable(day) from exc
+            return True, None
+        if binding and ((generation is not None and generation != binding.record["publication_id"])
+                        or (input_sha256 is not None and input_sha256 != binding.record["input_sha256"])):
+            raise HTTPException(412, "A_SHARE_WORKBENCH_IDENTITY_MISMATCH")
+        return True, binding
+
+    def unavailable_a_share(context, reason, binding):
+        return {"context": context, "length": 0, "rows": [], "status": "CANNOT_CONFIRM",
+                "cannot_confirm": [reason], **(binding.identity() if binding else {}), **workbench_native.SAFETY_FLAGS}
 
     def bound_day(binding):
         record = binding.record
@@ -825,8 +861,24 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
 
     @router.get("/workbench/workflow-contract")
     def get_workflow_contract(source_date: str | None = Query(default=None), revision: str | None = None):
-        target_date = source_date or (store.list_run_dates()[0] if store.list_run_dates() else date.today().isoformat())
-        executed = {s["slot_id"]: s for s in store.get_slot_executions(target_date)}
+        if revision is not None and source_date is None:
+            raise HTTPException(422, "WORKBENCH_EXACT_SOURCE_DATE_REQUIRED")
+        composite = native_default and publication_index.native.manifests.claimed()
+        if composite:
+            target_date = source_date or shanghai_request_date().isoformat()
+            try:
+                fixed = composite_binding(target_date, revision)
+            except HTTPException:
+                if revision is not None:
+                    raise
+                fixed = None
+            executed = {}
+        else:
+            target_date = source_date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().isoformat())
+            if revision is not None and revision != SQLITE_CURRENT_REVISION:
+                raise revision_unavailable(target_date)
+            fixed = None
+            executed = {s["slot_id"]: s for s in store.get_slot_executions(target_date)}
         rows = []
         for slot in SIX_SLOT_CONTRACT:
             rec = executed.get(slot["slot_id"])
@@ -834,7 +886,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                 {
                     **slot,
                     "trade_date": target_date,
-                    "status": rec["status"] if rec else "SCHEDULED",
+                    "status": rec["status"] if rec else "CANNOT_CONFIRM" if composite else "SCHEDULED",
                     "execution_ref": rec["execution_ref"] if rec else None,
                     "run_id": rec["run_id"] if rec else None,
                     "finished_at": rec["finished_at"] if rec else None,
@@ -843,9 +895,8 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         nodes = []
         if shared_pattern_root is not None and source_date and _canonical_source_date(source_date):
             try:
-                binding = composite_binding(source_date, revision)
-                # An unpinned workflow request cannot decorate a different pinned day.
-                day = workbench_day(source_date, revision, binding) if (binding is None or revision is not None) else {}
+                binding = fixed
+                day = workbench_day(source_date, revision, binding) if (binding is not None or not composite) else {}
             except HTTPException:
                 if revision is not None:
                     raise
@@ -865,6 +916,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             "status": "READY",
             "visual_stages": [],
             "time_contract": {"nodes": nodes, "status": "CANNOT_CONFIRM"},
+            **(fixed.identity() if fixed else {}),
         }
 
     @router.get("/a-share/company-materials")
@@ -873,16 +925,26 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         symbol: str | None = Query(default=None),
         generation: str | None = Query(default=None),
         input_sha256: str | None = Query(default=None),
+        publication_id: str | None = None,
     ):
+        context = {"date": date, "symbol": normalize_symbol(symbol) if symbol else None,
+                   "generation": generation, "input_sha256": input_sha256}
+        exact, binding = a_share_binding(date, publication_id, generation=generation, input_sha256=input_sha256)
+        if exact:
+            return unavailable_a_share(context, "BOUND_COMPANY_MATERIALS_UNAVAILABLE", binding)
         rows = store.query_research_materials(trade_date=date, symbol=symbol, market="A", limit=100)
-        return {
-            "context": {"date": date, "symbol": normalize_symbol(symbol) if symbol else None, "generation": generation, "input_sha256": input_sha256},
-            "length": len(rows),
-            "rows": rows,
-        }
+        return {"context": context, "length": len(rows), "rows": rows}
 
     @router.get("/a-share/daily-product")
-    def get_a_share_daily_product(date: str | None = Query(default=None), symbol: str | None = Query(default=None)):
+    def get_a_share_daily_product(date: str | None = Query(default=None), symbol: str | None = Query(default=None),
+                                  publication_id: str | None = None):
+        exact, binding = a_share_binding(date, publication_id)
+        if exact:
+            rows = list(binding.record["payload"].get("daily_scores", {}).values()) if binding else []
+            if symbol:
+                rows = [row for row in rows if row.get("symbol") == normalize_symbol(symbol)]
+            return {"date": date, "count": len(rows), "rows": rows, "status": "READY" if rows else "CANNOT_CONFIRM",
+                    **(binding.identity() if binding else {}), **workbench_native.SAFETY_FLAGS}
         target_date = date or (store.list_workbench_dates()[0] if store.list_workbench_dates() else "")
         scores = store.get_workbench_scores(target_date) if target_date else []
         if symbol:
@@ -896,9 +958,14 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         symbol: str | None = Query(default=None),
         group: str | None = Query(default=None),
         horizon: str | None = Query(default=None),
+        publication_id: str | None = None,
     ):
+        context = {"date": date, "symbol": symbol, "group": group, "horizon": horizon}
+        exact, binding = a_share_binding(date, publication_id)
+        if exact:
+            return unavailable_a_share(context, "BOUND_EVENT_CASES_UNAVAILABLE", binding)
         rows = store.query_research_materials(source_type="event_case", trade_date=date, symbol=symbol, limit=100)
-        return {"context": {"date": date, "symbol": symbol, "group": group, "horizon": horizon}, "length": len(rows), "rows": rows}
+        return {"context": context, "length": len(rows), "rows": rows}
 
     @router.get("/a-share/history")
     def get_a_share_history(
@@ -906,7 +973,25 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         start_date: str | None = Query(default=None),
         end_date: str | None = Query(default=None),
         formula_version: str | None = Query(default=None),
+        publication_id: str | None = None,
     ):
+        exact, binding = a_share_binding(end_date, publication_id)
+        if formula_version == _ORIGINAL_HISTORY_PROFILE:
+            try:
+                valid = trade_date(start_date) <= trade_date(end_date) and stock_symbol(ts_code).endswith((".SH", ".SZ", ".BJ"))
+            except ValueError:
+                valid = False
+            if not valid:
+                raise HTTPException(422, "A_SHARE_ORIGINAL_FORMULA_HISTORY_REQUEST_INVALID")
+            return {"schema_version": "v4.a_share_original_formula_history.v1", "status": "CANNOT_CONFIRM",
+                    "ts_code": ts_code, "start_date": start_date, "end_date": end_date,
+                    "formula_version": formula_version, "profile_id": formula_version,
+                    "rows": [], "cannot_confirm": ["EXACT_ORIGINAL_FORMULA_HISTORY_UNAVAILABLE"],
+                    **(binding.identity() if binding else {})}
+        if exact:
+            return {"status": "CANNOT_CONFIRM", "ts_code": ts_code, "trade_date": end_date,
+                    "formula_version": formula_version, "rows": [], "cannot_confirm": ["BOUND_DAILY_HISTORY_UNAVAILABLE"],
+                    **(binding.identity() if binding else {})}
         canon = normalize_symbol(ts_code) or ts_code
         bars = store.get_symbol_bars("A", canon, table="qfq_bars", limit=250, asof_date=end_date)
         if not bars:
@@ -929,13 +1014,18 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         symbol: str | None = Query(default=None),
         generation: str | None = Query(default=None),
         input_sha256: str | None = Query(default=None),
+        publication_id: str | None = None,
     ):
+        context = {"date": date, "symbol": symbol, "generation": generation, "input_sha256": input_sha256}
+        exact, binding = a_share_binding(date, publication_id, generation=generation, input_sha256=input_sha256)
+        if exact:
+            return unavailable_a_share(context, "BOUND_ORIGINAL_CHART_UNAVAILABLE", binding)
         rows = []
         if symbol:
             bars = store.get_symbol_bars("A", normalize_symbol(symbol) or symbol, table="qfq_bars", limit=120, asof_date=date)
             rows = compute_zhixing_lines(bars) if bars else []
         return {
-            "context": {"date": date, "symbol": symbol, "generation": generation, "input_sha256": input_sha256},
+            "context": context,
             "length": len(rows),
             "rows": rows,
         }
@@ -948,23 +1038,47 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         generation: str | None = Query(default=None),
         input_sha256: str | None = Query(default=None),
         sha256: str | None = Query(default=None),
+        publication_id: str | None = None,
     ):
+        exact, binding = a_share_binding(date, publication_id, generation=generation, input_sha256=input_sha256)
+        if exact:
+            return {"asset": asset, "sha256": None, "url": None, "status": "CANNOT_CONFIRM",
+                    "projection": {"date": date, "symbol": symbol, "input_sha256": input_sha256},
+                    "cannot_confirm": ["BOUND_ORIGINAL_CHART_ASSET_UNAVAILABLE"],
+                    **(binding.identity() if binding else {}), **workbench_native.SAFETY_FLAGS}
         digest = sha256 or _stable_hash({"asset": asset, "date": date, "symbol": symbol, "generation": generation})
         return {"asset": asset, "sha256": digest, "url": None, "projection": {"date": date, "symbol": symbol, "input_sha256": input_sha256}}
 
     @router.get("/a-share/top200-hit")
-    def get_a_share_top200_hit(date: str | None = Query(default=None)):
+    def get_a_share_top200_hit(date: str | None = Query(default=None), publication_id: str | None = None):
         if native_default:
-            available = publication_index.native.dates_for("workbench", "daily")
+            native_store = publication_index.native
+            try:
+                snapshot = native_store.manifests.resolve(publication_id) if publication_id is not None else native_store.manifests.active()
+            except PublicationUnavailable as exc:
+                raise revision_unavailable(date) from exc
+            if snapshot:
+                available = [key.split("/", 1)[0] for key in snapshot.references if key.endswith("/workbench/daily")]
+            else:
+                available = native_store.dates_for("workbench", "daily")
             try:
                 day = trade_date(date) if date else (max(available) if available else None)
             except ValueError as exc:
                 raise HTTPException(422, "A_CLOSE_REVIEW_DATE_INVALID") from exc
-            entry = a_close_intersections(publication_index, day) if day else None
+            if publication_id is not None and day not in available:
+                raise revision_unavailable(day)
+            read = (lambda business_day, kind, slot: native_store.read_pinned(snapshot, business_day, kind, slot)) if snapshot else None
+            try:
+                entry = a_close_intersections(publication_index, day, read=read) if day else None
+            except PublicationUnavailable as exc:
+                raise revision_unavailable(day) from exc
             return {"schema_version": "v4.research.a_share_pool_top200.v1", "requested_date": day.replace("-", "") if day else None,
                     "selected_source_status": entry["status"] if entry else "CANNOT_CONFIRM", "dates": [entry] if entry else [],
                     "latest_available_date": max(available).replace("-", "") if available else None,
-                    "archive_source": "V4_CORE_ISOLATED_NATIVE_PUBLICATIONS", **workbench_native.SAFETY_FLAGS}
+                    "archive_source": "V4_CORE_ISOLATED_NATIVE_PUBLICATIONS",
+                    **({"publication_id": snapshot.publication_id} if snapshot else {}), **workbench_native.SAFETY_FLAGS}
+        if publication_id is not None:
+            raise revision_unavailable(date)
         target_date = date or (store.list_workbench_dates()[0] if store.list_workbench_dates() else "")
         top_rows = store.get_top200(target_date) if target_date else []
         return {"status": "READY" if top_rows else "EMPTY", "date": target_date, "top200": top_rows, "rows": top_rows}
@@ -972,14 +1086,13 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
     @router.get("/single-stock-repair-sop")
     def get_single_stock_repair_sop(symbol: str | None = Query(default=None)):
         return {
-            "status": "READY",
+            "schema_version": "v4.research.single_stock_repair_sop.v1",
+            "status": "CANNOT_CONFIRM",
             "symbol": normalize_symbol(symbol) if symbol else None,
-            "sop_version": "v4_core_r9",
-            "steps": [
-                "1. Verify raw TDX .day record and adj_factor for target trade_date.",
-                "2. Run python3 -m v4_core run --date <YYYY-MM-DD> --step ingest.",
-                "3. Run python3 -m v4_core run --date <YYYY-MM-DD> --step all.",
-            ],
+            "content": None,
+            "source": {"path": _SINGLE_STOCK_SOP_PATH, "sha256": None},
+            "cannot_confirm": ["ISOLATED_SINGLE_STOCK_REPAIR_SOP_UNAVAILABLE"],
+            "write_policy": "read_only", **workbench_native.SAFETY_FLAGS,
         }
 
     @router.get("/zero-to-history-high-position")

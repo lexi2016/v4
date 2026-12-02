@@ -13,6 +13,7 @@ from v4_core.runner.plan import PlanEvent, SessionScope, beijing_time, dynamic_e
 
 
 _WAKE_SCHEMA = "v4.host_wake.receipt.v1"
+US_CLOSE_BUFFER = timedelta(minutes=15)
 WakeReceipts = Callable[[str], Iterable[tuple[bytes, str]]]
 
 
@@ -68,10 +69,13 @@ class CalendarPlanEvents:
             except CalendarCoverageError:
                 gaps.append(f"US_CALENDAR_COVERAGE_UNVERIFIED:{ny_day.isoformat()}")
                 continue
-            if session is None or session.close_at.astimezone(BEIJING).date() != day:
+            if session is None:
+                continue
+            verify_at = session.close_at + US_CLOSE_BUFFER
+            if verify_at.astimezone(BEIJING).date() != day:
                 continue
             event = dynamic_event(
-                "us_verified_close", "us_close_verification", session.close_at,
+                "us_verified_close", "us_close_verification", verify_at,
                 occurrence=f"nyse-{session.date}",
                 condition_ref=f"nyse-calendar:{self.calendar.sha256}:{session.date}",
                 session_scopes=(SessionScope("US", session.date, session.date),),

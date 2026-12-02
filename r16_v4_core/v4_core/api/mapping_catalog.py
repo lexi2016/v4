@@ -11,11 +11,17 @@ _SAFETY = {**SAFE, "RESEARCH_ONLY": True, "prediction_validation": "UNTESTED",
            "historical_PIT": "NOT_VALIDATED"}
 
 
-def native_mapping_catalog(publications, query, research_use, offset, limit):
+def native_mapping_catalog(publications, query, research_use, offset, limit, *, snapshot=None):
     record, ledger = None, None
     if publications:
-        for day in publications.dates_for(KIND, CONTEXT_SLOT):
-            candidate = publications.read(day, KIND, CONTEXT_SLOT)
+        if snapshot:
+            suffix = f"/{KIND}/{CONTEXT_SLOT}"
+            dates = sorted((key.split("/", 1)[0] for key in snapshot.references if key.endswith(suffix)), reverse=True)
+        else:
+            dates = publications.dates_for(KIND, CONTEXT_SLOT)
+        for day in dates:
+            candidate = (publications.read_pinned(snapshot, day, KIND, CONTEXT_SLOT) if snapshot else
+                         publications.read(day, KIND, CONTEXT_SLOT))
             if candidate is None:
                 continue
             source = candidate["payload"].get("us_issuer_observations")
@@ -77,6 +83,7 @@ def native_mapping_catalog(publications, query, research_use, offset, limit):
         "review_source": None, "recovery_v2r1": None,
     }
     return manager_envelope({"status": "PARTIAL" if ledger else "CANNOT_CONFIRM",
+                             **({"publication_id": snapshot.publication_id} if snapshot else {}),
                              "cannot_confirm": ["LEGACY_667_STOCK_CATALOG_NOT_BOUND", "PREDICTION_UNTESTED",
                                                 "HISTORICAL_PIT_NOT_VALIDATED",
                                                 *([] if ledger else ["NATIVE_ISSUER_LEDGER_NOT_BOUND"])]}, data)

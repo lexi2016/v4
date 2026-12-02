@@ -119,10 +119,22 @@ def test_launcher_keeps_deny_all_external_audit_fence(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "meta_path", list(sys.meta_path))
     root = tmp_path.resolve() / "bundle"
     release, _ = _manifest(root)
-    LAUNCH["install_fence"](root, release)
+    audit_denials = LAUNCH["install_fence"](root, release)
+    inventory = LAUNCH["_io_report"](None)["external_io_evidence"]
+    assert inventory["launcher_python_audit_denials"] is None
+    assert audit_denials() == 0
     for event in ("subprocess.Popen", "os.posix_spawn", "os.killpg", "socket.__new__", "socket.connect"):
         with pytest.raises(PermissionError, match="PLAN_DRY_RUN_EXTERNAL_IO_DENIED"):
             captured[0](event, ())
+    report = LAUNCH["_io_report"](audit_denials())
+    assert report["history_calls"] == 0
+    assert report["history_calls_basis"] == "DENY_POLICY_NOT_A_RUNTIME_COUNT"
+    evidence = report["external_io_evidence"]
+    assert evidence["launcher_python_audit_denials"] == 5
+    assert evidence["runtime_telemetry"] == {
+        "status": "UNAVAILABLE", "futu_history_calls": None,
+        "network_connections": None, "descendant_processes": None,
+    }
 
 
 def test_controlled_scope_preserves_blocked_plan_reason_without_natural_receipt(tmp_path):

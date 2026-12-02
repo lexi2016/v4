@@ -1,18 +1,23 @@
 """Run and persist the isolated browser gate without taking the workflow writer lock."""
 from __future__ import annotations
 
+from base64 import b64encode
 from contextlib import contextmanager
 from datetime import datetime
 from hashlib import sha256
+from http.client import HTTPConnection, HTTPException
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
+from selectors import DefaultSelector, EVENT_READ, EVENT_WRITE
 import signal
 import subprocess
+from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Callable
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from uuid import uuid4
 
 from v4_core.contracts.publication import trade_date
@@ -37,10 +42,25 @@ _SEAL = re.compile(r"[0-9a-f]{64}")
 STATUSES = {"PASS", "PASS_WITH_STAGE7_GAP", "BLOCKED"}
 _SANDBOX = (
     '(version 1)(allow default)(deny network*)'
-    '(allow network-outbound (remote tcp "localhost:18874"))'
     '(allow network-bind network-inbound (local unix-socket (path-regex #"/SingletonSocket$")))'
 )
 _LIMIT = 16 * 1024
+_BODY_LIMIT = 2 * 1024 * 1024
+_BROKER_REQUESTS = 160
+_BROKER_TOTAL = 24 * 1024 * 1024
+_ORIGIN = "http://127.0.0.1:18874"
+_PANEL = "/api/v4/research/workbench"
+_HISTORY = _PANEL + "/history"
+_D1_PATH = "/api/v4/preselection-pools"
+_SYMBOL = r"[0-9]{6}\.(?:SH|SZ|BJ)"
+_DAY_READ = re.compile(
+    rf"{_PANEL}/days/(?P<date>[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})(?P<part>"
+    rf"/(?:context|top200|observations)|/(?:company|f10|single-research|formula-daily-k)/{_SYMBOL}"
+    r"|/perfect-pattern/original/(?:report|result|script))?"
+)
+_STATIC = re.compile(r"/(?:assets|research-panel)/(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*/)*"
+                     r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.(?:js|mjs|css|html|json|svg|png|jpg|ico|woff2)")
+_STAGE_IDS = frozenset({"STAGE_0930_0935"})
 
 
 def _now() -> datetime:
@@ -186,32 +206,257 @@ def read_gate(logs: Path, day: str, *, release_seal: str | None = None, commit: 
         return {**empty, "reason": "PREOPEN_GATE_RECEIPT_INVALID"}
 
 
-def _chrome(day: str, config: dict, protected_roots: tuple[str, ...], *, timeout: float = _CHROME_TIMEOUT) -> dict:
-    started = monotonic()
-    node, playwright = (Path(config[key]) for key in ("node", "playwright"))
-    if not all(path.is_absolute() and path.resolve() == path and path.is_file() for path in (node, playwright)):
-        raise ValueError("INVALID_BROWSER_TOOL_PATH")
+def _sandbox_profile(protected_roots: tuple[str, ...]) -> str:
     restrictions = "(deny file-read* file-write* " + " ".join(
         f"(subpath {json.dumps(str(Path(path)), ensure_ascii=False)})" for path in protected_roots
     ) + ")" if protected_roots else ""
-    script = Path(__file__).with_name("preopen_board_gate.cjs")
-    child = subprocess.Popen(
-        ("/usr/bin/sandbox-exec", "-p", _SANDBOX + restrictions, str(node), str(script), day, str(playwright)),
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
-        env={key: value for key, value in os.environ.items() if key in {"HOME", "PATH", "TMPDIR", "LANG", "TZ"}},
-    )
+    return _SANDBOX + restrictions
+
+
+def _browser_environment(scratch: str) -> dict[str, str]:
+    return {"HOME": scratch, "TMPDIR": scratch, "PATH": "/usr/bin:/bin"}
+
+
+def _remaining(deadline: float) -> float:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired("preopen-gate-broker", 0)
+    return remaining
+
+
+def _read_http(method: str, target: str, deadline: float, *, port: int = 18874) -> tuple[int, dict, bytes]:
+    # Only the broker supplies this destination. Never use proxy settings,
+    # browser headers, URL authority, or redirect handling.
+    connection = HTTPConnection("127.0.0.1", port, timeout=min(2.0, _remaining(deadline)))
     try:
-        stdout, _ = child.communicate(timeout=max(0.0, timeout - (monotonic() - started)))
-    except subprocess.TimeoutExpired:
+        connection.request(method, target, headers={"Accept-Encoding": "identity", "Connection": "close"})
+        sock = connection.sock
+        response = connection.getresponse()
+        with response:
+            if 300 <= response.status < 400:
+                return response.status, {}, b""
+            headers = {key.lower(): value for key, value in response.getheaders()
+                       if key.lower() in {"content-type", "content-security-policy", "x-content-type-options"}}
+            data = bytearray()
+            while True:
+                if sock is not None:
+                    sock.settimeout(min(2.0, _remaining(deadline)))
+                chunk = response.read1(min(65536, _BODY_LIMIT + 1 - len(data)))
+                if not chunk:
+                    return response.status, headers, bytes(data)
+                data.extend(chunk)
+                if len(data) > _BODY_LIMIT:
+                    raise ValueError("PREOPEN_GATE_BROKER_BODY_LIMIT")
+    finally:
+        connection.close()
+
+
+class _GateReadBroker:
+    """Authorize immutable same-session reads before any connection."""
+
+    def __init__(self, day: str, transfer: Callable = _read_http):
+        self.day = trade_date(day)
+        self.source: str | None = None
+        self.pin: str | None = None
+        self.transfer = transfer
+        self.history: tuple[int, dict, bytes] | None = None
+        self.forwarded = self.refused = self.received = self.size = 0
+        self.responses = self.redirects = 0
+
+    def _address(self, url: str) -> tuple[str, dict]:
+        if (not isinstance(url, str) or len(url) > 2048 or any(ord(c) < 33 for c in url)):
+            raise ValueError
+        value = urlsplit(url)
+        if (value.scheme, value.netloc) != ("http", "127.0.0.1:18874") or value.fragment:
+            raise ValueError
+        pairs = parse_qsl(value.query, keep_blank_values=True, strict_parsing=True, max_num_fields=8)
+        query = dict(pairs)
+        if len(query) != len(pairs):
+            raise ValueError
+        return value.path, query
+
+    @staticmethod
+    def _query_keys(query: dict, keys: set[str]) -> None:
+        if query.keys() - keys:
+            raise ValueError
+
+    def _pinned(self, query: dict, key: str) -> None:
+        if not self.pin or query.get(key, self.pin) != self.pin:
+            raise ValueError
+        query[key] = self.pin
+
+    def _target(self, path: str, query: dict) -> str:
+        compact = self.day.replace("-", "")
+        if path in {_HISTORY, "/api/v1/runs/date-list"}:
+            self._query_keys(query, set())
+        elif path == "/":
+            self._query_keys(query, {"stage", "date"})
+            if query.get("date") != compact or query.get("stage") not in _STAGE_IDS:
+                raise ValueError
+        elif path == "/research-panel/workbench.html":
+            self._query_keys(query, {"source_date", "observation_date", "symbol"})
+            if (not self.source or query.get("source_date") != self.source
+                    or query.get("observation_date") != self.day
+                    or not re.fullmatch(_SYMBOL, query.get("symbol", ""))):
+                raise ValueError
+        elif _STATIC.fullmatch(path):
+            self._query_keys(query, set())
+        elif path == _D1_PATH:
+            self._query_keys(query, {"date", "limit", "offset", "page", "publication_id"})
+            if query.get("date") != compact:
+                raise ValueError
+            for key, low, high in (("limit", 1, 200), ("offset", 0, 10000), ("page", 1, 100)):
+                if key in query and (not re.fullmatch("[0-9]{1,5}", query[key]) or not low <= int(query[key]) <= high):
+                    raise ValueError
+            self._pinned(query, "publication_id")
+        elif path == _PANEL + "/perfect-pattern":
+            self._query_keys(query, {"close_date", "observation_date", "revision"})
+            if (not self.source or query.get("close_date") != self.source
+                    or query.get("observation_date", self.day) != self.day):
+                raise ValueError
+            query["observation_date"] = self.day
+            self._pinned(query, "revision")
+        elif match := _DAY_READ.fullmatch(path):
+            if match["date"] != self.source:
+                raise ValueError
+            part = match["part"] or ""
+            keys = {"revision"}
+            if part == "/observations":
+                keys.add("observation_date")
+                if query.get("observation_date", self.day) != self.day:
+                    raise ValueError
+                query["observation_date"] = self.day
+            if part.startswith("/perfect-pattern/original/"):
+                keys.add("sha256")
+                if not _SEAL.fullmatch(query.get("sha256", "")):
+                    raise ValueError
+            self._query_keys(query, keys)
+            self._pinned(query, "revision")
+        else:
+            raise ValueError
+        return path + ("?" + urlencode(query) if query else "")
+
+    def _learn_history(self, raw: bytes) -> None:
         try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        child.communicate()
-        raise
-    if child.returncode or len(stdout) > _LIMIT:
-        raise ValueError("INVALID_BROWSER_GATE_OUTPUT")
-    return json.loads(stdout)
+            catalog = json.loads(raw)
+            pin = catalog["composite_publication_id"]
+            rows = [row for row in catalog["days"] if row.get("observation_date") == self.day]
+            if (not _SEAL.fullmatch(pin) or len(rows) != 1 or rows[0]["revision"] != pin
+                    or not _SEAL.fullmatch(rows[0]["generation"])):
+                return
+            source = rows[0]["source_date"]
+            if trade_date(source) == source and source < self.day:
+                self.source, self.pin = source, pin
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return
+
+    def reply(self, message: dict, deadline: float) -> dict:
+        self.received += 1
+        if self.received > _BROKER_REQUESTS:
+            raise ValueError("PREOPEN_GATE_BROKER_REQUEST_LIMIT")
+        method = message.get("method")
+        if method not in ("GET", "HEAD"):
+            self.refused += 1
+            return {"ok": False, "reason": "METHOD_DENIED"}
+        try:
+            path, query = self._address(message.get("url"))
+            target = self._target(path, query)
+        except (ValueError, TypeError):
+            self.refused += 1
+            return {"ok": False, "reason": "SCOPE_DENIED"}
+        if path == _HISTORY and method == "GET" and self.history is not None:
+            status, headers, body = self.history
+        else:
+            self.forwarded += 1
+            try:
+                status, headers, body = self.transfer(method, target, deadline)
+            except (OSError, HTTPException):
+                return {"ok": False, "reason": "UPSTREAM_UNAVAILABLE"}
+            self.responses += 1
+            if 300 <= status < 400:
+                self.redirects += 1
+                return {"ok": False, "reason": "REDIRECT_DENIED"}
+            if path == _HISTORY and method == "GET" and status == 200:
+                self.history = status, headers, body
+                self._learn_history(body)
+        self.size += len(body)
+        if len(body) > _BODY_LIMIT or self.size > _BROKER_TOTAL:
+            raise ValueError("PREOPEN_GATE_BROKER_RESPONSE_LIMIT")
+        return {"ok": True, "status": status, "headers": headers, "body_base64": b64encode(body).decode("ascii")}
+
+
+def _broker_exchange(child, broker: _GateReadBroker, deadline: float) -> dict:
+    # Read a bounded request frame and write one bounded response before
+    # accepting another. A stalled child cannot hold the workflow writer lock.
+    def wait(stream, readiness):
+        with DefaultSelector() as ready:
+            ready.register(stream, readiness)
+            if not ready.select(_remaining(deadline)):
+                raise subprocess.TimeoutExpired("preopen-gate-broker", 0)
+
+    os.set_blocking(child.stdin.fileno(), False)
+    pending = b""
+    while True:
+        while b"\n" not in pending:
+            wait(child.stdout, EVENT_READ)
+            chunk = os.read(child.stdout.fileno(), 4096)
+            if not chunk:
+                raise ValueError("PREOPEN_GATE_BROKER_EOF")
+            pending += chunk
+            if len(pending) > _LIMIT + 4096:
+                raise ValueError("PREOPEN_GATE_BROKER_FRAME_LIMIT")
+        line, pending = pending.split(b"\n", 1)
+        if len(line) > _LIMIT:
+            raise ValueError("PREOPEN_GATE_BROKER_FRAME_LIMIT")
+        frame = json.loads(line)
+        if frame.get("type") == "result":
+            return frame["result"]
+        if frame.get("type") != "request":
+            raise ValueError("PREOPEN_GATE_BROKER_PROTOCOL_INVALID")
+        reply = memoryview(json_bytes(broker.reply(frame, deadline)))
+        while reply:
+            wait(child.stdin, EVENT_WRITE)
+            try:
+                reply = reply[os.write(child.stdin.fileno(), reply):]
+            except BlockingIOError:
+                continue
+
+
+def _chrome(day: str, config: dict, protected_roots: tuple[str, ...], *, timeout: float = _CHROME_TIMEOUT) -> dict:
+    deadline = monotonic() + timeout
+    node, playwright = (Path(config[key]) for key in ("node", "playwright"))
+    if not all(path.is_absolute() and path.resolve() == path and path.is_file() for path in (node, playwright)):
+        raise ValueError("INVALID_BROWSER_TOOL_PATH")
+    profile = _sandbox_profile(protected_roots)
+    script = Path(__file__).with_name("preopen_board_gate.cjs")
+    broker = _GateReadBroker(day)
+    with TemporaryDirectory(prefix="v4-preopen-chrome-") as scratch:
+        child = subprocess.Popen(
+            ("/usr/bin/sandbox-exec", "-p", profile, str(node), str(script), day, str(playwright)),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+            env=_browser_environment(scratch),
+        )
+        try:
+            result = _broker_exchange(child, broker, deadline)
+            child.wait(timeout=_remaining(deadline))
+            if child.returncode:
+                raise ValueError("INVALID_BROWSER_GATE_OUTPUT")
+        finally:
+            if child.poll() is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait(timeout=2)
+            child.stdin.close()
+            child.stdout.close()
+    result["browser_broker"] = {
+        "observation_scope": "BROWSER_PIPE_TO_ISOLATED_18874", "child_policy_configured": "DENY_ALL_TCP",
+        "parent_http_attempts": broker.forwarded, "upstream_http_responses": broker.responses,
+        "requests_refused_before_connect": broker.refused, "redirects_refused": broker.redirects,
+        "response_bytes": broker.size, "composite_publication_id": broker.pin,
+    }
+    return result
 
 
 def _gate_result(result: dict, day: str) -> None:

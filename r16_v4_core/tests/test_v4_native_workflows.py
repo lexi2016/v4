@@ -135,7 +135,10 @@ def test_native_assembled_workflows_and_aliases(tmp_path):
     assert lane["hourly_research"]["slot_count"] == 2
     assert lane["zsxq_hourly"]["topic_count"] == lane["research_event_count"] == 1
     cards = client.get("/api/v4/research/machine-cards", params={"research_date": day}).json()
-    assert cards["publication_id"] == lane["publication_id"] and cards["items"][0]["card_id"] == "native-1"
+    assert lane["machine_cards"][0]["card_id"] == "native-1"
+    assert cards["publication_id"] == lane["publication_id"] and cards["status"] == "CANNOT_CONFIRM"
+    assert cards["items"] == [] and cards["matched_count"] == 1
+    assert cards["unresolved_document_ids"] == ["native-1"]
     reviews = [client.get("/api/v4/review", params={"date": value}).json() for value in (day, "20261130")]
     assert reviews[0] == reviews[1]
     intraday = reviews[0]["intraday_research"]

@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
+from pathlib import Path
 import signal
 import subprocess
 from threading import Event
@@ -322,19 +323,30 @@ def test_chrome_passes_18874_sandbox_policy_and_bounded_group_cleanup(tmp_path, 
 
     class ChildFixture:
         pid = 12345
+        stdin = stdout = None
 
-        def communicate(self, timeout=None):
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
             calls.append(("wait", timeout))
-            if timeout is not None:
-                raise subprocess.TimeoutExpired("sandbox-exec", timeout)
-            return b"", b""
+
+    class Pipe:
+        def close(self):
+            pass
 
     def spawn(argv, **kwargs):
         calls.append(("spawn", argv, kwargs))
-        return ChildFixture()
+        child = ChildFixture()
+        child.stdin, child.stdout = Pipe(), Pipe()
+        return child
 
-    times = iter((10.0, 10.25))
-    monkeypatch.setattr(gate, "monotonic", lambda: next(times))
+    def exchange(child, broker, deadline):
+        calls.append(("exchange", broker.day, deadline))
+        raise subprocess.TimeoutExpired("broker", 4.0)
+
+    monkeypatch.setattr(gate, "monotonic", lambda: 10.0)
+    monkeypatch.setattr(gate, "_broker_exchange", exchange)
     monkeypatch.setattr(gate.subprocess, "Popen", spawn)
     monkeypatch.setattr(gate.os, "killpg", lambda pid, sig: calls.append(("kill_group", pid, sig)))
     with pytest.raises(subprocess.TimeoutExpired):
@@ -342,9 +354,59 @@ def test_chrome_passes_18874_sandbox_policy_and_bounded_group_cleanup(tmp_path, 
     _, argv, params = calls[0]
     assert argv[:2] == ("/usr/bin/sandbox-exec", "-p")
     assert '(deny network*)' in argv[2]
-    assert '(remote tcp "localhost:18874")' in argv[2]
+    assert "network-outbound" not in argv[2]
     assert "(deny file-read* file-write*" in argv[2]
     assert _PROTECTED[0] in argv[2]
     assert params["start_new_session"] is True
-    assert set(params["env"]) <= {"HOME", "PATH", "TMPDIR", "LANG", "TZ"}
-    assert calls[1:] == [("wait", 3.75), ("kill_group", 12345, signal.SIGKILL), ("wait", None)]
+    assert set(params["env"]) == {"HOME", "PATH", "TMPDIR"}
+    assert params["env"]["HOME"] == params["env"]["TMPDIR"]
+    assert params["env"]["HOME"] != str(Path.home())
+    assert params["env"]["PATH"] == "/usr/bin:/bin"
+    assert calls[1:] == [("exchange", DAY, 14.0), ("kill_group", 12345, signal.SIGKILL), ("wait", 2)]
+
+
+def test_broker_uses_one_composite_for_artifacts_and_stage7_before_any_connection():
+    from urllib.parse import parse_qs, urlsplit
+
+    responses = []
+
+    def transfer(method, path, _deadline):
+        responses.append((method, path))
+        body = {"composite_publication_id": SEAL, "days": [
+            {"source_date":"2026-12-01","observation_date":DAY,"revision":SEAL,"generation":OTHER_SEAL},
+        ]}
+        return 200, {"content-type":"application/json"}, json.dumps(body).encode()
+
+    broker = gate._GateReadBroker(DAY, transfer=transfer)
+
+    def receive(method, path):
+        return broker.reply({"method":method, "url":gate._ORIGIN+path}, 100)
+
+    source = gate._PANEL + "/days/2026-12-01"
+    denied_before_history = receive("GET", source + "/formula-daily-k/002014.SZ")
+    assert denied_before_history["reason"] == "SCOPE_DENIED" and not responses
+    assert receive("GET", gate._HISTORY)["ok"] and broker.pin == SEAL
+    assert receive("GET", gate._HISTORY)["ok"] and len(responses) == 1
+    candidates = (
+        ("POST", source + "/formula-daily-k/002014.SZ", "METHOD_DENIED"),
+        ("GET", source + "?revision=" + OTHER_SEAL, "SCOPE_DENIED"),
+        ("GET", source + "?revision=" + SEAL + "&revision=" + SEAL, "SCOPE_DENIED"),
+        ("GET", gate._D1_PATH + "?date=20261201", "SCOPE_DENIED"),
+        ("GET", source + "/perfect-pattern/original/report", "SCOPE_DENIED"),
+        ("GET", "/research-panel/%2e%2e/gate.js", "SCOPE_DENIED"),
+        ("GET", "/api/v4/workbench/stage/ensure", "SCOPE_DENIED"),
+    )
+    for method, path, reason in candidates:
+        assert receive(method, path)["reason"] == reason
+    assert broker.reply({"method":"GET","url":"http://127.0.0.1:59999/assets/fixture.js"}, 100)["reason"] == "SCOPE_DENIED"
+    assert len(responses) == 1, "A denied method/authority/path reached the transport"
+    for path, query in (
+        (source + "/formula-daily-k/002014.SZ", {"revision":[SEAL]}),
+        (source + "/observations", {"revision":[SEAL], "observation_date":[DAY]}),
+        (source + "/perfect-pattern/original/report?sha256=" + OTHER_SEAL, {"revision":[SEAL], "sha256":[OTHER_SEAL]}),
+        (gate._PANEL + "/perfect-pattern?close_date=2026-12-01", {
+            "revision":[SEAL], "close_date":["2026-12-01"], "observation_date":[DAY]}),
+        (gate._D1_PATH + "?date=20261202&limit=3", {"publication_id":[SEAL], "date":["20261202"], "limit":["3"]}),
+    ):
+        assert receive("GET", path)["ok"]
+        assert parse_qs(urlsplit(responses[-1][1]).query) == query

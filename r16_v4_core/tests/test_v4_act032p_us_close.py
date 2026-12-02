@@ -1,0 +1,196 @@
+from dataclasses import asdict
+from datetime import datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+
+from test_v4_act032p_session_calendar import pinned_calendar
+
+from v4_core.config import V4Config
+from v4_core.contracts.session_calendar import US_CALENDAR_URL
+from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, KIND
+from v4_core.contracts.workflows import SAFE
+from v4_core.runner.native_capture import REAL_CAPTURE
+from v4_core.runner.native_market_context import _us_benchmarks
+from v4_core.runner.plan_dispatch import PlanDispatcher
+from v4_core.runner.plan_dynamic_events import CalendarPlanEvents
+from v4_core.runner.plan_ledger import PlanLedger, RecoveryInput
+from v4_core.runner.plan_native_owner import NativePlanOwners
+from v4_core.runner.state import json_bytes
+from v4_core.runner.workflow_owner import WorkflowOwner
+
+
+DAY = "2026-12-02"
+SESSION = "2026-12-01"
+KEY = f"dynamic:us_close_verification:nyse-{SESSION}"
+RELEASE = "a" * 64
+START = datetime.fromisoformat(f"{DAY}T05:15:00+08:00")
+
+
+def digest(raw):
+    return sha256(raw).hexdigest()
+
+
+def bind_us_context(owner, calendar, captured_at, mode, *, member_dir="staged", wrapper_observed_at=None):
+    session = calendar.session("US", SESSION)
+    staged = owner.inputs / DAY / "staged"
+    staged.mkdir(parents=True, exist_ok=True)
+
+    def artifact(raw, url):
+        pin = digest(raw)
+        path = f"{pin}.json"
+        (staged / path).write_bytes(raw)
+        return {"path": path, "sha256": pin, "source_url": url, "recorded_at": captured_at.isoformat()}
+
+    references = {"calendar": {**artifact(calendar.raw, US_CALENDAR_URL),
+                               "session_close_at": session.close_at.isoformat()}, "benchmarks": {}}
+    for code in (".DJI", ".SPX", ".IXIC"):
+        stock = {"marketLabel": "US", "stockCode": code}
+        row = {**stock, "time": int(session.close_at.timestamp() * 1_000),
+               "priceNominal": "101", "priceLastClose": "100", "changeRatio": "1.00%"}
+        html = "已收盘 window.__INITIAL_STATE__=".encode() + json_bytes(
+            {"stock_info": stock, "index_quote": {"indexQuotes": [row]}})
+        references["benchmarks"][code] = artifact(html, f"https://www.futunn.com/index/{code}-US")
+    dates = asdict(calendar.date_context("US", captured_at, observation_session=calendar.next_session("US", SESSION).date))
+    original = json_bytes({"role": CONTEXT_ROLE, "trade_date": DAY, "capture_mode": REAL_CAPTURE,
+                           "observed_at": (wrapper_observed_at or captured_at).isoformat(),
+                           "source_timestamp": captured_at.isoformat(),
+                           "us": references, "date_context": {"US": dates}, **SAFE})
+    pin = digest(original)
+    relative = Path(member_dir) / f"{pin}.json"
+    member = owner.inputs / DAY / relative
+    member.parent.mkdir(parents=True, exist_ok=True)
+    member.write_bytes(original)
+    (owner.inputs / DAY / "manifest.json").write_bytes(json_bytes({
+        "schema": "v4.native_workflow_inputs.v1", "trade_date": DAY,
+        "sources": {CONTEXT_ROLE: {"path": relative.as_posix(), "sha256": pin}}, **SAFE,
+    }))
+    us = _us_benchmarks(staged, DAY, references, captured_at,
+                        {"path": f"/native_inputs/{DAY}/staged/{pin}.json", "sha256": pin}, sealed_calendar=calendar)
+    payload = {"schema": "v4.native_workbench_market_context.v1", "observation_date": DAY,
+               "date_context": {"US": dates}, "us_benchmarks": us, **SAFE}
+    record = owner.publications.publish(DAY, KIND, CONTEXT_SLOT, payload, input_sha256=pin,
+                                       observed_at=captured_at.isoformat(), mode=mode, run_id="controlled-us-fixture")
+    return pin, record
+
+
+def setup(capture_home, calendar):
+    cfg = V4Config.from_env(capture_home, api_port=18874, enable_native_workflows=True)
+    times = [START]
+    owner = WorkflowOwner(cfg)
+    ledger = PlanLedger(cfg.logs_dir / "us-close-fixture", origin="CONTROLLED_CALENDAR_FIXTURE")
+    adapter = NativePlanOwners(cfg, calendar=calendar, clock=lambda: times[0], ledger=ledger)
+    worker = PlanDispatcher(ledger, clock=lambda: times[0], release_sha256=RELEASE,
+                            resolve_source=adapter.resolve_source, owners=adapter.tasks,
+                            event_source=CalendarPlanEvents(calendar))
+    return owner, ledger, times, worker
+
+
+def test_us_due_waits_for_actual_bound_source_and_only_verifies_read_only(capture_home, pinned_calendar):
+    owner, ledger, times, worker = setup(capture_home, pinned_calendar)
+    waiting = worker.tick()["events"][f"{DAY}/{KEY}"]
+    assert waiting["status"] == "WAITING_INPUT"
+    assert ledger.read(DAY)["events"][KEY]["history"][-1]["reason"] == "NATIVE_US_CLOSE_BENCHMARK_ORIGINAL_UNAVAILABLE"
+    times[0] += timedelta(seconds=15)
+    _, record = bind_us_context(owner, pinned_calendar, times[0], "NATURAL")
+    head = owner.publications.manifests.active().publication_id
+    confirmed = worker.tick()["events"][f"{DAY}/{KEY}"]
+    assert confirmed["status"] == "DONE"
+    assert confirmed["refs"] == [f"native:workbench/market-context:{DAY}:{record['publication_id']}",
+                                 f"native:composite:{head}"]
+    assert owner.publications.manifests.active().publication_id == head
+
+
+def test_us_0830_context_requires_independently_pinned_recovery(capture_home, pinned_calendar):
+    owner, ledger, times, worker = setup(capture_home, pinned_calendar)
+    morning = datetime.fromisoformat(f"{DAY}T08:30:00+08:00")
+    pin, _ = bind_us_context(owner, pinned_calendar, morning, "BACKFILL")
+    assert worker.tick()["events"][f"{DAY}/{KEY}"]["status"] == "WAITING_INPUT"
+    times[0] = morning
+    assert worker.tick()["reconciled"][f"{DAY}/{KEY}"] == "MISSED"
+    ledger.recover(DAY, KEY, at=morning, evidence=RecoveryInput(DAY, KEY, "d" * 64, morning))
+    refused = worker.tick()["events"][f"{DAY}/{KEY}"]
+    assert refused["reason"] == "BLOCKED:NATIVE_US_CLOSE_RECOVERY_COMMITTED_PRODUCT_NOT_FOUND"
+    ledger.recover(DAY, KEY, at=morning, evidence=RecoveryInput(DAY, KEY, pin, morning))
+    verified = worker.tick()["events"][f"{DAY}/{KEY}"]
+    assert (verified["execution_mode"], verified["status"]) == ("RECOVERY", "DONE")
+
+
+def test_us_due_refuses_damaged_raw_quote_even_with_intact_publication(capture_home, pinned_calendar):
+    owner, _, times, worker = setup(capture_home, pinned_calendar)
+    times[0] += timedelta(seconds=15)
+    _, record = bind_us_context(owner, pinned_calendar, times[0], "NATURAL")
+    head = owner.publications.manifests.active().publication_id
+    raw = record["payload"]["us_benchmarks"]["rows"][0]["raw_ref"]["path"]
+    (owner.inputs / DAY / "staged" / Path(raw).name).write_bytes(b"damaged controlled fixture")
+
+    failed = worker.tick()["events"][f"{DAY}/{KEY}"]
+    assert (failed["status"], failed["reason"]) == ("FAILED", "BLOCKED:CAPTURE_MEMBER_DIGEST_MISMATCH")
+    assert owner.publications.manifests.active().publication_id == head
+
+
+@pytest.mark.parametrize("member_dir", ["inbox/payloads", "staged"])
+def test_us_recovery_uses_historical_product_and_original_after_new_context(capture_home, pinned_calendar, member_dir):
+    owner, ledger, times, worker = setup(capture_home, pinned_calendar)
+    worker.tick()
+    first_at = datetime.fromisoformat(f"{DAY}T08:30:00+08:00")
+    pin, record = bind_us_context(owner, pinned_calendar, first_at, "BACKFILL", member_dir=member_dir)
+    first = owner.publications.manifests.active().publication_id
+    updated_at = first_at + timedelta(seconds=30)
+    newer_pin, _ = bind_us_context(owner, pinned_calendar, updated_at, "BACKFILL")
+    current = owner.publications.manifests.active().publication_id
+    assert current != first and owner._manifest(DAY)[CONTEXT_ROLE]["sha256"] == newer_pin != pin
+    times[0] = updated_at
+    assert worker.tick()["reconciled"][f"{DAY}/{KEY}"] == "MISSED"
+
+    ledger.recover(DAY, KEY, at=updated_at, evidence=RecoveryInput(DAY, KEY, pin, first_at))
+    verified = worker.tick()["events"][f"{DAY}/{KEY}"]
+    assert (verified["execution_mode"], verified["status"]) == ("RECOVERY", "DONE")
+    assert verified["refs"] == [f"native:workbench/market-context:{DAY}:{record['publication_id']}",
+                                f"native:composite:{first}"]
+    assert owner.publications.manifests.active().publication_id == current
+
+
+def test_us_recovery_refuses_missing_archived_original(capture_home, pinned_calendar):
+    owner, ledger, times, worker = setup(capture_home, pinned_calendar)
+    worker.tick()
+    times[0] = datetime.fromisoformat(f"{DAY}T08:30:00+08:00")
+    pin, _ = bind_us_context(owner, pinned_calendar, times[0], "BACKFILL", member_dir="inbox/payloads")
+    head = owner.publications.manifests.active().publication_id
+    (owner.inputs / DAY / "inbox" / "payloads" / f"{pin}.json").unlink()
+
+    assert worker.tick()["reconciled"][f"{DAY}/{KEY}"] == "MISSED"
+    ledger.recover(DAY, KEY, at=times[0], evidence=RecoveryInput(DAY, KEY, pin, times[0]))
+    failed = worker.tick()["events"][f"{DAY}/{KEY}"]
+    assert (failed["status"], failed["reason"]) == ("FAILED", "BLOCKED:NATIVE_US_CLOSE_RECOVERY_CONTEXT_ORIGINAL_NOT_RETAINED")
+    assert owner.publications.manifests.active().publication_id == head
+
+
+def test_us_recovery_refuses_wrapper_newer_than_operator_availability(capture_home, pinned_calendar):
+    owner, ledger, times, worker = setup(capture_home, pinned_calendar)
+    worker.tick()
+    available = datetime.fromisoformat(f"{DAY}T08:30:00+08:00")
+    wrapper_observed = available + timedelta(minutes=1)
+    pin, _ = bind_us_context(owner, pinned_calendar, available, "BACKFILL", wrapper_observed_at=wrapper_observed)
+    times[0] = wrapper_observed + timedelta(minutes=1)
+    assert worker.tick()["reconciled"][f"{DAY}/{KEY}"] == "MISSED"
+
+    ledger.recover(DAY, KEY, at=times[0], evidence=RecoveryInput(DAY, KEY, pin, available))
+    failed = worker.tick()["events"][f"{DAY}/{KEY}"]
+    assert (failed["status"], failed["reason"]) == ("FAILED", "BLOCKED:NATIVE_WORKFLOW_INPUT_BINDING_INVALID")
+
+
+def test_us_recovery_refuses_two_committed_products_for_one_source_pin(capture_home, pinned_calendar):
+    owner, ledger, times, worker = setup(capture_home, pinned_calendar)
+    worker.tick()
+    times[0] = datetime.fromisoformat(f"{DAY}T08:30:00+08:00")
+    pin, first = bind_us_context(owner, pinned_calendar, times[0], "BACKFILL")
+    duplicate = owner.publications.publish(DAY, KIND, CONTEXT_SLOT, first["payload"], input_sha256=pin,
+                                           observed_at=times[0].isoformat(), mode="NATURAL", run_id="other-fixture")
+    assert duplicate["publication_id"] != first["publication_id"]
+
+    assert worker.tick()["reconciled"][f"{DAY}/{KEY}"] == "MISSED"
+    ledger.recover(DAY, KEY, at=times[0], evidence=RecoveryInput(DAY, KEY, pin, times[0]))
+    failed = worker.tick()["events"][f"{DAY}/{KEY}"]
+    assert (failed["status"], failed["reason"]) == ("FAILED", "BLOCKED:NATIVE_US_CLOSE_RECOVERY_COMMITTED_PRODUCT_AMBIGUOUS")

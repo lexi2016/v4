@@ -1,22 +1,24 @@
 """Exact, isolated WorkflowOwner bindings for admitted research and stage inputs."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 from math import isfinite
 from typing import Callable
 
 from v4_core.config import V4Config
 from v4_core.contracts.session_calendar import SessionCalendar
-from v4_core.contracts.workbench import CONTEXT_ROLE, HK_DAILY_ROLE, ROLE as WORKBENCH_ROLE
+from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, HK_DAILY_ROLE, KIND, ROLE as WORKBENCH_ROLE
 from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, timestamp
 from v4_core.runner.native_capture import (
     bounded_error_reason, collect_window_inputs, replay_asof, role_cutoff, window_staged_pin,
 )
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.native_d1 import PREPARED_MODE
-from v4_core.runner.plan import SessionScope, beijing_time
+from v4_core.runner.native_market_context import _us_benchmarks
+from v4_core.runner.plan import CLAIM_WINDOW, SessionScope, beijing_time
 from v4_core.runner.plan_dispatch import SourceDecision, TaskContext, TaskResult
+from v4_core.runner.plan_dynamic_events import US_CLOSE_BUFFER
 from v4_core.runner.plan_ledger import CaptureEvidence, PlanLedger
 from v4_core.runner.schedule import MAIN_STAGES
 from v4_core.runner.state import json_bytes
@@ -38,6 +40,10 @@ _DOMAIN_PRODUCTS = {
 }
 _DERIVED_DOMAINS = frozenset({"review/1130", "manager/1630"})
 _HK_PRODUCTS = frozenset({HK_DAILY_ROLE, _MEMBERSHIP, _LATE_MEMBERSHIP, "manager/1630", _MANAGER_WORKBENCH})
+
+
+class _UsClosePending(LookupError):
+    """The exact original owner product is not visible yet."""
 
 
 def _product_run(attempt: str, role: str) -> str:
@@ -64,6 +70,7 @@ class NativePlanOwners:
             "main_stage": self.execute,
             "main_stage7": self.execute,
             "opening_visibility": self.verify_opening_visibility,
+            "us_close_verification": self.verify_us_close,
             "evening": self.prepare_evening,
             "review": self.prepare_evening,
             "formal_preopen_publish": self.preopen_checkpoint,
@@ -94,6 +101,18 @@ class NativePlanOwners:
         start = aware_timestamp(spec["scheduled_for"])
         day = spec["execution_date"]
         task = spec["task"]
+        if task == "us_close_verification":
+            try:
+                scopes = tuple(SessionScope(**scope) for scope in spec["session_scopes"])
+                if (len(scopes) != 1 or spec.get("condition_ref") !=
+                        f"nyse-calendar:{self.calendar.sha256}:{scopes[0].source_session}"):
+                    raise ValueError("NATIVE_US_CLOSE_CALENDAR_DECLARATION_UNBOUND")
+                self._us_close_refs(day, spec["key"], start, scopes, now, mode, spec.get("recovery_input"))
+            except _UsClosePending as exc:
+                return SourceDecision("WAITING_INPUT", str(exc))
+            except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
+                return SourceDecision("BLOCKED", bounded_error_reason(exc))
+            return SourceDecision("READY", "NATIVE_US_CLOSE_EXACT_CONTEXT_BOUND", scopes)
         if task in {"evening", "review", "stage7_carry"}:
             markets = ("A",) if task == "stage7_carry" else ("A", "HK_CONNECT")
             scopes = tuple(SessionScope(market, day, self.calendar.next_session(market, day).date)
@@ -392,6 +411,108 @@ class NativePlanOwners:
         if observed > context.scheduled_for:
             return TaskResult("FAILED", reason="NATIVE_PLAN_OPENING_STAGE_VISIBLE_AFTER_DEADLINE")
         return TaskResult("DONE", (f"native:{role}:{record['publication_id']}",))
+
+    def _us_close_refs(self, day, key, scheduled, scopes, now, mode, recovery) -> tuple[str, ...]:
+        if (mode not in {"NATURAL", "RECOVERY"} or len(scopes) != 1 or scopes[0].market != "US"
+                or scopes[0].source_session != scopes[0].observation_date):
+            raise ValueError("NATIVE_US_CLOSE_SCOPE_INVALID")
+        session_day = scopes[0].source_session
+        session = self.calendar.session("US", session_day)
+        if (not session or session.close_at + US_CLOSE_BUFFER != scheduled
+                or beijing_time(scheduled).date().isoformat() != day
+                or key != f"dynamic:us_close_verification:nyse-{session_day}"):
+            raise ValueError("NATIVE_US_CLOSE_SESSION_UNBOUND")
+        self.require_scope(self.config, day, roles=frozenset({CONTEXT_ROLE}))
+        owner = self.owner_factory(self.config)
+        if mode == "RECOVERY":
+            snapshot, record = self._us_recovery_record(owner.publications, day, key, now, recovery)
+        else:
+            snapshot = owner.publications.manifests.active()
+            record = owner.publications.read_pinned(snapshot, day, KIND, CONTEXT_SLOT) if snapshot else None
+            if record is None:
+                raise _UsClosePending("NATIVE_US_CLOSE_BENCHMARK_ORIGINAL_UNAVAILABLE")
+        asof = replay_asof(day, now)
+        seen = timestamp(record["observed_at"], day)
+        if seen > asof:
+            raise _UsClosePending("NATIVE_US_CLOSE_BENCHMARK_NOT_YET_VISIBLE")
+        if mode == "NATURAL" and (record["execution_mode"] != "NATURAL"
+                                  or seen >= scheduled + CLAIM_WINDOW):
+            raise ValueError("NATIVE_US_CLOSE_LATE_CONTEXT_RECOVERY_ONLY")
+        input_sha = record["input_sha256"]
+        if not isinstance(input_sha, str) or not SHA256.fullmatch(input_sha):
+            raise ValueError("NATIVE_US_CLOSE_CONTEXT_ORIGINAL_PIN_UNBOUND")
+        if mode == "RECOVERY":
+            available = aware_timestamp(recovery["available_at"])
+            if seen > available:
+                raise ValueError("NATIVE_US_CLOSE_RECOVERY_PRODUCT_AFTER_EVIDENCE_AVAILABILITY")
+            asof = min(asof, available)
+            candidates = (f"inbox/payloads/{input_sha}.json", f"staged/{input_sha}.json")
+            path = next((path for path in candidates if (owner.inputs / day / path).is_file()), None)
+            if path is None:
+                raise ValueError("NATIVE_US_CLOSE_RECOVERY_CONTEXT_ORIGINAL_NOT_RETAINED")
+            binding = {"path": path, "sha256": input_sha}
+        else:
+            binding = owner._manifest(day).get(CONTEXT_ROLE)
+            if binding is None:
+                raise ValueError("NATIVE_US_CLOSE_CONTEXT_ORIGINAL_PIN_UNBOUND")
+        original, digest = owner._source(day, CONTEXT_ROLE, binding, asof)
+        if digest != input_sha:
+            raise ValueError("NATIVE_US_CLOSE_CONTEXT_ORIGINAL_PIN_UNBOUND")
+        body = record["payload"]
+        us = body.get("us_benchmarks") or {}
+        dates = body.get("date_context", {}).get("US", {})
+        if (body.get("schema") != "v4.native_workbench_market_context.v1" or body.get("observation_date") != day
+                or aware_timestamp(us.get("session_close_at")) != session.close_at
+                or not session.close_at <= timestamp(us.get("recorded_at"), day) <= seen
+                or dates.get("market") != "US" or dates.get("execution_date") != day
+                or dates.get("source_session") != session_day or dates.get("calendar_sha256") != self.calendar.sha256
+                or aware_timestamp(dates.get("source_close_at")) != session.close_at
+                or original.get("date_context", {}).get("US") != dates):
+            raise ValueError("NATIVE_US_CLOSE_PROVIDER_OR_DATE_CONTEXT_UNVERIFIED")
+        verified = _us_benchmarks(owner.inputs / day / "staged", day, original["us"], seen,
+                                  {"path": f"/native_inputs/{day}/staged/{input_sha}.json", "sha256": input_sha},
+                                  sealed_calendar=self.calendar)
+        if verified != us:
+            raise ValueError("NATIVE_US_CLOSE_BENCHMARK_ORIGINAL_UNVERIFIED")
+        return self._refs({**record, "composite_publication_id": snapshot.publication_id},
+                          f"workbench/{CONTEXT_SLOT}:{day}", mode=record["execution_mode"])
+
+    @staticmethod
+    def _us_recovery_record(publications, day, key, now, recovery):
+        if (not isinstance(recovery, dict) or recovery.get("execution_date") != day
+                or recovery.get("event_key") != key or not isinstance(recovery.get("source_sha256"), str)
+                or not SHA256.fullmatch(recovery["source_sha256"])
+                or aware_timestamp(recovery.get("available_at")) > now):
+            raise ValueError("NATIVE_US_CLOSE_RECOVERY_EVIDENCE_UNBOUND")
+        pin = recovery["source_sha256"]
+        head = publications.manifests.active()
+        scope = f"{day}/{KIND}/{CONTEXT_SLOT}"
+        inspected = set()
+        matched_snapshot, matched_record = None, None
+        for snapshot in publications.manifests.history(head) if head else ():
+            digest = snapshot.references.get(scope)
+            if matched_record and digest == matched_record["publication_id"]:
+                # Unrelated products can advance the head. Cite the earliest commit for this context.
+                matched_snapshot = snapshot
+            elif digest is not None and digest not in inspected:
+                inspected.add(digest)
+                record = publications.read_pinned(snapshot, day, KIND, CONTEXT_SLOT)
+                if record["input_sha256"] == pin:
+                    if matched_record is not None:
+                        raise ValueError("NATIVE_US_CLOSE_RECOVERY_COMMITTED_PRODUCT_AMBIGUOUS")
+                    matched_snapshot, matched_record = snapshot, record
+        if matched_record is None:
+            raise ValueError("NATIVE_US_CLOSE_RECOVERY_COMMITTED_PRODUCT_NOT_FOUND")
+        return matched_snapshot, matched_record
+
+    def verify_us_close(self, context: TaskContext) -> TaskResult:
+        try:
+            refs = self._us_close_refs(context.execution_date, context.event_key, context.scheduled_for,
+                                       context.session_scopes, self.clock(), context.execution_mode,
+                                       context.recovery_input)
+        except (AttributeError, LookupError, OSError, TypeError, ValueError) as exc:
+            return TaskResult("FAILED", reason=bounded_error_reason(exc))
+        return TaskResult("DONE", refs)
 
     @staticmethod
     def _refs(result: dict, product: str, *, mode: str) -> tuple[str, ...]:

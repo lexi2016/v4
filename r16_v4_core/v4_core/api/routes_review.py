@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 
 from v4_core.api.workflows import manager_envelope, workflow_reads
+from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.contracts.http_v1 import review_v1
 from v4_core.contracts.workflows import aware_timestamp, safe_record, shanghai_request_date
 from v4_core.read_models.workflows import read_sop, schedule_registrations
@@ -244,10 +245,14 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
 
     @router.post("/api/v4/review/generate")
     def post_review_generate(body: dict[str, Any] = Body(default_factory=dict)):
-        target_date = str(body.get("date") or body.get("trade_date") or shanghai_request_date().isoformat())
+        requested_date = body.get("date") or body.get("trade_date")
+        pin = body.get("publication_id")
+        if pin is not None and (not isinstance(pin, str) or not requested_date):
+            raise HTTPException(422, "REVIEW_EXACT_DATE_AND_PUBLICATION_REQUIRED")
+        target_date = str(requested_date or shanghai_request_date().isoformat())
         iso_date = request_day(target_date)
         if native and publication_index.native.manifests.claimed():
-            reads = workflow_reads(publication_index, iso_date, body.get("publication_id"))
+            reads = workflow_reads(publication_index, iso_date, pin)
             close = reads.publication.owned.get("review", {}).get("close")
             payload = close["payload"] if close else {}
             return {"code": "OK" if close else "CANNOT_CONFIRM",
@@ -257,6 +262,8 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
                     "plan_run_id": payload.get("plan_run_id"), "execution_ref": payload.get("execution_ref"),
                     "data": payload, "write_performed": False, "write_policy": "read_only", "RESEARCH_ONLY": True,
                     "production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
+        if pin is not None:
+            raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
         rec = store.get_review_record(iso_date)
         slot = next((item for item in store.get_slot_executions(iso_date)
                      if item["slot_id"] == "slot_6_review_and_maint" and rec and item["run_id"] == rec["plan_run_id"]), None)
@@ -346,8 +353,11 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
 
     @router.get("/api/v4/tasks/status")
     def get_tasks_status(request: Request, date: str | None = Query(default=None),
-                         backfill: Literal['status', 'dry-run'] | None = None, slot: str = 'all'):
+                         backfill: Literal['status', 'dry-run'] | None = None, slot: str = 'all',
+                         publication_id: str | None = None):
         if backfill is not None:
+            if publication_id is not None:
+                raise HTTPException(422, "BACKFILL_RECEIPT_SCOPE_IS_NOT_PUBLICATION")
             from v4_core.runner.backfill import query
             from v4_core.runner.evidence import EvidenceError
 
@@ -358,7 +368,24 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             if result['status'] == 'NOT_FOUND':
                 raise HTTPException(404, 'No historical backfill receipt for the requested date and slot')
             return result
-        target_date = date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().isoformat())
+        if publication_id is not None and date is None:
+            raise HTTPException(422, "TASK_STATUS_EXACT_DATE_REQUIRED")
+        composite = native and publication_index.native.manifests.claimed()
+        if publication_id is not None and not composite:
+            raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
+        if composite:
+            target_date = date or shanghai_request_date().isoformat()
+            publications = publication_index.native
+            try:
+                if publication_id is not None:
+                    bound, _ = publications.snapshot_records(request_day(target_date), publication_id=publication_id)
+                else:
+                    bound = publications.manifests.active()
+            except PublicationUnavailable as exc:
+                raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE") from exc
+        else:
+            target_date = date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().isoformat())
+            bound = None
         iso_date = normalize_iso_date(target_date)
         if native:
             from v4_core.runner.preopen_board_gate import read_gate
@@ -369,10 +396,14 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
                                 commit=facts.get("candidate_commit_sha"))
         else:
             preopen = None
-        runs = store.list_task_runs(iso_date)
-        slots = {s["slot_id"]: s for s in store.get_slot_executions(target_date)}
-        a_bars = store.get_date_bars("A", iso_date, table="daily_bars")
-        hk_bars = store.get_date_bars("HK", iso_date, table="daily_bars")
+        if bound:
+            runs, slots = [], {}
+            a_bars = hk_bars = None
+        else:
+            runs = store.list_task_runs(iso_date)
+            slots = {s["slot_id"]: s for s in store.get_slot_executions(target_date)}
+            a_bars = store.get_date_bars("A", iso_date, table="daily_bars")
+            hk_bars = store.get_date_bars("HK", iso_date, table="daily_bars")
 
         timeline_nodes = []
         logical_rows = []
@@ -384,7 +415,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
                 "node_id": slot["slot_id"],
                 "name": slot["slot_name"],
                 "schedule_time": slot["schedule_time"],
-                "status": rec["status"] if rec else "SCHEDULED",
+                "status": rec["status"] if rec else "CANNOT_CONFIRM" if bound else "SCHEDULED",
                 "execution_ref": exec_ref,
                 "run_id": rec["run_id"] if rec else None,
                 "finished_at": rec["finished_at"] if rec else None,
@@ -419,6 +450,11 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             message += f" · {len(registrations['jobs'])} 项 launchd 注册，每项 {registrations['window_count']} 个窗口 · {labels}"
         return {
             "business_date": target_date,
+            **({"publication_id": bound.publication_id,
+                "runtime_observation_scope": "CURRENT_RUNTIME_NOT_PUBLICATION_BOUND",
+                "publication_diagnostics": {"status": "CANNOT_CONFIRM",
+                                             "reason": "BOUND_TASK_DIAGNOSTICS_UNAVAILABLE"}}
+               if bound else {}),
             "logical_workload_count": len(logical_rows),
             "active_owner_count": len({row["owner"] for row in active_registrations}),
             "alias_count": 0,
@@ -436,8 +472,10 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             "task_runs": runs,
             "preopen_board_gate": preopen,
             "market_evidence": {
-                "A": {"status": "READY" if a_bars else "EMPTY", "bar_count": len(a_bars)},
-                "HK": {"status": "READY" if hk_bars else "CANNOT_CONFIRM", "bar_count": len(hk_bars)},
+                "A": {"status": "READY" if a_bars else "CANNOT_CONFIRM" if bound else "EMPTY",
+                      "bar_count": None if a_bars is None else len(a_bars)},
+                "HK": {"status": "READY" if hk_bars else "CANNOT_CONFIRM",
+                       "bar_count": None if hk_bars is None else len(hk_bars)},
             },
             "scheduler_observation": {
                 "status": "VERIFIED" if host_verified else "CANNOT_CONFIRM",

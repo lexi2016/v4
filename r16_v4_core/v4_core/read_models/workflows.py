@@ -9,6 +9,7 @@ from v4_core.contracts.native_stock_evidence import native_stock_evidence, post_
 from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SAFE, STAGE_CLOCKS, WORKFLOWS, ZONE, timestamp
 from v4_core.read_models.a_close_review import a_close_intersections
 from v4_core.read_models.manager_evidence import manager_close_review, screen_disclosures
+from v4_core.read_models.research_projections import machine_cards_v1, unavailable_stock_clues_v1
 from v4_core.read_models.vertical import VerticalReads
 from v4_core.read_models.workbench_native import KIND as WORKBENCH_KIND, SLOT as WORKBENCH_SLOT
 from v4_core.read_models.review_evidence import bind_hk_close_observation, summarize_hk_review
@@ -263,20 +264,15 @@ class WorkflowReads:
         return manager_close_review(self.day, plan, close, bind_hk_close_observation(
             model, self.index, self.day, read=self.read_product))
 
-    def research_items(self, kind: str, limit: int):
-        lane = self.research()
+    def research_items(self, kind: str, limit: int, *, mode="EXACT"):
+        lane = self.research(mode)
         if kind == "stock-clues":
-            items = [row for row in lane["stock_research_daily"] if row.get("report_subject_eligible") is True]
-            key, version = "clues", "v4.research.stock_clues.v1"
+            # Hourly stock-mention rows do not prove a completed PDF corpus scan.
+            body = unavailable_stock_clues_v1(self.compact, mode=mode, limit=limit, observation_count=0)
         else:
-            items = lane["machine_cards"]
-            key, version = "cards", "v4.pdf_research.machine_cards.v1"
-        known = self.publication.research is not None
-        return {**self.metadata, "schema_version": version, "endpoint_mode": "EXACT", "research_date": self.compact,
-                "status": "READY" if items else "NOT_MATERIALIZED", "items": items[:limit], key: items[:limit],
-                "count": len(items) if known else None, f"{'clue' if key == 'clues' else 'card'}_count": len(items) if known else None,
-                "cannot_confirm": [] if items else [f"{kind.upper().replace('-', '_')}_EVIDENCE_UNAVAILABLE"],
-                "write_policy": "read_only", "recommendation_status": "RESEARCH_ONLY"}
+            rows = [{"payload": item} for item in lane["machine_cards"]]
+            body = machine_cards_v1(rows, self.compact, mode=mode, limit=limit)
+        return {**self.metadata, **body}
 
     def manager(self, *, run_id=None, phase=None, lane=None) -> dict:
         candidates = self.publication.owned.get("manager", {})
@@ -422,9 +418,13 @@ def read_sop(root: Path, document: str) -> dict:
         raw = handle.read(2 * 1024**2 + 1)
     if not raw or len(raw) > 2 * 1024**2:
         return {**READ_ONLY, "doc_id": key, "status": "CANNOT_CONFIRM", "reason": "SOP_DOCUMENT_SIZE_UNVERIFIED"}
-    digest = sha256(raw).hexdigest()
-    return {**READ_ONLY, "status": "READY", "doc_id": key, "document": name,
-            "content": raw.decode("utf-8"), "sha256": digest,
+    try:
+        content = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return {**READ_ONLY, "doc_id": key, "status": "CANNOT_CONFIRM", "reason": "SOP_DOCUMENT_ENCODING_UNVERIFIED"}
+    title = next((line[2:].strip() for line in content.splitlines() if line.startswith("# ")), name)
+    return {**READ_ONLY, "status": "READY", "id": key, "doc_id": key, "title": title,
+            "document": name, "relative_path": name, "content": content, "sha256": sha256(raw).hexdigest(),
             "updated_at": datetime.fromtimestamp(path.stat().st_mtime, ZONE).isoformat()}
 
 

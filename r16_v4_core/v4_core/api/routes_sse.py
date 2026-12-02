@@ -392,7 +392,13 @@ def build_sse_router(bus: EventBus, store: V4Store | None = None, *, publication
 
     @router.get("/latest-event")
     def latest_research_event(source_date: str | None = Query(default=None)):
-        events = read_events(source_date)
+        if manifest_mode():
+            try:
+                events = feed.recent(source_date, limit=1)
+            except ValueError as exc:
+                raise HTTPException(404, "NATIVE_SSE_COMPOSITE_PIN_UNAVAILABLE") from exc
+        else:
+            events = read_events(source_date)
         latest = events[-1] if events else None
         return {
             "status": "READY" if latest else "EMPTY",

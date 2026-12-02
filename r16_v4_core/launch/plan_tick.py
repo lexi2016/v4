@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from datetime import datetime
 from hashlib import file_digest, sha256
 import importlib.abc
@@ -12,6 +13,7 @@ from pathlib import Path
 import plistlib
 import re
 import sys
+from threading import Lock
 from time import sleep
 from zoneinfo import ZoneInfo
 
@@ -213,11 +215,13 @@ class _PinnedFinder(importlib.abc.MetaPathFinder):
 
 
 def install_fence(root: Path, release: dict, *, writable_state: Path | None = None,
-                  runtime: tuple[Path | None, dict] = (None, {})) -> None:
+                  runtime: tuple[Path | None, dict] = (None, {})) -> Callable[[], int]:
     state = writable_state if writable_state is not None else root / STATE_DIR
     legacy = frozenset(Path(value) for value in release["legacy_paths"])
     protected = frozenset(Path(value) for value in release["protected_roots"])
     write_flags = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+    audit_lock = Lock()
+    denied_events = 0
 
     def bound_path(value, *, write=False):
         if not isinstance(value, (str, bytes)):
@@ -231,8 +235,11 @@ def install_fence(root: Path, release: dict, *, writable_state: Path | None = No
                 raise PermissionError("PLAN_WRITE_OUTSIDE_CANDIDATE_STATE")
 
     def check(event, args):
+        nonlocal denied_events
         if (event.startswith(("socket.", "subprocess.", "ctypes.", "sqlite3.connect", "os.exec"))
                 or event in {"os.system", "os.posix_spawn", "os.fork", "os.forkpty", "os.kill", "os.killpg"}):
+            with audit_lock:
+                denied_events += 1
             raise PermissionError("PLAN_DRY_RUN_EXTERNAL_IO_DENIED")
         if event == "import":
             package = args[0].split(".", 1)[0]
@@ -252,8 +259,30 @@ def install_fence(root: Path, release: dict, *, writable_state: Path | None = No
             bound_path(args[0], write=True)
             bound_path(args[1], write=True)
 
+    def audit_denials() -> int:
+        with audit_lock:
+            return denied_events
+
     sys.addaudithook(check)
     sys.meta_path.insert(0, _PinnedFinder(root, release["files"], runtime))
+    return audit_denials
+
+
+def _io_report(audit_denials: int | None) -> dict:
+    return {
+        "history_calls": 0,
+        "history_calls_basis": "DENY_POLICY_NOT_A_RUNTIME_COUNT",
+        "external_io_evidence": {
+            "policy": {"network": "DENY", "external_process": "DENY", "futu_history": "DENY"},
+            "launcher_python_audit_denials": audit_denials,
+            "runtime_telemetry": {
+                "status": "UNAVAILABLE",
+                "futu_history_calls": None,
+                "network_connections": None,
+                "descendant_processes": None,
+            },
+        },
+    }
 
 
 def render_recurring_plist(root: Path, *, seal: str, commit: str, windows, natural: bool = False) -> bytes:
@@ -329,7 +358,8 @@ def _inventory(root: Path, calendar, release: dict) -> dict:
             "preopen_browser": "BLOCKED", "preopen_gate_receipt": "NATURAL_ATTEMPT_BOUND_FAIL_CLOSED",
             "preopen_browser_script_sha256": release["files"].get(_PREOPEN_SCRIPT),
             "preopen_browser_capability_gaps": _PREOPEN_BROWSER_GAPS,
-            "history_calls": 0, **_SAFE}
+            "preopen_browser_evidence_scope": "SEALED_NATURAL_ATTEMPT",
+            **_io_report(None), **_SAFE}
 
 
 def main() -> None:
@@ -364,7 +394,7 @@ def main() -> None:
     runtime = _runtime_pins(root, release)
     if release["schema"] == BUNDLE_SCHEMA and runtime[0] is None:
         raise ValueError("PLAN_RUNTIME_DEPENDENCIES_PIN_REQUIRED")
-    install_fence(root, release, writable_state=home, runtime=runtime)
+    audit_denials = install_fence(root, release, writable_state=home, runtime=runtime)
     from v4_core.runner.plan import beijing_time, fixed_windows
     from v4_core.runner.plan_dispatch import PlanDispatcher, PlanWorkers, SourceDecision, TaskResult
     from v4_core.runner.plan_dynamic_events import CalendarPlanEvents
@@ -416,7 +446,7 @@ def main() -> None:
     )
     def report(outcome):
         print(json.dumps({**outcome, **_SAFE, "origin": origin,
-                          "production_switch": "NO_GO", "history_calls": 0}, sort_keys=True), flush=True)
+                          "production_switch": "NO_GO", **_io_report(audit_denials())}, sort_keys=True), flush=True)
 
     if args.action == "tick":
         report(dispatch.tick())

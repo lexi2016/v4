@@ -161,6 +161,8 @@ def test_bundle_recurring_plist_and_controlled_admitted_owner(tmp_path, bundle_i
     preopen_owner = owners[("07:00", "preopen_research")]
     assert (preopen_owner["binding"], preopen_owner["reason"]) == ("BLOCKED", "PREOPEN_BROWSER_CAPABILITY_UNBOUND")
     assert capability["preopen_gate_receipt"] == "NATURAL_ATTEMPT_BOUND_FAIL_CLOSED"
+    assert capability["preopen_browser_evidence_scope"] == "SEALED_NATURAL_ATTEMPT"
+    assert capability["external_io_evidence"]["launcher_python_audit_denials"] is None
     assert capability["network"] == capability["external_process"] == "DENY"
     assert "DESCENDANT_NEGATIVE_EGRESS_AND_HTTP_GET_ONLY_UNATTESTED" in capability["preopen_browser_capability_gaps"]
     admitted = {
@@ -199,6 +201,9 @@ def test_bundle_recurring_plist_and_controlled_admitted_owner(tmp_path, bundle_i
     receipt = json.loads(accepted.stdout)
     row = receipt["events"][f"{day}/fixed:2200:hourly_research"]
     assert receipt["origin"] == "CONTROLLED_ADMITTED_OWNER" and receipt["history_calls"] == 0
+    assert receipt["history_calls_basis"] == "DENY_POLICY_NOT_A_RUNTIME_COUNT"
+    assert type(receipt["external_io_evidence"]["launcher_python_audit_denials"]) is int
+    assert receipt["external_io_evidence"]["runtime_telemetry"]["futu_history_calls"] is None
     assert row["status"] == "DONE", row
     assert row["refs"][0].startswith("native:research/2200:")
     assert (home / "logs" / "plan_ledger" / day / "plan.json").is_file()
