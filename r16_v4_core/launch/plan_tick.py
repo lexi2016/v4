@@ -258,11 +258,16 @@ def _connection_class(args: tuple) -> str:
 def install_fence(root: Path, release: dict, *, writable_state: Path | None = None,
                   runtime: tuple[Path | None, dict] = (None, {}), api_db: Path | None = None,
                   api_listener: tuple[str, int] | None = None,
-                  allow_futu_stage_worker: bool = False) -> Callable[[], dict]:
+                  allow_futu_stage_worker: bool = False,
+                  allow_hk_ingest_sqlite: bool = False) -> Callable[[], dict]:
     if allow_futu_stage_worker and (writable_state is None or api_db is not None
                                     or release.get("futu_stage_worker") != _FUTU_WORKER_PIN
                                     or release.get("native_capture_roles") != _CAPTURE_ROLES_PIN):
         raise ValueError("PLAN_STAGE_WORKER_NOT_ADMITTED")
+    if allow_hk_ingest_sqlite and (writable_state is None or api_db is not None
+                                  or release.get("native_capture_roles") != _CAPTURE_ROLES_PIN):
+        raise ValueError("PLAN_HK_INGEST_SQLITE_NOT_ADMITTED")
+    hk_ingest_db = writable_state / "data" / "v4_state.sqlite3" if allow_hk_ingest_sqlite else None
     state = writable_state if writable_state is not None else root / STATE_DIR
     legacy = frozenset(Path(value) for value in release["legacy_paths"])
     protected = frozenset(Path(value) for value in release["protected_roots"])
@@ -272,6 +277,7 @@ def install_fence(root: Path, release: dict, *, writable_state: Path | None = No
     denials_by_event = Counter()
     connect_denials_by_target = Counter()
     stage_worker_authorizations = Counter()
+    hk_ingest_authorizations = Counter()
     marker = object()
     installed = False
 
@@ -321,6 +327,13 @@ def install_fence(root: Path, release: dict, *, writable_state: Path | None = No
                 with audit_lock:
                     stage_worker_authorizations[event] += 1
                 return
+        if hk_ingest_db is not None and event in {"sqlite3.connect", "sqlite3.connect/handle"}:
+            module = sys.modules.get("v4_core.runner.native_hk_windows")
+            if module is not None and module.hk_ingest_sqlite_audit_allowed(event, args, hk_ingest_db):
+                bound_path(str(hk_ingest_db), write=True)
+                with audit_lock:
+                    hk_ingest_authorizations[event] += 1
+                return
         if (event.startswith(("socket.", "subprocess.", "ctypes.", "sqlite3.connect", "os.exec"))
                 or event in {"os.system", "os.posix_spawn", "os.fork", "os.forkpty", "os.kill", "os.killpg"}):
             with audit_lock:
@@ -355,6 +368,8 @@ def install_fence(root: Path, release: dict, *, writable_state: Path | None = No
                     "denied_attempts": sum(denials_by_event.values()), "denials_by_method": dict(denials_by_event),
                     **({"futu_stage_worker_authorized_events": dict(stage_worker_authorizations)}
                        if allow_futu_stage_worker else {}),
+                    **({"hk_ingest_sqlite_authorized_events": dict(hk_ingest_authorizations)}
+                       if allow_hk_ingest_sqlite else {}),
                     "connect_denials_by_target": dict(connect_denials_by_target),
                     "completions_of_denied_attempts": 0}
 
@@ -683,7 +698,10 @@ def main() -> None:
         raise ValueError("PLAN_RUNTIME_DEPENDENCIES_PIN_REQUIRED")
     audit_snapshot = install_fence(root, release, writable_state=home, runtime=runtime,
                                    allow_futu_stage_worker=bool(
-                                       natural and args.action == "daemon" and release.get("futu_stage_worker")))
+                                       natural and args.action == "daemon" and release.get("futu_stage_worker")),
+                                   allow_hk_ingest_sqlite=(
+                                       natural and args.action == "daemon"
+                                       and release.get("native_capture_roles") == _CAPTURE_ROLES_PIN))
     from v4_core.runner.plan import beijing_time, fixed_windows
     from v4_core.runner.plan_dispatch import PlanDispatcher, PlanWorkers, SourceDecision, TaskResult
     from v4_core.runner.plan_dynamic_events import CalendarPlanEvents

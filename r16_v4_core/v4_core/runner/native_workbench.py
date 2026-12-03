@@ -365,31 +365,46 @@ def _materialize_authority_symbols(cfg, day, source_sha, authority, symbols, quo
     return histories, outcomes, scores, {"charts": accepted, "chart_states": states}, gaps
 
 
-def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
-    require_capture_config(cfg, day, roles=frozenset({ROLE}))
-    if not SHA256.fullmatch(str(source_sha)):
-        raise ValueError("WORKBENCH_INPUT_SHA256_INVALID")
-    (observation, refs, rows, counts, ready_groups, top200, names, histories, nominal,
-     eligible, close_reference, history_gaps) = validate_workbench_input(value, day, calendar=calendar)
-    if value.get("history_price_basis", "RAW") != "RAW" and "history" not in refs:
-        raise ValueError("WORKBENCH_ADJUSTED_HISTORY_SOURCE_UNBOUND")
+def read_workbench_publication_inputs(data_root, day, value, *, calendar=None):
+    """Bind all read-only session rows, group rosters and managed authority before writes."""
+    validated = validate_workbench_input(value, day, calendar=calendar)
+    observation, refs, rows, _, ready_groups, top200, _, histories, *_ = validated
     basis = value.get("history_price_basis", "RAW")
     volume_basis = value.get("history_volume_basis", "SHARES")
+    if basis != "RAW" and "history" not in refs:
+        raise ValueError("WORKBENCH_ADJUSTED_HISTORY_SOURCE_UNBOUND")
     bound_qfq = basis == f"QFQ_ASOF_{day.replace('-', '')}" and volume_basis == "QFQ_EVENT_VOLUME"
     managed = value["schema"] == MANAGED_SCHEMA
     coverage = chart_universe(day, observation, rows, top200, refs, ready_groups,
-                              perfect_root=cfg.data_dir.joinpath(*PERFECT_PATTERN_ROOT) if managed else None)
-    authority, authority_groups = None, None
-    automatic = calendar is not None
-    symbols = coverage["symbols"] if automatic else {row["symbol"] for row in rows}
-    close_reference = {symbol: close_reference[symbol] for symbol in symbols if symbol in close_reference}
-    if automatic:
+                              perfect_root=data_root.joinpath(*PERFECT_PATTERN_ROOT) if managed else None)
+    if calendar is not None:
         if not ready_groups:
             raise ValueError("WORKBENCH_REQUIRED_FORMULA_GROUPS_UNAVAILABLE")
         if not bound_qfq or (not managed and not histories):
             raise ValueError("WORKBENCH_REQUIRED_DISPLAY_ARTIFACTS_UNAVAILABLE:daily_k")
         if not managed and "original_d35c" not in refs:
             raise ValueError("WORKBENCH_REQUIRED_DISPLAY_ARTIFACTS_UNAVAILABLE:original_d35c")
+    authority, authority_groups = None, None
+    if managed:
+        authority = read_authority_manifest(data_root, day, observation, value)
+        authority_groups = validate_authority_rosters(data_root, authority, rows, top200, coverage, refs)
+    return validated, coverage, (basis, volume_basis, bound_qfq), authority, authority_groups
+
+
+def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
+    require_capture_config(cfg, day, roles=frozenset({ROLE}))
+    if not SHA256.fullmatch(str(source_sha)):
+        raise ValueError("WORKBENCH_INPUT_SHA256_INVALID")
+    validated, coverage, history_basis, authority, authority_groups = read_workbench_publication_inputs(
+        cfg.data_dir, day, value, calendar=calendar)
+    (observation, refs, rows, counts, ready_groups, top200, names, histories, nominal,
+     eligible, close_reference, history_gaps) = validated
+    basis, volume_basis, bound_qfq = history_basis
+    managed = authority is not None
+    automatic = calendar is not None
+    symbols = coverage["symbols"] if automatic else {row["symbol"] for row in rows}
+    close_reference = {symbol: close_reference[symbol] for symbol in symbols if symbol in close_reference}
+    if automatic:
         histories = {symbol: bars for symbol, bars in histories.items() if symbol in symbols}
         history_gaps = {symbol: reason for symbol, reason in history_gaps.items() if symbol in symbols}
         for symbol in tuple(histories):
@@ -400,10 +415,7 @@ def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
     if "original_d35c" in refs:
         marks, mark_gaps, original_items = admit_original_d35c(cfg.data_dir, day, refs, histories,
                                                              coverage["symbols"], basis, volume_basis)
-    if managed:
-        authority = read_authority_manifest(cfg.data_dir, day, observation, value)
-        authority_groups = validate_authority_rosters(cfg.data_dir, authority, rows, top200, coverage, refs)
-    elif automatic:
+    if not managed and automatic:
         for symbol in tuple(original_items):
             if not drawable_chart_lines(original_items[symbol]["lines"]):
                 del original_items[symbol], marks["charts"][symbol], marks["chart_states"][symbol]

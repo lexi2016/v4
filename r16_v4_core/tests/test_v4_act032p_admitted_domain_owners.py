@@ -651,3 +651,47 @@ def test_intraday_review_never_promotes_empty_capture_and_manager_keeps_own_run(
     review_record = run.owner.publications.read(day, "review", "1130")
     assert review_record["run_id"].endswith("-review-1130")
     assert review_record["run_id"] != manager_record["run_id"]
+
+
+def test_manager_recovers_only_after_exact_hk_workbench_dependencies(capture_home, pinned_calendar):
+    day, previous = "2026-12-02", "2026-12-01"
+    run = Run(capture_home, pinned_calendar, _at(day, "16:12:01"), origin="NATURAL_ADMITTED_OWNER")
+    bindings = NativePlanOwners(run.cfg, calendar=pinned_calendar, clock=lambda: run.now, ledger=run.ledger)
+    run.dispatch.recovery_resolver = bindings.resolve_recovery
+    run.tick("16:12:01")
+    key = "fixed:1610:manager_workbench"
+    pool = pool_publication(capture_home)
+    owner = run.owner.publications
+    execution = {"observed_at": _at(day, "08:00:05").isoformat(), "mode": "NATURAL"}
+    authority = owner.publish(day, "announcements", "connect-membership", membership_payload(day=day),
+        input_sha256="b" * 64, run_id="membership-fixture", **execution)
+    start = (datetime.fromisoformat(previous) - timedelta(days=120)).date().isoformat()
+    sessions = pinned_calendar.session_window("HK", start, previous)[-61:]
+    hk = owner.publish(day, "workbench", "hk-daily", {
+        "source_date": previous, "observation_date": day, "source_pool_publication_id": pool["publication_id"],
+        "calendar": {"sessions": sessions, "sha256": pinned_calendar.sha256},
+        "scope": {"00001.HK": "样本"}, "history": {}, "window_gaps": {},
+    }, input_sha256="c" * 64, run_id="history-fixture", **execution)
+    manager = {
+        "schema": "v4.native_workbench_manager_input.v1", "cutoff_at": _at(day, "17:50:00").isoformat(),
+        "hk_history_publication_id": hk["publication_id"], "membership_publication_id": authority["publication_id"],
+    }
+    bad = _stage(run.owner, day, "manager/workbench-research", "17:49:59",
+                 {**manager, "membership_publication_id": "f" * 64})
+    run.tick("17:50:00")
+    assert run.ledger.read(day)["events"][key]["state"] == "MISSED"
+    assert owner.read(day, "manager", "workbench-research") is None
+    (run.owner.inputs / day / "staged" / f"{bad}.json").unlink()
+    _stage(run.owner, day, "manager/workbench-research", "17:50:01", manager)
+    attempt = run.tick("17:50:02")[f"{day}/{key}"]
+    assert attempt["status"] == "PARTIAL"
+    assert attempt["execution_mode"] == "RECOVERY"
+    record = owner.read(day, "manager", "workbench-research")
+    assert record["execution_mode"] == "RECOVERY"
+    event = run.ledger.read(day)["events"][key]
+    assert len(event["attempts"]) == 1
+    assert event["attempts"][0]["session_scopes"] == [
+        {"market": "HK_CONNECT", "source_session": day, "observation_date": day}]
+    assert "MISSED" in [item["state"] for item in event["history"]]
+    run.tick("17:50:03")
+    assert len(run.ledger.read(day)["events"][key]["attempts"]) == 1

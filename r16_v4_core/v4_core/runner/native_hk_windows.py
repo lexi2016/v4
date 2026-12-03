@@ -1,5 +1,9 @@
 """Connect the evening HK plan windows to the existing dated ingestion and cache contracts."""
+from contextlib import contextmanager
 from datetime import timedelta
+import os
+import stat
+from threading import local
 from time import sleep
 
 from v4_core.composite_manifest import PublicationConflict
@@ -20,6 +24,48 @@ from v4_core.runner.state import WriterBusy, json_bytes, writer_lease
 _INGEST = HK_CLOSE_ROLES["hk_ingest"]
 _WRITE = HK_CLOSE_ROLES["hk_cache_write"]
 _READ = HK_CLOSE_ROLES["hk_cache_read"]
+_INGEST_SQLITE = local()
+
+
+@contextmanager
+def _ingest_sqlite_scope(cfg, context, lease):
+    """Authorize only the synchronous HK ingest invocation under its writer lease."""
+    db = cfg.data_dir / "v4_state.sqlite3"
+    day = context.execution_date
+    require(context.event_key == "fixed:1720:hk_ingest" and context.execution_mode == "NATURAL"
+            and cfg.db_path == db and cfg.data_dir == cfg.base_dir / "data"
+            and lease.lock_path == cfg.data_dir / ".r16-writer.lock"
+            and lease.owner.get("pid") == os.getpid()
+            and lease.owner.get("workload") == f"{day}/{_INGEST}"
+            and getattr(_INGEST_SQLITE, "db", None) is None,
+            "HK_INGEST_SQLITE_SCOPE_UNBOUND")
+    _INGEST_SQLITE.db = db
+    try:
+        yield
+    finally:
+        del _INGEST_SQLITE.db
+
+
+def hk_ingest_sqlite_audit_allowed(event, args, db):
+    if getattr(_INGEST_SQLITE, "db", None) != db:
+        return False
+    if event == "sqlite3.connect/handle":
+        # CPython emits this only after the separate exact-path connect event.
+        return True
+    if args not in ((db,), (str(db),)):
+        return False
+    # SQLite opens its own sidecars in C, outside CPython open auditing.
+    for path in (db, *(db.with_name(db.name + suffix) for suffix in ("-journal", "-wal", "-shm"))):
+        if path.resolve() != path:
+            return False
+        try:
+            metadata = path.stat()
+        except FileNotFoundError:
+            continue
+        if (metadata.st_nlink != 1 or not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_uid != os.getuid() or metadata.st_mode & 0o022):
+            return False
+    return True
 
 
 class _HkInputsPending(LookupError):
@@ -148,8 +194,9 @@ class HkCloseWindows:
                     finished, rows = verified_original_bars(day, start, now, source)
                     self._verify_carried_clock(source, finished)
                     _same_day_hk_rows(rows, day)
-                    result = run_slot(cfg, day, "slot_5_hk_and_evening", phase="hk_ingest",
-                                      hk_bars_data=json_bytes(rows), lease=lease)
+                    with _ingest_sqlite_scope(cfg, context, lease):
+                        result = run_slot(cfg, day, "slot_5_hk_and_evening", phase="hk_ingest",
+                                          hk_bars_data=json_bytes(rows), lease=lease)
                     require(result["status"] in {"DONE", "PARTIAL"},
                             result.get("reason", "HK_CLOSE_INGEST_UNAVAILABLE"))
                     status = "READY" if result["status"] == "DONE" else "PARTIAL"

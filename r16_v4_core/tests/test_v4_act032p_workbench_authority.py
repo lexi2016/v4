@@ -334,3 +334,129 @@ def test_managed_partial_group_keeps_verified_roster_and_original_chart(capture_
         assert chart["status"] == "READY" and chart["generation"] == day["generation"]
         assert chart["d35c_coverage"]["groups"] == ["b23_entry", "top200"]
         assert len(chart["original_marks"]["lines"]["白线"]) == len(chart["original_marks"]["lines"]["黄线"]) == 60
+
+
+@pytest.mark.parametrize("intake", ["staged", "admitted"])
+@pytest.mark.parametrize("bad_evidence", ["authority_sha", "top200_roster"])
+def test_late_managed_workbench_runs_once_as_recovery(capture_home, pinned_calendar, monkeypatch, intake, bad_evidence):
+    from v4_core.runner.plan_native_owner import NativePlanOwners
+
+    run = Run(capture_home, pinned_calendar, _at(DAY, "16:12:01"), origin="NATURAL_ADMITTED_OWNER")
+    bindings = NativePlanOwners(run.cfg, calendar=pinned_calendar, clock=lambda: run.now, ledger=run.ledger)
+    run.dispatch.recovery_resolver = bindings.resolve_recovery
+    run.tick("16:12:01")
+    late, authority, _ = _managed_source(run, monkeypatch, time="17:36:21")
+    bad_sha = "f" * 64
+    if bad_evidence == "top200_roster":
+        rosters = {**authority["group_rosters"], "top200": {
+            **authority["group_rosters"]["top200"], "symbols_sha256": "e" * 64,
+        }}
+        ref, _ = _protected_member(run, {
+            **authority, "source_timestamp": _at(DAY, "17:36:20").isoformat(), "group_rosters": rosters,
+        })
+        bad_sha = ref["sha256"]
+    bad = {**late, "authority_panel": {**late["authority_panel"], "sha256": bad_sha}}
+    bad_pin = _stage(run.owner, DAY, ROLE, "17:36:20", bad)
+    pin = _stage(run.owner, DAY, ROLE, "17:36:21", late)
+    if bad_evidence == "top200_roster":
+        with pytest.raises(ValueError, match="WORKBENCH_CURRENT_AUTHORITY_ROSTERS_UNBOUND"):
+            run.owner.workbench_recovery_digest(_at(DAY, "16:10:00"), ROLE, asof=_at(DAY, "17:36:22"),
+                                               calendar=pinned_calendar, staging_pin=bad_pin)
+    if intake == "admitted":
+        run.now = _at(DAY, "17:36:22")
+        collect_native_inputs(run.cfg, DAY, staged_pin=pin, admit=True, clock=lambda: run.now)
+    task = "fixed:1610:a_daily_retry"
+    attempt = run.tick("17:36:23")[f"{DAY}/{task}"]
+    assert attempt["execution_mode"] == "RECOVERY"
+    proof = run.ledger.read(DAY)["events"][task]
+    assert "MISSED" in [item["state"] for item in proof["history"]]
+    assert run.ledger.read(DAY)["events"]["fixed:1540:a_daily_primary"]["state"] == "MISSED"
+    assert proof["attempts"][0]["recovery_input"].get("staging_pin") == (pin if intake == "staged" else None)
+    record = run.owner.publications.read(DAY, "workbench", "daily")
+    assert record["execution_mode"] == "RECOVERY"
+    assert record["observed_at"] == _at(DAY, "17:36:23").isoformat()
+    assert record["trade_date"] == DAY
+    assert record["payload"]["observation_date"] == TARGET
+    assert record["payload"]["display_readiness"]["status"] == "READY"
+    assert record["payload"]["authority_panel"]["generation"] == authority["generation"]
+    assert record["input_sha256"] == proof["attempts"][0]["recovery_input"]["source_sha256"]
+    assert (run.owner.inputs / DAY / "staged" / f"{bad_pin}.json").is_file()
+    committed = bindings.resolve_committed(proof, _at(DAY, "17:36:24"))
+    assert committed is not None and committed.refs == tuple(attempt["refs"])
+    run.tick("17:36:24")
+    assert len(run.ledger.read(DAY)["events"][task]["attempts"]) == 1
+
+
+@pytest.mark.parametrize("defect", ["legacy_partial", "wrong_market", "future_evidence", "changed_manifest", "wrong_observation",
+                                    "before_retry_window"])
+def test_late_recovery_refuses_unqualified_authority(capture_home, pinned_calendar, monkeypatch, defect):
+    from v4_core.runner.plan_native_owner import NativePlanOwners
+
+    run = Run(capture_home, pinned_calendar, _at(DAY, "16:12:01"), origin="NATURAL_ADMITTED_OWNER")
+    bindings = NativePlanOwners(run.cfg, calendar=pinned_calendar, clock=lambda: run.now, ledger=run.ledger)
+    run.dispatch.recovery_resolver = bindings.resolve_recovery
+    run.tick("16:12:01")
+    time = {"future_evidence": "17:36:23", "before_retry_window": "15:39:55"}.get(defect, "17:36:20")
+    if defect == "legacy_partial":
+        source = {**_close_input(), "status": "PARTIAL_WITH_ROWS", "authority_status": "REBUILD_REQUIRED"}
+    else:
+        source, authority, path = _managed_source(run, monkeypatch, time=time)
+        if defect == "wrong_market":
+            wrong, _ = _protected_member(run, {**authority, "market": "HK"})
+            source["authority_panel"]["sha256"] = wrong["sha256"]
+        elif defect == "changed_manifest":
+            path.write_bytes(b"{}")
+        elif defect == "wrong_observation":
+            source["observation_date"] = DAY
+    _stage(run.owner, DAY, ROLE, time, source)
+    run.tick("17:36:22")
+    assert run.ledger.read(DAY)["events"]["fixed:1610:a_daily_retry"]["state"] == "MISSED"
+    assert not run.ledger.read(DAY)["events"]["fixed:1610:a_daily_retry"]["attempts"]
+    assert run.owner.publications.read(DAY, "workbench", "daily") is None
+
+
+def test_late_collect_requires_an_active_recovery_attempt(capture_home, pinned_calendar, monkeypatch):
+    run = Run(capture_home, pinned_calendar, _at(DAY, "16:12:01"), origin="NATURAL_ADMITTED_OWNER")
+    run.tick("16:12:01")
+    late, _, _ = _managed_source(run, monkeypatch, time="17:36:21")
+    pin = _stage(run.owner, DAY, ROLE, "17:36:21", late)
+    result = collect_window_inputs(
+        run.cfg, _at(DAY, "16:10:00"), _at(DAY, "17:36:22"), staged_pin=pin, requested_roles=frozenset({ROLE}),
+        a_daily_retry_calendar=pinned_calendar, a_daily_require_managed=True, a_daily_recovery_attempt_id="f" * 32,
+    )
+    assert result["status"] == "CANNOT_CONFIRM"
+    assert result["reason"] == "A_DAILY_RECOVERY_ADMISSION_SCOPE_INVALID"
+    assert not (run.owner.inputs / DAY / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("admit_first", [False, True])
+def test_two_qualified_recovery_digests_fail_closed(capture_home, pinned_calendar, monkeypatch, admit_first):
+    from v4_core.runner.plan_native_owner import NativePlanOwners
+
+    run = Run(capture_home, pinned_calendar, _at(DAY, "16:12:01"), origin="NATURAL_ADMITTED_OWNER")
+    bindings = NativePlanOwners(run.cfg, calendar=pinned_calendar, clock=lambda: run.now, ledger=run.ledger)
+    run.dispatch.recovery_resolver = bindings.resolve_recovery
+    run.tick("16:12:01")
+    first, _, _ = _managed_source(run, monkeypatch, time="17:36:19")
+    first_pin = _stage(run.owner, DAY, ROLE, "17:36:19", first)
+    if admit_first:
+        run.now = _at(DAY, "17:36:20")
+        collect_native_inputs(run.cfg, DAY, staged_pin=first_pin, admit=True, clock=lambda: run.now)
+    second, _, _ = _managed_source(run, monkeypatch, time="17:36:21", pattern_ref=first["source_refs"]["perfect_pattern"])
+    second_pin = _stage(run.owner, DAY, ROLE, "17:36:21", second)
+    now = _at(DAY, "17:36:23")
+    start = _at(DAY, "16:10:00")
+    first_digest = run.owner.workbench_recovery_digest(start, ROLE, asof=now, calendar=pinned_calendar,
+                                                     staging_pin=first_pin)
+    second_digest = run.owner.workbench_recovery_digest(start, ROLE, asof=now, calendar=pinned_calendar,
+                                                      staging_pin=second_pin)
+    assert first_digest != second_digest
+    with pytest.raises(ValueError, match="WORKBENCH_RECOVERY_SOURCE_AMBIGUOUS"):
+        run.owner.workbench_recovery_source(start, ROLE, asof=now, calendar=pinned_calendar, used=frozenset())
+    assert run.owner.workbench_recovery_source(
+        start, ROLE, asof=now, calendar=pinned_calendar, used=frozenset({second_digest})
+    ) == (first_digest, None if admit_first else first_pin)
+    run.tick("17:36:23")
+    event = run.ledger.read(DAY)["events"]["fixed:1610:a_daily_retry"]
+    assert event["state"] == "MISSED" and not event["attempts"]
+    assert run.owner.publications.read(DAY, "workbench", "daily") is None

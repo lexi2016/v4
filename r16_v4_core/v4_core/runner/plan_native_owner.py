@@ -33,6 +33,7 @@ from v4_core.runner.workflow_owner import WorkflowOwner
 
 _PRIMARY_KEY = "fixed:1540:a_daily_primary"
 _MANAGER_WORKBENCH = "manager/workbench-research"
+_WORKBENCH_RECOVERY_ROLES = {"a_daily_retry": WORKBENCH_ROLE, "manager_workbench": _MANAGER_WORKBENCH}
 _OVERNIGHT_SLOTS = {"overnight_materials": "0100", "overnight_industry_mapping": "0200", "preopen_cross_check": "0630"}
 _MEMBERSHIP = "announcements/connect-membership"
 _LATE_MEMBERSHIP = "announcements/connect-membership-late"
@@ -196,6 +197,8 @@ class NativePlanOwners:
         task = spec["task"]
         used = {(attempt.get("recovery_input") or {}).get("source_sha256")
                 for attempt in event["attempts"]}
+        if self.formal_a_daily and task in _WORKBENCH_RECOVERY_ROLES:
+            return self._workbench_recovery_proof(spec, now, used)
         if task == "stage7_carry":
             try:
                 stage = self._stage7_primary_pin(day)
@@ -218,6 +221,43 @@ class NativePlanOwners:
                 staging_pin, digest = selected
                 return RecoveryInput(day, key, digest, now, staging_pin=staging_pin)
         return None
+
+    def _workbench_recovery_proof(self, spec, now, used):
+        task, day, key = spec["task"], spec["execution_date"], spec["key"]
+        role = _WORKBENCH_RECOVERY_ROLES[task]
+        start = timestamp(spec["scheduled_for"], day)
+        roles, _ = self._domain_scope(task, start)
+        if role not in roles or key != f"fixed:1610:{task}" or now.date().isoformat() != day:
+            return None
+        owner = self.owner_factory(self.config)
+        if role == WORKBENCH_ROLE and self._primary_workbench(owner, day, now)[0] != "RETRY_REQUIRED":
+            return None
+        kind, slot = role.split("/")
+        if owner.product_status(owner.publications.read(day, kind, slot)) in {"READY", "READY_EMPTY"}:
+            return None
+        selected = owner.workbench_recovery_source(start, role, asof=now, calendar=self.calendar, used=frozenset(used))
+        if selected is None:
+            return None
+        digest, pin = selected
+        return RecoveryInput(day, key, digest, now, staging_pin=pin)
+
+    def _bound_workbench_recovery(self, owner, task, start, now, recovery):
+        day = start.date().isoformat()
+        if (not self.formal_a_daily or not isinstance(recovery, dict)
+                or recovery.get("execution_date") != day or recovery.get("event_key") != f"fixed:1610:{task}"):
+            raise ValueError("WORKBENCH_RECOVERY_PROOF_UNBOUND")
+        available = timestamp(recovery["available_at"], day)
+        if (now.date().isoformat() != day or not start + CLAIM_WINDOW <= available <= now
+                or not isinstance(recovery.get("source_sha256"), str)
+                or not SHA256.fullmatch(recovery["source_sha256"])
+                or ("staging_pin" in recovery and (not isinstance(recovery["staging_pin"], str)
+                                                   or not SHA256.fullmatch(recovery["staging_pin"])))):
+            raise ValueError("WORKBENCH_RECOVERY_PROOF_UNBOUND")
+        role, pin = _WORKBENCH_RECOVERY_ROLES[task], recovery.get("staging_pin")
+        digest = owner.workbench_recovery_digest(start, role, asof=available, calendar=self.calendar, staging_pin=pin)
+        if digest != recovery["source_sha256"]:
+            raise ValueError("WORKBENCH_RECOVERY_SOURCE_PIN_MISMATCH")
+        return digest, pin, False
 
     def resolve_committed(self, event: dict, now: datetime) -> TaskResult | None:
         """Read exact already-committed primary products after a ledger-side interruption."""
@@ -279,14 +319,20 @@ class NativePlanOwners:
                         <= aware_timestamp(spec["capture_through"]) <= aware_timestamp(record["observed_at"])):
                     return None
                 capture = CaptureEvidence(digest, source_at)
-            if recovery.get("staging_pin"):
+            workbench_recovery = mode == "RECOVERY" and task in _WORKBENCH_RECOVERY_ROLES
+            if workbench_recovery:
+                digest, _, _ = self._bound_workbench_recovery(owner, task, start, now, recovery)
+                if digest != record["input_sha256"]:
+                    return None
+            elif recovery.get("staging_pin"):
                 evidence_asof = replay_asof(day, now)
                 digest, evidence, _ = owner._hourly_recovery_payload(day, start.strftime("%H%M"),
                     recovery["staging_pin"], evidence_asof, start)
                 if digest != record["input_sha256"] or digest != recovery["source_sha256"]:
                     return None
                 capture = CaptureEvidence(digest, aware_timestamp(evidence["observed_at"]))
-            reference = product if direct and not recovery.get("staging_pin") else f"{product}:{day}"
+            reference = (product if workbench_recovery or (direct and not recovery.get("staging_pin"))
+                         else f"{product}:{day}")
             refs.extend(self._refs({**record, "composite_publication_id": snapshot.publication_id}, reference, mode=mode))
             ready &= owner.product_status(record) in {"READY", "READY_EMPTY"}
         expected_count = len({source for source, _ in product_roles.values()})
@@ -404,6 +450,12 @@ class NativePlanOwners:
         day = start.date().isoformat()
         asof = replay_asof(day, now)
         owner = self.owner_factory(self.config)
+        if mode == "RECOVERY" and task in _WORKBENCH_RECOVERY_ROLES:
+            try:
+                self._bound_workbench_recovery(owner, task, start, now, recovery)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                return SourceDecision("BLOCKED", bounded_error_reason(exc), scopes)
+            return SourceDecision("READY", "VERIFIED_WORKBENCH_RECOVERY_SOURCE_BOUND", scopes)
         if task == "a_daily_retry" and WORKBENCH_ROLE in roles:
             try:
                 primary, _ = self._primary_workbench(owner, day, asof)
@@ -431,12 +483,21 @@ class NativePlanOwners:
         day, start, mode = context.execution_date, context.scheduled_for, context.execution_mode
         roles = frozenset({role})
         self.require_scope(self.config, day, roles=roles)
-        digest, pin, derived = self._domain_input(owner, role, context.task, start, asof, mode)
+        workbench_recovery = mode == "RECOVERY" and context.task in _WORKBENCH_RECOVERY_ROLES
+        recovery_sha = None
+        if workbench_recovery:
+            recovery_sha, pin, derived = self._bound_workbench_recovery(
+                owner, context.task, start, self.clock(), context.recovery_input)
+            digest = recovery_sha
+        else:
+            digest, pin, derived = self._domain_input(owner, role, context.task, start, asof, mode)
         if pin:
             retry = ({"a_daily_retry_calendar": self.calendar} if role == WORKBENCH_ROLE and
-                     context.task == "a_daily_retry" and mode == "NATURAL" else {})
+                     context.task == "a_daily_retry" and (mode == "NATURAL" or workbench_recovery) else {})
             if retry and self.formal_a_daily:
                 retry["a_daily_require_managed"] = True
+            if retry and workbench_recovery:
+                retry["a_daily_recovery_attempt_id"] = context.attempt_id
             intake = self.admit(self.config, start, asof, staged_pin=pin, requested_roles=roles, **retry)
             receipt = intake.get("sources", {}).get(role) if intake.get("new_capture_verified") is True else None
             if receipt is None:
@@ -451,6 +512,8 @@ class NativePlanOwners:
         if role == WORKBENCH_ROLE:
             kwargs.update(a_daily_primary=context.task == "a_daily_primary",
                           a_daily_require_managed=self.formal_a_daily)
+        if workbench_recovery:
+            kwargs["expected_source_sha256"] = recovery_sha
         result = owner.run_date(day, asof=asof, mode=mode, scheduled_for=start, run_id=run,
                                 roles=roles, derive_missing=derived, **kwargs)
         published_role = _MEMBERSHIP if role == _LATE_MEMBERSHIP else role

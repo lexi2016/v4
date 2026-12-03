@@ -4,6 +4,8 @@ from hashlib import sha256
 from pathlib import Path
 import runpy
 import json
+import subprocess
+import sys
 
 import pytest
 from fastapi.testclient import TestClient
@@ -415,3 +417,93 @@ def test_1730_retries_only_transient_heartbeat_contention(chain, monkeypatch):
     assert result["state"] == "DONE" and len(result["attempts"]) == 1
     assert attempts == [at("17:30:40"), at("17:30:41")]
     assert owner.publications.read(DAY, "hk", "1730") is not None
+
+
+@pytest.mark.parametrize("admit_sqlite", [False, True])
+def test_hk_ingest_under_natural_scheduler_fence(chain, admit_sqlite):
+    owner, live, _, _ = chain
+    stage_drop(owner, "hk/1720", staged_bars())
+    stage_drop(owner, "hk/1730", staged_cache())
+    core = Path(__file__).resolve().parents[1]
+    program = """
+import json, os, runpy, socket, sqlite3, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+core, home, calendar, enabled = Path(sys.argv[1]), Path(sys.argv[2]), bytes.fromhex(sys.argv[3]), sys.argv[4] == "1"
+sys.path[:0] = [str(core), sys.argv[5]]
+from datetime import datetime
+from hashlib import sha256
+from v4_core.config import V4Config
+from v4_core.contracts.session_calendar import SessionCalendar
+from v4_core.runner import native_capture_scope, native_hk_windows
+from v4_core.runner.plan_dispatch import PlanDispatcher
+from v4_core.runner.plan_ledger import PlanLedger
+from v4_core.runner.plan_native_owner import NativePlanOwners
+from v4_core.runner.workflow_owner import WorkflowOwner
+
+native_capture_scope._trusted_workspace = lambda: home.parent
+cfg = V4Config.from_env(home, api_port=18874, enable_native_workflows=True)
+calendar = SessionCalendar.from_bytes(calendar, sha256(calendar).hexdigest())
+day = "2026-12-03"
+ledger = PlanLedger(cfg.logs_dir / "plan_ledger", origin="NATURAL_ADMITTED_OWNER")
+now = None
+bindings = NativePlanOwners(cfg, calendar=calendar, clock=lambda: now, ledger=ledger)
+dispatcher = PlanDispatcher(ledger, clock=lambda: now, release_sha256="a" * 64,
+                            resolve_source=bindings.resolve_source, owners=bindings.tasks)
+owner = WorkflowOwner(cfg)
+launch = runpy.run_path(str(core / "launch/plan_tick.py"))
+original = native_hk_windows.run_slot
+
+def denied(operation):
+    try:
+        operation()
+    except PermissionError as err:
+        assert str(err) == "PLAN_DRY_RUN_EXTERNAL_IO_DENIED", err
+    else:
+        raise AssertionError("permission fence leaked")
+
+def check_active(*args, **kwargs):
+    if enabled:
+        denied(lambda: sqlite3.connect(home / "data" / "other.sqlite3"))
+        denied(lambda: sqlite3.connect(cfg.db_path.as_uri() + "?mode=rw", uri=True))
+        denied(socket.socket)
+        with ThreadPoolExecutor(max_workers=1) as thread:
+            thread.submit(lambda: denied(lambda: sqlite3.connect(cfg.db_path))).result()
+    return original(*args, **kwargs)
+native_hk_windows.run_slot = check_active
+files = {p.relative_to(core).as_posix(): sha256(p.read_bytes()).hexdigest()
+         for p in (core / "v4_core").rglob("*.py")}
+release = {"legacy_paths": [], "protected_roots": [], "files": files,
+           "native_capture_roles": "pins/native-capture-roles.json"}
+audit = launch["install_fence"](core, release, writable_state=home, allow_hk_ingest_sqlite=enabled)
+denied(lambda: sqlite3.connect(cfg.db_path))
+denied(socket.socket)
+denied(lambda: subprocess.Popen(["/bin/true"]))
+states = []
+for slot, task in (("1720", "hk_ingest"), ("1730", "hk_cache_write"), ("1800", "hk_cache_read")):
+    now = datetime.fromisoformat(f"{day}T{slot[:2]}:{slot[2:]}:10+08:00")
+    dispatcher.tick()
+    event = ledger.read(day)["events"][f"fixed:{slot}:{task}"]
+    states.append([event["state"], event["attempts"][-1]["reason"]])
+    denied(lambda: sqlite3.connect(cfg.db_path))
+report = audit()
+if enabled:
+    first = owner.publications.read(day, "hk", "1720")
+    assert first["payload"]["detail"]["hk_ingested_accepted"] == 1
+    assert report["hk_ingest_sqlite_authorized_events"]["sqlite3.connect"] > 0
+first = owner.publications.read(day, "hk", "1730")
+last = owner.publications.read(day, "hk", "1800")
+assert first["payload"]["cache_sha256"] == last["payload"]["cache_sha256"]
+assert last["payload"]["writer_publication_id"] == first["publication_id"]
+print(json.dumps({"states": states, "audit": report}))
+"""
+    result = subprocess.run(
+        [sys.executable, "-IBS", "-c", program, str(core), str(live.config.base_dir),
+         live.calendar.raw.hex(), str(int(admit_sqlite)), str(Path(pytest.__file__).parent.parent)],
+        check=False, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    expected = ["DONE", ""] if admit_sqlite else ["FAILED", "OSERROR:PLAN_DRY_RUN_EXTERNAL_IO_DENIED"]
+    assert report["states"] == [expected, ["DONE", ""], ["DONE", ""]]
+    assert report["audit"]["denials_by_method"]["sqlite3.connect"] >= 4

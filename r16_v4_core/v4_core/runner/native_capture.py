@@ -870,7 +870,8 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
                           hkex_issuers=(), hkex_max_documents=48, admit=False,
                           materialize=False, prepare_d1=False, clock=_now, open_quote=None,
                           staged_roles: frozenset | None = None, earliest_staged_at: datetime | None = None,
-                          a_daily_retry: tuple[datetime, SessionCalendar] | None = None) -> dict:
+                          a_daily_retry: tuple[datetime, SessionCalendar] | None = None,
+                          a_daily_recovery_attempt_id: str | None = None) -> dict:
     from v4_core.runner.workflow_owner import _DROP_CONTRACT, _INGRESS_ROLES, WorkflowOwner
 
     day = trade_date(day)
@@ -889,6 +890,8 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     if not acquire and (not materialize or admit):
         raise ValueError("CAPTURE_SOURCE_REQUIRED")
     before = aware_timestamp(clock().isoformat())
+    if a_daily_recovery_attempt_id is not None and a_daily_retry is None:
+        raise ValueError("A_DAILY_RECOVERY_CAPTURE_SCOPE_INVALID")
     if a_daily_retry is not None and (not staged_pin or not admit or materialize or hkex or prepare_d1
                                       or staged_roles != {WORKBENCH_ROLE}):
         raise ValueError("A_DAILY_RETRY_CAPTURE_SCOPE_INVALID")
@@ -967,8 +970,11 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     result["drop_sha256"] = digest
     result["exported_at"] = export_time.isoformat()
     if admit:
+        recovery = ({"a_daily_recovery_attempt_id": a_daily_recovery_attempt_id}
+                    if a_daily_recovery_attempt_id is not None else {})
         result["admission"] = owner.admit_input_drop(day, digest, asof=export_time, prepare_d1=prepare_d1,
-                                                     a_daily_retry=a_daily_retry, requested_roles=capture_roles)
+                                                     a_daily_retry=a_daily_retry, requested_roles=capture_roles,
+                                                     **recovery)
     if prepare_d1 and materialize:
         result["materialization"] = owner.prepare_d1(day, asof=export_time)
         result["status"] = result["materialization"]["status"]
@@ -1062,7 +1068,8 @@ def window_staged_pin(cfg: V4Config, start: datetime, *, roles: frozenset[str] |
 def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *, staged_pin: str | None = None,
                           requested_roles: frozenset[str] | None = None,
                           a_daily_retry_calendar: SessionCalendar | None = None,
-                          a_daily_require_managed: bool = False, futu_stage_clock=None,
+                          a_daily_require_managed: bool = False, a_daily_recovery_attempt_id: str | None = None,
+                          futu_stage_clock=None,
                           futu_stage_markets: frozenset[str] | None = None) -> dict:
     """Admit exact-window evidence, optionally collecting a continuous stage via its sealed worker."""
     day, window = start.date().isoformat(), start.strftime("%H%M")
@@ -1082,6 +1089,8 @@ def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *,
             raise ValueError("A_DAILY_RETRY_CAPTURE_SCOPE_INVALID")
         if a_daily_require_managed and retry is None:
             raise ValueError("A_DAILY_RETRY_CAPTURE_SCOPE_INVALID")
+        if a_daily_recovery_attempt_id is not None and (not a_daily_require_managed or not staged_pin):
+            raise ValueError("A_DAILY_RECOVERY_CAPTURE_SCOPE_INVALID")
         require_capture_config(cfg, day, roles=roles)
         if staged_pin is None:
             staged_pin = window_staged_pin(cfg, start, roles=roles, a_daily_retry_asof=observed if retry else None,
@@ -1111,9 +1120,11 @@ def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *,
             if not _has_managed_workbench(workbench):
                 phase = "PRIMARY" if window == "1540" else "RETRY"
                 return {**base, "status": "CANNOT_CONFIRM", "reason": f"A_DAILY_{phase}_MANAGED_CAPTURE_REQUIRED"}
+        recovery = ({"a_daily_recovery_attempt_id": a_daily_recovery_attempt_id}
+                    if a_daily_recovery_attempt_id is not None else {})
         intake = collect_native_inputs(cfg, day, staged_pin=staged_pin, staged_roles=roles, admit=True,
                                        earliest_staged_at=start - timedelta(minutes=15), clock=lambda: observed,
-                                       a_daily_retry=retry)
+                                       a_daily_retry=retry, **recovery)
     except (OSError, ValueError, WriterBusy) as exc:
         attempted = ({"attempted_stage_manifest_sha256": staged_pin}
                      if isinstance(staged_pin, str) and SHA256.fullmatch(staged_pin) else {})

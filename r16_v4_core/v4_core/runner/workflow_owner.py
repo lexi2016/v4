@@ -11,6 +11,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import stat
 
 from v4_core.config import V4Config, assert_disk_space
 from v4_core.contracts.a_share_instruments import a_share_instrument_rejection
@@ -40,13 +41,14 @@ from v4_core.runner.native_capture import (
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.native_workbench import (
     ROLE as WORKBENCH_ROLE, build_hk_workbench, prepare_workbench_product,
-    validate_workbench_input, validate_workbench_source_header,
+    read_workbench_publication_inputs, validate_workbench_input, validate_workbench_source_header,
 )
 from v4_core.runner.workbench_authority import MANAGED_SCHEMA, read_authority_manifest
 from v4_core.runner.native_research import build_hk_close, build_hourly_archive
 from v4_core.runner.hourly_transform import build_research_lane_snapshot
 from v4_core.runner.replay_transform import FORMAL_POOL_PROXY_SCOPE, build_daily_replay_payload
 from v4_core.runner.plan import CLAIM_WINDOW
+from v4_core.runner.plan_ledger import PlanLedger
 from v4_core.runner.state import ConcurrentHistoryChange, WriterBusy, json_bytes, publish_json, writer_lease
 from v4_core.strategies.manager_oversold import run_oversold
 from v4_core.strategies.manager_us.common import validate_context
@@ -279,7 +281,8 @@ class WorkflowOwner:
 
     def admit_input_drop(self, day: str, expected_sha256: str, *, asof: datetime, prepare_d1: bool = False,
                          a_daily_retry: tuple[datetime, SessionCalendar] | None = None,
-                         requested_roles: frozenset[str] | None = None) -> dict:
+                         requested_roles: frozenset[str] | None = None,
+                         a_daily_recovery_attempt_id: str | None = None) -> dict:
         """Admit a date-bound collector drop identified by an independently supplied digest."""
         if not self.config.enable_native_workflows or self.config.api_host != "127.0.0.1" or self.config.api_port != 18874:
             raise ValueError("NATIVE_WORKFLOW_INGRESS_REQUIRES_ISOLATED_18874")
@@ -293,12 +296,31 @@ class WorkflowOwner:
         if prepare_d1 and acquired_asof >= d1_preparation_cutoff(day):
             raise ValueError("D1_PREPARATION_TARGET_FROZEN")
         asof = acquired_asof if prepare_d1 else replay_asof(day, acquired_asof)
+        recovery_sha256 = None
+        if a_daily_recovery_attempt_id is not None and a_daily_retry is None:
+            raise ValueError("A_DAILY_RECOVERY_ADMISSION_SCOPE_INVALID")
         if a_daily_retry is not None:
             scheduled, calendar = a_daily_retry
             scheduled = timestamp(scheduled.isoformat(), day)
-            if (prepare_d1 or scheduled.time() != time(16, 10)
-                    or not scheduled <= acquired_asof < scheduled + CLAIM_WINDOW):
+            if prepare_d1 or scheduled.time() != time(16, 10) or acquired_asof.date().isoformat() != day:
                 raise ValueError("A_DAILY_RETRY_ADMISSION_SCOPE_INVALID")
+            if a_daily_recovery_attempt_id is None:
+                if not scheduled <= acquired_asof < scheduled + CLAIM_WINDOW:
+                    raise ValueError("A_DAILY_RETRY_ADMISSION_SCOPE_INVALID")
+            else:
+                ledger = PlanLedger(self.config.logs_dir / "plan_ledger", origin="NATURAL_ADMITTED_OWNER")
+                event = ledger.read(day)["events"]["fixed:1610:a_daily_retry"]
+                attempt = event["attempts"][-1] if event["attempts"] else {}
+                proof = attempt.get("recovery_input") or {}
+                recovery_sha256 = proof.get("source_sha256")
+                if (event["state"] != "RUNNING" or attempt.get("status") != "RUNNING"
+                        or attempt.get("attempt_id") != a_daily_recovery_attempt_id
+                        or attempt.get("execution_mode") != "RECOVERY"
+                        or not isinstance(recovery_sha256, str) or not SHA256.fullmatch(recovery_sha256)
+                        or proof.get("execution_date") != day or proof.get("event_key") != "fixed:1610:a_daily_retry"
+                        or not scheduled + CLAIM_WINDOW <= timestamp(attempt["started_at"], day) <= acquired_asof
+                        or acquired_asof >= aware_timestamp(attempt["lease_expires_at"])):
+                    raise ValueError("A_DAILY_RECOVERY_ADMISSION_SCOPE_INVALID")
         if not SHA256.fullmatch(expected_sha256):
             raise ValueError("NATIVE_WORKFLOW_DROP_DIGEST_UNPINNED")
         folder = self.inputs / day
@@ -332,7 +354,12 @@ class WorkflowOwner:
             if a_daily_retry is not None:
                 if aware_timestamp(data["observed_at"]) < scheduled - timedelta(minutes=15):
                     raise ValueError("A_DAILY_RETRY_INPUT_PRECEDES_WINDOW")
-                validate_workbench_input(data, day, calendar=calendar)
+                if recovery_sha256 is not None:
+                    if digest != recovery_sha256 or data.get("schema") != MANAGED_SCHEMA:
+                        raise ValueError("A_DAILY_RECOVERY_ADMISSION_SOURCE_MISMATCH")
+                    read_workbench_publication_inputs(self.config.data_dir, day, data, calendar=calendar)
+                else:
+                    validate_workbench_input(data, day, calendar=calendar)
         assert_disk_space(self.config.base_dir, self.config.min_free_gib)
         current_path = folder / "manifest.json"
         lock_path = folder / ".r16-writer.lock"
@@ -1101,6 +1128,76 @@ class WorkflowOwner:
             read_authority_manifest(self.config.data_dir, day, observation, source)
         return digest
 
+    def workbench_recovery_source(self, start: datetime, role: str, *, asof: datetime,
+                                  calendar: SessionCalendar, used: frozenset[str | None]) -> tuple[str, str | None] | None:
+        """Select one qualified digest across the admitted manifest and retained staged drops."""
+        day = start.date().isoformat()
+        require_capture_config(self.config, day, roles=frozenset({role}))
+        candidates: dict[str, str | None] = {}
+
+        def consider(pin):
+            try:
+                digest = self.workbench_recovery_digest(
+                    start, role, asof=asof, calendar=calendar, staging_pin=pin, excluded=used)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, ArithmeticError, RecursionError):
+                return
+            if digest is not None:
+                candidates.setdefault(digest, pin)
+
+        consider(None)
+        staged = self.inputs / day / "staged"
+        if staged.is_dir() and staged.resolve() == staged:
+            pins = []
+            for checked, path in enumerate(staged.iterdir(), 1):
+                if checked > 512:
+                    raise ValueError("WORKBENCH_RECOVERY_STAGING_SEARCH_LIMIT")
+                if path.suffix != ".json" or not SHA256.fullmatch(path.stem):
+                    continue
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and info.st_size <= 64 * 1024:
+                    pins.append(path.stem)
+            for pin in sorted(pins):
+                consider(pin)
+                if len(candidates) > 1:
+                    raise ValueError("WORKBENCH_RECOVERY_SOURCE_AMBIGUOUS")
+        return next(iter(candidates.items()), None)
+
+    def workbench_recovery_digest(self, start: datetime, role: str, *, asof: datetime,
+                                  calendar: SessionCalendar, staging_pin: str | None = None,
+                                  excluded: frozenset[str | None] = frozenset()) -> str | None:
+        """Verify a late exact-session owner drop without admitting or publishing it."""
+        day = start.date().isoformat()
+        roles = frozenset({role})
+        if start.strftime("%H%M") != "1610" or role not in {WORKBENCH_ROLE, _MANAGER_WORKBENCH_ROLE}:
+            raise ValueError("WORKBENCH_RECOVERY_ROLE_UNBOUND")
+        require_capture_config(self.config, day, roles=roles)
+        if staging_pin is not None:
+            members, evidence = _staged(self.inputs / day / "staged", staging_pin, day, asof, _INGRESS_ROLES,
+                                        role_filter=roles)
+            value = _object(json.loads(members[role]), "WORKBENCH_RECOVERY_MEMBER_INVALID")
+            digest = evidence[role]["sha256"]
+        else:
+            binding = self._manifest(day)[role]
+            value, digest = self._source(day, role, binding, asof, workbench_runtime=True)
+        if digest in excluded:
+            return None
+        validate_capture_member(value, day, role, asof)
+        market = "A" if role == WORKBENCH_ROLE else "HK_CONNECT"
+        session = calendar.session(market, day)
+        if (session is None or timestamp(value["source_timestamp"], day) < session.close_at
+                or timestamp(value["observed_at"], day) < start - timedelta(minutes=15)):
+            raise ValueError("WORKBENCH_RECOVERY_FRESH_SESSION_UNBOUND")
+        if role == WORKBENCH_ROLE:
+            if value.get("schema") != MANAGED_SCHEMA:
+                raise ValueError("WORKBENCH_CURRENT_AUTHORITY_REQUIRED_FOR_FORMAL_SCHEDULE")
+            read_workbench_publication_inputs(self.config.data_dir, day, value, calendar=calendar)
+        else:
+            self._workbench_manager(day, "workbench-research", value, asof)
+        return digest
+
     def source_digest(self, day: str, role: str, *, asof: datetime) -> str | None:
         """Read the current exact input identity for idempotent early backfill."""
         day = trade_date(day)
@@ -1701,7 +1798,7 @@ class WorkflowOwner:
                  executed_at: datetime | None = None, derive_missing: bool = False,
                  defer_stage7_carry: bool = False, a_daily_primary: bool = False,
                  calendar: SessionCalendar | None = None, a_daily_require_managed: bool = False,
-                 report_hourly_partial: bool = False) -> dict:
+                 report_hourly_partial: bool = False, expected_source_sha256: str | None = None) -> dict:
         """Publish every result of one producer invocation through a single commit."""
         day = trade_date(day)
         try:
@@ -1710,7 +1807,8 @@ class WorkflowOwner:
                                         roles=roles, executed_at=executed_at, derive_missing=derive_missing,
                                         defer_stage7_carry=defer_stage7_carry, a_daily_primary=a_daily_primary,
                                         calendar=calendar, a_daily_require_managed=a_daily_require_managed,
-                                        report_hourly_partial=report_hourly_partial)
+                                        report_hourly_partial=report_hourly_partial,
+                                        expected_source_sha256=expected_source_sha256)
         except DisplayReadbackFailure as exc:
             return {"trade_date": day, "status": "CANNOT_CONFIRM", "publications": [],
                     "cannot_confirm": {WORKBENCH_ROLE: bounded_error_reason(exc)}, **SAFE}
@@ -1723,7 +1821,8 @@ class WorkflowOwner:
                   scheduled_for: datetime | None, roles: frozenset[str] | None,
                   executed_at: datetime | None, derive_missing: bool, defer_stage7_carry: bool,
                   a_daily_primary: bool = False, calendar: SessionCalendar | None = None,
-                  a_daily_require_managed: bool = False, report_hourly_partial: bool = False) -> dict:
+                  a_daily_require_managed: bool = False, report_hourly_partial: bool = False,
+                  expected_source_sha256: str | None = None) -> dict:
         day = trade_date(day)
         asof = timestamp(asof.isoformat(), day)
         if mode not in EXECUTION_MODES or (mode == "NATURAL" and (not run_id or scheduled_for is None)):
@@ -1741,6 +1840,11 @@ class WorkflowOwner:
         if a_daily_primary and (roles != {WORKBENCH_ROLE} or scheduled_clock != "1540"
                                 or mode not in {"NATURAL", "RECOVERY"} or derive_missing):
             raise ValueError("NATIVE_A_DAILY_PRIMARY_SCOPE_INVALID")
+        if expected_source_sha256 is not None and (
+                not isinstance(expected_source_sha256, str) or not SHA256.fullmatch(expected_source_sha256)
+                or mode != "RECOVERY" or scheduled_clock != "1610"
+                or roles not in ({WORKBENCH_ROLE}, {_MANAGER_WORKBENCH_ROLE}) or derive_missing):
+            raise ValueError("WORKBENCH_RECOVERY_PUBLISH_SCOPE_UNBOUND")
         # An opening research recommendation pool can depend on same-day
         # research publications. Manager and review depend on stage outputs.
         order = {"preopen": 0, "research": 1, "pool": 2, "stage": 3, "stocks": 4,
@@ -1760,6 +1864,10 @@ class WorkflowOwner:
                                      and roles == {role} and not scheduled)
             if clock.isdecimal() and clock > bounded_clock and not standalone_disclosure:
                 continue
+            if expected_source_sha256 is not None and (
+                    sources.get(role, {}).get("sha256") != expected_source_sha256):
+                gaps[role] = "WORKBENCH_RECOVERY_SOURCE_PIN_MISMATCH"
+                continue
             if role == WORKBENCH_ROLE and calendar is not None and scheduled_clock == "1610":
                 current = self.publications.read(day, kind, slot)
                 if current and self.product_status(current) in {"READY", "READY_EMPTY"}:
@@ -1778,6 +1886,8 @@ class WorkflowOwner:
                                   a_daily_require_managed=a_daily_require_managed, historical_replay=mode == "BACKFILL")
                     if role in sources else self._derive_stage_role(day, role, asof, mode)
                 )
+                if expected_source_sha256 is not None and digest != expected_source_sha256:
+                    raise ValueError("WORKBENCH_RECOVERY_SOURCE_PIN_MISMATCH")
                 if kind == "observation" and mode == "NATURAL":
                     gaps[role] = "AFTERFACT_OBSERVATION_REQUIRES_EXPLICIT_BACKFILL"
                     continue
