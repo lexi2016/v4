@@ -1,15 +1,18 @@
+from datetime import timedelta
 from hashlib import sha256
 
 import pytest
 
 from test_v4_act032f_default_and_d1 import DAY as TARGET, PRIOR, binding
-from test_v4_act032p_d1_chain import RELEASE, admit_d1, at, config, stage_drop
+from test_v4_act032p_d1_chain import RELEASE, admit_d1, at, config, stage_d1, stage_drop
 from test_v4_act032p_session_calendar import pinned_calendar
 
 from v4_core.contracts.workflows import SAFE
 from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, KIND
 from v4_core.runner.native_capture import REAL_CAPTURE
 from v4_core.runner.native_market_context import _asia_quote
+from v4_core.runner.native_d1 import next_market_session_binding
+from v4_core.runner.native_source_capture import ASIA_OPEN_ROLE, capture_timed_context
 from v4_core.runner.plan_dispatch import PlanDispatcher
 from v4_core.runner.plan_ledger import PlanLedger
 from v4_core.runner.plan_native_owner import NativePlanOwners
@@ -24,6 +27,43 @@ def start(capture_home, calendar, now):
     worker = PlanDispatcher(ledger, clock=lambda: now[0], release_sha256=RELEASE,
                             resolve_source=adapters.resolve_source, owners=adapters.tasks)
     return WorkflowOwner(cfg), worker
+
+
+def test_timed_jp_kr_owner_rejects_stale_quote_and_0810_uses_exact_original(capture_home, pinned_calendar):
+    now = [at(PRIOR, "19:00")]
+    owner, worker = start(capture_home, pinned_calendar, now)
+    official = binding()
+    official["calendars"] = {market: {**next_market_session_binding(PRIOR, exchange, pinned_calendar),
+                                       "source_sha256": token * 64}
+                              for market, exchange, token in (("A", "A", "8"), ("HK", "HK_CONNECT", "9"))}
+    stage_d1(owner, TARGET, now[0], official)
+    worker.tick()
+    scheduled = at(TARGET, "08:00")
+    now[0] = scheduled + timedelta(seconds=25)
+    quote_time = [scheduled - timedelta(days=1)]
+    zones = {"^N225": "Asia/Tokyo", "^KS11": "Asia/Seoul"}
+
+    def fetch(url, cap, *, allowed):
+        symbol = url.split("/")[-1].split("?")[0]
+        assert (cap, allowed) == (80_000, {"query1.finance.yahoo.com"})
+        return json_bytes({"chart": {"result": [{"meta": {"symbol": symbol, "exchangeTimezoneName": zones[symbol],
+            "regularMarketTime": int(quote_time[0].timestamp()), "regularMarketPrice": 102, "chartPreviousClose": 100}}]}})
+
+    with pytest.raises(ValueError, match="ASIA_DATE_MISMATCH"):
+        capture_timed_context(capture_home, ASIA_OPEN_ROLE, scheduled, calendar=pinned_calendar,
+                              clock=lambda: now[0], fetch=fetch)
+    key = f"{TARGET}/fixed:0800:preopen_asia_context"
+    assert worker.tick()["events"][key]["status"] == "WAITING_INPUT"
+    quote_time[0] = scheduled + timedelta(seconds=5)
+    staged = capture_timed_context(capture_home, ASIA_OPEN_ROLE, scheduled, calendar=pinned_calendar,
+                                   clock=lambda: now[0], fetch=fetch)
+    ref = f"staged:{ASIA_OPEN_ROLE}:{TARGET}:{staged['pin']}:{staged['sources'][ASIA_OPEN_ROLE]}"
+    done = worker.tick()["events"][key]
+    assert (done["status"], done["refs"]) == ("DONE", [ref])
+    assert owner.publications.read(TARGET, KIND, CONTEXT_SLOT) is None
+    now[0] = at(TARGET, "08:10")
+    worker.tick()
+    assert owner.publications.read(TARGET, "preopen", "0810")["payload"]["refs"]["jp_kr_context"] == ref
 
 
 def test_independent_0700_and_0800_events_require_exact_originals(capture_home, pinned_calendar):

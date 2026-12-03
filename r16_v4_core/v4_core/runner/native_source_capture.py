@@ -31,9 +31,12 @@ from v4_core.contracts.workbench import CONTEXT_ROLE, HK_DAILY_ROLE, HK_DAILY_SL
 from v4_core.contracts.workflows import SAFE, SHA256, ZONE, aware_timestamp, safe_record, timestamp
 from v4_core.publications import NativePublications
 from v4_core.runner.hkex_capture import DIRECTORY_HOST, DOCUMENT_HOST, capture_hkex
-from v4_core.runner.native_capture import REAL_CAPTURE, STAGING_SCHEMA, validate_capture_member
+from v4_core.runner.native_capture import REAL_CAPTURE, STAGING_SCHEMA, _read_local, _staged, validate_capture_member
 from v4_core.runner.native_capture_scope import require_capture_home
+from v4_core.runner.native_market_context import _asia_quote, _us_benchmarks
 from v4_core.runner.native_workbench import HK_INPUT_SCHEMA_V2, HK_TENCENT_HISTORY_BASIS
+from v4_core.runner.plan import CLAIM_WINDOW
+from v4_core.runner.plan_dynamic_events import US_CLOSE_BUFFER
 from v4_core.runner.state import publish_bytes, writer_lease
 
 CAPTURE_OWNER = "v4_core.native_source_capture"
@@ -41,6 +44,11 @@ MANAGER_ROLE = "manager/workbench-research"
 MEMBERSHIP_ROLE = "announcements/connect-membership"
 MEMBERSHIP_LATE_ROLE = "announcements/connect-membership-late"
 ANNOUNCEMENTS_ROLE = "announcements/exact"
+US_CLOSE_ROLE = "workbench/context-us-close"
+ASIA_OPEN_ROLE = "workbench/context-asia-open"
+_TIMED_CONTEXT_SCHEMA = "v4.native_timed_context_input.v1"
+_TIMED_CONTEXT_WINDOWS = {"us-close": US_CLOSE_ROLE, "0800-context": ASIA_OPEN_ROLE}
+_ASIA_OPEN_SYMBOLS = ("^N225", "^KS11")
 CHILD_TIMEOUT_SECONDS = 300
 SOURCE_WINDOWS = {
     "0800": (HK_DAILY_ROLE, MEMBERSHIP_ROLE),
@@ -519,6 +527,132 @@ def _yahoo_quote(us: str, start: str, end: str, *, fetch=_fetch_bytes) -> tuple[
     raise ValueError(_bounded(last or ValueError("MARKET_CONTEXT_ISSUER_QUOTE_UNAVAILABLE")))
 
 
+def _timed_context_session(role, day, scheduled, calendar):
+    if role == US_CLOSE_ROLE:
+        session = calendar.latest_completed("US", scheduled)
+        if session.close_at + US_CLOSE_BUFFER != scheduled:
+            raise ValueError("TIMED_CONTEXT_US_CLOSE_WINDOW_UNBOUND")
+        return session
+    if (role != ASIA_OPEN_ROLE or scheduled.strftime("%H:%M:%S") != "08:00:00"
+            or not any(calendar.session(market, day) for market in ("A", "HK_CONNECT"))):
+        raise ValueError("TIMED_CONTEXT_ASIA_OPEN_WINDOW_UNBOUND")
+    return None
+
+
+def _verify_timed_context(root, day, role, packet, digest, scheduled, cutoff, calendar):
+    captured = timestamp(packet.get("observed_at"), day)
+    if (packet.get("schema") != _TIMED_CONTEXT_SCHEMA or packet.get("fixture") is not False
+            or packet.get("calendar_sha256") != calendar.sha256
+            or timestamp(packet.get("scheduled_for"), day) != scheduled
+            or not scheduled <= captured <= cutoff or captured >= scheduled + CLAIM_WINDOW):
+        raise ValueError("TIMED_CONTEXT_CAPTURE_WINDOW_UNBOUND")
+    session = _timed_context_session(role, day, scheduled, calendar)
+    if session:
+        if packet.get("source_session") != session.date or aware_timestamp(packet.get("source_timestamp")) != session.close_at:
+            raise ValueError("TIMED_CONTEXT_US_SESSION_UNBOUND")
+        verified = _us_benchmarks(root, day, packet["us"], captured,
+            {"path": f"/native_inputs/{day}/staged/{digest}.json", "sha256": digest}, sealed_calendar=calendar)
+        if any(aware_timestamp(row["read_at"]) < scheduled for row in verified["rows"]):
+            raise ValueError("TIMED_CONTEXT_US_SOURCE_CAPTURE_PRECEDES_WINDOW")
+    else:
+        if packet.get("source_session") != day or set(packet["asia"]) != set(_ASIA_OPEN_SYMBOLS):
+            raise ValueError("TIMED_CONTEXT_JP_KR_SOURCE_UNBOUND")
+        rows = [_asia_quote(root, day, symbol, packet["asia"][symbol], captured) for symbol in _ASIA_OPEN_SYMBOLS]
+        times = [aware_timestamp(row["source_asof"]) for row in rows]
+        if min(times) < scheduled or max(times) != aware_timestamp(packet.get("source_timestamp")):
+            raise ValueError("TIMED_CONTEXT_JP_KR_SESSION_QUOTE_UNBOUND")
+
+
+def capture_timed_context(home: Path, role: str, scheduled: datetime, *, calendar: SessionCalendar,
+                          clock=_now, fetch=_fetch_bytes) -> dict:
+    """Capture one admitted slot through the existing public-source owner."""
+    scheduled = aware_timestamp(scheduled.isoformat())
+    day = scheduled.date().isoformat()
+    require_capture_home(home, day, roles=frozenset({role}))
+    session = _timed_context_session(role, day, scheduled, calendar)
+    begun = timestamp(_observed_at(day, clock), day)
+    if not scheduled <= begun < scheduled + CLAIM_WINDOW:
+        raise ValueError("TIMED_CONTEXT_CAPTURE_WINDOW_UNBOUND")
+    root = _staged_root(home, day)
+
+    def original(url, limit, host):
+        raw = fetch(url, limit, allowed={host})
+        recorded = _observed_at(day, clock)
+        name = _write_member(root, raw)
+        return {"path": name, "sha256": _h(raw), "recorded_at": recorded, "source_url": url}, raw
+
+    body = {"schema": _TIMED_CONTEXT_SCHEMA, "calendar_sha256": calendar.sha256,
+            "scheduled_for": scheduled.isoformat(), "source_session": session.date if session else day}
+    if session:
+        calendar_name = _write_member(root, calendar.raw)
+        calendar_ref = {"path": calendar_name, "sha256": calendar.sha256, "recorded_at": begun.isoformat(),
+                        "source_url": US_CALENDAR_URL, "session_close_at": session.close_at.isoformat()}
+        body["us"] = {"calendar": calendar_ref, "benchmarks": {
+            symbol: original(f"https://www.futunn.com/index/{symbol}-US", 1_200_000, "www.futunn.com")[0]
+            for symbol in (".DJI", ".SPX", ".IXIC")
+        }}
+        source_at = session.close_at
+    else:
+        host = "query1.finance.yahoo.com"
+        body["asia"] = {}
+        stamps = []
+        for symbol in _ASIA_OPEN_SYMBOLS:
+            ref, raw = original(f"https://{host}/v8/finance/chart/{symbol}?range=1d&interval=1d", 80_000, host)
+            body["asia"][symbol] = ref
+            stamps.append(datetime.fromtimestamp(json.loads(raw)["chart"]["result"][0]["meta"]["regularMarketTime"], ZONE))
+        source_at = max(stamps)
+    observed = _observed_at(day, clock)
+    raw = _member(role, day, body, observed, source_at.isoformat())
+    _verify_timed_context(root, day, role, json.loads(raw), _h(raw), scheduled, aware_timestamp(observed), calendar)
+    return stage_sources(home, day, {role: raw})
+
+
+def timed_context_ref(home: Path, role: str, scheduled: datetime, cutoff: datetime, *, calendar: SessionCalendar,
+                      expected: str | None = None) -> str | None:
+    """Resolve the exact staged owner packet, or revalidate an already bound ref."""
+    day = scheduled.date().isoformat()
+    require_capture_home(home, day, roles=frozenset({role}))
+    root = home / "data" / "native_inputs" / day / "staged"
+    if not root.is_dir():
+        return None
+    prefix = f"staged:{role}:{day}:"
+    if expected is not None:
+        reference = expected.removeprefix(prefix).split(":")
+        if not expected.startswith(prefix) or len(reference) != 2 or not all(SHA256.fullmatch(x) for x in reference):
+            raise ValueError("TIMED_CONTEXT_REFERENCE_UNBOUND")
+        pins = [reference[0]]
+    else:
+        pins = []
+        for checked, path in enumerate(root.iterdir(), start=1):
+            if checked > 512:
+                raise ValueError("TIMED_CONTEXT_INDEX_SEARCH_LIMIT")
+            if (path.suffix != ".json" or not SHA256.fullmatch(path.stem) or path.is_symlink()
+                    or not path.is_file() or path.stat().st_size > 64 * 1024):
+                continue
+            try:
+                index = json.loads(_read_local(root, path.name, path.stem))
+            except (OSError, ValueError):
+                continue
+            if (isinstance(index, dict) and index.get("schema") == STAGING_SCHEMA
+                    and index.get("capture_owner") == CAPTURE_OWNER and isinstance(index.get("sources"), dict)
+                    and set(index["sources"]) == {role}):
+                pins.append(path.stem)
+    if len(pins) > 1:
+        raise ValueError("TIMED_CONTEXT_OWNER_INDEX_AMBIGUOUS")
+    if not pins:
+        return None
+    roles = frozenset({role})
+    members, evidence = _staged(root, pins[0], day, cutoff, roles)
+    if evidence[role]["capture_owner"] != CAPTURE_OWNER:
+        raise ValueError("TIMED_CONTEXT_CAPTURE_OWNER_UNBOUND")
+    digest = evidence[role]["sha256"]
+    reference = f"{prefix}{pins[0]}:{digest}"
+    if expected is not None and reference != expected:
+        raise ValueError("TIMED_CONTEXT_REFERENCE_UNBOUND")
+    _verify_timed_context(root, day, role, json.loads(members[role]), digest, scheduled, cutoff, calendar)
+    return reference
+
+
 def capture_market_context(day: str, *, home: Path, clock=_now, fetch=_fetch_bytes,
                            calendar: SessionCalendar | None = None) -> dict:
     day = trade_date(day)
@@ -697,7 +831,8 @@ def main() -> int:
         print(json.dumps({"status": "CANNOT_CONFIRM", "reason": "SOURCE_CAPTURE_ARGUMENTS_INVALID"}))
         return 2
     day, window, home = trade_date(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
-    roles = SOURCE_WINDOWS.get(window)
+    timed_role = _TIMED_CONTEXT_WINDOWS.get(window)
+    roles = (timed_role,) if timed_role else SOURCE_WINDOWS.get(window)
     if roles is None:
         print(json.dumps({"status": "CANNOT_CONFIRM", "reason": "SOURCE_CAPTURE_WINDOW_UNKNOWN"}))
         return 2
@@ -705,6 +840,15 @@ def main() -> int:
     payloads, errors = {}, {}
     try:
         require_capture_home(home, day, roles=frozenset(roles))
+        if timed_role:
+            calendar = SessionCalendar.from_runtime()
+            now = timestamp(_observed_at(day, _now), day)
+            scheduled = (calendar.latest_completed("US", now).close_at + US_CLOSE_BUFFER).astimezone(ZONE) \
+                if timed_role == US_CLOSE_ROLE else timestamp(f"{day}T08:00:00+08:00", day)
+            if scheduled.date().isoformat() != day:
+                raise ValueError("TIMED_CONTEXT_EXECUTION_DAY_UNBOUND")
+            print(json.dumps(capture_timed_context(home, timed_role, scheduled, calendar=calendar), sort_keys=True))
+            return 0
         if HK_DAILY_ROLE in roles:
             try:
                 captured = capture_hk_daily(day, home=home)

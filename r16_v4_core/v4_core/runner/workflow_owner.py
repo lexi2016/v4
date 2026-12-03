@@ -1531,11 +1531,22 @@ class WorkflowOwner:
                 refs["materials"] = materials["publication_id"]
             else:
                 gaps.append("PREOPEN_MATERIALS_UNBOUND")
-            context = self.publications.read(day, WORKBENCH_KIND, CONTEXT_SLOT, publication_id=verified_asia) if verified_asia else None
-            if context and context["execution_mode"] == "NATURAL" and timestamp(context["observed_at"], day) <= scheduled:
-                refs["market_context"] = context["publication_id"]
+            if verified_asia and verified_asia.startswith("staged:"):
+                from v4_core.runner.native_source_capture import ASIA_OPEN_ROLE, timed_context_ref
+
+                asia_start = timestamp(f"{day}T08:00:00+08:00", day)
+                original = timed_context_ref(self.config.base_dir, ASIA_OPEN_ROLE, asia_start,
+                    scheduled, expected=verified_asia, calendar=calendar)
+                if original is None:
+                    raise ValueError("NATIVE_PREOPEN_TIMED_ASIA_CONTEXT_UNBOUND")
+                refs["jp_kr_context"] = original
             else:
-                gaps.append("PREOPEN_MARKET_CONTEXT_UNBOUND")
+                context = (self.publications.read(day, WORKBENCH_KIND, CONTEXT_SLOT, publication_id=verified_asia)
+                           if verified_asia else None)
+                if context and context["execution_mode"] == "NATURAL" and timestamp(context["observed_at"], day) <= scheduled:
+                    refs["market_context"] = context["publication_id"]
+                else:
+                    gaps.append("PREOPEN_MARKET_CONTEXT_UNBOUND")
             payload = {"schema": "v4.native_preopen_checkpoint.v1", "checkpoint": slot,
                        "trade_date": day, "calendar_sha256": calendar.sha256,
                        "source_sessions": active, "refs": refs, "lane_counts": counts,

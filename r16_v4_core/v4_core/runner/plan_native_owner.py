@@ -17,6 +17,7 @@ from v4_core.runner.native_capture import (
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.native_d1 import PREPARED_MODE, available_adjacent_sessions
 from v4_core.runner.native_market_context import _asia_quote, _us_benchmarks
+from v4_core.runner.native_source_capture import ASIA_OPEN_ROLE, US_CLOSE_ROLE, timed_context_ref
 from v4_core.runner.plan import CLAIM_WINDOW, SessionScope, beijing_time
 from v4_core.runner.plan_dispatch import SourceDecision, TaskContext, TaskResult
 from v4_core.runner.plan_dynamic_events import US_CLOSE_BUFFER
@@ -497,6 +498,10 @@ class NativePlanOwners:
                 or beijing_time(scheduled).date().isoformat() != day
                 or key != f"dynamic:us_close_verification:nyse-{session_day}"):
             raise ValueError("NATIVE_US_CLOSE_SESSION_UNBOUND")
+        if mode == "NATURAL":
+            timely = timed_context_ref(self.config.base_dir, US_CLOSE_ROLE, scheduled, now, calendar=self.calendar)
+            if timely:
+                return (timely,)
         self.require_scope(self.config, day, roles=frozenset({CONTEXT_ROLE}))
         owner = self.owner_factory(self.config)
         if mode == "RECOVERY":
@@ -691,6 +696,9 @@ class NativePlanOwners:
         return TaskResult(status, tuple(dict.fromkeys(refs)), "|".join(gaps)[:500])
 
     def _asia_context_refs(self, day, scheduled, observed):
+        timely = timed_context_ref(self.config.base_dir, ASIA_OPEN_ROLE, scheduled, observed, calendar=self.calendar)
+        if timely:
+            return (timely,)
         owner = self.owner_factory(self.config)
         self.require_scope(self.config, day, roles=frozenset({CONTEXT_ROLE}))
         snapshot = owner.publications.manifests.active()
@@ -738,7 +746,12 @@ class NativePlanOwners:
                     or attempt["status"] != "DONE"
                     or aware_timestamp(attempt["completed_at"]) > cutoff):
                 return None
-            product, composite = attempt["refs"]
+            refs = attempt["refs"]
+            if len(refs) == 1 and refs[0].startswith(f"staged:{ASIA_OPEN_ROLE}:{day}:"):
+                start = timestamp(event["spec"]["scheduled_for"], day)
+                return timed_context_ref(self.config.base_dir, ASIA_OPEN_ROLE, start,
+                    aware_timestamp(attempt["completed_at"]), expected=refs[0], calendar=self.calendar)
+            product, composite = refs
             prefix = f"native:workbench/{CONTEXT_SLOT}:{day}:"
             identifier = product.removeprefix(prefix)
             composite_id = composite.removeprefix("native:composite:")
@@ -789,6 +802,15 @@ class NativePlanOwners:
                 or row["spec"].get("condition_ref") != f"nyse-calendar:{self.calendar.sha256}:{session.date}"):
             return ()
         refs = tuple(attempt["refs"])
+        if len(refs) == 1 and refs[0].startswith(f"staged:{US_CLOSE_ROLE}:{day}:"):
+            if attempt["execution_mode"] != "NATURAL":
+                return ()
+            try:
+                retained = timed_context_ref(self.config.base_dir, US_CLOSE_ROLE, due,
+                    aware_timestamp(attempt["completed_at"]), expected=refs[0], calendar=self.calendar)
+            except (AttributeError, KeyError, OSError, TypeError, ValueError):
+                return ()
+            return (retained,) if retained else ()
         prefixes = (f"native:workbench/{CONTEXT_SLOT}:{day}:", "native:composite:")
         if len(refs) != len(prefixes) or not all(ref.startswith(prefix)
                 and SHA256.fullmatch(ref.removeprefix(prefix)) for ref, prefix in zip(refs, prefixes)):

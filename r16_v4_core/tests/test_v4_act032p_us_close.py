@@ -13,6 +13,7 @@ from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, KIND
 from v4_core.contracts.workflows import SAFE
 from v4_core.runner.native_capture import REAL_CAPTURE
 from v4_core.runner.native_market_context import _us_benchmarks
+from v4_core.runner.native_source_capture import US_CLOSE_ROLE, capture_timed_context
 from v4_core.runner.plan_dispatch import PlanDispatcher
 from v4_core.runner.plan_dynamic_events import CalendarPlanEvents
 from v4_core.runner.plan_ledger import PlanLedger, RecoveryInput
@@ -85,6 +86,36 @@ def setup(capture_home, calendar):
                             resolve_source=adapter.resolve_source, owners=adapter.tasks,
                             event_source=CalendarPlanEvents(calendar))
     return owner, ledger, times, worker
+
+
+def test_timed_native_us_archive_is_consumed_before_0830(capture_home, pinned_calendar):
+    owner, _, times, worker = setup(capture_home, pinned_calendar)
+    assert worker.tick()["events"][f"{DAY}/{KEY}"]["status"] == "WAITING_INPUT"
+    times[0] += timedelta(seconds=18)
+    close = pinned_calendar.session("US", SESSION).close_at
+    calls = []
+
+    def fetch(url, cap, *, allowed):
+        code = url.rsplit("/", 1)[1].removesuffix("-US")
+        assert (cap, allowed) == (1_200_000, {"www.futunn.com"})
+        calls.append(code)
+        stock = {"marketLabel": "US", "stockCode": code}
+        row = {**stock, "time": int(close.timestamp() * 1_000),
+               "priceNominal": "101", "priceLastClose": "100", "changeRatio": "1.00%"}
+        return "已收盘 window.__INITIAL_STATE__=".encode() + json_bytes(
+            {"stock_info": stock, "index_quote": {"indexQuotes": [row]}})
+
+    staged = capture_timed_context(capture_home, US_CLOSE_ROLE, START, calendar=pinned_calendar,
+                                   clock=lambda: times[0], fetch=fetch)
+    assert calls == [".DJI", ".SPX", ".IXIC"]
+    ref = f"staged:{US_CLOSE_ROLE}:{DAY}:{staged['pin']}:{staged['sources'][US_CLOSE_ROLE]}"
+    result = worker.tick()["events"][f"{DAY}/{KEY}"]
+    assert (result["status"], result["refs"]) == ("DONE", [ref])
+    assert owner.publications.read(DAY, KIND, CONTEXT_SLOT) is None
+    times[0] = datetime.fromisoformat(f"{DAY}T06:30:00+08:00")
+    worker.tick()
+    summary = owner.publications.read(DAY, "preopen", "0630")
+    assert summary["payload"]["refs"]["verified_us"] == [ref]
 
 
 def test_us_due_waits_for_actual_bound_source_and_only_verifies_read_only(capture_home, pinned_calendar):
