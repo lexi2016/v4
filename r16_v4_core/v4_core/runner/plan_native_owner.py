@@ -580,7 +580,8 @@ class NativePlanOwners:
         owner = self.owner_factory(self.config)
         outcome = owner.run_date(context.execution_date, asof=asof, mode=context.execution_mode,
                                  run_id=context.attempt_id, scheduled_for=context.scheduled_for,
-                                 roles=roles, derive_missing=False, defer_stage7_carry=context.task == "main_stage7")
+                                 roles=roles, derive_missing=False, defer_stage7_carry=context.task == "main_stage7",
+                                 report_hourly_partial=context.task == "hourly_research")
         kind, slot = role.split("/")
         matching = [item for item in outcome.get("publications", ()) if item.get("kind") == kind
                     and item.get("slot") == slot and item.get("run_id") == context.attempt_id

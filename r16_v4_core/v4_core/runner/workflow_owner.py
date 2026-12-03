@@ -1693,7 +1693,8 @@ class WorkflowOwner:
                  scheduled_for: datetime | None = None, roles: frozenset[str] | None = None,
                  executed_at: datetime | None = None, derive_missing: bool = False,
                  defer_stage7_carry: bool = False, a_daily_primary: bool = False,
-                 calendar: SessionCalendar | None = None, a_daily_require_managed: bool = False) -> dict:
+                 calendar: SessionCalendar | None = None, a_daily_require_managed: bool = False,
+                 report_hourly_partial: bool = False) -> dict:
         """Publish every result of one producer invocation through a single commit."""
         day = trade_date(day)
         try:
@@ -1701,7 +1702,8 @@ class WorkflowOwner:
                 result = self._run_date(day, asof=asof, mode=mode, run_id=run_id, scheduled_for=scheduled_for,
                                         roles=roles, executed_at=executed_at, derive_missing=derive_missing,
                                         defer_stage7_carry=defer_stage7_carry, a_daily_primary=a_daily_primary,
-                                        calendar=calendar, a_daily_require_managed=a_daily_require_managed)
+                                        calendar=calendar, a_daily_require_managed=a_daily_require_managed,
+                                        report_hourly_partial=report_hourly_partial)
         except DisplayReadbackFailure as exc:
             return {"trade_date": day, "status": "CANNOT_CONFIRM", "publications": [],
                     "cannot_confirm": {WORKBENCH_ROLE: bounded_error_reason(exc)}, **SAFE}
@@ -1714,7 +1716,7 @@ class WorkflowOwner:
                   scheduled_for: datetime | None, roles: frozenset[str] | None,
                   executed_at: datetime | None, derive_missing: bool, defer_stage7_carry: bool,
                   a_daily_primary: bool = False, calendar: SessionCalendar | None = None,
-                  a_daily_require_managed: bool = False) -> dict:
+                  a_daily_require_managed: bool = False, report_hourly_partial: bool = False) -> dict:
         day = trade_date(day)
         asof = timestamp(asof.isoformat(), day)
         if mode not in EXECUTION_MODES or (mode == "NATURAL" and (not run_id or scheduled_for is None)):
@@ -1806,7 +1808,7 @@ class WorkflowOwner:
                                           ("kind", "slot", "run_id", "publication_id", "input_sha256")})
                 if role == WORKBENCH_ROLE and record["payload"]["status"] == "PARTIAL":
                     gaps[role] = ",".join(record["payload"]["cannot_confirm"]) or "WORKBENCH_PARTIAL"
-                if kind == "research" and record["payload"]["status"] == "PARTIAL":
+                if report_hourly_partial and kind == "research" and record["payload"]["status"] == "PARTIAL":
                     gaps[role] = "NATIVE_HOURLY_ARCHIVE_PARTIAL"
             except DisplayReadbackFailure:
                 # Abort the transaction, including its staged pointer update.
