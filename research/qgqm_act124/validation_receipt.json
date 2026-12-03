@@ -1,0 +1,27 @@
+{
+  "task": "ACT-124",
+  "source_bundle_sha256": "6c8882c925b035dc9719b127db308f495273e143ba98e6935fcc3ffb1f1c35b4",
+  "status": "ISOLATED_SOP_ACCEPTED_LIVE_ACTIVATION_BLOCKED",
+  "SOP_passed": 6,
+  "SOP_total": 6,
+  "isolation": "synthetic fixtures and separate append-only bare Git receiver",
+  "reviewed_runner": {
+    "bytes": 49012,
+    "sha256": "73bb6474311320dfae0aafc950b3fb61ea87df132d99766219c8ea7e3f94796f"
+  },
+  "reviewed_tests": {
+    "bytes": 26090,
+    "sha256": "dda464d02e1855a3f3412b69fccbecdf3aba7c66424d14721e5910dce32c84ca"
+  },
+  "writer_evidence_sha256": "79f4f97927e66c6bb7d805aee374fcbb13f05089ead4706d05efcc7c1315cce0",
+  "independent_review": "ACT124_INDEPENDENT_SOP_PASS",
+  "readiness_for_activation": false,
+  "actual_T0": null,
+  "real_2024_plus_decoded_bytes": 0,
+  "minute_read": 0,
+  "FIT_THIS_ROUND": 0,
+  "FIT_CUMULATIVE": 291,
+  "RESEARCH_ONLY": true,
+  "production_allowed": false,
+  "orders_sent": false
+}
