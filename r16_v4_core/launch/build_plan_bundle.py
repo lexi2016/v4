@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -16,6 +16,14 @@ BASELINE_COUNT = 50
 SCHEMA = "v4.plan_candidate_bundle.v1"
 PROFILE = "v4.plan_candidate_operations.v1"
 PREOPEN_SCRIPT = "v4_core/runner/preopen_board_gate.cjs"
+FUTU_SCOPE = "pins/futu-stage-worker.json"
+CAPTURE_SCOPE = "pins/native-capture-roles.json"
+FUTU_WORKER = "v4_core/runner/futu_stage_worker.py"
+FUTU_SDK_ROOTS = frozenset({"futu", "pandas", "numpy", "numpy.libs", "pandas.libs", "simplejson",
+                           "google", "Crypto", "dateutil", "six.py"})
+FUTU_SDK_ANCHORS = frozenset({"futu/__init__.py", "pandas/__init__.py", "numpy/__init__.py",
+                             "simplejson/__init__.py", "google/protobuf/__init__.py", "Crypto/__init__.py",
+                             "dateutil/__init__.py", "six.py"})
 RESEARCH_MOUNT = "rollout/research-panel/"
 REPLACEMENTS = {
     RESEARCH_MOUNT + key: "apps/web/public/research-panel/" + key for key in (
@@ -57,6 +65,60 @@ def pinned(path: Path, digest: str) -> bytes:
     if not _SHA.fullmatch(digest) or sha(raw) != digest:
         raise ValueError("CANDIDATE_INPUT_SHA_MISMATCH")
     return raw
+
+
+def _scope_member(manifest, manifest_sha, schema):
+    if (manifest is None) != (manifest_sha is None):
+        raise ValueError("CANDIDATE_CAPTURE_POLICY_PIN_PAIR_REQUIRED")
+    if manifest is None:
+        return None, None
+    raw = pinned(manifest, manifest_sha)
+    value = json.loads(raw)
+    if (not isinstance(value, dict) or value.get("schema") != schema or value.get("production_switch") != "NO_GO"
+            or not isinstance(value.get("home"), str) or not Path(value["home"]).is_absolute()
+            or Path(value["home"]).resolve() != Path(value["home"])):
+        raise ValueError("CANDIDATE_CAPTURE_POLICY_UNBOUND")
+    return raw, value
+
+
+def _futu_worker_scope(policy, role_policy, members, protected, legacy):
+    worker = policy.get("worker")
+    sdk_value = policy.get("sdk_root")
+    if (not role_policy or role_policy["home"] != policy["home"] or worker != FUTU_WORKER or worker not in members
+            or any(not isinstance(policy.get(key), str) or not _SHA.fullmatch(policy[key])
+                   for key in ("python_sha256", "sandbox_sha256"))
+            or not isinstance(policy.get("python"), str) or not Path(policy["python"]).is_absolute()
+            or not isinstance(sdk_value, str)):
+        raise ValueError("CANDIDATE_FUTU_WORKER_SCOPE_UNBOUND")
+    sdk = Path(sdk_value)
+    if (sdk != Path(policy["home"]).parent / "futu-stage-sdk" or not sdk.is_dir() or sdk.resolve() != sdk
+            or any(sdk.is_relative_to(Path(p)) or Path(p).is_relative_to(sdk) for p in (*protected, *legacy))):
+        raise ValueError("CANDIDATE_FUTU_SDK_ROOT_UNBOUND")
+    scope, worker_roles, pins = role_policy.get("roles_by_date"), policy.get("stage_roles_by_date"), policy.get("sdk_files")
+    if (not isinstance(scope, dict) or not isinstance(worker_roles, dict) or not worker_roles
+            or any(not isinstance(roles, list) or not roles or not isinstance(scope.get(day), list)
+                   or any(not isinstance(role, str) or not role.startswith("stage/") or role not in scope[day]
+                          for role in roles) for day, roles in worker_roles.items())
+            or not isinstance(pins, dict) or not FUTU_SDK_ANCHORS <= pins.keys() or len(pins) > 8192):
+        raise ValueError("CANDIDATE_FUTU_WORKER_SCOPE_UNBOUND")
+    total_size = 0
+    for name, digest in pins.items():
+        relative = PurePosixPath(name)
+        if (not relative.parts or relative.is_absolute() or ".." in relative.parts or relative.as_posix() != name
+                or relative.parts[0] not in FUTU_SDK_ROOTS
+                or relative.parts[0] == "google" and (len(relative.parts) < 2 or relative.parts[1] != "protobuf"
+                                                       and relative.parts[1] != "_upb")
+                or not isinstance(digest, str) or not _SHA.fullmatch(digest)):
+            raise ValueError("CANDIDATE_FUTU_SDK_MEMBER_UNBOUND")
+        path = sdk / relative
+        if path.resolve() != path or not path.is_file():
+            raise ValueError("CANDIDATE_FUTU_SDK_MEMBER_UNBOUND")
+        total_size += path.stat().st_size
+        if total_size > 192 * 1024 * 1024:
+            raise ValueError("CANDIDATE_FUTU_SDK_SIZE_LIMIT")
+        with path.open("rb") as handle:
+            if file_digest(handle, "sha256").hexdigest() != digest:
+                raise ValueError("CANDIDATE_FUTU_SDK_SHA_MISMATCH")
 
 
 def _git(repo: Path, *args, input_bytes=None) -> bytes:
@@ -172,7 +234,9 @@ def build_bundle(repo: Path, commit: str, output: Path, *, archived_static: tupl
                  browser_runtime_sha256: str | None = None, scratch_api_manifest: Path | None = None,
                  scratch_api_sha256: str | None = None, api_runtime_dependency_manifest: Path | None = None,
                  api_runtime_dependency_sha256: str | None = None, live_api_manifest: Path | None = None,
-                 live_api_sha256: str | None = None, live_web_dist: Path | None = None) -> dict:
+                 live_api_sha256: str | None = None, live_web_dist: Path | None = None,
+                 native_capture_roles_manifest: Path | None = None, native_capture_roles_sha256: str | None = None,
+                 futu_stage_worker_manifest: Path | None = None, futu_stage_worker_sha256: str | None = None) -> dict:
     """Verify everything before creating a fresh candidate output directory."""
     if browser_runtime_manifest is not None or browser_runtime_sha256 is not None:
         raise ValueError("PREOPEN_CHROME_CRASHPAD_PROCESS_UNADMITTED")
@@ -234,6 +298,18 @@ def build_bundle(repo: Path, commit: str, output: Path, *, archived_static: tupl
                        "script_sha256": sha(release_members[PREOPEN_SCRIPT])}
     files = {**release_members, **static, "pins/032o-static.json": matrix_raw, "pins/calendar.json": calendar,
              "pins/dependencies.json": deps, "pins/protection.json": policy_raw, "pins/operations.json": ops_raw}
+    capture_raw, capture = _scope_member(native_capture_roles_manifest, native_capture_roles_sha256,
+                                          "v4.native_capture_roles.v1")
+    worker_raw, worker = _scope_member(futu_stage_worker_manifest, futu_stage_worker_sha256,
+                                        "v4.futu_stage_worker_policy.v1")
+    if capture_raw is not None:
+        home = Path(capture["home"])
+        if not ops["allow_natural_admitted_owner"] or any(home.is_relative_to(path) for path in unavailable):
+            raise ValueError("CANDIDATE_CAPTURE_POLICY_UNBOUND")
+        files[CAPTURE_SCOPE] = capture_raw
+    if worker_raw is not None:
+        _futu_worker_scope(worker, capture, release_members, protected, legacy)
+        files[FUTU_SCOPE] = worker_raw
     if (runtime_dependency_manifest is None) != (runtime_dependency_sha256 is None):
         raise ValueError("CANDIDATE_RUNTIME_DEPENDENCIES_PIN_PAIR_REQUIRED")
     runtime_role = "pins/runtime-dependencies.json"
@@ -301,6 +377,10 @@ def build_bundle(repo: Path, commit: str, output: Path, *, archived_static: tupl
         release["live_api"] = live_api_role
     if api_deps_role in files:
         release["api_runtime_dependency_manifest"] = api_deps_role
+    if CAPTURE_SCOPE in files:
+        release["native_capture_roles"] = CAPTURE_SCOPE
+    if FUTU_SCOPE in files:
+        release["futu_stage_worker"] = FUTU_SCOPE
     release_raw = json_bytes(release)
     output.mkdir(mode=0o700)
     for name, raw in sorted(files.items()):
@@ -334,6 +414,10 @@ def main():
     parser.add_argument("--live-api-manifest", type=Path)
     parser.add_argument("--live-api-sha256")
     parser.add_argument("--live-web-dist", type=Path)
+    parser.add_argument("--native-capture-roles-manifest", type=Path)
+    parser.add_argument("--native-capture-roles-sha256")
+    parser.add_argument("--futu-stage-worker-manifest", type=Path)
+    parser.add_argument("--futu-stage-worker-sha256")
     raw = vars(parser.parse_args())
     overlay = json.loads(member(raw.pop("overlay_pins").absolute()))
     roots = tuple((prefix, Path(root).absolute()) for prefix, root in

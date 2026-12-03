@@ -103,6 +103,45 @@ def inventory(bundle):
             for path in bundle.rglob("*") if path.is_file()}
 
 
+def test_stage_worker_and_native_roles_have_separate_exact_release_pins(tmp_path, bundle_input):
+    folder = tmp_path.resolve()
+    home = folder / "formal" / "home"
+    sdk = home.parent / "futu-stage-sdk"
+    sdk_pins = {}
+    for name in BUILDER["FUTU_SDK_ANCHORS"]:
+        path = sdk / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# isolated synthetic SDK member\n")
+        sdk_pins[name] = sha256(path.read_bytes()).hexdigest()
+    day, role = "2026-12-03", "stage/STAGE_0930_0935"
+    capture = {"schema": "v4.native_capture_roles.v1", "production_switch": "NO_GO", "home": str(home),
+               "roles_by_date": {day: [role, "pool/d1", "preopen/0850"]}}
+    worker = {"schema": "v4.futu_stage_worker_policy.v1", "production_switch": "NO_GO", "home": str(home),
+              "worker": BUILDER["FUTU_WORKER"], "stage_roles_by_date": {day: [role]},
+              "python": sys.executable, "python_sha256": "a" * 64, "sandbox_sha256": "b" * 64,
+              "sdk_root": str(sdk), "sdk_files": sdk_pins}
+    capfile, futufile = folder / "cap.json", folder / "futu.json"
+    inputs = {**bundle_input, "native_capture_roles_manifest": capfile, "native_capture_roles_sha256": wire(capfile, capture),
+              "futu_stage_worker_manifest": futufile, "futu_stage_worker_sha256": wire(futufile, worker)}
+    out = folder / "release-worker"
+    BUILDER["build_bundle"](output=out, **inputs)
+    release = json.loads((out / "release_manifest.json").read_bytes())
+    for role_key, name, packet in (("native_capture_roles", BUILDER["CAPTURE_SCOPE"], capture),
+                                   ("futu_stage_worker", BUILDER["FUTU_SCOPE"], worker)):
+        assert release[role_key] == name
+        assert release["files"][name] == sha256((out / name).read_bytes()).hexdigest()
+        assert json.loads((out / name).read_bytes()) == packet
+    malformed = {**worker, "stage_roles_by_date": {day: ["stage/STAGE_0935_0940"]}}
+    with pytest.raises(ValueError, match="CANDIDATE_FUTU_WORKER_SCOPE_UNBOUND"):
+        BUILDER["build_bundle"](output=folder / "ungranted", **{
+            **inputs, "futu_stage_worker_sha256": wire(futufile, malformed),
+        })
+    inputs["futu_stage_worker_sha256"] = wire(futufile, worker)
+    (sdk / "six.py").write_text("# changed after seal")
+    with pytest.raises(ValueError, match="CANDIDATE_FUTU_SDK_SHA_MISMATCH"):
+        BUILDER["build_bundle"](output=folder / "changed-sdk", **inputs)
+
+
 def test_build_is_reproducible_without_uncommitted_source_or_historical_patch(tmp_path, bundle_input):
     first, second = tmp_path.resolve() / "release-a", tmp_path.resolve() / "release-b"
     left = BUILDER["build_bundle"](output=first, **bundle_input)
