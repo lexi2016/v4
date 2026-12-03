@@ -136,7 +136,17 @@ def test_research_lane_combines_exact_archive_and_bound_zsxq_without_claiming_au
         earlier = client.get(f"{API}/research/lane", params={"research_date": COMPACT,
                                                             "publication_id": before_hour}).json()
     assert lane["research_date"] == COMPACT and lane["endpoint_mode"] == "EXACT"
-    assert lane["status"] == lane["daily_archive_status"] == "READY_WITH_DECLARED_GAPS"
+    assert lane["status"] == "READY"
+    assert lane["lane_status"] == lane["data_completeness"] == "PARTIAL"
+    assert lane["source_status"] == lane["daily_archive_status"] == "READY_WITH_DECLARED_GAPS"
+    assert lane["write_policy"] == "read_only" and lane["recommendation_status"] == "RESEARCH_ONLY"
+    assert all(lane[key] is False for key in SAFE) and "error" not in lane
+    assert all(isinstance(lane[key], list) for key in (
+        "stock_research_daily", "stock_research_timeline", "research_pool_bridge", "key_investment_messages"))
+    assert all(isinstance(lane[key], dict) for key in (
+        "research_quality_summary", "morning_news", "zsxq_hourly", "external_finance", "ai_news",
+        "news_workbench", "hourly_research"))
+    assert all(isinstance(gap, str) for gap in lane["cannot_confirm"])
     assert lane["daily_archive_binding"]["payload_sha256"] == day_product["publication_id"]
     assert lane["daily_archive_binding"]["authoritative"] is False
     assert lane["daily_archive_binding"]["coverage"]["ready_slots"] == 1
@@ -158,6 +168,7 @@ def test_research_lane_combines_exact_archive_and_bound_zsxq_without_claiming_au
         "1000:0", "1000:1", "1000:2", "hour-duplicate"}
     assert lane["machine_cards"][0]["source_publication_id"] == hour_product["publication_id"]
     assert lane["key_investment_messages"] == [] and lane["high_priority_status"]["registry"] == "MISSING"
+    assert "LANE_PERIPHERAL_NOT_MATERIALIZED:key_investment_messages" in lane["cannot_confirm"]
     assert "RESEARCH_FEED_ROW_NOT_BOUND_TO_DATE" in lane["cannot_confirm"]
     assert earlier["zsxq_hourly"]["topic_count"] == 1 and earlier["machine_cards"] == []
     assert "LANE_PERIPHERAL_NOT_MATERIALIZED:machine_cards" in earlier["cannot_confirm"]

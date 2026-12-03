@@ -163,21 +163,30 @@ class VerticalReads:
         zsxq = [dict(article) for article in payload.get("topics", timeline)
                 if str(article.get("source_type", "")).lower() == "zsxq"]
         native_archive = payload.get("native_daily_archive") is True
-        status = payload["status"] if native_archive else "LIVE_HOURLY" if known else "NOT_MATERIALIZED"
+        source_status = payload.get("status", "CANNOT_CONFIRM")
+        partial_archive = native_archive and source_status == "READY_WITH_DECLARED_GAPS"
+        # The shipped lane contract uses READY to mean a materialized payload.
+        # Keep archive authority and coverage in their own fields.
+        status = "READY" if native_archive else "LIVE_HOURLY" if known else "NOT_MATERIALIZED"
         daily = payload.get("daily_archive_binding") or publication.source_index.get("ALL/RESEARCH_DAILY_ARCHIVE")
         daily_status = daily.get("status", "READY") if daily else "NOT_MATERIALIZED"
         hourly_status = "LIVE_HOURLY" if slots else "NOT_MATERIALIZED"
+        messages = payload.get("key_investment_messages", [])
+        gaps = [*publication.gaps, *payload.get("cannot_confirm", [])]
+        if native_archive and not messages and payload["high_priority_status"]["status"] == "CANNOT_CONFIRM":
+            gaps.append("LANE_PERIPHERAL_NOT_MATERIALIZED:key_investment_messages")
         return project_report_roles({
             **self.metadata, "schema_version": "v3_5.research_lane.v1", "research_date": self.compact,
-            "status": status, "lane_status": status, "daily_archive_status": daily_status,
+            "status": status, "lane_status": "PARTIAL" if partial_archive else status, "daily_archive_status": daily_status,
             "daily_archive_binding": daily, "source_verified": known,
-            "data_completeness": payload.get("status", "CANNOT_CONFIRM"),
+            "data_completeness": "PARTIAL" if partial_archive else source_status,
+            **({"source_status": source_status} if native_archive else {}),
             "execution_mode": binding.get("execution_mode", "OWNER_LIVE_HOURLY") if known else None,
             "endpoint_mode": mode,
             **({} if known else {"reason": "RESEARCH_OWNER_PUBLICATION_UNAVAILABLE"}),
             "machine_cards": payload.get("machine_cards", []),
             "stock_research_daily": eligible, "stock_research_timeline": timeline, "research_pool_bridge": eligible,
-            "key_investment_messages": payload.get("key_investment_messages", []),
+            "key_investment_messages": messages,
             **({key: payload[key] for key in ("high_priority_status", "jyg_coverage")} if native_archive else {}),
             "external_finance": {"status": "CANNOT_CONFIRM"},
             "ai_news": {"status": "CANNOT_CONFIRM"},
@@ -189,14 +198,15 @@ class VerticalReads:
             "hourly_research": {"status": hourly_status, "latest_slot": slots[-1]["slot"] if slots else None,
                                 "slot_count": len(slots) if known else None,
                                 "source_binding": slots[-1] if slots else {}, "slots": slots},
-            "zsxq_hourly": {"status": status, "items": zsxq, "topic_count": len(zsxq) if known else None,
+            "zsxq_hourly": {"status": source_status if native_archive else status,
+                            "items": zsxq, "topic_count": len(zsxq) if known else None,
                             "item_count": len(zsxq) if known else None,
                             "slot_count": len(payload.get("zsxq_feed_slots", slots)) if known else None,
                             **({"source_scope": "EXACT_DAILY_ARCHIVE_WITH_BOUND_HOURLY_ZSXQ"} if native_archive else {})},
             "research_quality_summary": {"source_counts": payload.get("source_counts", {}),
                                          **({"source_count_basis": "DEDUPLICATED_SOURCE_ARTICLE",
                                               "archive_counts": daily["counts"]} if native_archive else {})},
-            "cannot_confirm": list(dict.fromkeys([*publication.gaps, *payload.get("cannot_confirm", [])])),
+            "cannot_confirm": list(dict.fromkeys(gaps)),
             "write_policy": "read_only", "recommendation_status": "RESEARCH_ONLY",
         })
 
