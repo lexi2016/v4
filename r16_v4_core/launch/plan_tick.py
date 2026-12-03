@@ -32,6 +32,8 @@ COMMIT_ENV = "V4_CANDIDATE_COMMIT_SHA"
 STATE_DIR = "plan_dry_run_state"
 _PREOPEN_SCRIPT = "v4_core/runner/preopen_board_gate.cjs"
 _BROWSER_RUNTIME = "pins/controlled-browser.json"
+_FUTU_WORKER_PIN = "pins/futu-stage-worker.json"
+_CAPTURE_ROLES_PIN = "pins/native-capture-roles.json"
 _DIRECT_CHROME_BLOCK_REASON = "PREOPEN_CHROME_CRASHPAD_PROCESS_UNADMITTED"
 _PREOPEN_BROWSER_GAPS = (
     "EXACT_SUBPROCESS_AND_SUPERVISED_KILL_CAPABILITY_UNBOUND",
@@ -107,9 +109,14 @@ def pin_release(root: Path, seal: str, commit: str) -> dict:
             raise ValueError("PLAN_RELEASE_MEMBER_OUT_OF_SCOPE")
         _content(path, digest)
     for role in ("scenario", "session_calendar", "operation_policy", "dependency_manifest",
-                 "runtime_dependency_manifest", "scratch_api", "live_api", "api_runtime_dependency_manifest"):
+                 "runtime_dependency_manifest", "scratch_api", "live_api", "api_runtime_dependency_manifest",
+                 "futu_stage_worker", "native_capture_roles"):
         if release.get(role) is not None and release[role] not in files:
             raise ValueError("PLAN_RELEASE_CONFIG_NOT_PINNED")
+    if (release.get("futu_stage_worker") not in (None, _FUTU_WORKER_PIN)
+            or release.get("native_capture_roles") not in (None, _CAPTURE_ROLES_PIN)
+            or release.get("futu_stage_worker") and not release.get("native_capture_roles")):
+        raise ValueError("PLAN_NATIVE_CAPTURE_CAPABILITY_UNBOUND")
     # A controlled capability cannot be incorporated into a natural attempt.
     capability = release.get("preopen_browser_capability")
     expected = {"status": "BLOCKED", "script": _PREOPEN_SCRIPT, "script_sha256": files.get(_PREOPEN_SCRIPT)}
@@ -134,12 +141,24 @@ def _sealed_operations(root: Path, release: dict) -> dict:
 
 
 def _admitted_home(root: Path, release: dict, *, natural: bool) -> Path:
-    if root.name != "runtime_source" or root.parent.name != "rollout":
+    candidates = Path.home() / "Library/Application Support/com.lexi.v4.local/candidates"
+    role = release.get("native_capture_roles") if natural else None
+    if root.name != "runtime_source":
         raise ValueError("PLAN_ADMITTED_OWNER_WORKSPACE_LAYOUT_INVALID")
-    home = root.parent.parent / ("plan_natural_admitted_home" if natural else "plan_candidate_home")
+    if root.parent.name == "rollout":
+        home = root.parent.parent / ("plan_natural_admitted_home" if natural else "plan_candidate_home")
+    elif role and root.parent.parent == candidates:
+        home = root.parent / "home"
+    else:
+        raise ValueError("PLAN_ADMITTED_OWNER_WORKSPACE_LAYOUT_INVALID")
     protected = frozenset(Path(value) for value in release["protected_roots"])
     if home.resolve() != home or not home.is_dir() or _within(home, protected):
         raise ValueError("PLAN_ADMITTED_OWNER_HOME_UNBOUND")
+    if role:
+        policy = json.loads(_content(_bound_member(root, role), release["files"][role]))
+        if (not isinstance(policy, dict) or policy.get("schema") != "v4.native_capture_roles.v1"
+                or policy.get("production_switch") != "NO_GO" or policy.get("home") != str(home)):
+            raise ValueError("PLAN_ADMITTED_OWNER_HOME_UNBOUND")
     return home
 
 
@@ -238,7 +257,12 @@ def _connection_class(args: tuple) -> str:
 
 def install_fence(root: Path, release: dict, *, writable_state: Path | None = None,
                   runtime: tuple[Path | None, dict] = (None, {}), api_db: Path | None = None,
-                  api_listener: tuple[str, int] | None = None) -> Callable[[], dict]:
+                  api_listener: tuple[str, int] | None = None,
+                  allow_futu_stage_worker: bool = False) -> Callable[[], dict]:
+    if allow_futu_stage_worker and (writable_state is None or api_db is not None
+                                    or release.get("futu_stage_worker") != _FUTU_WORKER_PIN
+                                    or release.get("native_capture_roles") != _CAPTURE_ROLES_PIN):
+        raise ValueError("PLAN_STAGE_WORKER_NOT_ADMITTED")
     state = writable_state if writable_state is not None else root / STATE_DIR
     legacy = frozenset(Path(value) for value in release["legacy_paths"])
     protected = frozenset(Path(value) for value in release["protected_roots"])
@@ -247,6 +271,7 @@ def install_fence(root: Path, release: dict, *, writable_state: Path | None = No
     audit_lock = Lock()
     denials_by_event = Counter()
     connect_denials_by_target = Counter()
+    stage_worker_authorizations = Counter()
     marker = object()
     installed = False
 
@@ -265,6 +290,9 @@ def install_fence(root: Path, release: dict, *, writable_state: Path | None = No
         nonlocal installed
         if event == "v4.plan.audit_fence_probe" and args == (marker,):
             installed = True
+        if (allow_futu_stage_worker and event == "v4.plan.futu_stage_worker_probe"
+                and len(args) == 1 and type(args[0]) is list and not args[0]):
+            args[0].append(True)
         if api_db is not None:
             # Native file/network restrictions are already installed by this listener role.
             if event == "sqlite3.connect" and args in {(str(api_db),), (api_db,)}:
@@ -285,6 +313,14 @@ def install_fence(root: Path, release: dict, *, writable_state: Path | None = No
                         return
                 except OSError:
                     pass
+        if (allow_futu_stage_worker
+                and (event in {"subprocess.Popen", "os.kill", "os.killpg"}
+                     or (event == "open" and args[0] == "/dev/null"))):
+            module = sys.modules.get("v4_core.runner.native_capture")
+            if module is not None and module.futu_stage_worker_audit_allowed(event, args):
+                with audit_lock:
+                    stage_worker_authorizations[event] += 1
+                return
         if (event.startswith(("socket.", "subprocess.", "ctypes.", "sqlite3.connect", "os.exec"))
                 or event in {"os.system", "os.posix_spawn", "os.fork", "os.forkpty", "os.kill", "os.killpg"}):
             with audit_lock:
@@ -317,6 +353,8 @@ def install_fence(root: Path, release: dict, *, writable_state: Path | None = No
         with audit_lock:
             return {"status": "OBSERVED", "boundary": "CPYTHON_PRE_SYSCALL_AUDIT_ONLY",
                     "denied_attempts": sum(denials_by_event.values()), "denials_by_method": dict(denials_by_event),
+                    **({"futu_stage_worker_authorized_events": dict(stage_worker_authorizations)}
+                       if allow_futu_stage_worker else {}),
                     "connect_denials_by_target": dict(connect_denials_by_target),
                     "completions_of_denied_attempts": 0}
 
@@ -643,11 +681,20 @@ def main() -> None:
         return
     if release["schema"] == BUNDLE_SCHEMA and runtime[0] is None:
         raise ValueError("PLAN_RUNTIME_DEPENDENCIES_PIN_REQUIRED")
-    audit_snapshot = install_fence(root, release, writable_state=home, runtime=runtime)
+    audit_snapshot = install_fence(root, release, writable_state=home, runtime=runtime,
+                                   allow_futu_stage_worker=bool(
+                                       natural and args.action == "daemon" and release.get("futu_stage_worker")))
     from v4_core.runner.plan import beijing_time, fixed_windows
     from v4_core.runner.plan_dispatch import PlanDispatcher, PlanWorkers, SourceDecision, TaskResult
     from v4_core.runner.plan_dynamic_events import CalendarPlanEvents
     from v4_core.runner.plan_ledger import PlanLedger
+
+    calendar_store = None
+    if name := release.get("session_calendar"):
+        from v4_core.contracts.session_calendar import SessionCalendar
+        calendar = _bound_member(root, name)
+        calendar_store = SessionCalendar.load(calendar, release["files"][name],
+                                               require_v2=args.owner_mode != "synthetic")
 
     if args.action == "render-plist":
         sys.stdout.buffer.write(render_recurring_plist(root, seal=seal, commit=commit,
@@ -658,13 +705,9 @@ def main() -> None:
     scenario = {}
     if name := release.get("scenario"):
         scenario = json.loads(_content(_bound_member(root, name), release["files"][name]))
-    calendar_store = None
-    if name := release.get("session_calendar"):
-        from v4_core.contracts.session_calendar import SessionCalendar
-        calendar = _bound_member(root, name)
-        calendar_store = SessionCalendar.load(calendar, release["files"][name])
+    if calendar_store is not None:
         os.environ["V4_NATIVE_SESSION_CALENDAR"] = str(calendar)
-        os.environ["V4_NATIVE_SESSION_CALENDAR_SHA256"] = release["files"][name]
+        os.environ["V4_NATIVE_SESSION_CALENDAR_SHA256"] = release["files"][release["session_calendar"]]
     if args.action == "inventory":
         print(json.dumps(_inventory(root, calendar_store, release), sort_keys=True))
         return

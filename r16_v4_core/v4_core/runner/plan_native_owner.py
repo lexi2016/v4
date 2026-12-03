@@ -13,7 +13,7 @@ from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, HK_DAILY_ROL
 from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, timestamp
 from v4_core.runner.native_capture import (
     bounded_error_reason, collect_native_inputs, collect_window_inputs, d1_preparation_cutoff,
-    replay_asof, role_cutoff, window_staged_pin,
+    futu_stage_role, futu_stage_worker_runtime_ready, replay_asof, role_cutoff, window_staged_pin,
 )
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.native_d1 import PREPARED_MODE, available_adjacent_sessions
@@ -55,7 +55,7 @@ def _product_run(attempt: str, role: str) -> str:
 
 
 class NativePlanOwners:
-    """Use signed existing inputs. There is no SDK, off-date, or fallback discovery here."""
+    """Admit signed owner inputs and request the sealed stage collector in its exact window."""
 
     def __init__(self, config: V4Config, *, calendar: SessionCalendar, clock: Callable[[], datetime],
                  owner_factory=WorkflowOwner, admit=collect_window_inputs, require_scope=require_capture_config,
@@ -436,10 +436,10 @@ class NativePlanOwners:
         if mode == "RECOVERY" and digest != (context.recovery_input or {}).get("source_sha256"):
             raise ValueError("NATIVE_DOMAIN_RECOVERY_SOURCE_PIN_MISMATCH")
         run = _product_run(context.attempt_id, role)
-        kwargs = {}
+        kwargs = {"calendar": self.calendar} if role in {WORKBENCH_ROLE, HK_DAILY_ROLE, CONTEXT_ROLE} else {}
         if role == WORKBENCH_ROLE:
-            kwargs = {"a_daily_primary": context.task == "a_daily_primary", "calendar": self.calendar,
-                      "a_daily_require_managed": self.formal_a_daily}
+            kwargs.update(a_daily_primary=context.task == "a_daily_primary",
+                          a_daily_require_managed=self.formal_a_daily)
         result = owner.run_date(day, asof=asof, mode=mode, scheduled_for=start, run_id=run,
                                 roles=roles, derive_missing=derived, **kwargs)
         published_role = _MEMBERSHIP if role == _LATE_MEMBERSHIP else role
@@ -541,13 +541,29 @@ class NativePlanOwners:
                 return TaskResult("FAILED", reason=bounded_error_reason(exc))
         asof = (replay_asof(context.execution_date, executed) if context.execution_mode == "RECOVERY"
                 else timestamp(executed.isoformat(), context.execution_date))
-        intake = self.admit(self.config, context.scheduled_for, asof, requested_roles=roles)
+        stage_options = {}
+        if (is_stage and context.execution_mode == "NATURAL" and futu_stage_role(context.scheduled_for) == role
+                and futu_stage_worker_runtime_ready()):
+            markets = set()
+            for scope in context.session_scopes:
+                if scope.source_session != context.execution_date or scope.observation_date != context.execution_date:
+                    continue
+                if scope.market not in {"A", "HK_CONNECT"}:
+                    continue
+                session = self.calendar.session(scope.market, context.execution_date)
+                if session and session.open_at <= context.scheduled_for <= session.close_at:
+                    markets.add("HK" if scope.market == "HK_CONNECT" else scope.market)
+            if markets:
+                stage_options = {"futu_stage_clock": self.clock, "futu_stage_markets": frozenset(markets)}
+        intake = self.admit(self.config, context.scheduled_for, asof, requested_roles=roles, **stage_options)
         receipt = intake.get("sources", {}).get(role) if intake.get("new_capture_verified") is True else None
         if not receipt:
             return TaskResult("FAILED", reason=intake.get("reason", "NATIVE_PLAN_EXACT_INPUT_MISSING"))
         source_sha = receipt.get("sha256")
         if not isinstance(source_sha, str) or not SHA256.fullmatch(source_sha):
             return TaskResult("FAILED", reason="NATIVE_PLAN_EXACT_INPUT_SHA_INVALID")
+        if stage_options and intake.get("exported_at") is not None:
+            asof = timestamp(intake["exported_at"], context.execution_date)
         if (context.execution_mode == "RECOVERY"
                 and source_sha != (context.recovery_input or {}).get("source_sha256")):
             return TaskResult("FAILED", reason="NATIVE_PLAN_RECOVERY_INPUT_SHA_MISMATCH")

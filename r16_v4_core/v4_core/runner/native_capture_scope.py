@@ -10,12 +10,30 @@ import stat
 
 from v4_core.config import V4Config
 from v4_core.contracts.publication import trade_date
+from v4_core.contracts.workbench import CONTEXT_ROLE, HK_DAILY_ROLE, ROLE as WORKBENCH_ROLE
+from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, STAGE_CLOCKS
 
 MARKER_NAME = ".v4-native-capture-scope.json"
 MARKER_SCHEMA = "v4.native_capture_scope.v1"
 PURPOSE = "ISOLATED_NATIVE_CAPTURE"
 _LIVE_RELEASE = Path("Library/Application Support/com.lexi.v4.local/candidates/v4-core-act032p-live-20261202")
 _LIVE_API_PIN = "pins/live-api.json"
+FUTU_WORKER_POLICY_PIN = "pins/futu-stage-worker.json"
+FUTU_WORKER_POLICY_SCHEMA = "v4.futu_stage_worker_policy.v1"
+FUTU_WORKER_MEMBER = "v4_core/runner/futu_stage_worker.py"
+_CONTINUOUS_STAGE_ROLES = frozenset(f"stage/{key}" for key in STAGE_CLOCKS if key != "STAGE_0925")
+NATIVE_CAPTURE_ROLES_PIN = "pins/native-capture-roles.json"
+NATIVE_CAPTURE_ROLES_SCHEMA = "v4.native_capture_roles.v1"
+_FORMAL_ROLES = frozenset({
+    *(f"stage/{key}" for key in STAGE_CLOCKS),
+    *(f"research/{slot}" for slot in HOURLY_RESEARCH_SLOTS),
+    *(f"preopen/{slot}" for slot in ("0100", "0200", "0630", "0700", "0810", "0850")),
+    *(f"review/{slot}" for slot in ("0925", "0935", "1000", "1130", "1400", "1500", "close")),
+    "pool/d1", "pool/d1_stage7", "stocks/exact", "manager/0925", "manager/0940", "manager/1630",
+    "announcements/exact", "announcements/connect-membership", "announcements/connect-membership-late",
+    "manager/workbench-research", "workbench/context-us-close", "workbench/context-asia-open",
+    WORKBENCH_ROLE, CONTEXT_ROLE, HK_DAILY_ROLE,
+})
 _LIVE_RESEARCH_ROLES = frozenset(f"research/{slot}" for slot in (
     "0900", "1000", "1100", "1200", "1300", "1400", "1500", "1530",
     "1700", "1800", "1900", "2000", "2100", "2200", "2300",
@@ -68,13 +86,57 @@ def _pinned_live_file(path: Path, expected: str | None) -> bytes:
     return raw
 
 
+def pinned_futu_stage_policy(root: Path, release: dict, home: Path, commit: str) -> dict:
+    files = release.get("files")
+    if (release.get("schema") != "v4.plan_candidate_bundle.v1"
+            or release.get("track") != "r21_isolated_readonly_18874"
+            or release.get("futu_stage_worker") != FUTU_WORKER_POLICY_PIN
+            or release.get("candidate_commit_sha") != commit or not re.fullmatch(r"[a-f0-9]{40}", commit)
+            or release.get("production_switch") != "NO_GO" or release.get("RESEARCH_ONLY") is not True
+            or any(release.get(key) is not False for key in ("production_allowed", "buy_gate_updated", "orders_sent"))
+            or not isinstance(files, dict)):
+        raise ValueError("FUTU_STAGE_WORKER_CAPABILITY_UNBOUND")
+    policy = json.loads(_pinned_live_file(root / FUTU_WORKER_POLICY_PIN, files.get(FUTU_WORKER_POLICY_PIN)))
+    fields = {"schema", "worker", "home", "production_switch", "python", "python_sha256",
+              "sandbox_sha256", "sdk_root", "sdk_files", "stage_roles_by_date"}
+    if (not isinstance(policy, dict) or policy.keys() != fields
+            or policy["schema"] != FUTU_WORKER_POLICY_SCHEMA or policy["worker"] != FUTU_WORKER_MEMBER
+            or policy["home"] != str(home) or home.resolve() != home or policy["production_switch"] != "NO_GO"):
+        raise ValueError("FUTU_STAGE_WORKER_POLICY_UNBOUND")
+    windows = policy["stage_roles_by_date"]
+    if (not isinstance(windows, dict) or not 1 <= len(windows) <= 14
+            or any(trade_date(day) != day or not isinstance(roles, list) or not roles
+                   or any(not isinstance(role, str) or role not in _CONTINUOUS_STAGE_ROLES for role in roles)
+                   or len(set(roles)) != len(roles) for day, roles in windows.items())):
+        raise ValueError("FUTU_STAGE_WORKER_ROLE_POLICY_INVALID")
+    return policy
+
+
+def pinned_capture_roles(root: Path, release: dict, home: Path) -> dict:
+    if release.get("native_capture_roles") != NATIVE_CAPTURE_ROLES_PIN:
+        raise ValueError("CAPTURE_LIVE_ROLE_POLICY_UNBOUND")
+    policy = json.loads(_pinned_live_file(root / NATIVE_CAPTURE_ROLES_PIN,
+                                       release["files"].get(NATIVE_CAPTURE_ROLES_PIN)))
+    if (not isinstance(policy, dict) or policy.keys() != {"schema", "home", "production_switch", "roles_by_date"}
+            or policy["schema"] != NATIVE_CAPTURE_ROLES_SCHEMA or policy["home"] != str(home)
+            or policy["production_switch"] != "NO_GO"):
+        raise ValueError("CAPTURE_LIVE_ROLE_POLICY_UNBOUND")
+    grants = policy["roles_by_date"]
+    if (not isinstance(grants, dict) or not 1 <= len(grants) <= 14
+            or any(trade_date(day) != day or not isinstance(roles, list) or not roles
+                   or any(not isinstance(role, str) or role not in _FORMAL_ROLES for role in roles)
+                   or len(set(roles)) != len(roles) for day, roles in grants.items())):
+        raise ValueError("CAPTURE_LIVE_ROLE_POLICY_INVALID")
+    return grants
+
+
 def _live_capture_workspace(home: Path, day: str, roles: frozenset[str]) -> Path | None:
-    workspace = Path.home() / _LIVE_RELEASE
-    checkout = workspace / "runtime_source"
-    if Path(__file__).resolve() != checkout / "v4_core/runner/native_capture_scope.py":
+    old_workspace = Path.home() / _LIVE_RELEASE
+    checkout = Path(__file__).resolve().parents[2]
+    workspace = checkout.parent
+    if checkout.name != "runtime_source" or workspace.parent != old_workspace.parent:
         return None
-    allowed = roles == {"pool/d1"} or (bool(roles) and roles <= _LIVE_RESEARCH_ROLES)
-    if home != workspace / "home" or day != "2026-12-03" or not allowed:
+    if home != workspace / "home":
         raise ValueError("CAPTURE_LIVE_ROLE_SCOPE_UNAUTHORIZED")
     for path in (workspace, checkout, checkout / "pins"):
         _path_kind(path, directory=True, required=True)
@@ -95,6 +157,12 @@ def _live_capture_workspace(home: Path, day: str, roles: frozenset[str]) -> Path
         raise ValueError("CAPTURE_LIVE_API_BINDING_INVALID")
     for name in _LIVE_OWNER_FILES:
         _pinned_live_file(checkout / name, pins.get(name))
+    old_grant = (workspace == old_workspace and day == "2026-12-03"
+                 and (roles == {"pool/d1"} or bool(roles) and roles <= _LIVE_RESEARCH_ROLES))
+    if not old_grant:
+        grants = pinned_capture_roles(checkout, release, home) if release.get("native_capture_roles") else {}
+        if day not in grants or not roles <= frozenset(grants[day]):
+            raise ValueError("CAPTURE_LIVE_ROLE_SCOPE_UNAUTHORIZED")
     return workspace
 
 

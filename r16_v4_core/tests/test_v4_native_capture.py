@@ -137,7 +137,7 @@ reply = {
 }
 Path('reply.json').write_text(json.dumps(reply))
 """)
-    monkeypatch.setattr(native_capture, "_stage_worker_binding", lambda: (
+    monkeypatch.setattr(native_capture, "_stage_worker_binding", lambda _cfg, _request: (
         release, worker, Path(sys.executable).resolve(), Path("/usr/bin/sandbox-exec"),
         sdk, (tmp_path.resolve() / "protected",), (), "a" * 64,
     ))

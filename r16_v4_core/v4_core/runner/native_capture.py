@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from hashlib import file_digest, sha256
 import json
@@ -11,7 +13,6 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
-from shutil import rmtree
 import signal
 import stat
 import subprocess
@@ -26,7 +27,7 @@ from v4_core.contracts.session_calendar import SessionCalendar
 from v4_core.contracts.workbench import ROLE as WORKBENCH_ROLE
 from v4_core.contracts.workflows import SAFE, SHA256, STAGE_CLOCKS, ZONE, aware_timestamp, safe_record, timestamp
 from v4_core.runner.native_d1 import PREPARED_MODE, SOURCE_SCHEMA, prior_session, stage7_supplement
-from v4_core.runner.native_capture_scope import require_capture_config
+from v4_core.runner.native_capture_scope import pinned_capture_roles, pinned_futu_stage_policy, require_capture_config
 from v4_core.runner.state import WriterBusy, json_bytes, publish_bytes, writer_lease
 
 STAGING_SCHEMA = "v4.native_capture_staging.v1"
@@ -48,10 +49,47 @@ OWNER = re.compile(r"[A-Za-z0-9._-]{1,80}\Z")
 _FUTU_STAGE_ACTIVE = Event()
 _FUTU_STAGE_LOCK = Lock()
 _FUTU_WORKER_MEMBER = "v4_core/runner/futu_stage_worker.py"
-_FUTU_WORKER_POLICY = "v4.futu_stage_worker_policy.v1"
 _FUTU_WORKER_WIRE = "v4.futu_stage_worker_wire.v1"
 _FUTU_WORKER_CLEANUP_SECONDS = 1.0
 _FUTU_WORKER_ROOT_LIMIT = 192 * 1024 * 1024
+
+
+@dataclass
+class _StageChild:
+    argv: tuple[str, ...]
+    cwd: Path
+    env: dict
+    pid: int | None = None
+    launched: bool = False
+    opened_null: bool = False
+
+
+_ACTIVE_STAGE_CHILD = ContextVar("_ACTIVE_STAGE_CHILD", default=None)
+
+
+def futu_stage_worker_runtime_ready() -> bool:
+    admitted = []
+    sys.audit("v4.plan.futu_stage_worker_probe", admitted)
+    return bool(admitted)
+
+
+def futu_stage_worker_audit_allowed(event: str, args: tuple) -> bool:
+    """Recognize only the approved stage launch and its own emergency cleanup."""
+    child = _ACTIVE_STAGE_CHILD.get()
+    if child is None:
+        return False
+    if (event == "open" and not child.launched and not child.opened_null
+            and args == ("/dev/null", None, os.O_RDWR | os.O_CLOEXEC)):
+        child.opened_null = True
+        return True
+    if event == "subprocess.Popen" and not child.launched and len(args) == 4:
+        executable, argv, cwd, env = args
+        if (executable == child.argv[0] and isinstance(argv, (list, tuple)) and tuple(argv) == child.argv
+                and cwd in (child.cwd, str(child.cwd)) and env == child.env):
+            child.launched = True
+            return True
+    return (event in {"os.kill", "os.killpg"} and child.launched and child.pid is not None
+            and args == (child.pid, signal.SIGKILL))
 
 
 def _now() -> datetime:
@@ -320,6 +358,8 @@ def _wait_stage_child(argv, raw, *, cwd: Path, env: dict, budget: float) -> tupl
     started = monotonic()
     proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             cwd=cwd, env=env, close_fds=True, start_new_session=True)
+    if (child := _ACTIVE_STAGE_CHILD.get()) is not None:
+        child.pid = proc.pid
     timed_out = False
     try:
         proc.communicate(input=raw, timeout=max(0.0, budget - (monotonic() - started)))
@@ -361,7 +401,7 @@ def _file_sha(path: Path) -> str:
 
 def _worker_tree(root: Path, pins: dict) -> None:
     if (not root.is_absolute() or root.resolve() != root or not root.is_dir()
-            or not isinstance(pins, dict) or not pins):
+            or not isinstance(pins, dict) or not 1 <= len(pins) <= 8192):
         raise ValueError("FUTU_STAGE_WORKER_DEPENDENCY_ROOT_UNBOUND")
     actual, size = set(), 0
     for path in root.rglob("*"):
@@ -378,21 +418,21 @@ def _worker_tree(root: Path, pins: dict) -> None:
         raise ValueError("FUTU_STAGE_WORKER_DEPENDENCY_CLOSURE_MISMATCH")
 
 
-def _stage_worker_binding():
+def _stage_worker_binding(cfg, request):
     root = Path(__file__).resolve().parents[2]
     seal = os.environ.get("V4_RELEASE_MANIFEST_SHA256", "")
     commit = os.environ.get("V4_CANDIDATE_COMMIT_SHA", "")
-    if sys.platform != "darwin" or not SHA256.fullmatch(seal) or not re.fullmatch(r"[a-f0-9]{40}", commit):
+    if (sys.platform != "darwin" or not futu_stage_worker_runtime_ready()
+            or not SHA256.fullmatch(seal) or not re.fullmatch(r"[a-f0-9]{40}", commit)):
         raise ValueError("FUTU_STAGE_WORKER_CAPABILITY_UNBOUND")
     release = _object(_read_local(root, "release_manifest.json", seal))
-    role = release.get("futu_stage_worker")
-    if (release.get("candidate_commit_sha") != commit or not safe_record(release)
-            or release.get("production_switch") != "NO_GO" or role != "pins/futu-stage-worker.json"):
-        raise ValueError("FUTU_STAGE_WORKER_CAPABILITY_UNBOUND")
-    files = _object(release.get("files"))
-    policy = _object(_read_local(root, role, files[role]))
-    if policy.get("schema") != _FUTU_WORKER_POLICY or policy.get("worker") != _FUTU_WORKER_MEMBER:
-        raise ValueError("FUTU_STAGE_WORKER_POLICY_UNBOUND")
+    policy = pinned_futu_stage_policy(root, release, cfg.base_dir, commit)
+    day, stage = trade_date(request.get("day")), request.get("role")
+    if (stage not in policy["stage_roles_by_date"].get(day, [])
+            or stage not in pinned_capture_roles(root, release, cfg.base_dir).get(day, [])
+            or timestamp(request.get("scheduled_for"), day) != role_cutoff(day, stage)):
+        raise ValueError("FUTU_STAGE_WORKER_ROLE_UNBOUND")
+    files = release["files"]
     executable = Path(sys.executable).resolve()
     sandbox = Path("/usr/bin/sandbox-exec")
     worker = root / _FUTU_WORKER_MEMBER
@@ -404,7 +444,7 @@ def _stage_worker_binding():
     sdk = Path(policy["sdk_root"])
     protected = tuple(Path(path) for path in release["protected_roots"])
     legacy = tuple(Path(path) for path in release["legacy_paths"])
-    if (len(set(legacy)) != 41 or not protected
+    if (sdk != cfg.base_dir.parent / "futu-stage-sdk" or len(set(legacy)) != 41 or not protected
             or any(not p.is_absolute() or p.resolve() != p for p in (*protected, *legacy))
             or any(sdk.is_relative_to(p) or p.is_relative_to(sdk) for p in protected)
             or any(p.is_relative_to(sdk) for p in legacy)):
@@ -417,7 +457,7 @@ def _stage_worker_binding():
 
 def _sealed_stage_pull(cfg, request, budget):
     deadline = monotonic() + budget
-    root, worker, executable, sandbox, sdk, protected, legacy, seal = _stage_worker_binding()
+    root, worker, executable, sandbox, sdk, protected, legacy, seal = _stage_worker_binding(cfg, request)
     gate = cfg.data_dir / "futu_stage_acquisition"
     lock, marker = gate / ".r16-writer.lock", gate / "unreaped.json"
     if (any(path.resolve() != path for path in (gate, lock, marker))
@@ -436,7 +476,16 @@ def _sealed_stage_pull(cfg, request, budget):
             zone_root = Path("/usr/share/zoneinfo").resolve()
             if python_root == Path("/") or zone_root == Path("/"):
                 raise ValueError("FUTU_STAGE_WORKER_SYSTEM_SCOPE_UNBOUND")
-            admitted = " ".join(subpath(path) for path in (root, sdk, work, python_root, zone_root))
+            # Seatbelt blocks following the system timezone selector symlink.
+            for name in ("Asia/Shanghai", "Asia/Hong_Kong", "America/New_York", "UTC", "Etc/UTC"):
+                source = (zone_root / name).resolve()
+                if (not source.is_relative_to(zone_root) or not source.is_file()
+                        or source.stat().st_size > 64 * 1024):
+                    raise ValueError("FUTU_STAGE_WORKER_TIMEZONE_UNBOUND")
+                target = work / "zoneinfo" / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(source.read_bytes())
+            admitted = " ".join(subpath(path) for path in (root, sdk, work, python_root))
             python_config = literal(executable.parent.parent / "pyvenv.cfg")
             profile = (f'(version 1)(allow default)(deny network*)(deny process-exec)(deny process-fork)(deny mach-lookup)'
                        f'(deny file-read* file-write*)'
@@ -455,6 +504,7 @@ def _sealed_stage_pull(cfg, request, budget):
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise _SnapshotBudgetExhausted(False)
+            token = _ACTIVE_STAGE_CHILD.set(_StageChild(tuple(argv), work, dict(env)))
             try:
                 pid, status = _wait_stage_child(argv, raw, cwd=work, env=env, budget=remaining)
             except _SnapshotBudgetExhausted as exc:
@@ -465,6 +515,8 @@ def _sealed_stage_pull(cfg, request, budget):
                 raise
             except PermissionError as exc:
                 raise ValueError("FUTU_STAGE_WORKER_EXECUTION_NOT_ADMITTED") from exc
+            finally:
+                _ACTIVE_STAGE_CHILD.reset(token)
             if status != 0:
                 raise _SnapshotWorkerFailed("FUTU_STAGE_WORKER_EXECUTION_FAILED", pid=pid, status=status)
             reply = work / "reply.json"
@@ -483,7 +535,18 @@ def _sealed_stage_pull(cfg, request, budget):
                                     "request_sha256": request_sha, "sdk_close_returned": True}
         finally:
             if not preserve:
-                rmtree(work)
+                # Use absolute spellings so the launch audit can check every removal.
+                for folder, dirs, files in os.walk(work, topdown=False, followlinks=False):
+                    directory = Path(folder)
+                    for name in files:
+                        (directory / name).unlink()
+                    for name in dirs:
+                        member = directory / name
+                        if member.is_symlink():
+                            member.unlink()
+                        else:
+                            member.rmdir()
+                work.rmdir()
 
 
 def _bounded_snapshot_pull(budget: float, pull):
@@ -566,7 +629,8 @@ def _pull_futu_stage_rows(candidates, totals, day, cutoff, lower, *, clock, open
 
 
 def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
-                                open_quote=None, budget_seconds=STAGE_SNAPSHOT_BUDGET_SECONDS) -> dict:
+                                open_quote=None, budget_seconds=STAGE_SNAPSHOT_BUDGET_SECONDS,
+                                market_scope: frozenset[str] | None = None) -> dict:
     """Stage a bounded, unadjusted quote observation for the existing native stage owner."""
     from v4_core.publications import NativePublications
 
@@ -588,8 +652,9 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
         if not isinstance(budget_seconds, (int, float)) or not 0 < budget_seconds <= STAGE_SNAPSHOT_BUDGET_SECONDS:
             raise ValueError("FUTU_STAGE_TOTAL_BUDGET_INVALID")
         publications = NativePublications(cfg.data_dir, cfg.logs_dir)
-        pool = publications.read(day, "pool", "d1")
-        if not pool:
+        snapshot = publications.manifests.active()
+        pool = publications.read_pinned(snapshot, day, "pool", "d1") if snapshot else None
+        if not pool or aware_timestamp(pool["observed_at"]) > start:
             raise ValueError("FUTU_STAGE_D1_OWNER_POOL_UNAVAILABLE")
         groups = pool["payload"]["pools"]
         a_scope, source_only = {}, set()
@@ -602,7 +667,7 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
                     source_only.add(code)
                 else:
                     a_scope.setdefault(code, item)
-        stage7 = publications.read(day, "pool", "d1_stage7")
+        stage7 = publications.read_pinned(snapshot, day, "pool", "d1_stage7")
         if supplement := stage7_supplement(pool, stage7):
             source_only.update(item["symbol"] for item in supplement["rows"])
         excluded_source_only = len(source_only - a_scope.keys())
@@ -616,6 +681,10 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
         # A-share trading ended before the 15:55 Hong Kong window. The last
         # verified A-stage remains at 15:00 on its own publication.
         candidates = {"HK": hk_rows} if role == "stage/STAGE_1545_1555" else {"A": a_rows, "HK": hk_rows}
+        if market_scope is not None:
+            if not market_scope or not market_scope <= candidates.keys():
+                raise ValueError("FUTU_STAGE_MARKET_SCOPE_UNBOUND")
+            candidates = {market: rows for market, rows in candidates.items() if market in market_scope}
         totals = {"A": len(a_scope), "HK": len(hk_rows)}
         for market in candidates:
             candidates[market] = {f"{exchange}.{code}": item for item in candidates[market]
@@ -637,6 +706,7 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
             process = {"mode": "CONTROLLED_INJECTED_ADAPTER", "reaped": None}
         else:
             request = {"schema": _FUTU_WORKER_WIRE, "role": role, "day": day,
+                       "production_switch": "NO_GO", "d1_composite_id": snapshot.publication_id,
                        "scheduled_for": start.isoformat(), "d1_publication_id": pool["publication_id"],
                        "candidates": {market: [[code, {"symbol": item["symbol"], "name": item.get("name")}]
                                                 for code, item in entries.items()]
@@ -667,6 +737,7 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
                   "observed_at": observed.isoformat(), "source_timestamp": source_at,
                   "upstream_evidence": {"acquisition_mode": base["acquisition_mode"], "batches": batches,
                                         "market_counts": counts, "d1_publication_id": pool["publication_id"],
+                                        "d1_composite_id": snapshot.publication_id,
                                         "a_source_only_excluded_count": excluded_source_only,
                                         "history_requests": 0, "sdk_process": process}, **SAFE}
         validate_capture_member(member, day, role, observed)
@@ -991,8 +1062,9 @@ def window_staged_pin(cfg: V4Config, start: datetime, *, roles: frozenset[str] |
 def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *, staged_pin: str | None = None,
                           requested_roles: frozenset[str] | None = None,
                           a_daily_retry_calendar: SessionCalendar | None = None,
-                          a_daily_require_managed: bool = False) -> dict:
-    """Admit already collected, exact-window evidence from the existing staged intake."""
+                          a_daily_require_managed: bool = False, futu_stage_clock=None,
+                          futu_stage_markets: frozenset[str] | None = None) -> dict:
+    """Admit exact-window evidence, optionally collecting a continuous stage via its sealed worker."""
     day, window = start.date().isoformat(), start.strftime("%H%M")
     allowed = _native_window_roles(start, include_primary_workbench=requested_roles is not None
                                    and WORKBENCH_ROLE in requested_roles)
@@ -1001,6 +1073,7 @@ def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *,
             "trade_date": day, "window": f"{window[:2]}:{window[2:]}", "expected_roles": sorted(roles), **SAFE}
     if not roles:
         return {**base, "status": "NO_ELIGIBLE_CAPTURE_ROLES"}
+    stage_capture = None
     try:
         if not roles <= allowed:
             raise ValueError("CAPTURE_WINDOW_ROLES_OUTSIDE_SCOPE")
@@ -1015,6 +1088,20 @@ def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *,
                                           a_daily_primary_asof=observed if window == "1540"
                                           and roles == {WORKBENCH_ROLE} else None,
                                           a_daily_require_managed=a_daily_require_managed)
+        if staged_pin is None and futu_stage_clock is not None:
+            stage_role = futu_stage_role(start)
+            if (stage_role is None or roles != {stage_role} or start != role_cutoff(day, stage_role)
+                    or not futu_stage_markets or not futu_stage_worker_runtime_ready()):
+                raise ValueError("FUTU_STAGE_WORKER_ROLE_UNBOUND")
+            stage_capture = prepare_futu_stage_snapshot(cfg, start, stage_role, clock=futu_stage_clock,
+                                                        market_scope=futu_stage_markets)
+            if stage_capture.get("status") != "STAGED":
+                return {**base, "status": "CANNOT_CONFIRM", "reason": stage_capture["reason"],
+                        "futu_stage_acquisition": stage_capture}
+            staged_pin = stage_capture["stage_manifest_sha256"]
+            observed = timestamp(futu_stage_clock().isoformat(), day)
+            if not start <= observed < start + timedelta(seconds=119):
+                raise ValueError("FUTU_STAGE_COLLECTION_OUTSIDE_WINDOW")
         if staged_pin is None:
             return {**base, "status": "CANNOT_CONFIRM", "reason": "CAPTURE_WINDOW_OWNER_DROP_UNAVAILABLE"}
         if (window == "1540" and WORKBENCH_ROLE in roles) or a_daily_require_managed:
@@ -1035,7 +1122,8 @@ def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *,
         return {**base, "status": "CANNOT_CONFIRM", "reason": "CAPTURE_WINDOW_OWNER_ROLES_ABSENT"}
     return {**base, "status": "PARTIAL" if intake["missing_roles"] else "READY", "acquisition_mode": "OWNER_DROP_ADMISSION",
             "new_capture_verified": True, "stage_manifest_sha256": staged_pin, "sources": intake["sources"],
-            "admission": intake["admission"], "missing_roles": intake["missing_roles"]}
+            "admission": intake["admission"], "missing_roles": intake["missing_roles"],
+            **({"futu_stage_acquisition": stage_capture, "exported_at": intake["exported_at"]} if stage_capture else {})}
 
 
 def replay_native_inputs(cfg: V4Config, day: str, *, executed_at: datetime,

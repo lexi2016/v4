@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from zoneinfo import reset_tzpath
 
 
 def main() -> None:
@@ -25,6 +26,7 @@ def main() -> None:
     if (Path(__file__) != root / worker
             or sha256(Path(__file__).read_bytes()).hexdigest() != release["files"][worker]):
         raise ValueError("FUTU_STAGE_WORKER_EXECUTION_SHA_MISMATCH")
+    reset_tzpath([str(scratch / "zoneinfo")])
     sys.path[:0] = [str(root), str(sdk)]
     from v4_core.contracts.publication import trade_date
     from v4_core.contracts.workflows import SAFE, SHA256, ZONE, timestamp
@@ -32,22 +34,32 @@ def main() -> None:
         MEMBER_LIMIT, STAGE_SNAPSHOT_A_LIMIT, _FUTU_WORKER_WIRE,
         _object, _open_futu_stage_snapshot, _pull_futu_stage_rows, futu_stage_role, role_cutoff,
     )
+    from v4_core.runner.native_capture_scope import pinned_futu_stage_policy
     from v4_core.runner.state import json_bytes
 
+    home = scratch.parents[2]
+    policy = pinned_futu_stage_policy(root, release, home, release.get("candidate_commit_sha", ""))
+    if (sdk != home.parent / "futu-stage-sdk" or policy["sdk_root"] != str(sdk)
+            or scratch.parent != home / "data" / "futu_stage_acquisition"):
+        raise ValueError("FUTU_STAGE_WORKER_EXECUTION_UNBOUND")
     raw = sys.stdin.buffer.read(MEMBER_LIMIT + 1)
     if len(raw) > MEMBER_LIMIT or sha256(raw).hexdigest() != request_sha:
         raise ValueError("FUTU_STAGE_WORKER_REQUEST_UNBOUND")
     request = _object(raw)
-    if (set(request) != {"schema", "role", "day", "scheduled_for", "d1_publication_id", "candidates", "totals"}
-            or request["schema"] != _FUTU_WORKER_WIRE or not SHA256.fullmatch(request["d1_publication_id"])):
+    if (set(request) != {"schema", "role", "day", "scheduled_for", "d1_publication_id", "d1_composite_id",
+                         "production_switch", "candidates", "totals"}
+            or request["schema"] != _FUTU_WORKER_WIRE or request["production_switch"] != "NO_GO"
+            or any(not isinstance(request[key], str) or not SHA256.fullmatch(request[key])
+                   for key in ("d1_publication_id", "d1_composite_id"))):
         raise ValueError("FUTU_STAGE_WORKER_REQUEST_UNBOUND")
     day, role = trade_date(request["day"]), request["role"]
     start = timestamp(request["scheduled_for"], day)
-    if futu_stage_role(start) != role:
+    if (role not in policy["stage_roles_by_date"].get(day, []) or futu_stage_role(start) != role
+            or start != role_cutoff(day, role)):
         raise ValueError("FUTU_STAGE_WORKER_SCOPE_UNBOUND")
     candidates, totals = request["candidates"], request["totals"]
     expected = {"HK"} if role == "stage/STAGE_1545_1555" else {"A", "HK"}
-    if (not isinstance(candidates, dict) or candidates.keys() != expected
+    if (not isinstance(candidates, dict) or not candidates or not candidates.keys() <= expected
             or not isinstance(totals, dict) or totals.keys() != {"A", "HK"}):
         raise ValueError("FUTU_STAGE_WORKER_SYMBOL_SCOPE_UNBOUND")
     eligible = {}
