@@ -4,13 +4,21 @@ import os
 from fastapi.testclient import TestClient
 import pytest
 
+from test_v4_act032p_d1_chain import stage_drop
+from test_v4_act032p_session_calendar import native_calendar, pinned_calendar
+
 from v4_core.api.app import create_app
 from v4_core.config import V4Config
 from v4_core.contracts.research_day import COUNTS, EXCLUSIONS, PASS_SIGNAL, SCHEMA, SLOTS, WORKFLOW
 from v4_core.contracts.workflows import SAFE
+from v4_core.runner.native_capture import collect_native_inputs
 from v4_core.runner.plan import plan_for_date
+from v4_core.runner.plan_dispatch import TaskContext
 from v4_core.runner.plan_ledger import PlanLedger
+from v4_core.runner.plan_native_owner import NativePlanOwners
 from v4_core.runner.replay_transform import build_daily_replay_payload
+from v4_core.runner.state import json_bytes
+from v4_core.runner.workflow_owner import WorkflowOwner
 
 DAY = "2026-12-02"
 COMPACT = "20261202"
@@ -222,6 +230,115 @@ def test_exact_ledger_attempt_must_bind_same_read_pin(tmp_path):
     assert prior["task_runs"][0]["status"] == "CANNOT_CONFIRM"
     assert prior["task_runs"][0]["declared_attempt_status"] == "DONE"
     assert prior["task_runs"][0]["execution_ref"] is None
+
+
+@pytest.mark.parametrize("case", ["exact", "retained-parent", "no-parent", "partial", "false-done",
+                                  "source", "staging", "parent", "read-pin", "cited-pin", "attempt"])
+def test_hourly_recovery_is_bound_to_both_status_routes(capture_home, native_calendar, case):
+    runtime = {"status": "MANIFEST_EXECUTION_FILES_VERIFIED", "pid": os.getpid(), "candidate_commit_sha": "b" * 40,
+               "started_at": f"{DAY}T01:00:00+08:00", "release_manifest_sha256": RELEASE}
+    app = native_app(capture_home, runtime_identity=runtime)
+    cfg = app.state.config
+    owner = WorkflowOwner(cfg)
+    native = owner.publications
+    ledger = PlanLedger(cfg.logs_dir / "plan_ledger", origin="NATURAL_ADMITTED_OWNER")
+    event = next(e for e in plan_for_date(DAY) if e.key == "fixed:0900:hourly_research")
+    start = event.scheduled_for
+    role = "research/0900"
+
+    def stage(observed, status, *, articles=()):
+        return stage_drop(owner, DAY, role, {"observed_at": observed.isoformat(), "source_timestamp": start.isoformat(),
+            "source_manifest": {"trade_date": DAY, "hourly_slot": "0900", "generated_at": observed.isoformat(),
+                                "natural_execution_verified": True},
+            "slot": "0900", "status": status, "default_status": "RESEARCH_ONLY", "write_policy": "read_only",
+            "buy_gate_effect": "none", "live_order_effect": "none", "stock_research_timeline": list(articles),
+            "stock_research_daily": [], "research_pool_bridge": [], "cannot_confirm": []})
+
+    ledger.register(DAY, (event,), at=start - timedelta(minutes=1))
+    recovery_at = start + timedelta(minutes=6)
+    if case == "no-parent":
+        assert ledger.claim(DAY, event.key, at=recovery_at, release_sha256=RELEASE) is None
+        natural = None
+    else:
+        natural_attempt = ledger.claim(DAY, event.key, at=start, release_sha256=RELEASE)
+        original_pin = stage(start, "PARTIAL_WITH_ROWS")
+        intake = collect_native_inputs(cfg, DAY, staged_pin=original_pin, staged_roles=frozenset({role}),
+                                       admit=True, clock=lambda: start)
+        assert intake["admission"]["status"] == "ADMITTED"
+        original = owner.run_date(DAY, asof=start, mode="NATURAL", run_id=natural_attempt["attempt_id"],
+                                  scheduled_for=start, roles=frozenset({role}), report_hourly_partial=True)
+        assert original["status"] == "PARTIAL"
+        natural, = original["publications"]
+        natural_pin = original["composite_publication_id"]
+        ledger.complete(DAY, event.key, natural_attempt["attempt_id"], at=start + timedelta(seconds=1), status="PARTIAL",
+                        refs=(f"native:{role}:{natural['publication_id']}", f"native:composite:{natural_pin}"))
+
+    partial = case in {"partial", "false-done"}
+    articles = [{"trade_date": DAY, "stock_code": "301391.SZ", "source_type": "zsxq", "source_title": "fixture",
+                 "event_time": start.isoformat(), "url": "https://example.test/articles/late"}] if partial else []
+    staged_pin = stage(start + timedelta(minutes=2), "PARTIAL_WITH_ROWS" if partial else "READY", articles=articles)
+    worker = NativePlanOwners(cfg, calendar=native_calendar, clock=lambda: recovery_at, ledger=ledger)
+    proof = worker.resolve_recovery(ledger.read(DAY)["events"][event.key], recovery_at)
+    assert proof.staging_pin == staged_pin
+    ledger.recover(DAY, event.key, at=recovery_at, evidence=proof)
+    attempt = ledger.claim(DAY, event.key, at=recovery_at, release_sha256=RELEASE)
+    outcome = worker.execute(TaskContext(DAY, event.key, event.task, start, None, None, attempt["attempt_id"],
+                                         "RECOVERY", RELEASE, (), attempt["recovery_input"], lambda: None))
+    assert outcome.status == ("PARTIAL" if partial else "DONE")
+    ledger.complete(DAY, event.key, attempt["attempt_id"], at=recovery_at, status=outcome.status,
+                    refs=outcome.refs, capture=outcome.capture)
+    exact = native.manifests.active().publication_id
+    slot_name = "0900" if natural is None else "0900-recovery"
+    product = native.read(DAY, "research", slot_name)
+    assert product["payload"].get("natural_publication_id") == (natural["publication_id"] if natural else None)
+    assert product["payload"]["recovery_stage_manifest_sha256"] == staged_pin
+    execution_ref = f"native:research/{slot_name}:{product['publication_id']}"
+
+    if case in {"source", "staging", "cited-pin", "attempt", "false-done"}:
+        document = ledger.read(DAY)
+        changed_event = document["events"][event.key]
+        changed = changed_event["attempts"][-1]
+        if case == "source":
+            changed["recovery_input"]["source_sha256"] = "e" * 64
+        elif case == "staging":
+            changed["recovery_input"]["staging_pin"] = original_pin
+        elif case == "cited-pin":
+            changed["refs"][-1] = f"native:composite:{natural_pin}"
+        elif case == "attempt":
+            changed["attempt_id"] = "e" * 32
+        else:
+            changed_event["state"] = changed["status"] = "DONE"
+        (ledger.root / DAY / "plan.json").write_bytes(json_bytes(document))
+    elif case == "parent":
+        # A later composite can retain the recovered object while superseding its logical-slot parent.
+        parent = native.read(DAY, "research", "0900")
+        native.publish(DAY, "research", "0900", parent["payload"], input_sha256="e" * 64,
+                       observed_at=(start + timedelta(minutes=7)).isoformat(), mode="NATURAL", run_id="other")
+        assert native.manifests.active().references[f"{DAY}/research/0900"] != natural["publication_id"]
+        exact = native.manifests.active().publication_id
+    elif case == "read-pin":
+        exact = natural_pin
+    elif case == "retained-parent":
+        native.publish(DAY, "research", "1000", {"articles": [], **SAFE}, input_sha256="c" * 64,
+                       observed_at=f"{DAY}T10:00:00+08:00", mode="BACKFILL", run_id="independent")
+        exact = native.manifests.active().publication_id
+    with TestClient(app) as client:
+        tasks = client.get(f"{API}/tasks/status", params={"date": DAY, "publication_id": exact})
+        workbench = client.get(f"{API}/research/workbench/workflow-contract", params={"source_date": DAY, "revision": exact})
+    assert tasks.status_code == workbench.status_code == 200
+    for response, slot_key in ((tasks, "slots"), (workbench, "rows")):
+        body = response.json()
+        run, = body["task_runs"]
+        declared = "PARTIAL" if case == "partial" else "DONE"
+        assert run["declared_attempt_status"] == declared
+        assert run["execution_mode"] == "RECOVERY"
+        slot = next(slot for slot in body[slot_key] if slot["slot_id"] == event.display_slot)
+        if case in {"exact", "retained-parent", "no-parent", "partial"}:
+            assert run["status"] == declared and run["execution_ref"] == execution_ref
+            assert slot["publication_bound_window_count"] == 1
+        else:
+            assert run["status"] == "CANNOT_CONFIRM" and run["execution_ref"] is None
+            assert slot["publication_bound_window_count"] == 0
 
 
 def test_replay_body_reaches_its_own_read_only_review_model(tmp_path):

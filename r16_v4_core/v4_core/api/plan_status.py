@@ -117,6 +117,39 @@ def _producer_roles(task, scheduled):
     return _DOMAIN_PRODUCTS.get((task, scheduled.strftime("%H%M")), ())
 
 
+def _hourly_recovery_product(native, head, citations, day, spec, attempt, scheduled, completed, product):
+    base_role = NativePlanOwners.role(spec["task"], scheduled)
+    role = f"research/{product['slot']}"
+    if base_role is None or role not in {base_role, f"{base_role}-recovery"} or not citations:
+        return False
+    recovery = attempt["recovery_input"]
+    body = product["payload"]
+    source, staging = recovery["source_sha256"], recovery["staging_pin"]
+    if (recovery["execution_date"] != day or recovery["event_key"] != spec["key"]
+            or not SHA256.fullmatch(source) or not SHA256.fullmatch(staging)
+            or product["execution_mode"] != "RECOVERY" or product["run_id"] != attempt["attempt_id"]
+            or product["input_sha256"] != source or body.get("raw_collector_sha256") != source
+            or body.get("recovery_stage_manifest_sha256") != staging
+            or (attempt["status"] == "DONE" and body.get("status") not in {"READY", "READY_EMPTY"})):
+        return False
+    executed = aware_timestamp(body["recovery_executed_at"])
+    start = aware_timestamp(attempt["started_at"])
+    available = aware_timestamp(recovery["available_at"])
+    if not (timestamp(body["source_observed_at"], day) <= available <= start <= executed <= completed):
+        return False
+    parent = body.get("natural_publication_id")
+    if role == base_role:
+        return parent is None
+    parent_scope = f"{day}/{base_role}"
+    if (not isinstance(parent, str) or not SHA256.fullmatch(parent)
+            or head.references.get(parent_scope) != parent
+            or not any(snapshot.references.get(parent_scope) == parent for snapshot in citations)):
+        return False
+    original = native.read_pinned(head, day, "research", base_role.split("/")[1])
+    return bool(original and original["publication_id"] == parent and original["execution_mode"] == "NATURAL"
+                and scheduled <= aware_timestamp(original["observed_at"]) <= executed)
+
+
 def _bound_products(native, head, day, spec, attempt, scheduled, completed, snapshots):
     refs = []
     expected = [ref for ref in attempt["refs"] if ref.startswith("native:") and not ref.startswith("native:composite:")]
@@ -147,7 +180,8 @@ def _bound_products(native, head, day, spec, attempt, scheduled, completed, snap
         role = f"{kind}/{slot}"
         if head.references.get(scope) != digest:
             continue
-        if not any(snapshot.references.get(scope) == digest for snapshot in cited) and not (allow_uncited and not cited):
+        citations = [snapshot for snapshot in cited if snapshot.references.get(scope) == digest]
+        if not citations and not (allow_uncited and not cited):
             continue
         try:
             product = native.read_pinned(head, target, kind, slot)
@@ -163,9 +197,16 @@ def _bound_products(native, head, day, spec, attempt, scheduled, completed, snap
                 valid = _observer_product(task, day, role, product, observed, scheduled, spec, attempt)
                 attribution = "OBSERVER"
             else:
-                valid = (role in producer_roles and scheduled <= observed
-                         and product["execution_mode"] == attempt["execution_mode"]
-                         and product["run_id"] in {attempt["attempt_id"], _product_run(attempt["attempt_id"], role)})
+                recovery = attempt.get("recovery_input") or {}
+                if (task == "hourly_research" and attempt["execution_mode"] == "RECOVERY"
+                        and (slot.endswith("-recovery") or "staging_pin" in recovery)):
+                    valid = (scheduled <= observed and _hourly_recovery_product(
+                        native, head, citations, day, spec, attempt, scheduled, completed, product,
+                    ))
+                else:
+                    valid = (role in producer_roles and scheduled <= observed
+                             and product["execution_mode"] == attempt["execution_mode"]
+                             and product["run_id"] in {attempt["attempt_id"], _product_run(attempt["attempt_id"], role)})
                 attribution = "PRODUCER"
         except (PublicationUnavailable, ValueError, OSError, KeyError, TypeError, AttributeError):
             continue
