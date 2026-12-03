@@ -1,0 +1,62 @@
+{
+  "task": "ACT-121",
+  "status": "ENGINEERING_ACCEPTED_PENDING_ACT122",
+  "signal": "ACT121_INDEPENDENT_PASS",
+  "writer_evidence_sha256": "75dfa243d41ca5b2c4a2c02f1dd4a6637b89a9925b235cdb27199de328279237",
+  "sources": {
+    "qgqm_v1_2_d2a_forward_radar.py": {
+      "bytes": 41611,
+      "sha256": "c1efc8465738ae6837b9d09aabd72f1908373e9b6f16b82514586fd7ce161b67"
+    },
+    "qgqm_v1_2_forward_settlement.py": {
+      "bytes": 15732,
+      "sha256": "2ac19d37e04b3ee44dc4abb897136d1bd5e3a4925a0e5f4054913d8bb54f4ab7"
+    },
+    "qgqm_v1_2_atomic_store.py": {
+      "bytes": 18690,
+      "sha256": "a0670818b41a87d5278e8f347cb638bb0486962a99fb64a9ff956a535dd2cc8b"
+    }
+  },
+  "synthetic_passed": 34,
+  "synthetic_total": 34,
+  "synthetic_settlement_sha256": "56ec9a3a64c6378bda2ea345262acc81ef475445a4e94f95e5dac9d643ab5dce",
+  "runtime": {
+    "cryptography_version": "50.0.0",
+    "numpy_version": "2.5.2",
+    "python_version": "3.14.6",
+    "sqlite_version": "3.53.1"
+  },
+  "historical": {
+    "ACT117_witness_sha256": "59c3c4e004c141b2a6386aa17295635b11a6db4a796cb93e381be7f85afe528c",
+    "ACT119_witness_sha256": "f4d239a77f2e9a3702ebff33fe86d61bde224c6227421095be71c8d9900d3b60",
+    "ACT121_evidence_sha256": "75dfa243d41ca5b2c4a2c02f1dd4a6637b89a9925b235cdb27199de328279237",
+    "event_sessions": 1940,
+    "event_mismatches": 0,
+    "raw_score_pairs": 2765899,
+    "raw_score_fingerprint_mismatched_sessions": 0
+  },
+  "real_io_zeros": {
+    "post_2023_dynamic_feature_decoded_bytes": 0,
+    "sealed_historical_eval_bytes": 0,
+    "post_2023_unapproved_dynamic_attachment_bytes": 0,
+    "minute_read": 0,
+    "bootstrap_warmup_bytes": 0,
+    "forward_observation_bytes": 0
+  },
+  "governance": {
+    "FIT_CUMULATIVE": 291,
+    "FIT_THIS_ROUND": 0,
+    "P0-01": "CLOSED",
+    "P0-02": "CLOSED",
+    "P0-03": "ENGINEERING_CANDIDATE_REAL_RELEASE_PENDING_ACT122",
+    "PFT_V4_ZERO_CONTACT": true,
+    "RESEARCH_ONLY": true,
+    "T0": null,
+    "bootstrap_allowed": false,
+    "buy_gate_updated": false,
+    "forward_observation_allowed": false,
+    "orders_sent": false,
+    "production_allowed": false,
+    "runtime_allowed": false
+  }
+}
