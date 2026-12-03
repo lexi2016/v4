@@ -1,9 +1,11 @@
 """Verify that HK chart and manager read the same checkpoint and that unknowns stay explicit."""
+from dataclasses import asdict
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
+from test_v4_act032p_session_calendar import pinned_calendar
 from v4_core.api.routes_research import _manager_display_stock
 from v4_core.contracts.workbench import HK_HISTORY_BASIS, HK_TENCENT_HISTORY_BASIS, SAFETY_FLAGS
 from v4_core.publications import NativePublications
@@ -12,7 +14,7 @@ from v4_core.runner import native_workbench
 from v4_core.runner.workflow_owner import WorkflowOwner
 
 
-def test_unified_hk_chart_and_manager_use_same_published_checkpoints(tmp_path, monkeypatch):
+def test_unified_hk_chart_and_manager_use_same_published_checkpoints(tmp_path, monkeypatch, pinned_calendar):
     data = tmp_path / "data"
     logs = tmp_path / "logs"
     cfg = SimpleNamespace(base_dir=tmp_path, data_dir=data, logs_dir=logs, min_free_gib=0)
@@ -35,13 +37,25 @@ def test_unified_hk_chart_and_manager_use_same_published_checkpoints(tmp_path, m
         "us_symbol": "TEST", "hk_symbol": catalog[0], "name": "TEST", "quote": {
             "change_pct": 2, "close": 10, "trade_date": previous}}]}}, "c")
     last = date.fromisoformat(previous)
-    sessions = [(last - timedelta(days=i)).isoformat() for i in reversed(range(61))]
+    start = (last - timedelta(days=120)).isoformat()
+    sessions = pinned_calendar.session_window("HK", start, previous)
     full = [{"trade_date": session, "open": 4, "high": 10, "low": 3, "close": 4, "adjusted_close": 2,
-             "volume": 100} for session in sessions]
+             "volume": 100} for session in sessions[-61:]]
     full[-1]["volume"] = 200
-    source = {"observation_date": day, "source_date": previous, "captured_at": now.isoformat(),
-        "source_refs": {"calendar": {"sha256": "d" * 64, "provenance": "test"}},
-        "calendar": {"sessions": sessions, "sha256": "d" * 64, "source_url": "https://www.hkex.com.hk/calendar"},
+    calendar_ref = {"path": f"{pinned_calendar.sha256}.json", "sha256": pinned_calendar.sha256,
+                    "provenance": "archived exchange calendar fixtures"}
+    staged = data / "native_inputs" / day / "staged"
+    staged.mkdir(parents=True)
+    (staged / calendar_ref["path"]).write_bytes(pinned_calendar.raw)
+    contexts = {market: pinned_calendar.date_context(market, now, observation_session=day)
+                for market in ("HK", "HK_CONNECT")}
+    source = {"schema": native_workbench.HK_INPUT_SCHEMA_V2,
+        "observation_date": day, "source_date": previous, "captured_at": now.isoformat(),
+        "source_timestamp": contexts["HK"].source_close_at,
+        "date_context": {market: asdict(context) for market, context in contexts.items()},
+        "source_refs": {"calendar": calendar_ref},
+        "calendar": {"sessions": sessions, "sha256": pinned_calendar.sha256,
+                     "source_url": pinned_calendar.authority_url("HK", previous)},
         "securities": [
             {"symbol": symbol, "source_sha256": "e" * 64, "data_currency": "HKD", "adjustment": HK_HISTORY_BASIS,
              "source_url": "https://query1.finance.yahoo.com/chart", "bars": bars}

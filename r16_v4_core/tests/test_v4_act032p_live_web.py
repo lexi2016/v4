@@ -10,6 +10,7 @@ import sys
 import pytest
 
 from test_v4_act032p_bundle import BUILDER, ROOT, bundle_input, wire
+from test_v4_act032p_session_calendar import native_calendar, pinned_calendar
 from v4_core.api.app import _frontend_build
 
 
