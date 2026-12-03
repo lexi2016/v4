@@ -20,7 +20,7 @@ from v4_core.runner.native_capture import REAL_CAPTURE, STAGING_SCHEMA
 from v4_core.runner.plan_dispatch import PlanDispatcher
 from v4_core.runner.plan_ledger import PlanLedger
 from v4_core.runner.plan_native_owner import NativePlanOwners
-from v4_core.runner.state import json_bytes
+from v4_core.runner.state import WriterBusy, json_bytes
 from v4_core.runner.workflow_owner import WorkflowOwner
 from v4_core.storage.db import V4Store
 
@@ -356,3 +356,62 @@ def test_1730_missing_source_heartbeats_then_stops_without_late_claim(chain, mon
     assert owner.publications.read(DAY, "hk", "1730") is None
     assert not (live.config.data_dir / "hk_cache" / f"{DAY}.json").exists()
     assert live.resolve_source(result["spec"], at("17:32:00"), "NATURAL").status == "BLOCKED"
+
+
+
+@pytest.mark.parametrize("crosses_deadline", [False, True])
+def test_1730_stage_discovery_uses_post_scan_clock(chain, monkeypatch, crosses_deadline):
+    owner, live, run, moment = chain
+    original_find = live.hk_close.find_staged
+    finishes = at("17:44:59") if crosses_deadline else at("17:30:12")
+    staged = False
+
+    def find_with_concurrent_arrival(cfg, start, *, roles):
+        nonlocal staged
+        if not staged and (not crosses_deadline or moment[0] >= at("17:44:40")):
+            stage_drop(owner, "hk/1730", staged_cache(finished=finishes.strftime("%H:%M:%S")))
+            moment[0] = finishes + timedelta(seconds=1)
+            staged = True
+        return original_find(cfg, start, roles=roles)
+
+    def clock_sleep(_):
+        moment[0] += timedelta(seconds=30)
+
+    monkeypatch.setattr(live.hk_close, "find_staged", find_with_concurrent_arrival)
+    monkeypatch.setattr("v4_core.runner.native_hk_windows.sleep", clock_sleep)
+    result = run("hk_cache_write")
+    assert staged
+    if crosses_deadline:
+        assert result["state"] == "FAILED"
+        assert result["attempts"][-1]["reason"] == "HK_CACHE_ORIGINAL_RECEIPT_DEADLINE"
+        assert owner.publications.read(DAY, "hk", "1730") is None
+        assert not (live.config.data_dir / "hk_cache" / f"{DAY}.json").exists()
+    else:
+        assert result["state"] == "DONE"
+        record = owner.publications.read(DAY, "hk", "1730")
+        assert record["payload"]["available_at"] == finishes.isoformat()
+
+
+def test_1730_retries_only_transient_heartbeat_contention(chain, monkeypatch):
+    owner, live, run, moment = chain
+    heartbeat = live.ledger.heartbeat
+    owner_available = at("17:30:44")
+    attempts = []
+
+    def transient_heartbeat(*args, **kwargs):
+        attempts.append(moment[0])
+        if len(attempts) == 1:
+            raise WriterBusy("fixture ledger contention")
+        return heartbeat(*args, **kwargs)
+
+    def clock_sleep(seconds):
+        moment[0] += timedelta(seconds=seconds)
+        if moment[0] == owner_available:
+            stage_drop(owner, "hk/1730", staged_cache(finished="17:30:44"))
+
+    monkeypatch.setattr(live.ledger, "heartbeat", transient_heartbeat)
+    monkeypatch.setattr("v4_core.runner.native_hk_windows.sleep", clock_sleep)
+    result = run("hk_cache_write")
+    assert result["state"] == "DONE" and len(result["attempts"]) == 1
+    assert attempts == [at("17:30:40"), at("17:30:41")]
+    assert owner.publications.read(DAY, "hk", "1730") is not None

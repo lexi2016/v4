@@ -109,11 +109,19 @@ class HkCloseWindows:
         next_heartbeat = now + timedelta(seconds=30)
         while now < deadline:
             pin = self.find_staged(self.config, start, roles=frozenset({_WRITE}))
+            now = self.clock()
+            if now >= deadline:
+                break
             if pin is not None:
                 return pin, now
             if now >= next_heartbeat:
-                context.heartbeat()
-                next_heartbeat = now + timedelta(seconds=30)
+                try:
+                    context.heartbeat()
+                except WriterBusy:
+                    # Keep the heartbeat due so the bounded next poll retries it.
+                    pass
+                else:
+                    next_heartbeat = now + timedelta(seconds=30)
             sleep(min(1, (deadline - now).total_seconds()))
             now = self.clock()
         raise ValueError("HK_CACHE_ORIGINAL_RECEIPT_DEADLINE")
