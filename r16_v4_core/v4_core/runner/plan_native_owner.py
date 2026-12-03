@@ -10,13 +10,14 @@ from typing import Callable
 from v4_core.config import V4Config
 from v4_core.contracts.session_calendar import SessionCalendar
 from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, HK_DAILY_ROLE, KIND, ROLE as WORKBENCH_ROLE
-from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, timestamp
+from v4_core.contracts.workflows import HK_CLOSE_ROLES, HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, timestamp
 from v4_core.runner.native_capture import (
     bounded_error_reason, collect_native_inputs, collect_window_inputs, d1_preparation_cutoff,
     futu_stage_role, futu_stage_worker_runtime_ready, replay_asof, role_cutoff, window_staged_pin,
 )
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.native_d1 import PREPARED_MODE, available_adjacent_sessions
+from v4_core.runner.native_hk_windows import HkCloseWindows
 from v4_core.runner.native_market_context import _asia_quote, _us_benchmarks
 from v4_core.runner.native_source_capture import (
     ASIA_OPEN_ROLE, US_CLOSE_ROLE, timed_context_ref, timed_us_close_evidence,
@@ -68,6 +69,8 @@ class NativePlanOwners:
         self.owner_factory, self.admit, self.require_scope = owner_factory, admit, require_scope
         self.ledger, self.find_staged = ledger, find_staged
         self.formal_a_daily = ledger is not None and ledger.origin == "NATURAL_ADMITTED_OWNER"
+        self.hk_close = HkCloseWindows(config, calendar, clock, ledger, owner_factory, admit,
+                                       require_scope, find_staged)
 
     @property
     def tasks(self) -> dict:
@@ -94,11 +97,15 @@ class NativePlanOwners:
             "a_daily_retry": self.execute_domains,
             "manager_workbench": self.execute_domains,
             "stage7_carry": self.carry_stage7,
+            **dict.fromkeys(HK_CLOSE_ROLES, self.hk_close.execute),
         }
 
     @staticmethod
     def role(task: str, start: datetime) -> str | None:
         slot = start.strftime("%H%M")
+        if task in HK_CLOSE_ROLES:
+            role = HK_CLOSE_ROLES[task]
+            return role if role == f"hk/{slot}" else None
         if task == "hourly_research" and slot in HOURLY_RESEARCH_SLOTS:
             return f"research/{slot}"
         if task == "preopen_materials" and slot == "0700":
@@ -115,6 +122,8 @@ class NativePlanOwners:
         start = aware_timestamp(spec["scheduled_for"])
         day = spec["execution_date"]
         task = spec["task"]
+        if task in HK_CLOSE_ROLES:
+            return self.hk_close.resolve_source(task, day, start, now, mode)
         if task == "us_close_verification":
             try:
                 scopes = tuple(SessionScope(**scope) for scope in spec["session_scopes"])

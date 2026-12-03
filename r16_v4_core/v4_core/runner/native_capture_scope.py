@@ -10,6 +10,7 @@ import stat
 
 from v4_core.config import V4Config
 from v4_core.contracts.publication import trade_date
+from v4_core.contracts.workflows import HK_CLOSE_ROLES
 from v4_core.contracts.workbench import CONTEXT_ROLE, HK_DAILY_ROLE, ROLE as WORKBENCH_ROLE
 from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, STAGE_CLOCKS
 
@@ -32,7 +33,7 @@ _FORMAL_ROLES = frozenset({
     "pool/d1", "pool/d1_stage7", "stocks/exact", "manager/0925", "manager/0940", "manager/1630",
     "announcements/exact", "announcements/connect-membership", "announcements/connect-membership-late",
     "manager/workbench-research", "workbench/context-us-close", "workbench/context-asia-open",
-    WORKBENCH_ROLE, CONTEXT_ROLE, HK_DAILY_ROLE,
+    WORKBENCH_ROLE, CONTEXT_ROLE, HK_DAILY_ROLE, *HK_CLOSE_ROLES.values(),
 })
 _LIVE_RESEARCH_ROLES = frozenset(f"research/{slot}" for slot in (
     "0900", "1000", "1100", "1200", "1300", "1400", "1500", "1530",

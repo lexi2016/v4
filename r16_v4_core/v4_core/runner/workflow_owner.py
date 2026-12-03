@@ -20,6 +20,7 @@ from v4_core.contracts.session_calendar import SessionCalendar
 from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, HK_DAILY_ROLE, HK_DAILY_SLOT, KIND as WORKBENCH_KIND
 from v4_core.contracts.workbench import SLOT as WORKBENCH_SLOT
 from v4_core.contracts.workflows import (
+    HK_CLOSE_ROLES,
     EXECUTION_MODES, HOURLY_RESEARCH_SLOTS, SAFE, SHA256, STAGE_CLOCKS, ZONE, aware_timestamp, safe_record, timestamp,
 )
 from v4_core.publications import NativePublications, PublicationUnavailable, read_json_file
@@ -66,7 +67,7 @@ _INGRESS_ROLES = frozenset({
     *(f"stage/{key}" for key in STAGE_CLOCKS), *(f"observation/{key}" for key in STAGE_CLOCKS),
     *(f"research/{slot}" for slot in HOURLY_RESEARCH_SLOTS),
     "pool/d1", "preopen/0700", "stocks/exact", "review/close", WORKBENCH_ROLE,
-    HK_DAILY_ROLE, CONTEXT_ROLE,
+    HK_DAILY_ROLE, CONTEXT_ROLE, HK_CLOSE_ROLES["hk_ingest"], HK_CLOSE_ROLES["hk_cache_write"],
     *_STAGE_DERIVED_ROLES, "announcements/exact", "announcements/connect-membership", "announcements/connect-membership-late", _MANAGER_WORKBENCH_ROLE,
 })
 

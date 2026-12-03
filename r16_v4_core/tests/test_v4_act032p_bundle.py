@@ -271,12 +271,6 @@ def test_bundle_recurring_plist_and_controlled_admitted_owner(tmp_path, bundle_i
     assert capability["stage_sdk"] == capability["preopen_browser"] == "BLOCKED"
     assert capability["fixed_clock_count"] == 38 and len(capability["dynamic_event_families"]) == 4
     owners = {(row["time"], row["task"]): row for row in capability["fixed_owner_rows"]}
-    unbound = {
-        ("17:20", "hk_ingest"),
-        ("17:30", "hk_cache_write"), ("18:00", "hk_cache_read"),
-    }
-    for key in unbound:
-        assert (owners[key]["binding"], owners[key]["reason"]) == ("BLOCKED", "NATIVE_OWNER_ADAPTER_UNBOUND")
     preopen_owner = owners[("07:00", "preopen_research")]
     assert (preopen_owner["binding"], preopen_owner["reason"]) == ("BLOCKED", "PREOPEN_BROWSER_CAPABILITY_UNBOUND")
     assert capability["preopen_gate_receipt"] == "NATURAL_ATTEMPT_BOUND_FAIL_CLOSED"
@@ -289,6 +283,7 @@ def test_bundle_recurring_plist_and_controlled_admitted_owner(tmp_path, bundle_i
         ("06:30", "preopen_cross_check"), ("08:00", "preopen_market_inputs"), ("08:30", "preopen_market_context"),
         ("11:30", "native_workflow"), ("15:30", "a_daily_preflight"), ("15:40", "a_daily_primary"),
         ("16:10", "a_daily_retry"), ("16:10", "manager_workbench"), ("16:30", "native_workflow"),
+        ("17:20", "hk_ingest"), ("17:30", "hk_cache_write"), ("18:00", "hk_cache_read"),
     }
     for key in admitted:
         assert owners[key]["binding"] == "EXACT_ADMITTED_OWNER"
