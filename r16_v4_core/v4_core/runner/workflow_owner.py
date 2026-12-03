@@ -636,7 +636,8 @@ class WorkflowOwner:
 
     def _project(self, day: str, role: str, binding: dict, asof: datetime, *,
                  require_stage7_raw: bool = False,
-                 calendar: SessionCalendar | None = None, a_daily_require_managed: bool = False) -> tuple[str, str, dict, str]:
+                 calendar: SessionCalendar | None = None, a_daily_require_managed: bool = False,
+                 historical_replay: bool = False) -> tuple[str, str, dict, str]:
         kind, slot = role.split("/", 1)
         source, digest = self._source(day, role, binding, asof,
                                       workbench_runtime=role == WORKBENCH_ROLE and calendar is not None)
@@ -645,11 +646,13 @@ class WorkflowOwner:
                 raise ValueError("WORKBENCH_CURRENT_AUTHORITY_REQUIRED_FOR_FORMAL_SCHEDULE")
             payload, _ = prepare_workbench_product(self.config, day, source, digest, calendar=calendar)
         elif role == HK_DAILY_ROLE:
-            payload, _ = build_hk_workbench(self.config, day, source, digest, asof)
+            payload, _ = build_hk_workbench(self.config, day, source, digest, asof, sealed_calendar=calendar,
+                                            historical_replay=historical_replay)
         elif role == CONTEXT_ROLE:
             from v4_core.runner.native_market_context import build_market_context_payload
 
-            payload, _, _ = build_market_context_payload(self.config, day, source, digest, asof)
+            payload, _, _ = build_market_context_payload(self.config, day, source, digest, asof, calendar=calendar,
+                                                         historical_replay=historical_replay)
         elif kind in {"stage", "observation"}:
             payload = _stage(day, slot, source, asof, afterfact=kind == "observation")
         elif kind == "pool" and slot == "d1":
@@ -1761,9 +1764,11 @@ class WorkflowOwner:
                         gaps[role] = "A_DAILY_RETRY_PREVIOUS_PRODUCT_INPUT_INVALID"
                         continue
             try:
-                kind, slot, payload, digest = (self._project(day, role, sources[role], asof, require_stage7_raw=mode == "NATURAL",
-                                            calendar=calendar, a_daily_require_managed=a_daily_require_managed) if role in sources
-                                               else self._derive_stage_role(day, role, asof, mode))
+                kind, slot, payload, digest = (
+                    self._project(day, role, sources[role], asof, require_stage7_raw=mode == "NATURAL", calendar=calendar,
+                                  a_daily_require_managed=a_daily_require_managed, historical_replay=mode == "BACKFILL")
+                    if role in sources else self._derive_stage_role(day, role, asof, mode)
+                )
                 if kind == "observation" and mode == "NATURAL":
                     gaps[role] = "AFTERFACT_OBSERVATION_REQUIRES_EXPLICIT_BACKFILL"
                     continue
