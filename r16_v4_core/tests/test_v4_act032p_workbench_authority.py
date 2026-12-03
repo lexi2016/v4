@@ -1,7 +1,8 @@
 """Exercise the existing scheduled owner with a controlled managed authority export."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from hashlib import sha256
+import json
 from pathlib import Path
 import shutil
 
@@ -9,15 +10,23 @@ from fastapi.testclient import TestClient
 import pytest
 
 from test_v4_act032h_native_workbench import DAY, PEER, STOCK, TARGET, _close_input
+from test_v4_act032h_native_workbench import _stage as _stage_direct
 from test_v4_act032p_admitted_domain_owners import Run, _at, _display_close_input, _stage
 from test_v4_act032p_d35c_coverage import PERFECT_ONLY, _perfect_ref
-from test_v4_act032p_session_calendar import pinned_calendar  # fixture
+from test_v4_act032p_session_calendar import native_calendar, pinned_calendar  # fixtures
+from v4_core import publications
 from v4_core.api.app import create_app
-from v4_core.contracts.workbench import APPROVED_FORMULA_SHA256, ROLE, SAFETY_FLAGS
+from v4_core.contracts.workbench import APPROVED_FORMULA_SHA256, HK_DAILY_SLOT, ROLE, SAFETY_FLAGS
+from v4_core.contracts.workflows import SAFE
 from v4_core.read_models import perfect_pattern
+from v4_core.runner import a_daily_verified_backfill, native_workbench
+from v4_core.runner.a_daily_verified_backfill import BACKFILL_ROLE, backfill_source_reference
 from v4_core.runner.native_capture import collect_native_inputs, collect_window_inputs, window_staged_pin
+from v4_core.runner.native_workbench import materialize_workbench
 from v4_core.runner.state import json_bytes
-from v4_core.runner.workbench_authority import AUTHORITY_SCHEMA, MANAGED_SCHEMA, PREFIX_SCHEMA, ROSTER_SCHEMA
+from v4_core.runner.workbench_authority import (
+    AUTHORITY_SCHEMA, MANAGED_SCHEMA, OFFICIAL_CLOSE_RANK_BASIS, PREFIX_SCHEMA, ROSTER_SCHEMA,
+)
 from v4_core.runner.workbench_original_chart import read_chart_checkpoint
 
 
@@ -44,14 +53,56 @@ def _dates(count):
     return list(reversed(sessions))
 
 
+def _verified_backfill(source, observed):
+    refs = source["source_refs"]
+    authority = source["authority_panel"]
+    official_sha = refs["top200_owner"].setdefault("official_input_sha256", "e" * 64)
+    return {"schema": "v4.a_daily_verified_backfill.v1", "source_date": DAY,
+            "observed_at": observed.isoformat(), "execution_mode": "BACKFILL", "status": "READY_ACCEPTED_ONLY",
+            "accepted_count": 5572, "eligible_target_count": 5573, "verified_no_trade_or_delisted_count": 1,
+            "unresolved_count": 0, "RESEARCH_ONLY": True, "production_switch": "NO_GO", "historical_PIT": False,
+            "gap_rows": [{"symbol": "600899.SH", "owner_classification": "QUARANTINED",
+                          "owner_reason": "INVALID_BAR", "owner_failure_type": "invalid_bar:non_positive_ohlc",
+                          "disposition": "OFFICIAL_SAME_DAY_ZERO_TRADE_PLACEHOLDER",
+                          "business_status": "SUSPENDED_OR_DELISTED", "evidence_code": "NO_TRADE_EXEMPT",
+                          "official_member": {"ohlc": [0, 0, 0, 5], "volume_shares": 0, "amount_cny": 0}}],
+            "identity": {"qfq_generation": authority["generation"], "qfq_input_sha256": authority["input_sha256"],
+                         "official_input_sha256": official_sha, "artifact_sha256": {"selector": refs["selector_close"]["sha256"]}},
+            **SAFE}
+
+
+def _pin_test_backfill(monkeypatch, receipt, calendar, now, input_sha):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(a_daily_verified_backfill, "_TRUSTED_BACKFILLS", {DAY: (receipt, calendar.sha256, input_sha)})
+    monkeypatch.setattr(native_workbench, "datetime", FixedDateTime)
+    monkeypatch.setattr(publications, "datetime", FixedDateTime)
+
+
 def _managed_source(run, monkeypatch, *, time="15:39:55", empty=False, prefix_gap=False,
-                    wrong_roster=False, wrong_perfect_generation=False, include_long=False, pattern_ref=None, unknown_group=None):
+                    wrong_roster=False, wrong_perfect_generation=False, include_long=False, pattern_ref=None,
+                    unknown_group=None, official_source=False):
     source = _close_input()
     del source["history"]
     source.update(schema=MANAGED_SCHEMA, history_price_basis="QFQ_ASOF_20261130",
                   history_volume_basis="QFQ_EVENT_VOLUME")
     refs = source["source_refs"]
     refs["history"] = {"sha256": refs["formula_evaluation"]["adjusted_history_sha256"], "provenance": "fixture QFQ"}
+    if official_source:
+        refs["top200_owner"] = {
+            "sha256": "e" * 64, "provenance": "verified owner original", "source_date": DAY,
+            "rank_basis": OFFICIAL_CLOSE_RANK_BASIS, "directory_count": len(source["rows"]),
+            "missing_quote_count": 0, "eligible_count": len(source["rows"]), "official_input_sha256": "9" * 64,
+        }
+        for row in source["rows"]:
+            row["official_close_rank_eligible"] = True
+            row["canonical_close_quote"] = {
+                "source_selector_sha256": refs["selector_close"]["sha256"], "close": row["close"],
+                "amount_cny": row["amount_cny"], "reference_pre_close": row["reference_pre_close"],
+            }
     if pattern_ref is None:
         ref = _perfect_ref(run.cfg.data_dir, monkeypatch)
         pattern_root = run.cfg.data_dir.joinpath(*perfect_pattern.ROOT_SUFFIX)
@@ -84,7 +135,8 @@ def _managed_source(run, monkeypatch, *, time="15:39:55", empty=False, prefix_ga
     ))
     lists["top200"] = [row["symbol"] for row in ranked[:200]]
     lists["perfect_pattern"] = [PERFECT_ONLY]
-    roster_sources = {"top200": refs["selector_close"]["sha256"], "perfect_pattern": refs["perfect_pattern"]["sha256"]}
+    roster_sources = {"top200": refs.get("top200_owner", refs["selector_close"])["sha256"],
+                      "perfect_pattern": refs["perfect_pattern"]["sha256"]}
     rosters = {
         k: {"count": len(v), "symbols_sha256": _digest(v),
             "source_sha256": roster_sources.get(k, refs["formula_evaluation"]["sha256"])}
@@ -118,7 +170,7 @@ def _managed_source(run, monkeypatch, *, time="15:39:55", empty=False, prefix_ga
                            "prefix_sha256": sha256(json_bytes(exact).removesuffix(b"\n")).hexdigest()}
     authority = {
         "schema": AUTHORITY_SCHEMA, "producer": "CANONICAL_A_PANEL_AUTHORITY", "observation_date": TARGET,
-        "source_timestamp": _at(DAY, time).isoformat(), "selector_sha256": roster_sources["top200"],
+        "source_timestamp": _at(DAY, time).isoformat(), "selector_sha256": refs["selector_close"]["sha256"],
         "security_master_sha256": refs["security_master"]["sha256"],
         "adjusted_history_sha256": refs["history"]["sha256"],
         "adjustment_sha256": refs["formula_evaluation"]["adjustment_sha256"],
@@ -131,6 +183,110 @@ def _managed_source(run, monkeypatch, *, time="15:39:55", empty=False, prefix_ga
     ref, path = _protected_member(run, authority)
     source["authority_panel"] = {**ref, "generation": authority["generation"], "input_sha256": authority["input_sha256"]}
     return source, authority, path
+
+
+def test_explicit_verified_backfill_keeps_source_day_and_real_after_midnight_clocks(
+    capture_home, native_calendar, monkeypatch,
+):
+    now = _at(TARGET, "00:14:37")
+    run = Run(capture_home, native_calendar, now, origin="NATURAL_ADMITTED_OWNER")
+    source, authority, _ = _managed_source(run, monkeypatch, official_source=True)
+    source["source_timestamp"] = authority["source_timestamp"]
+    receipt = _verified_backfill(source, _at(TARGET, "00:12:23"))
+    proof, _ = _protected_member(run, receipt)
+    source["source_refs"][BACKFILL_ROLE] = backfill_source_reference(json_bytes(receipt))
+    assert proof["sha256"] == source["source_refs"][BACKFILL_ROLE]["sha256"]
+    pin = _stage_direct(run.cfg, source)
+    _pin_test_backfill(monkeypatch, proof["sha256"], native_calendar, now, pin)
+    with pytest.raises(ValueError, match="WORKBENCH_VERIFIED_A_BACKFILL_SCOPE_INVALID"):
+        materialize_workbench(run.cfg, DAY, pin, calendar=native_calendar)
+    with pytest.raises(ValueError, match="WORKBENCH_VERIFIED_A_BACKFILL_SCOPE_INVALID"):
+        materialize_workbench(run.cfg, DAY, pin, clock=now + timedelta(days=1), calendar=native_calendar,
+                              verified_backfill_sha=proof["sha256"])
+    result = materialize_workbench(run.cfg, DAY, pin, calendar=native_calendar,
+                                   verified_backfill_sha=proof["sha256"])
+    record = run.owner.publications.read(DAY, "workbench", "daily", publication_id=result["publication_id"])
+    assert record == run.owner.publications.read(DAY, "workbench", "daily")
+    assert record["trade_date"] == DAY and record["input_sha256"] == pin
+    assert record["observed_at"] == record["executed_at"] == now.isoformat()
+    assert record["execution_mode"] == "BACKFILL"
+    assert record["payload"]["observation_date"] == TARGET
+    future = (now + timedelta(days=1)).isoformat()
+    for slot, mode in (("daily", "BACKFILL"), ("daily", "RECOVERY"), ("daily", "NATURAL"), (HK_DAILY_SLOT, "BACKFILL")):
+        with pytest.raises(ValueError, match="WORKBENCH_VERIFIED_BACKFILL_REQUIRES_EXPLICIT_ENTRY"):
+            run.owner.publications.publish(DAY, "workbench", slot, record["payload"], input_sha256=pin,
+                                           observed_at=future, mode=mode, run_id="invalid-generic",
+                                           executed_at=future)
+    with pytest.raises(ValueError, match="WORKBENCH_VERIFIED_BACKFILL_PUBLICATION_CLOCK_INVALID"):
+        publications._publication_instant(future, DAY, "workbench", "daily", "BACKFILL", record["payload"], future)
+    hk_pin = _stage_direct(run.cfg, {**source, "schema": native_workbench.HK_INPUT_SCHEMA_V2})
+    with pytest.raises(ValueError, match="WORKBENCH_VERIFIED_A_BACKFILL_SCOPE_INVALID"):
+        materialize_workbench(run.cfg, DAY, hk_pin, calendar=native_calendar)
+
+
+def test_verified_backfill_rejects_self_pinned_staging_and_scheduled_admission(capture_home, native_calendar, monkeypatch):
+    now = _at(TARGET, "00:14:37")
+    run = Run(capture_home, native_calendar, now, origin="NATURAL_ADMITTED_OWNER")
+    source, authority, _ = _managed_source(run, monkeypatch, official_source=True)
+    source["source_timestamp"] = authority["source_timestamp"]
+    receipt = _verified_backfill(source, _at(DAY, "15:39:55"))
+    trusted, _ = _protected_member(run, receipt)
+    source["source_refs"][BACKFILL_ROLE] = backfill_source_reference(json_bytes(receipt))
+    trusted_stage = _stage_direct(run.cfg, source)
+    _pin_test_backfill(monkeypatch, trusted["sha256"], native_calendar, now, trusted_stage)
+    different_stage = _stage_direct(run.cfg, {**source, "changed": True})
+    with pytest.raises(ValueError, match="A_BACKFILL_INDEPENDENT_STAGED_PIN_MISMATCH"):
+        materialize_workbench(run.cfg, DAY, different_stage, calendar=native_calendar,
+                              verified_backfill_sha=trusted["sha256"])
+    tampered = {**receipt, "accepted_count": 5573, "eligible_target_count": 5574}
+    forged, _ = _protected_member(run, tampered)
+    source["source_refs"][BACKFILL_ROLE] = backfill_source_reference(json_bytes(tampered))
+    pin = _stage_direct(run.cfg, source)
+    with pytest.raises(ValueError, match="A_BACKFILL_INDEPENDENT_RECEIPT_PIN_MISMATCH"):
+        materialize_workbench(run.cfg, DAY, pin, calendar=native_calendar, verified_backfill_sha=forged["sha256"])
+    source["source_refs"][BACKFILL_ROLE] = backfill_source_reference(json_bytes(receipt))
+    _stage(run.owner, DAY, ROLE, "15:39:55", source)
+    run.tick("15:40:00", "a_daily_primary")
+    assert run.owner.publications.read(DAY, "workbench", "daily") is None
+
+
+@pytest.mark.parametrize("defect", ["positive_trade", "unknown_reason", "absent_member", "unproven_disposition"])
+def test_no_trade_exemption_requires_qualified_owner_and_literal_evidence(defect):
+    source = {"authority_panel": {"generation": "a" * 64, "input_sha256": "b" * 64},
+              "source_refs": {"top200_owner": {}, "selector_close": {"sha256": "a" * 64}}}
+    receipt = _verified_backfill(source, _at(TARGET, "00:12:23"))
+    row = receipt["gap_rows"][0]
+    if defect == "positive_trade":
+        row["official_member"]["volume_shares"] = 100
+    if defect == "unknown_reason":
+        row["owner_failure_type"] = "unknown"
+    if defect == "absent_member":
+        del row["official_member"]
+    if defect == "unproven_disposition":
+        del row["official_member"]
+        row["disposition"] = "UNRESOLVED_OFFICIAL_MEMBER_ABSENT"
+    with pytest.raises(ValueError, match="A_BACKFILL_MANAGED_GAP_PROOF_MISMATCH"):
+        backfill_source_reference(json_bytes(receipt))
+
+
+@pytest.mark.parametrize("key", ["qfq_generation", "official_input_sha256"])
+def test_verified_backfill_rejects_mixed_authority_before_publish(
+    capture_home, native_calendar, monkeypatch, key,
+):
+    now = _at(TARGET, "00:14:37")
+    run = Run(capture_home, native_calendar, now, origin="NATURAL_ADMITTED_OWNER")
+    source, authority, _ = _managed_source(run, monkeypatch, official_source=True)
+    source["source_timestamp"] = authority["source_timestamp"]
+    receipt = _verified_backfill(source, _at(TARGET, "00:12:23"))
+    receipt["identity"][key] = "d" * 64
+    proof, _ = _protected_member(run, receipt)
+    source["source_refs"][BACKFILL_ROLE] = backfill_source_reference(json_bytes(receipt))
+    pin = _stage_direct(run.cfg, source)
+    _pin_test_backfill(monkeypatch, proof["sha256"], native_calendar, now, pin)
+    with pytest.raises(ValueError, match="A_BACKFILL_MANAGED_AUTHORITY_BINDING_MISMATCH"):
+        materialize_workbench(run.cfg, DAY, pin, calendar=native_calendar,
+                              verified_backfill_sha=proof["sha256"])
+    assert run.owner.publications.read(DAY, "workbench", "daily") is None
 
 
 @pytest.mark.parametrize("empty", [False, True])
@@ -460,3 +616,100 @@ def test_two_qualified_recovery_digests_fail_closed(capture_home, pinned_calenda
     event = run.ledger.read(DAY)["events"]["fixed:1610:a_daily_retry"]
     assert event["state"] == "MISSED" and not event["attempts"]
     assert run.owner.publications.read(DAY, "workbench", "daily") is None
+
+
+def test_managed_day_retains_exact_quotes_with_28_independent_chart_or_score_gaps(capture_home, pinned_calendar, monkeypatch):
+    run = Run(capture_home, pinned_calendar, _at(DAY, "15:39:59"), origin="NATURAL_ADMITTED_OWNER")
+    source, authority, path = _managed_source(run, monkeypatch)
+    source["rows"].extend(
+        {"symbol": f"{symbol}.SZ", "close": 9.0, "reference_pre_close": 10.0, "amount_cny": 1_000}
+        for symbol in range(300000, 300000 + 5572 - len(source["rows"]))
+    )
+    no_quote = {f"{symbol}.SZ" for symbol in range(309000, 309007)}
+    selector_sha = source["source_refs"]["selector_close"]["sha256"]
+    source["source_refs"]["top200_owner"] = {
+        "sha256": selector_sha, "provenance": "fixture official exact day close", "source_date": DAY,
+        "rank_basis": "CLOSE_GAIN_DESC_SYMBOL_ASC", "directory_count": len(source["rows"]) + len(no_quote),
+        "missing_quote_count": len(no_quote), "eligible_count": len(source["rows"]),
+        "official_input_sha256": "arbitrary-unbound-text",
+    }
+    others = [code for code in sorted(authority["members"]) if code not in {STOCK, PEER, PERFECT_ONLY}]
+    negative = {STOCK, *others[:21]}
+    short = set(others[21:24])
+    missing_close = set(others[24:26])
+    bbi = others[26]
+    for row in source["rows"]:
+        row["official_close_rank_eligible"] = True
+        if row["symbol"] not in missing_close:
+            row["canonical_close_quote"] = {
+                "source_selector_sha256": selector_sha, "close": row["close"], "amount_cny": row["amount_cny"],
+                "reference_pre_close": row["reference_pre_close"],
+            }
+    for symbol in negative | short | missing_close | {bbi}:
+        previous = authority["members"][symbol]
+        fragment = json.loads((path.parent / (previous["sha256"] + ".json")).read_bytes())
+        bars = fragment["bars"]
+        if symbol in negative:
+            bars[0].update(open="0", low="-1", high="0", close="0")
+        elif symbol in short:
+            bars = bars[-119:]
+        elif symbol in missing_close:
+            bars = bars[:-1]
+        else:
+            for bar in bars[-24:]:
+                bar.update(open="11.00", close="11.00", low="10.98", high="11.02")
+        fragment["bars"] = bars
+        ref, _ = _protected_member(run, fragment)
+        date_text = str(bars[0]["trade_date"])
+        engine_rows = [{k: v for k, v in bar.items() if k != "amount_cny"} for bar in bars]
+        authority["members"][symbol] = {**ref, "rows": len(bars),
+            "first_date": f"{date_text[:4]}-{date_text[4:6]}-{date_text[6:]}",
+            "prefix_sha256": sha256(json_bytes(engine_rows).removesuffix(b"\n")).hexdigest()}
+    authority["session_rows_sha256"] = _digest(source["rows"])
+    ref, _ = _protected_member(run, authority)
+    source["authority_panel"]["sha256"] = ref["sha256"]
+    _stage(run.owner, DAY, ROLE, "15:39:55", source)
+    report = run.tick("15:40:00", "a_daily_primary")
+    record = run.owner.publications.read(DAY, "workbench", "daily")
+    assert record is not None, report
+    assert record["payload"]["status"] == "PARTIAL"
+    display = record["payload"]["display_readiness"]
+    assert display["snapshot_status"] == "READY"
+    assert display["complete_count"] == display["required_count"] - 28
+    assert display["snapshot_quote_count"] == display["required_count"] - 2
+    assert set(display["reasons_by_symbol"]) == negative | short | missing_close | {bbi}
+    assert display["reasons_by_symbol"][STOCK] == dict.fromkeys(
+        ("daily_k", "original_d35c", "five_score"), "WORKBENCH_QFQ_HISTORICAL_NONPOSITIVE")
+    assert all(display["reasons_by_symbol"][symbol]["daily_k"] == "WORKBENCH_QFQ_EXACT_120_WINDOW_TOO_SHORT"
+               for symbol in short)
+    assert all(display["reasons_by_symbol"][symbol]["daily_k"] == "WORKBENCH_QFQ_EXACT_CLOSE_BAR_MISSING"
+               and display["reasons_by_symbol"][symbol]["source_close"] == "WORKBENCH_BOUND_ARTIFACT_UNAVAILABLE"
+               for symbol in missing_close)
+    assert display["reasons_by_symbol"][bbi] == {"five_score": "BBI_EQUALITY_UNRESOLVED"}
+    with TestClient(create_app(config=run.cfg, default_ui_compat=True)) as api:
+        base = f"/api/v4/research/workbench/days/{DAY}"
+        day = api.get(base).json()
+        params = {"revision": day["revision"]}
+        top = api.get(base + "/top200", params=params).json()
+        assert top["directory_count"] == 5579 and top["valid_quote_count"] == 5572 and top["missing_quote_count"] == 7
+        assert no_quote.isdisjoint(item["symbol"] for item in top["top200"])
+        assert day["source_close_reference"]["rows"][STOCK]["price"] == 11
+        assert day["d35c_coverage"]["symbols"][STOCK]["reason"] == "WORKBENCH_QFQ_HISTORICAL_NONPOSITIVE"
+        assert "official_close_reference" not in day
+        assert missing_close.isdisjoint(day["source_close_reference"]["rows"])
+        for symbol in (STOCK, min(short), min(missing_close)):
+            chart = api.get(base + f"/formula-daily-k/{symbol}", params={**params, "limit": 120}).json()
+            score = api.get(base + f"/single-research/{symbol}", params=params).json()
+            reasons = display["reasons_by_symbol"][symbol]
+            assert chart["rows"] == [] and "original_marks" not in chart
+            assert chart["cannot_confirm"] == [reasons["daily_k"]]
+            assert chart["d35c_coverage"]["reason"] == reasons["original_d35c"]
+            assert score["row"] is None and score["reason"] == reasons["five_score"]
+        short_chart = api.get(base + f"/formula-daily-k/{min(short)}", params={**params, "limit": 60}).json()
+        assert short_chart["status"] == "READY" and len(short_chart["rows"]) == 60
+        assert short_chart["original_marks"]["lines"]["白线"]
+        assert short_chart["rows"][-1]["trade_date"] == DAY.replace("-", "")
+        chart = api.get(base + f"/formula-daily-k/{bbi}", params=params).json()
+        assert chart["status"] == "READY" and len(chart["rows"]) == 120
+        assert api.get(base + f"/single-research/{bbi}", params=params).json()["reason"] == "BBI_EQUALITY_UNRESOLVED"
+        assert api.get(base + f"/single-research/{PEER}", params=params).json()["status"] == "MATERIALIZED"

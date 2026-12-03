@@ -10,6 +10,7 @@ from types import ModuleType
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workbench import APPROVED_FORMULA_SHA256, FORMULA_LABELS, SAFETY_FLAGS
 from v4_core.contracts.workflows import SHA256, timestamp
+from v4_core.runner.a_daily_verified_backfill import verify_managed_backfill_reference
 from v4_core.runner.native_capture import _object, _read_local
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workbench_original_chart import (
@@ -90,6 +91,7 @@ def read_authority_manifest(data_root, day, observation, value):
     if (not isinstance(manifest["members"], dict) or not manifest["members"]
             or not isinstance(manifest["group_rosters"], dict)):
         raise ValueError("WORKBENCH_CURRENT_AUTHORITY_MEMBERS_INVALID")
+    verify_managed_backfill_reference(data_root, day, manifest, refs)
     return manifest
 
 
@@ -172,16 +174,24 @@ def validate_authority_rosters(data_root, manifest, rows, top200, coverage, refs
     return expected
 
 
-def _numeric_text(value, *, positive=False):
+def _numeric_text(value, *, signed=False):
     if not isinstance(value, str) or not 0 < len(value) <= 64:
         raise ValueError("WORKBENCH_CURRENT_AUTHORITY_BAR_INVALID")
     try:
         number = Decimal(value)
     except InvalidOperation as exc:
         raise ValueError("WORKBENCH_CURRENT_AUTHORITY_BAR_INVALID") from exc
-    if not number.is_finite() or number < 0 or (positive and not number):
+    if not number.is_finite() or (not signed and number < 0):
         raise ValueError("WORKBENCH_CURRENT_AUTHORITY_BAR_INVALID")
     return number
+
+
+class HistoricalNonpositivePrices(ValueError):
+    """A fully identified prefix cannot drive indicators, but its exact last quote is intact."""
+
+    def __init__(self, closing_bar):
+        super().__init__("WORKBENCH_QFQ_HISTORICAL_NONPOSITIVE")
+        self.closing_bar = closing_bar
 
 
 def read_authority_prefix(data_root, day, manifest, symbol):
@@ -201,6 +211,7 @@ def read_authority_prefix(data_root, day, manifest, symbol):
         raise ValueError("WORKBENCH_CURRENT_AUTHORITY_PREFIX_IDENTITY_MISMATCH")
     engine_rows, view_rows = [], []
     previous = ""
+    historical_nonpositive = False
     for row in rows:
         if not isinstance(row, dict) or set(row) != PREFIX_FIELDS or type(row["trade_date"]) is not int:
             raise ValueError("WORKBENCH_CURRENT_AUTHORITY_BAR_INVALID")
@@ -209,19 +220,27 @@ def read_authority_prefix(data_root, day, manifest, symbol):
         if len(text) != 8 or not previous < parsed <= day:
             raise ValueError("WORKBENCH_CURRENT_AUTHORITY_PREFIX_DATE_INVALID")
         previous = parsed
-        open_, high, low, close = [_numeric_text(row[key], positive=True) for key in OHLC]
+        open_, high, low, close = [_numeric_text(row[key], signed=parsed < day) for key in OHLC]
         volume = _numeric_text(row["vol"])
         amount = _numeric_text(row["amount_cny"])
         if not low <= min(open_, close) <= max(open_, close) <= high:
             raise ValueError("WORKBENCH_CURRENT_AUTHORITY_BAR_INVALID")
         engine_rows.append({key: row[key] for key in ("trade_date", *OHLC, "vol")})
         converted = list(map(float, (open_, high, low, close, volume, amount)))
-        if not all(map(isfinite, converted)) or min(converted[:4]) <= 0:
+        if not all(map(isfinite, converted)):
             raise ValueError("WORKBENCH_CURRENT_AUTHORITY_BAR_INVALID")
+        if min(converted[:4]) <= 0:
+            if parsed == day or min(open_, high, low, close) > 0:
+                raise ValueError("WORKBENCH_CURRENT_AUTHORITY_BAR_INVALID")
+            historical_nonpositive = True
         view_rows.append({"trade_date": parsed, **dict(zip((*OHLC, "volume", "amount_cny"), converted))})
     prefix_sha = sha256(json_bytes(engine_rows).removesuffix(b"\n")).hexdigest()
-    if prefix_sha != ref["prefix_sha256"] or view_rows[0]["trade_date"] != ref["first_date"] or previous != day:
+    if prefix_sha != ref["prefix_sha256"] or view_rows[0]["trade_date"] != ref["first_date"]:
         raise ValueError("WORKBENCH_CURRENT_AUTHORITY_FULL_PREFIX_DRIFT")
+    if previous != day:
+        raise ValueError("WORKBENCH_QFQ_EXACT_CLOSE_BAR_MISSING")
+    if historical_nonpositive:
+        raise HistoricalNonpositivePrices(view_rows[-1])
     return engine_rows, view_rows, {k: ref[k] for k in ("first_date", "rows", "prefix_sha256", "sha256")}
 
 

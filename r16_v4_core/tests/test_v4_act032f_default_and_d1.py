@@ -41,7 +41,7 @@ def csv_bytes(records):
     return out.getvalue().encode("utf-8")
 
 
-def source_lane(lane, *, fupan_symbol="600000.SH"):
+def source_lane(lane, *, fupan_symbol="600000.SH", entry_pool="true", formal_allowed="false"):
     is_hk = lane == HK
     is_fupan = lane == FUPAN
     compact, signal = DAY.replace("-", ""), PRIOR.replace("-", "")
@@ -66,7 +66,7 @@ def source_lane(lane, *, fupan_symbol="600000.SH"):
                     "fail_condition": "分歧降级"}]
     else:
         records = [{**row, "ts_code": "600000.SH", "stock_name": "股票甲", "review_rank_v19": 1,
-                    "entry_pool": "true", "premarket_pool_score": "67.5", "formal_recommendation_allowed": "false",
+                    "entry_pool": entry_pool, "premarket_pool_score": "67.5", "formal_recommendation_allowed": formal_allowed,
                     "rank_usage_boundary": "RANK_FOR_REVIEW_ONLY_NOT_BUY_PRIORITY",
                     "source_kind": kind, "selector_version": version, "premarket_score_formula": "V3_PREMARKET_POOL_V1"}]
         provenance = dict.fromkeys(("panel_sha256", "fmla04_role_sha256", "feature_vector_sha256",
@@ -296,3 +296,20 @@ def test_default_ui_retains_native_api_and_refuses_panel_data(tmp_path):
     assert client.get("/research-panel/workbench.js").status_code == 200
     assert client.get("/research-panel/data.json").status_code == 404
     assert "export const frozen" in client.get("/v45/entry-nav.js").text
+
+
+@pytest.mark.parametrize(("entry", "formal", "accepted"), [
+    ("true", "false", True), ("1", "0", True), ("1", "1", False), ("true", "true", False),
+    ("0", "0", False), ("yes", "0", False), ("1", "no", False),
+])
+def test_d1_bound_a_pool_accepts_only_canonical_bool_encodings(entry, formal, accepted):
+    source = binding()
+    source["lanes"][MAIN] = source_lane(MAIN, entry_pool=entry, formal_allowed=formal)
+    pools, rejected = build_d1(DAY, source, NOW)
+    assert len(pools[HK]["rows"]) == 100
+    if accepted:
+        assert MAIN not in rejected and len(pools[MAIN]["rows"]) == 1
+        assert pools[MAIN]["rows"][0]["recommendation_status"] == "WATCH_ONLY"
+        assert pools[MAIN]["rows"][0]["production_allowed"] is False
+    else:
+        assert MAIN not in pools and "D1_A_FROZEN_ROW_INVALID" in rejected[MAIN]

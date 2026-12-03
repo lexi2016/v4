@@ -264,13 +264,18 @@ def top200_view(record, binding=None):
             "historical_PIT": False, **SAFETY_FLAGS}
 
 
+def _display_gap(payload, symbol, artifact):
+    return payload.get("display_readiness", {}).get("reasons_by_symbol", {}).get(symbol, {}).get(artifact)
+
+
 def single_research_view(record, symbol, binding=None):
     payload = record["payload"]
     identity = {**day_identity(record, binding), "schema": "v4.workbench.daily_kb_research.v1", "symbol": symbol,
                 "name": payload["security_names"].get(symbol), "historical_PIT": False, **SAFETY_FLAGS}
     row = payload.get("daily_scores", {}).get(symbol)
     if not row or row["cache_identity"]["history_sha256"] != payload["history_sha256"].get(symbol):
-        return {**identity, "status": "CANNOT_CONFIRM", "row": None, "reason": "BOUND_SINGLE_STOCK_RESEARCH_UNAVAILABLE"}
+        return {**identity, "status": "CANNOT_CONFIRM", "row": None,
+                "reason": _display_gap(payload, symbol, "five_score") or "BOUND_SINGLE_STOCK_RESEARCH_UNAVAILABLE"}
     rules = row["cache_identity"]["rules"]
     return {**identity, "status": "MATERIALIZED", "row": row, "action_contract_sha256": rules["a_share_kb_action_v1.json"],
             "hold_score_contract_sha256": rules["a_share_kb_hold_score_v1.json"],
@@ -286,9 +291,10 @@ def native_daily_chart(data_root, record, symbol, limit, binding=None):
     coverage = payload.get("d35c_coverage", {}).get("symbols", {}).get(symbol, unavailable)
     groups = coverage["groups"]
     result = {**identity, "symbol": symbol, "status": "CANNOT_CONFIRM", "rows": [],
-              "cannot_confirm": ["BOUND_QFQ_DAILY_CHART_UNAVAILABLE"],
+              "cannot_confirm": [_display_gap(payload, symbol, "daily_k") or "BOUND_QFQ_DAILY_CHART_UNAVAILABLE"],
               "d35c_coverage": {"status": "CANNOT_CONFIRM", "groups": groups,
-                                "reason": "WORKBENCH_D35C_HISTORY_UNAVAILABLE"}, **SAFETY_FLAGS}
+                                "reason": _display_gap(payload, symbol, "original_d35c")
+                                or "WORKBENCH_D35C_HISTORY_UNAVAILABLE"}, **SAFETY_FLAGS}
     basis = f"QFQ_ASOF_{record['trade_date'].replace('-', '')}"
     digest = payload["history_sha256"].get(symbol)
     evaluation = payload["source_refs"].get("formula_evaluation")
@@ -303,8 +309,12 @@ def native_daily_chart(data_root, record, symbol, limit, binding=None):
     except (OSError, ValueError, KeyError, IndexError):
         return result
     full_rows = history["rows"][-120:]
+    requested = max(1, min(120, limit))
+    if (_display_gap(payload, symbol, "daily_k") == "WORKBENCH_QFQ_EXACT_120_WINDOW_TOO_SHORT"
+            and len(full_rows) < requested):
+        return result
     display_rows = [{**row, "trade_date": row["trade_date"].replace("-", "")}
-                    for row in full_rows[-max(1, min(120, limit)):]]
+                    for row in full_rows[-requested:]]
     chart_bindings = {"symbol": symbol, "selector": day["source_close_reference"]["selector"],
                       "snapshot": day["source_close_reference"]["snapshot"],
                       "formula_group_sha256": evaluation["sha256"], "price_basis": basis,
@@ -340,6 +350,8 @@ def verify_staged_display(data_root, record):
     day = day_view(record)
     top = top200_view(record)
     quotes = day["source_close_reference"]
+    readiness = payload["display_readiness"]
+    managed_snapshot = ("authority_panel" in payload and readiness.get("snapshot_status") == "READY")
     marks_date = record["trade_date"].replace("-", "")
     allowed_marks = {"READY", "PARTIAL_WITH_UNKNOWN"} if "authority_panel" in payload else {"READY"}
 
@@ -352,13 +364,24 @@ def verify_staged_display(data_root, record):
             or day["formula_groups"]["group_counts"] != {
                 group: item["count"] for group, item in _read_formula_group_evidence(payload).items()
             }
-            or quotes["status"] != "BOUND_SOURCE_CLOSE" or top["status"] != "READY"
+            or quotes.get("status") != "BOUND_SOURCE_CLOSE"
+            or top["status"] != "READY"
             or top["top200_count"] != 200 or len(top["top200"]) != 200
             or len({row["symbol"] for row in top["top200"]}) != 200):
         raise DisplayReadbackFailure("WORKBENCH_DISPLAY_DAY_READBACK_INVALID")
 
-    canaries = payload["display_readiness"]["canary_symbols"]
-    if len(set(canaries)) != len(canaries) or len(canaries) < min(3, payload["display_readiness"]["required_count"]):
+    if managed_snapshot:
+        required = {symbol for symbol, info in payload["d35c_coverage"]["symbols"].items()
+                    if info["groups"] != ["perfect_pattern"]}
+        snapshot_quotes = quotes.get("rows", {})
+        if (not required & snapshot_quotes.keys() or readiness["snapshot_quote_count"] != len(required & snapshot_quotes.keys())
+                or any(row.get("symbol") != symbol or any(type(row.get(field)) not in (int, float)
+                       or not isfinite(row[field]) for field in ("price", "amount_source"))
+                       or row["price"] <= 0 or row["amount_source"] < 0 for symbol, row in snapshot_quotes.items())):
+            raise DisplayReadbackFailure("WORKBENCH_MANAGED_DAY_CLOSE_READBACK_INVALID")
+    canaries = readiness["canary_symbols"]
+    expected_canaries = readiness["complete_count"] if managed_snapshot else readiness["required_count"]
+    if len(set(canaries)) != len(canaries) or len(canaries) < min(3, expected_canaries):
         raise DisplayReadbackFailure("WORKBENCH_DISPLAY_CANARIES_UNBOUND")
     for symbol in canaries:
         quote = quotes["rows"].get(symbol, {})

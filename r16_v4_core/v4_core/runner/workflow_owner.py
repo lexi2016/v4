@@ -26,6 +26,7 @@ from v4_core.contracts.workflows import (
 )
 from v4_core.publications import NativePublications, PublicationUnavailable, read_json_file
 from v4_core.read_models.workbench_native import DisplayReadbackFailure, verify_staged_display
+from v4_core.runner.a_daily_verified_backfill import BACKFILL_ROLE
 from v4_core.read_models.manager_evidence import workbench_oversold_inputs, workbench_us_issuer_lane
 from v4_core.runner.evidence import DatedInputs, EvidenceError, FileEvidence, symbol
 from v4_core.runner.main_windows import verify_native_stage7_minutes
@@ -566,6 +567,8 @@ class WorkflowOwner:
                 or data.get("role") != role or aware_timestamp(data.get("observed_at")) > asof
                 or not safe_record(data)):
             raise ValueError("NATIVE_WORKFLOW_INPUT_BINDING_INVALID")
+        if isinstance(data.get("source_refs"), dict) and BACKFILL_ROLE in data["source_refs"]:
+            raise ValueError("WORKBENCH_VERIFIED_BACKFILL_REQUIRES_EXPLICIT_ENTRY")
         if "capture_mode" in data or "source_timestamp" in data or data.get("fixture") is True:
             validate_capture_member(data, day, role, asof)
         else:

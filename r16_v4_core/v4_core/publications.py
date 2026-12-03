@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 
@@ -9,7 +10,10 @@ from v4_core.composite_manifest import (
     PUBLICATION_KEY, CompositeManifests, CompositeSnapshot, PublicationUnavailable, read_json_file,
 )
 from v4_core.contracts.publication import trade_date
-from v4_core.contracts.workflows import EXECUTION_MODES, NATIVE_OWNER, PRODUCTS, SAFE, SHA256, aware_timestamp, timestamp
+from v4_core.contracts.workflows import EXECUTION_MODES, NATIVE_OWNER, PRODUCTS, SAFE, SHA256, ZONE, aware_timestamp, timestamp
+from v4_core.runner.a_daily_verified_backfill import (
+    BACKFILL_ROLE, require_trusted_backfill_pin, verify_managed_backfill_reference,
+)
 from v4_core.runner.native_d1 import PREPARED_MODE, STAGE7_CARRY_SCHEMA
 from v4_core.runner.state import json_bytes, publish_json
 
@@ -30,7 +34,24 @@ class _Transaction:
 _TRANSACTION = ContextVar("native_publication_transaction", default=None)
 
 
-def _publication_instant(value, day, kind, slot, mode, payload):
+def _a_backfill_reference(payload):
+    refs = payload.get("source_refs")
+    return refs.get(BACKFILL_ROLE) if isinstance(refs, dict) else None
+
+
+def _publication_instant(value, day, kind, slot, mode, payload, executed_at=None):
+    if (reference := _a_backfill_reference(payload)) is not None:
+        observed = aware_timestamp(value)
+        execution = aware_timestamp(executed_at)
+        if ((kind, slot, mode) != ("workbench", "daily", "BACKFILL")
+                or payload.get("schema") != "v4.native_workbench_day.v1"
+                or reference.get("source_date") != day or reference.get("execution_mode") != mode
+                or not SHA256.fullmatch(str(payload.get("calendar_sha256", "")))
+                or observed.date().isoformat() < day or observed > execution or execution > datetime.now(ZONE)
+                or aware_timestamp(reference.get("observed_at")) > observed):
+            raise ValueError("WORKBENCH_VERIFIED_BACKFILL_PUBLICATION_CLOCK_INVALID")
+        require_trusted_backfill_pin(day, reference.get("sha256"))
+        return observed
     if mode == PREPARED_MODE:
         observed = aware_timestamp(value)
         prior_day = observed.date().isoformat() < day
@@ -166,17 +187,43 @@ class NativePublications:
 
     def publish(self, day: str, kind: str, slot: str, payload: dict, *, input_sha256: str,
                 observed_at: str, mode: str, run_id: str, executed_at: str | None = None) -> dict:
+        if isinstance(payload.get("source_refs"), dict) and BACKFILL_ROLE in payload["source_refs"]:
+            raise ValueError("WORKBENCH_VERIFIED_BACKFILL_REQUIRES_EXPLICIT_ENTRY")
+        return self._publish(day, kind, slot, payload, input_sha256=input_sha256, observed_at=observed_at,
+                             mode=mode, run_id=run_id, executed_at=executed_at)
+
+    def _publish_verified_a_workbench_backfill(self, day, payload, *, input_sha256, calendar):
+        day = trade_date(day)
+        reference = _a_backfill_reference(payload)
+        if not isinstance(reference, dict) or calendar is None:
+            raise ValueError("WORKBENCH_VERIFIED_A_BACKFILL_SCOPE_INVALID")
+        sealed = require_trusted_backfill_pin(day, reference.get("sha256"), calendar=calendar, source_sha=input_sha256)
+        if (sealed.session("A", day) is None or payload.get("observation_date") != sealed.next_session("A", day).date
+                or payload.get("calendar_sha256") != sealed.sha256):
+            raise ValueError("WORKBENCH_VERIFIED_A_BACKFILL_SCOPE_INVALID")
+        refs = payload["source_refs"]
+        authority = payload.get("authority_panel", {})
+        verify_managed_backfill_reference(self.root, day, {
+            "generation": authority.get("generation"),
+            "input_sha256": authority.get("input_sha256"),
+            "selector_sha256": refs.get("selector_close", {}).get("sha256"),
+        }, refs)
+        now = datetime.now(ZONE).isoformat()
+        return self._publish(day, "workbench", "daily", payload, observed_at=now, executed_at=now,
+                             input_sha256=input_sha256, mode="BACKFILL", run_id=f"wb-{input_sha256[:16]}")
+
+    def _publish(self, day, kind, slot, payload, *, input_sha256, observed_at, mode, run_id, executed_at=None):
         state = self._transaction()
         if state is None:
             with self.transaction():
-                return self.publish(day, kind, slot, payload, input_sha256=input_sha256, observed_at=observed_at,
-                                    mode=mode, run_id=run_id, executed_at=executed_at)
+                return self._publish(day, kind, slot, payload, input_sha256=input_sha256, observed_at=observed_at,
+                                     mode=mode, run_id=run_id, executed_at=executed_at)
         day = trade_date(day)
         scope = self._scope(day, kind, slot)
         key = scope.relative_to("publications").as_posix()
         if not SHA256.fullmatch(input_sha256) or not PUBLICATION_KEY.fullmatch(run_id):
             raise ValueError("NATIVE_PUBLICATION_PROVENANCE_INVALID")
-        moment = _publication_instant(observed_at, day, kind, slot, mode, payload)
+        moment = _publication_instant(observed_at, day, kind, slot, mode, payload, executed_at)
         base = {
             "schema": "v4.native_publication.v1", "producer": NATIVE_OWNER, "trade_date": day,
             "kind": kind, "slot": slot, "observed_at": moment.isoformat(), "execution_mode": mode,
@@ -194,7 +241,7 @@ class NativePublications:
             if current is None:
                 raise PublicationUnavailable("ACTIVE_NATIVE_PUBLICATION_BINDING_INVALID")
             old_time = _publication_instant(current["observed_at"], day, kind, slot,
-                                            current["execution_mode"], current["payload"])
+                                            current["execution_mode"], current["payload"], current.get("executed_at"))
             if (current["input_sha256"] == input_sha256 and current["payload"] == payload
                     and current["execution_mode"] == mode):
                 return current
@@ -230,7 +277,7 @@ class NativePublications:
                     or any(record.get(key) is not value for key, value in SAFE.items())):
                 return None
             _publication_instant(record.get("observed_at"), trade_date(day), kind, slot,
-                                 record.get("execution_mode"), record.get("payload"))
+                                 record.get("execution_mode"), record.get("payload"), record.get("executed_at"))
             return record
         except (OSError, ValueError, TypeError, AttributeError):
             return None

@@ -164,7 +164,7 @@ def chart_universe(day, observation, rows, top200, refs, ready_groups, *, perfec
     return coverage
 
 
-def chart_coverage(coverage, histories, outcomes, marks):
+def chart_coverage(coverage, histories, outcomes, marks, *, history_gaps=None):
     """Project each independent chart entry and state its missing proof explicitly."""
     scope = {}
     admitted = marks["charts"] if marks else {}
@@ -176,7 +176,7 @@ def chart_coverage(coverage, histories, outcomes, marks):
                        chart_rows_sha256=admitted[symbol])
         else:
             if not histories.get(symbol) or symbol not in outcomes:
-                reason = "WORKBENCH_D35C_HISTORY_UNAVAILABLE"
+                reason = (history_gaps or {}).get(symbol, "WORKBENCH_D35C_HISTORY_UNAVAILABLE")
             elif marks is None:
                 reason = "WORKBENCH_D35C_ORIGINAL_BUNDLE_UNAVAILABLE"
             else:

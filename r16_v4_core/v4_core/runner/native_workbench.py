@@ -20,11 +20,13 @@ from v4_core.contracts.workflows import SHA256, ZONE, aware_timestamp, safe_reco
 from v4_core.publications import NativePublications, read_json_file
 from v4_core.qfq.engine import ex_rights_reference_close
 from v4_core.read_models.perfect_pattern import ROOT_SUFFIX as PERFECT_PATTERN_ROOT
+from v4_core.runner.a_daily_verified_backfill import BACKFILL_ROLE, require_trusted_backfill_pin
 from v4_core.runner.native_capture import _read_local, bounded_error_reason
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.state import ConcurrentHistoryChange, file_identity, json_bytes, publish_json, writer_lease
 from v4_core.runner.workbench_authority import (
-    MANAGED_SCHEMA, OFFICIAL_CLOSE_RANK_BASIS, compute_original_marks, formula_engine, read_authority_manifest,
+    HistoricalNonpositivePrices, MANAGED_SCHEMA, OFFICIAL_CLOSE_RANK_BASIS,
+    compute_original_marks, formula_engine, read_authority_manifest,
     read_authority_prefix, validate_authority_rosters,
 )
 from v4_core.runner.workbench_original_chart import (
@@ -83,7 +85,7 @@ def _validated_history(symbol, rows, session_row, day):
     return bars
 
 
-def validate_workbench_source_header(value, day, *, calendar=None):
+def validate_workbench_source_header(value, day, *, calendar=None, verified_backfill=False):
     if value.get("schema") not in (INPUT_SCHEMA, MANAGED_SCHEMA) or value.get("source_date") != day:
         raise ValueError("WORKBENCH_INPUT_DATE_OR_SCHEMA_UNBOUND")
     if value["schema"] == MANAGED_SCHEMA and calendar is None:
@@ -98,6 +100,8 @@ def validate_workbench_source_header(value, day, *, calendar=None):
     if value.get("formula_sha256") != APPROVED_FORMULA_SHA256:
         raise ValueError("WORKBENCH_ORIGINAL_FORMULA_SHA_MISMATCH")
     refs = _validated_source_refs(value.get("source_refs"))
+    if BACKFILL_ROLE in refs and not verified_backfill:
+        raise ValueError("WORKBENCH_VERIFIED_BACKFILL_REQUIRES_EXPLICIT_ENTRY")
     evaluator = refs.get("formula_evaluation")
     if evaluator is not None and (evaluator.get("evaluation_date") != day or any(
         not SHA256.fullmatch(str(evaluator.get(key, "")))
@@ -123,8 +127,8 @@ def _canonical_close_quote(symbol, value, selector_sha):
     return {"symbol": symbol, "price": price, "amount_source": amount, "change_percent_source": change}
 
 
-def validate_workbench_input(value, day, *, calendar=None):
-    observation, refs = validate_workbench_source_header(value, day, calendar=calendar)
+def validate_workbench_input(value, day, *, calendar=None, verified_backfill=False):
+    observation, refs = validate_workbench_source_header(value, day, calendar=calendar, verified_backfill=verified_backfill)
     evaluator = refs.get("formula_evaluation")
     rank_ref = refs.get("top200_owner")
     if rank_ref is not None and (value["schema"] != MANAGED_SCHEMA or rank_ref.get("source_date") != day
@@ -298,27 +302,34 @@ def _five_score_ready(score):
     return hold.get("kb_hold_score_status") == "COMPLETE" and type(value) is int and 0 <= value <= 5
 
 
-def _display_readiness(coverage, prices, histories, outcomes, marks, scores, *, managed=False):
+def _display_readiness(coverage, prices, histories, outcomes, marks, scores, *, managed=False,
+                       gap_reasons=None):
     required = {symbol for symbol, groups in coverage["symbols"].items()
                 if groups != ["perfect_pattern"]}
     chart_states = marks["chart_states"] if marks else {}
+    daily_k = outcomes.keys() & histories.keys()
+    if managed:
+        daily_k = {symbol for symbol in daily_k if len(histories[symbol]) >= 120}
     available = {
         "source_close": {symbol for symbol, quote in prices.items() if quote["change_percent_source"] is not None},
-        "daily_k": outcomes.keys() & histories.keys(),
+        "daily_k": daily_k,
         "original_d35c": {symbol for symbol, state in chart_states.items()
                           if (state == "READY" or (managed and state == "PARTIAL_WITH_UNKNOWN"))
-                          and symbol in outcomes},
+                          and symbol in (daily_k if managed else outcomes)},
         "five_score": scores.keys(),
     }
-    absent = [name for name, present in available.items() if not required & present]
-    if absent:
-        raise ValueError("WORKBENCH_REQUIRED_DISPLAY_ARTIFACTS_UNAVAILABLE:" + ",".join(absent))
     complete = required.intersection(*available.values())
-    # One isolated symbol may be quarantined. A calendar-bound day must never
-    # replace the prior pointer with what amounts to a sample of readable rows.
     minimum = min(3, len(required))
-    if len(complete) < max(minimum, len(required) - 1):
-        raise ValueError(f"WORKBENCH_DISPLAY_COVERAGE_BELOW_MINIMUM:{len(complete)}/{len(required)}")
+    if managed:
+        snapshot_quotes = required & prices.keys()
+        if not snapshot_quotes:
+            raise ValueError("WORKBENCH_MANAGED_DAY_REAL_CLOSE_QUOTES_UNAVAILABLE")
+    else:
+        absent = [name for name, present in available.items() if not required & present]
+        if absent:
+            raise ValueError("WORKBENCH_REQUIRED_DISPLAY_ARTIFACTS_UNAVAILABLE:" + ",".join(absent))
+        if len(complete) < max(minimum, len(required) - 1):
+            raise ValueError(f"WORKBENCH_DISPLAY_COVERAGE_BELOW_MINIMUM:{len(complete)}/{len(required)}")
     representatives = {}
     for group in (*FORMULA_LABELS, "top200", "perfect_pattern"):
         eligible = [symbol for symbol, groups in coverage["symbols"].items()
@@ -329,9 +340,21 @@ def _display_readiness(coverage, prices, histories, outcomes, marks, scores, *, 
     pending = {symbol: [name for name, present in available.items() if symbol not in present]
                for symbol in sorted(coverage["symbols"])}
     pending = {symbol: parts for symbol, parts in pending.items() if parts}
-    return {"status": "PARTIAL" if pending else "READY", "required_count": len(required), "complete_count": len(complete),
-            "counts": {name: len(required & present) for name, present in available.items()},
-            "missing_by_symbol": pending, "canary_symbols": list(canaries), "canaries_by_group": representatives}
+    result = {"status": "PARTIAL" if pending else "READY", "required_count": len(required),
+              "complete_count": len(complete), "counts": {name: len(required & present) for name, present in available.items()},
+              "missing_by_symbol": pending, "canary_symbols": list(canaries), "canaries_by_group": representatives}
+    if managed:
+        reasons = gap_reasons or {}
+        result.update(snapshot_status="READY", snapshot_quote_count=len(snapshot_quotes), reasons_by_symbol={
+            symbol: {artifact: reasons.get(symbol, {}).get(artifact, "WORKBENCH_BOUND_ARTIFACT_UNAVAILABLE")
+                     for artifact in artifacts}
+            for symbol, artifacts in pending.items()
+        })
+    return result
+
+
+def _matches_close(last, quote):
+    return bool(quote and (last["close"], last["amount_cny"]) == (quote["price"], quote["amount_source"]))
 
 
 def _materialize_authority_symbols(cfg, day, source_sha, authority, symbols, quotes, checkpoint_root, lease):
@@ -340,9 +363,13 @@ def _materialize_authority_symbols(cfg, day, source_sha, authority, symbols, quo
     histories, outcomes, scores, accepted, states, gaps = {}, {}, {}, {}, {}, {}
     for symbol in sorted(symbols):
         try:
-            inputs, full, receipt = read_authority_prefix(cfg.data_dir, day, authority, symbol)
-            quote = quotes[symbol]
-            if full[-1]["close"] != quote["price"] or full[-1]["amount_cny"] != quote["amount_source"]:
+            try:
+                inputs, full, receipt = read_authority_prefix(cfg.data_dir, day, authority, symbol)
+            except HistoricalNonpositivePrices as problem:
+                if not _matches_close(problem.closing_bar, quotes.get(symbol)):
+                    raise ValueError("WORKBENCH_CURRENT_AUTHORITY_CLOSE_MISMATCH") from problem
+                raise
+            if not _matches_close(full[-1], quotes.get(symbol)):
                 raise ValueError("WORKBENCH_CURRENT_AUTHORITY_CLOSE_MISMATCH")
             marks = compute_original_marks(engine, inputs, full, receipt)
             if not drawable_chart_lines(marks["lines"]):
@@ -356,18 +383,21 @@ def _materialize_authority_symbols(cfg, day, source_sha, authority, symbols, quo
                 raise ValueError("WORKBENCH_CURRENT_AUTHORITY_PREFIX_READBACK_INVALID")
             score = _score_history(day, symbol, full, digest)
         except (OSError, ValueError, TypeError, KeyError, OverflowError, HistoryDependencyMoved) as problem:
-            gaps[symbol] = f"{bounded_error_reason(problem)}:{symbol}"
+            reason = str(problem) if isinstance(problem, HistoricalNonpositivePrices) else bounded_error_reason(problem)
+            gaps[symbol] = reason
             continue
         histories[symbol], outcomes[symbol] = stored["rows"], (state, digest)
         accepted[symbol], states[symbol] = marks["chart_rows_sha256"], marks["status"]
         if score is not None:
             scores[symbol] = score
+        if len(full) < 120:
+            gaps[symbol] = "WORKBENCH_QFQ_EXACT_120_WINDOW_TOO_SHORT"
     return histories, outcomes, scores, {"charts": accepted, "chart_states": states}, gaps
 
 
-def read_workbench_publication_inputs(data_root, day, value, *, calendar=None):
+def read_workbench_publication_inputs(data_root, day, value, *, calendar=None, verified_backfill=False):
     """Bind all read-only session rows, group rosters and managed authority before writes."""
-    validated = validate_workbench_input(value, day, calendar=calendar)
+    validated = validate_workbench_input(value, day, calendar=calendar, verified_backfill=verified_backfill)
     observation, refs, rows, _, ready_groups, top200, _, histories, *_ = validated
     basis = value.get("history_price_basis", "RAW")
     volume_basis = value.get("history_volume_basis", "SHARES")
@@ -391,12 +421,12 @@ def read_workbench_publication_inputs(data_root, day, value, *, calendar=None):
     return validated, coverage, (basis, volume_basis, bound_qfq), authority, authority_groups
 
 
-def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
+def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None, verified_backfill=False):
     require_capture_config(cfg, day, roles=frozenset({ROLE}))
     if not SHA256.fullmatch(str(source_sha)):
         raise ValueError("WORKBENCH_INPUT_SHA256_INVALID")
     validated, coverage, history_basis, authority, authority_groups = read_workbench_publication_inputs(
-        cfg.data_dir, day, value, calendar=calendar)
+        cfg.data_dir, day, value, calendar=calendar, verified_backfill=verified_backfill)
     (observation, refs, rows, counts, ready_groups, top200, names, histories, nominal,
      eligible, close_reference, history_gaps) = validated
     basis, volume_basis, bound_qfq = history_basis
@@ -474,9 +504,18 @@ def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
                 scores[symbol] = score
     display = None
     if automatic:
+        reasons = {symbol: dict.fromkeys(("daily_k", "original_d35c", "five_score"), reason)
+                   for symbol, reason in history_gaps.items()} if managed else {}
+        if managed:
+            for symbol, row in scores.items():
+                if not _five_score_ready(row):
+                    hold = row["hold_score"]
+                    code = hold.get("kb_hold_above_bbi_reason")
+                    reasons.setdefault(symbol, {})["five_score"] = (
+                        code if code == "BBI_EQUALITY_UNRESOLVED" else "WORKBENCH_FIVE_SCORE_INCOMPLETE")
         scores = {symbol: row for symbol, row in scores.items() if _five_score_ready(row)}
         display = _display_readiness(coverage, close_reference, verified_histories, outcomes, marks, scores,
-                                     managed=managed)
+                                     managed=managed, gap_reasons=reasons)
         if display["status"] == "PARTIAL":
             group_gaps.append("WORKBENCH_DISPLAY_SYMBOLS_UNAVAILABLE")
     if managed and authority_groups["perfect_pattern"]["risk_status"] != "BOUND":
@@ -484,13 +523,15 @@ def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
     payload = {"schema": "v4.native_workbench_day.v1", "observation_date": observation, "rows": rows,
                "group_counts": counts, "formula_group_status": formula_status, "formula_group_evidence": group_evidence,
                "formula_sha256": APPROVED_FORMULA_SHA256, "top200": top200,
-               "d35c_coverage": chart_coverage(coverage, verified_histories, outcomes, marks),
+               "d35c_coverage": chart_coverage(coverage, verified_histories, outcomes, marks,
+                                                history_gaps=history_gaps if managed else None),
                "security_names": names, "history_sha256": {symbol: digest for symbol, (_, digest) in outcomes.items()},
                "history_price_basis": basis, "history_volume_basis": volume_basis,
                "close_reference": close_reference, "daily_scores": scores,
                "directory_count": nominal, "eligible_count": eligible, "source_refs": refs,
                "status": "PARTIAL" if group_gaps or history_gaps or mark_gaps else "READY",
-               "cannot_confirm": group_gaps + list(history_gaps.values()) + mark_gaps, **SAFETY_FLAGS}
+               "cannot_confirm": group_gaps + ([f"{reason}:{symbol}" for symbol, reason in history_gaps.items()]
+                                                 if managed else list(history_gaps.values())) + mark_gaps, **SAFETY_FLAGS}
     if calendar is not None:
         payload["calendar_sha256"] = calendar.sha256
         payload["display_readiness"] = display
@@ -505,7 +546,7 @@ def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
     return payload, {symbol: state for symbol, (state, _) in outcomes.items()}
 
 
-def materialize_workbench(cfg, day, source_sha, *, clock=None):
+def materialize_workbench(cfg, day, source_sha, *, clock=None, calendar=None, verified_backfill_sha=None):
     day = trade_date(day)
     require_capture_config(cfg, day, roles=frozenset({ROLE}))
     if not SHA256.fullmatch(str(source_sha)):
@@ -514,18 +555,41 @@ def materialize_workbench(cfg, day, source_sha, *, clock=None):
     if observed_sha != source_sha:
         raise ValueError("WORKBENCH_INPUT_SHA256_MISMATCH")
     now = datetime.now(ZONE) if clock is None else clock
+    refs = value.get("source_refs", {})
     if value.get("schema") in {HK_INPUT_SCHEMA, HK_INPUT_SCHEMA_V2}:
+        if verified_backfill_sha is not None or BACKFILL_ROLE in refs:
+            raise ValueError("WORKBENCH_VERIFIED_A_BACKFILL_SCOPE_INVALID")
         return _materialize_hk_workbench(cfg, day, value, source_sha, now)
     source_close = datetime.fromisoformat(day + "T15:00:00+08:00")
     if now < source_close:
         raise ValueError("WORKBENCH_CLOSE_NOT_YET_AVAILABLE")
-    payload, outcomes = prepare_workbench_product(cfg, day, value, source_sha)
+    proof = refs.get(BACKFILL_ROLE)
+    if proof is not None or verified_backfill_sha is not None:
+        if (value.get("schema") != MANAGED_SCHEMA or calendar is None or clock is not None
+                or not isinstance(proof, dict) or not isinstance(verified_backfill_sha, str)
+                or not SHA256.fullmatch(verified_backfill_sha) or proof.get("sha256") != verified_backfill_sha
+                or aware_timestamp(proof.get("observed_at")) > now):
+            raise ValueError("WORKBENCH_VERIFIED_A_BACKFILL_SCOPE_INVALID")
+        calendar = require_trusted_backfill_pin(day, verified_backfill_sha, calendar=calendar, source_sha=source_sha)
+    payload, outcomes = prepare_workbench_product(cfg, day, value, source_sha, calendar=calendar,
+                                                  verified_backfill=proof is not None)
     store = NativePublications(cfg.data_dir, cfg.logs_dir)
-    record = store.publish(day, KIND, SLOT, payload, input_sha256=source_sha,
-                           observed_at=source_close.isoformat(), mode="BACKFILL",
-                           run_id=f"wb-{source_sha[:16]}", executed_at=now.isoformat())
-    if record["payload"] != payload or record["input_sha256"] != source_sha:
-        raise ValueError("WORKBENCH_ACTIVE_PUBLICATION_CONFLICT")
+    with store.transaction():
+        if proof is None:
+            record = store.publish(day, KIND, SLOT, payload, input_sha256=source_sha,
+                                   observed_at=source_close.isoformat(), mode="BACKFILL",
+                                   run_id=f"wb-{source_sha[:16]}", executed_at=now.isoformat())
+        else:
+            record = store._publish_verified_a_workbench_backfill(day, payload, input_sha256=source_sha, calendar=calendar)
+        if record["payload"] != payload or record["input_sha256"] != source_sha:
+            raise ValueError("WORKBENCH_ACTIVE_PUBLICATION_CONFLICT")
+        if proof is not None:
+            from v4_core.read_models.workbench_native import verify_staged_display
+
+            candidate = store.read(day, KIND, SLOT, publication_id=record["publication_id"])
+            if candidate != record:
+                raise ValueError("WORKBENCH_DISPLAY_CANDIDATE_NOT_BOUND")
+            verify_staged_display(cfg.data_dir, candidate)
     return {"status": payload["status"], "trade_date": day, "observation_date": payload["observation_date"],
             "group_counts": payload["group_counts"], "top200_count": len(payload["top200"]),
             "publication_id": record["publication_id"], "cannot_confirm": payload["cannot_confirm"],

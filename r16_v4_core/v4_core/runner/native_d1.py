@@ -365,8 +365,8 @@ def _ranked_rows(rows: list, manifest: dict, *, day: str, prior: str, market: st
         else:
             code = symbol(row.get("ts_code"), market)
             score = _num(row["premarket_pool_score"]) if row.get("premarket_pool_score") else None
-            if (row.get("review_rank_v19") != str(rank) or row.get("entry_pool", "").lower() != "true"
-                    or row.get("formal_recommendation_allowed", "").lower() != "false"
+            if (row.get("review_rank_v19") != str(rank) or row.get("entry_pool", "").lower() not in {"true", "1"}
+                    or row.get("formal_recommendation_allowed", "").lower() not in {"false", "0"}
                     or row.get("rank_usage_boundary") != "RANK_FOR_REVIEW_ONLY_NOT_BUY_PRIORITY"
                     or row.get("source_kind") != _V192_SOURCE or row.get("selector_version") != _V192_VERSION
                     or row.get("premarket_score_formula") != "V3_PREMARKET_POOL_V1"
