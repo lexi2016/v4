@@ -454,6 +454,17 @@ function researchDayDate(payload: Record<string, unknown>): string {
 
 const V4_DAILY_SLOTS = ["1000", "1100", "1200", "1300", "1400", "1500", "1600", "1700"];
 
+function sameDailyValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return left.length === right.length && left.every((item, index) => sameDailyValue(item, right[index]));
+  }
+  if (!isRecord(left) || !isRecord(right)) return false;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length
+    && keys.every((key) => hasOwn(right, key) && sameDailyValue(left[key], right[key]));
+}
+
 function validateV4ResearchDayContent(payload: Record<string, unknown>): void {
   const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
   const count = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value >= 0;
@@ -465,7 +476,9 @@ function validateV4ResearchDayContent(payload: Record<string, unknown>): void {
     keys.every((key) => record[key] === null || check(record[key]));
   const allowedSlot = (value: unknown) => text(value) && V4_DAILY_SLOTS.includes(value);
   const isEvidence = (row: unknown) => isRecord(row) && row.archive_date === payload.archive_date
-    && allowedSlot(row.slot) && text(row.source_row_ref);
+    && allowedSlot(row.slot) && text(row.source_row_ref)
+    && ["stock_code", "stock_name", "url", "evidence_level", "evidence_sentence"].every((key) =>
+      !hasOwn(row, key) || typeof row[key] === "string");
   const list = (key: string, predicate: (row: Record<string, unknown>) => boolean) => {
     const rows = payload[key];
     if (!records(rows) || !rows.every(predicate)) invalidResponse(`research day ${key} is invalid`);
@@ -514,6 +527,13 @@ function validateV4ResearchDayContent(payload: Record<string, unknown>): void {
   const priority = list("high_priority", (row) => [row.stock_code, row.reason, row.rule_id].every(text)
     && count(row.rank) && row.recommendation_status === "RESEARCH_ONLY");
 
+  const counts = payload.counts as Record<string, unknown>;
+  for (const [field, rows] of Object.entries({
+    evidence_rows: evidence, mention_pairs: pairs, stock_rollups: rollups, high_priority: priority,
+  })) {
+    if (counts[field] !== rows.length) invalidResponse(`research day ${field} count does not match its rows`);
+  }
+
   const excluded = payload.excluded_by_date;
   const exclusions = payload.exclusions;
   const priorityStatus = payload.high_priority_status;
@@ -542,11 +562,13 @@ function validateV4ResearchDayContent(payload: Record<string, unknown>): void {
   const ready = matrix.map((row) => row.slot);
   const missing = V4_DAILY_SLOTS.filter((slot) => !ready.includes(slot));
   if (coverage.expected_slots !== V4_DAILY_SLOTS.length || coverage.ready_slots !== ready.length
-      || coverage.complete !== (missing.length === 0) || !Array.isArray(coverage.slot_matrix)
-      || coverage.slot_matrix.length !== ready.length
-      || !Array.isArray(coverage.missing_slots) || coverage.missing_slots.join() !== missing.join()
-      || new Set(ready).size !== ready.length) {
+      || coverage.complete !== (missing.length === 0)
+      || !sameDailyValue(coverage.slot_matrix, matrix) || !sameDailyValue(coverage.missing_slots, missing)
+      || !sameDailyValue(ready, V4_DAILY_SLOTS.filter((slot) => ready.includes(slot)))) {
     invalidResponse("research day slot coverage is inconsistent");
+  }
+  if (payload.status === "READY" && (payload.authoritative !== true || missing.length !== 0 || lineage === null)) {
+    invalidResponse("research day READY archive requires authority, complete slots and lineage");
   }
   if (payload.status === "READY_WITH_DECLARED_GAPS"
       && (payload.authoritative !== false || !strings(payload.cannot_confirm)
@@ -554,9 +576,8 @@ function validateV4ResearchDayContent(payload: Record<string, unknown>): void {
     invalidResponse("research day partial archive must declare its gaps");
   }
   if (payload.status === "NOT_MATERIALIZED" || payload.status === "CANNOT_CONFIRM") {
-    const counts = payload.counts as Record<string, unknown>;
-    if (payload.authoritative !== false || lineage !== null || matrix.length || evidence.length || pairs.length
-        || rollups.length || priority.length || RESEARCH_DAY_COUNT_FIELDS.some((key) => counts[key] !== 0)
+    if (payload.authoritative !== false || lineage !== null || matrix.length
+        || RESEARCH_DAY_COUNT_FIELDS.some((key) => counts[key] !== 0)
         || !strings(payload.cannot_confirm) || (payload.cannot_confirm as string[]).length === 0) {
       invalidResponse("research day gap envelope contains materialized evidence");
     }
@@ -588,6 +609,9 @@ export function validateResearchDayResponse(
   const emptyLatestDate = value.endpoint_mode === "LATEST" && value.status === "NOT_MATERIALIZED" && !actualDate;
   if (!emptyLatestDate && actualDate && !isGregorianDate(actualDate)) {
     invalidResponse("research day date is invalid");
+  }
+  if (v4 && (value.archive_date !== (actualDate || null) || (!actualDate && !emptyLatestDate))) {
+    invalidResponse("research day archive_date does not match the resolved date");
   }
   if (expectedResearchDate !== undefined) {
     if (!isGregorianDate(expectedResearchDate) || actualDate !== expectedResearchDate) {

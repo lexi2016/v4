@@ -163,6 +163,53 @@ def test_invalid_daily_archive_returns_complete_gap_and_keeps_exact_source(tmp_p
     assert result["coverage"] == {"complete": False, "expected_slots": len(SLOTS), "ready_slots": 0,
                                   "missing_slots": list(SLOTS), "slot_matrix": []}
 
+
+@pytest.mark.parametrize("test_case", [
+    "optional evidence field", "count mismatch evidence_rows", "slot matrix entry differs",
+    "slot matrix count is boolean", "slot matrix order differs", "missing slot delimiter impersonates two entries",
+    "READY with no lineage",
+    "READY without authority", "READY with coherent but incomplete coverage",
+    "foreign wire archive date with unchanged resolved date",
+])
+def test_daily_archive_contract_rejects_materialized_parity_cases(tmp_path, test_case):
+    app = native_app(tmp_path)
+    native = app.state.publication_index.native
+    archive = _daily_archive(ready=True)
+    matrix = archive["slot_matrix"]
+    coverage = archive["coverage"]
+    if test_case == "optional evidence field":
+        archive["evidence_rows"][0]["stock_name"] = 7
+    elif test_case == "count mismatch evidence_rows":
+        archive["counts"]["evidence_rows"] += 1
+    elif test_case == "slot matrix entry differs":
+        coverage["slot_matrix"] = [{**matrix[0], "raw_rows": 999}, *matrix[1:]]
+    elif test_case == "slot matrix count is boolean":
+        coverage["slot_matrix"] = [{**matrix[0], "raw_rows": True}, *matrix[1:]]
+    elif test_case == "slot matrix order differs":
+        matrix.reverse()
+    elif test_case == "missing slot delimiter impersonates two entries":
+        del matrix[6:]
+        coverage.update(complete=False, ready_slots=len(matrix), missing_slots=["1600,1700"])
+        archive.update(status="READY_WITH_DECLARED_GAPS", authoritative=False, cannot_confirm=["FIXTURE_GAP"])
+    elif test_case == "READY with no lineage":
+        archive["lineage"] = None
+    elif test_case == "READY without authority":
+        archive["authoritative"] = False
+    elif test_case == "READY with coherent but incomplete coverage":
+        missing = matrix.pop()["slot"]
+        coverage.update(complete=False, ready_slots=len(matrix), missing_slots=[missing])
+    else:
+        archive["archive_date"] = archive["evidence_rows"][0]["archive_date"] = "20261203"
+        archive["resolved_date"] = COMPACT
+    native.publish(DAY, "research", "day", archive, input_sha256="b" * 64,
+                   observed_at=f"{DAY}T21:40:01+08:00", mode="BACKFILL", run_id="fixture-invalid")
+    pin = native.manifests.active().publication_id
+    with TestClient(app) as client:
+        result = client.get(f"{API}/research/day", params={"archive_date": DAY, "publication_id": pin}).json()
+    assert result["status"] == "NOT_MATERIALIZED" and result["cannot_confirm"] == ["BOUND_RESEARCH_DAY_ARCHIVE_INVALID"]
+    assert result["publication_id"] == pin and result["source_execution_mode"] == "BACKFILL"
+    assert result["archive_date"] == COMPACT and result["evidence_rows"] == []
+
 def test_exact_compat_pool_counts_all_rows_before_pages_and_keeps_market_split(tmp_path):
     app = native_app(tmp_path)
     data = [material(i, date=DAY if i % 2 == 0 else COMPACT) for i in range(1, 503)]

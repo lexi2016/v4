@@ -121,7 +121,9 @@ def valid_daily_archive(payload, day: str) -> bool:
         return False
     ready = [row["slot"] for row in matrix]
     missing = [slot for slot in SLOTS if slot not in ready]
-    if (ready != [slot for slot in SLOTS if slot in ready] or coverage.get("slot_matrix") != matrix
+    coverage_matrix = coverage.get("slot_matrix")
+    if (ready != [slot for slot in SLOTS if slot in ready] or coverage_matrix != matrix
+            or not all(_slot(row) for row in coverage_matrix)
             or coverage.get("missing_slots") != missing or coverage.get("complete") is not (not missing)
             or not _count(coverage.get("expected_slots")) or coverage["expected_slots"] != len(SLOTS)
             or not _count(coverage.get("ready_slots")) or coverage["ready_slots"] != len(ready)):

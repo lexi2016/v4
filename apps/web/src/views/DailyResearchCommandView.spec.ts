@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/vue";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { validateResearchDayResponse } from "../api/research_lane";
 import DailyResearchCommandView from "./DailyResearchCommandView.vue";
 
 const slots = ["1000", "1100", "1200", "1300", "1400", "1500", "1600", "1700"];
@@ -59,11 +60,11 @@ const readyWithGap = {
   },
   counts: {
     raw_rows: 752,
-    evidence_rows: 330,
+    evidence_rows: 1,
     excluded_rows: 422,
-    mention_pairs: 323,
+    mention_pairs: 1,
     urls: 195,
-    stock_rollups: 242,
+    stock_rollups: 1,
     high_priority: 0,
     duplicate_pairs: 7,
   },
@@ -246,9 +247,11 @@ describe("DailyResearchCommandView", () => {
     expect(screen.getByText("resolved 20260824")).toBeTruthy();
     expect(screen.getByText("Asia/Shanghai")).toBeTruthy();
     expect(screen.getByText("752")).toBeTruthy();
-    expect(screen.getByText("330")).toBeTruthy();
-    expect(screen.getByText("323")).toBeTruthy();
-    expect(screen.getByText("242")).toBeTruthy();
+    const funnel = screen.getByLabelText("research count funnel");
+    for (const [label, value] of [["evidence rows", "1"], ["mention pairs", "1 pairs"], ["stock rollups", "1"]]) {
+      const card = within(funnel).getByText(label).parentElement!;
+      expect(within(card).getByText(value)).toBeTruthy();
+    }
     expect(screen.getByText("195 URLs")).toBeTruthy();
     expect(screen.getByText("7 duplicate pairs")).toBeTruthy();
     expect(screen.getByText("JYG_STOCK_MENTIONS_REGISTRY_MISSING")).toBeTruthy();
@@ -272,7 +275,7 @@ describe("DailyResearchCommandView", () => {
     expect(screen.getByText("production_allowed=false")).toBeTruthy();
     expect(screen.getByText("buy_gate_updated=false")).toBeTruthy();
     expect(screen.getByText("orders_sent=false")).toBeTruthy();
-    expect(within(container.querySelector("[data-pool=mention_pairs]") as HTMLElement).getByText("323")).toBeTruthy();
+    expect(within(container.querySelector("[data-pool=mention_pairs]") as HTMLElement).getByText("1")).toBeTruthy();
   });
 
   it("rejects a response from another date as STALE and never shows its rows", async () => {
@@ -458,6 +461,69 @@ describe("DailyResearchCommandView", () => {
     await waitFor(() => expect(container.querySelector("main")?.getAttribute("data-state")).toBe("REJECTED"));
     expect(screen.getAllByText("research day counts.raw_rows is invalid").length).toBeGreaterThan(0);
     expect(screen.queryByText("平安银行")).toBeNull();
+  });
+
+  const parityCases = [
+    ["optional evidence field", { evidence_rows: [{ ...readyWithGap.evidence_rows[0], stock_name: 7 }] }],
+    ["optional pair winner field", { mention_pairs: [{
+      ...readyWithGap.mention_pairs[0], winner: { ...readyWithGap.mention_pairs[0].winner, url: false },
+    }] }],
+    ...(["evidence_rows", "mention_pairs", "stock_rollups", "high_priority"] as const).map((field) =>
+      [`count mismatch ${field}`, { counts: { ...readyWithGap.counts, [field]: 27 } }] as const),
+    ["slot matrix entry differs", { coverage: {
+      ...readyWithGap.coverage, slot_matrix: [{ ...slotMatrix[0], raw_rows: 999 }, ...slotMatrix.slice(1)],
+    } }],
+    ["slot matrix count is boolean", { coverage: {
+      ...readyWithGap.coverage, slot_matrix: [{ ...slotMatrix[0], raw_rows: true }, ...slotMatrix.slice(1)],
+    } }],
+    ["slot matrix order differs", { slot_matrix: [...slotMatrix].reverse(),
+      coverage: { ...readyWithGap.coverage, slot_matrix: [...slotMatrix].reverse() } }],
+    ["missing slot delimiter impersonates two entries", {
+      slot_matrix: slotMatrix.slice(0, 6),
+      coverage: { ...readyWithGap.coverage, ready_slots: 6, complete: false,
+        missing_slots: ["1600,1700"], slot_matrix: slotMatrix.slice(0, 6) },
+    }],
+    ["READY with no lineage", { status: "READY", authoritative: true, lineage: null }],
+    ["READY without authority", { status: "READY", authoritative: false }],
+    ["READY with coherent but incomplete coverage", { status: "READY", authoritative: true,
+      slot_matrix: slotMatrix.slice(0, 7), coverage: {
+        ...readyWithGap.coverage, ready_slots: 7, complete: false,
+        missing_slots: ["1700"], slot_matrix: slotMatrix.slice(0, 7),
+      } }],
+  ] as const;
+
+  it.each(parityCases)("rejects %s before rendering research rows", async (_label, patch) => {
+    window.history.replaceState({}, "", "/daily-research-command/?date=20260824");
+    vi.stubGlobal("fetch", vi.fn(async () => response({ ...readyWithGap, ...patch })));
+    const { container } = render(DailyResearchCommandView);
+    await waitFor(() => expect(container.querySelector("main")?.getAttribute("data-state")).toBe("REJECTED"));
+    expect(screen.queryByText("平安银行")).toBeNull();
+  });
+
+  it("rejects a foreign wire archive date with an unchanged resolved date", async () => {
+    const foreign = { ...readyWithGap, archive_date: "20260825",
+      evidence_rows: readyWithGap.evidence_rows.map((row) => ({ ...row, archive_date: "20260825" })),
+      mention_pairs: readyWithGap.mention_pairs.map((pair) =>
+        ({ ...pair, winner: { ...pair.winner, archive_date: "20260825" } })),
+    };
+    expect(() => validateResearchDayResponse(foreign, "EXACT", "20260824")).toThrow(/archive_date/);
+    window.history.replaceState({}, "", "/daily-research-command/?date=20260824");
+    vi.stubGlobal("fetch", vi.fn(async () => response(foreign)));
+    const { container } = render(DailyResearchCommandView);
+    await waitFor(() => expect(container.querySelector("main")?.getAttribute("data-state")).toBe("STALE"));
+    expect(screen.queryByText("平安银行")).toBeNull();
+  });
+
+  it("accepts equal slot matrices with different field order", async () => {
+    const reordered = {
+      ...readyWithGap, coverage: { ...readyWithGap.coverage,
+        slot_matrix: slotMatrix.map((row) => Object.fromEntries(Object.entries(row).reverse())),
+      },
+    };
+    window.history.replaceState({}, "", "/daily-research-command/?date=20260824");
+    vi.stubGlobal("fetch", vi.fn(async () => response(reordered)));
+    const { container } = render(DailyResearchCommandView);
+    await waitFor(() => expect(container.querySelector("main")?.getAttribute("data-state")).toBe("READY_WITH_DECLARED_GAPS"));
   });
 
   it("accepts a native missing archive with an explicitly unknown provenance", async () => {
