@@ -7,9 +7,10 @@ import json
 import os
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 
+from v4_core.api.plan_status import read_plan_status
 from v4_core.api.workflows import stock_symbol, workflow_reads
 from v4_core.api.workbench_formula_groups import FORMULA_LABELS, list_formula_days, read_formula_day
 from v4_core.composite_manifest import PublicationUnavailable
@@ -903,24 +904,47 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                 **workbench_native.SAFETY_FLAGS}
 
     @router.get("/workbench/workflow-contract")
-    def get_workflow_contract(source_date: str | None = Query(default=None), revision: str | None = None):
+    def get_workflow_contract(request: Request, source_date: str | None = Query(default=None), revision: str | None = None):
         if revision is not None and source_date is None:
             raise HTTPException(422, "WORKBENCH_EXACT_SOURCE_DATE_REQUIRED")
         composite = native_default and publication_index.native.manifests.claimed()
+        fixed = snapshot = plan = None
         if composite:
-            target_date = source_date or shanghai_request_date().isoformat()
             try:
-                fixed = composite_binding(target_date, revision)
-            except HTTPException:
-                if revision is not None:
-                    raise
-                fixed = None
-            executed = {}
+                target_date = trade_date(source_date) if source_date is not None else shanghai_request_date().isoformat()
+            except ValueError as exc:
+                raise HTTPException(422, "WORKBENCH_EXACT_SOURCE_DATE_INVALID") from exc
+            native_store = publication_index.native
+            current = native_store.manifests.active()
+            try:
+                snapshot = native_store.manifests.resolve(revision, head=current) if revision is not None else current
+            except PublicationUnavailable:
+                # Archived owner-only links can still name their producer, but cannot read companion slots.
+                try:
+                    fixed = workbench_native.bind_workbench(native_store, target_date, revision, head=current)
+                except PublicationUnavailable as exc:
+                    raise workbench_revision_unavailable(target_date, revision) from exc
+            else:
+                if snapshot is not None:
+                    try:
+                        fixed = workbench_native.bind_workbench(native_store, target_date, head=snapshot)
+                    except PublicationUnavailable:
+                        pass  # The plan can have evidence before its daily workbench product exists.
         else:
-            target_date = source_date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().isoformat())
+            dates = store.list_run_dates() if source_date is None else []
+            target_date = source_date or (dates[0] if dates else shanghai_request_date().isoformat())
             require_current_workbench_revision(target_date, revision)
-            fixed = None
-            executed = {s["slot_id"]: s for s in store.get_slot_executions(target_date)}
+        if native and publication_index is not None:
+            try:
+                plan_day = trade_date(target_date)
+            except ValueError as exc:
+                raise HTTPException(422, "WORKBENCH_EXACT_SOURCE_DATE_INVALID") from exc
+            facts = getattr(request.app.state, "runtime_identity", None) or {}
+            plan = read_plan_status(request.app.state.config.logs_dir, plan_day, publication_index.native, snapshot,
+                                    facts.get("release_manifest_sha256"))
+        uses_plan = plan is not None and (composite or plan["ledger_present"])
+        executed = (plan["slots"] if uses_plan else
+                    {slot["slot_id"]: slot for slot in store.get_slot_executions(target_date)})
         rows = []
         for slot in SIX_SLOT_CONTRACT:
             rec = executed.get(slot["slot_id"])
@@ -932,6 +956,8 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                     "execution_ref": rec["execution_ref"] if rec else None,
                     "run_id": rec["run_id"] if rec else None,
                     "finished_at": rec["finished_at"] if rec else None,
+                    **({key: rec[key] for key in ("planned_window_count", "attempted_window_count",
+                                                  "publication_bound_window_count")} if uses_plan and rec else {}),
                 }
             )
         nodes = []
@@ -958,7 +984,10 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             "status": "READY",
             "visual_stages": [],
             "time_contract": {"nodes": nodes, "status": "CANNOT_CONFIRM"},
-            **(fixed.identity() if fixed else {}),
+            **({"plan_projection_status": plan["status"],
+                "task_runs": plan["task_runs"]} if uses_plan else {}),
+            **(fixed.identity() if fixed else {"revision": snapshot.publication_id,
+                                              "composite_publication_id": snapshot.publication_id} if snapshot else {}),
         }
 
     @router.get("/a-share/company-materials")

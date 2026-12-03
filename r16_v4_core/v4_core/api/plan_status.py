@@ -1,10 +1,17 @@
 """Project the verified native PlanLedger without opening a second writer."""
+from datetime import datetime, timedelta
 from pathlib import Path
 import re
 
 from v4_core.composite_manifest import PublicationUnavailable
-from v4_core.contracts.workflows import SHA256, timestamp
-from v4_core.runner.plan import plan_for_date
+from v4_core.contracts.publication import trade_date
+from v4_core.contracts.workbench import CONTEXT_SLOT
+from v4_core.contracts.workflows import SHA256, ZONE, aware_timestamp, timestamp
+from v4_core.runner.native_capture import role_cutoff
+from v4_core.runner.native_d1 import PREPARED_MODE
+from v4_core.runner.plan import CLAIM_WINDOW, plan_for_date
+from v4_core.runner.plan_dynamic_events import US_CLOSE_BUFFER
+from v4_core.runner.plan_native_owner import NativePlanOwners, _DOMAIN_PRODUCTS, _OVERNIGHT_SLOTS, _product_run
 from v4_core.runner.plan_ledger import PlanLedger
 from v4_core.runner.slots import SIX_SLOT_DEFS
 
@@ -15,29 +22,160 @@ _ATTEMPT_STATES = {"RUNNING", "DONE", "PARTIAL", "FAILED"}
 _IDLE_STATES = {"NOT_DUE", "WAITING_INPUT", "MISSED", "DEFERRED_USER", "SKIPPED", "RECOVERY"}
 
 
-def _bound_products(native, head, day, attempt):
+_COMPOSITE_REF = re.compile(r"native:composite:([0-9a-f]{64})\Z")
+_CONTEXT_ROLE = f"workbench/{CONTEXT_SLOT}"
+_OBSERVER_TASKS = {"opening_visibility", "us_close_verification", "preopen_asia_context"}
+_PREPARED_D1_TASKS = {"evening", "review", "d1_late_refresh", "stage7_carry"}
+_PREOPEN_PRODUCTS = {**_OVERNIGHT_SLOTS, "formal_preopen_publish": "0810", "preopen_pool_freeze": "0850"}
+
+
+def _observer_product(task, day, role, product, observed, scheduled, spec, attempt):
+    mode = attempt["execution_mode"]
+    if task == "opening_visibility":
+        return (role == NativePlanOwners.role(task, scheduled)
+                and spec["key"] == "dynamic:opening_visibility:opening-stage"
+                and mode == product["execution_mode"] == "NATURAL"
+                and role_cutoff(day, role) <= observed <= scheduled)
+    if role != _CONTEXT_ROLE:
+        return False
+    body = product["payload"]
+    if body.get("observation_date") != day or body.get("schema") != "v4.native_workbench_market_context.v1":
+        return False
+    if task == "preopen_asia_context":
+        return (spec["key"] == "fixed:0800:preopen_asia_context" and scheduled.strftime("%H%M") == "0800"
+                and mode == product["execution_mode"] == "NATURAL"
+                and scheduled - timedelta(minutes=15) <= observed < scheduled + CLAIM_WINDOW
+                and {"^N225", "^KS11"} <= body.get("asia", {}).keys())
+    scopes = attempt.get("session_scopes", [])
+    if len(scopes) != 1 or scopes[0]["market"] != "US":
+        return False
+    period = scopes[0]["source_session"]
+    us = body.get("us_benchmarks") or {}
+    dates = body.get("date_context", {}).get("US", {})
+    close = aware_timestamp(us["session_close_at"])
+    if (not isinstance(dates.get("calendar_sha256"), str) or not SHA256.fullmatch(dates["calendar_sha256"])
+            or spec.get("condition_ref") != f"nyse-calendar:{dates['calendar_sha256']}:{period}"
+            or spec["key"] != f"dynamic:us_close_verification:nyse-{period}"
+            or dates.get("market") != "US" or dates.get("source_session") != period
+            or dates.get("execution_date") != day or aware_timestamp(dates["source_close_at"]) != close
+            or close + US_CLOSE_BUFFER != scheduled
+            or not close <= timestamp(us["recorded_at"], day) <= observed):
+        return False
+    if mode == "NATURAL":
+        return product["execution_mode"] == "NATURAL" and observed < scheduled + CLAIM_WINDOW
+    recovery = attempt.get("recovery_input") or {}
+    return (product["execution_mode"] in {"NATURAL", "RECOVERY"}
+            and product["input_sha256"] == recovery.get("source_sha256")
+            and observed <= aware_timestamp(recovery["available_at"]))
+
+
+def _prepared_d1_product(native, head, task, day, target, role, product, observed, completed, attempt):
+    stage7 = task == "stage7_carry"
+    digest = product["input_sha256"]
+    expected_role = "pool/d1_stage7" if stage7 else "pool/d1"
+    expected_run = f"d1-stage7-{digest[:16]}" if stage7 else f"prepared-d1-{digest[:16]}"
+    if (task not in _PREPARED_D1_TASKS or role != expected_role or target <= day
+            or product["execution_mode"] != PREPARED_MODE or product["run_id"] != expected_run):
+        return False
+    body = product["payload"]
+    if (body.get("target_date") != target or observed.date().isoformat() != day
+            or aware_timestamp(body["prepared_evidence_asof"]) != observed):
+        return False
+    scopes = {
+        scope["market"] for scope in attempt.get("session_scopes", [])
+        if scope["source_session"] == day and scope["observation_date"] == target
+    }
+    if stage7:
+        if (scopes != {"A"} or body.get("signal_date") != day or
+                not observed <= aware_timestamp(body["carry_available_at"]) <= completed):
+            return False
+        parent = native.read_pinned(head, day, "stage", "STAGE_1445_1500")
+        return bool(parent and parent["execution_mode"] == "NATURAL"
+                    and parent["publication_id"] == body.get("stage_publication_id")
+                    and parent["input_sha256"] == body.get("stage7_source_sha256"))
+    if (not SHA256.fullmatch(str(body.get("calendar_sha256", "")))
+            or not SHA256.fullmatch(str(body.get("owner_source_sha256", "")))):
+        return False
+    if attempt["execution_mode"] == "RECOVERY":
+        if body["owner_source_sha256"] != (attempt.get("recovery_input") or {}).get("source_sha256"):
+            return False
+    for lane in body.get("pools", {}).values():
+        market = "HK_CONNECT" if lane["market"] == "HK" else lane["market"]
+        if market in scopes and trade_date(lane["source_binding"]["signal_date"]) == day:
+            return True
+    return False
+
+
+def _producer_roles(task, scheduled):
+    role = NativePlanOwners.role(task, scheduled)
+    if role:
+        return {role}
+    if task == "review":
+        return {"review/close"}
+    if task in _PREOPEN_PRODUCTS:
+        return {f"preopen/{_PREOPEN_PRODUCTS[task]}"}
+    return _DOMAIN_PRODUCTS.get((task, scheduled.strftime("%H%M")), ())
+
+
+def _bound_products(native, head, day, spec, attempt, scheduled, completed, snapshots):
     refs = []
-    if head is None:
-        return refs
+    expected = [ref for ref in attempt["refs"] if ref.startswith("native:") and not ref.startswith("native:composite:")]
+    if head is None or completed is None:
+        return refs, len(expected)
+    cited = []
+    declared_composite = any(ref.startswith("native:composite:") for ref in attempt["refs"])
     for ref in attempt["refs"]:
-        match = _NATIVE_REF.fullmatch(ref)
-        if not match:
+        if not (match := _COMPOSITE_REF.fullmatch(ref)):
+            continue
+        pin = match[1]
+        if pin not in snapshots:
+            try:
+                snapshots[pin] = native.manifests.resolve(pin, head=head)
+            except (PublicationUnavailable, ValueError, OSError):
+                snapshots[pin] = None
+        if snapshots[pin] is not None:
+            cited.append(snapshots[pin])
+    task = spec["task"]
+    producer_roles = _producer_roles(task, scheduled)
+    allow_uncited = not declared_composite and (task == "opening_visibility" or attempt["status"] == "PARTIAL")
+    for ref in expected:
+        if not (match := _NATIVE_REF.fullmatch(ref)):
             continue
         kind, slot, dated_ref, digest = match.groups()
-        if dated_ref not in (None, day) or head.references.get(f"{day}/{kind}/{slot}") != digest:
+        target = dated_ref or day
+        scope = f"{target}/{kind}/{slot}"
+        role = f"{kind}/{slot}"
+        if head.references.get(scope) != digest:
+            continue
+        if not any(snapshot.references.get(scope) == digest for snapshot in cited) and not (allow_uncited and not cited):
             continue
         try:
-            product = native.read_pinned(head, day, kind, slot)
-        except (PublicationUnavailable, ValueError, OSError):
+            product = native.read_pinned(head, target, kind, slot)
+            if not product or product["trade_date"] != target or product["publication_id"] != digest:
+                continue
+            observed = aware_timestamp(product["observed_at"])
+            if observed > completed:
+                continue
+            if target != day:
+                valid = _prepared_d1_product(native, head, task, day, target, role, product, observed, completed, attempt)
+                attribution = "PREPARED_D1"
+            elif task in _OBSERVER_TASKS:
+                valid = _observer_product(task, day, role, product, observed, scheduled, spec, attempt)
+                attribution = "OBSERVER"
+            else:
+                valid = (role in producer_roles and scheduled <= observed
+                         and product["execution_mode"] == attempt["execution_mode"]
+                         and product["run_id"] in {attempt["attempt_id"], _product_run(attempt["attempt_id"], role)})
+                attribution = "PRODUCER"
+        except (PublicationUnavailable, ValueError, OSError, KeyError, TypeError, AttributeError):
             continue
-        allowed_run = (attempt["attempt_id"], f"{attempt['attempt_id']}-{kind}-{slot}")
-        if (product and product.get("trade_date") == day and product.get("run_id") in allowed_run
-                and product.get("execution_mode") == attempt["execution_mode"]):
-            refs.append(f"native:{kind}/{slot}:{digest}")
-    return sorted(set(refs))
+        if valid:
+            version = f"{target}:{digest}" if target != day else digest
+            refs.append({"ref": f"native:{role}:{version}", "role": attribution, "trade_date": target})
+    return sorted(refs, key=lambda ref: ref["ref"]), len(expected)
 
 
-def _attempt_row(native, head, event, day, release):
+def _attempt_row(native, head, event, day, release, snapshots, now):
     key = event["spec"]["key"]
     attempt = event["attempts"][-1]
     if (not isinstance(attempt, dict) or not isinstance(attempt.get("attempt_id"), str)
@@ -49,17 +187,25 @@ def _attempt_row(native, head, event, day, release):
             or event["state"] not in {attempt["status"], "RECOVERY"}
             or not isinstance(attempt.get("refs"), list) or any(not isinstance(ref, str) for ref in attempt["refs"])):
         raise ValueError("PLAN_ATTEMPT_NOT_ATTESTED")
-    started = timestamp(attempt["started_at"], day)
+    started = aware_timestamp(attempt["started_at"])
     scheduled = timestamp(event["spec"]["scheduled_for"], day)
-    if started < scheduled:
+    if (started < scheduled or (attempt["execution_mode"] == "NATURAL"
+                                and started >= aware_timestamp(event["spec"]["claim_before"]))):
         raise ValueError("PLAN_ATTEMPT_START_OUTSIDE_CLOCK")
-    completed = None if attempt["status"] == "RUNNING" else timestamp(attempt["completed_at"], day)
+    completed = None if attempt["status"] == "RUNNING" else aware_timestamp(attempt["completed_at"])
     if completed is not None and completed < started:
         raise ValueError("PLAN_ATTEMPT_COMPLETION_OUTSIDE_CLOCK")
-    bound = _bound_products(native, head, day, attempt)
     state = attempt["status"]
+    evidence, expected = [], 0
+    if started > now or (completed is not None and completed > now):
+        state = "NOT_DUE"
+    else:
+        evidence, expected = _bound_products(native, head, day, event["spec"], attempt, scheduled, completed, snapshots)
+    bound = sorted({item["ref"] for item in evidence})
     if state in {"DONE", "PARTIAL"} and not bound:
         state = "CANNOT_CONFIRM"
+    elif state == "DONE" and len(bound) != expected:
+        state = "PARTIAL"
     return {
         "status": state if event["state"] != "RECOVERY" else "RECOVERY",
         "declared_plan_state": event["state"], "declared_attempt_status": attempt["status"],
@@ -69,6 +215,7 @@ def _attempt_row(native, head, event, day, release):
         "started_at": started.isoformat(), "finished_at": completed.isoformat() if completed else None,
         "last_run": completed.isoformat() if completed else started.isoformat(),
         "execution_ref": bound[0] if bound else None, "native_publications": bound,
+        "native_publication_evidence": evidence,
         "publication_id": head.publication_id if head and bound else None,
         "business_evidence_status": "NATIVE_PUBLICATION_BOUND" if bound else "CANNOT_CONFIRM",
         "reason": "PLAN_PUBLICATION_REF_NOT_BOUND_TO_READ_PIN" if state == "CANNOT_CONFIRM" else None,
@@ -77,6 +224,8 @@ def _attempt_row(native, head, event, day, release):
 
 def read_plan_status(logs: Path, day: str, native, head, release: str | None) -> dict:
     ledger = PlanLedger(logs / "plan_ledger", origin="NATURAL_ADMITTED_OWNER")
+    now = datetime.now(ZONE)
+    snapshots = {head.publication_id: head} if head is not None else {}
     try:
         events = ledger.read(day)["events"]
         ledger_status = "PLAN_LEDGER_READ"
@@ -93,6 +242,9 @@ def read_plan_status(logs: Path, day: str, native, head, release: str | None) ->
         if (not isinstance(spec, dict) or spec.get("key") != key or spec.get("execution_date") != day
                 or spec.get("display_slot") not in SIX_SLOT_DEFS
                 or not isinstance(spec.get("task"), str)):
+            continue
+        fixed = by_key.get(key)
+        if fixed is not None and any(spec.get(field) != value for field, value in fixed.items()):
             continue
         try:
             scheduled = timestamp(spec["scheduled_for"], day)
@@ -111,7 +263,7 @@ def read_plan_status(logs: Path, day: str, native, head, release: str | None) ->
                 row.update(status=latest_state, result_code=latest_state, declared_plan_state=idle)
             else:
                 try:
-                    row.update(_attempt_row(native, head, event, day, release))
+                    row.update(_attempt_row(native, head, event, day, release, snapshots, now))
                 except (ValueError, KeyError, TypeError, IndexError):
                     row.update(status="CANNOT_CONFIRM", result_code="CANNOT_CONFIRM",
                                reason="PLAN_ATTEMPT_NOT_ATTESTED")
@@ -120,7 +272,8 @@ def read_plan_status(logs: Path, day: str, native, head, release: str | None) ->
     slots = {}
     for key in SIX_SLOT_DEFS:
         planned = [row for row in registrations if row["display_slot"] == key]
-        done = [row for row in planned if row.get("execution_ref") and row.get("finished_at")]
+        done = [row for row in planned if row.get("execution_ref") and row.get("finished_at")
+                and row["status"] in {"DONE", "PARTIAL"}]
         execution = [row for row in planned if row.get("attempt_id")]
         latest = max(execution, key=lambda row: row["last_run"], default=None)
         if done:
@@ -137,6 +290,7 @@ def read_plan_status(logs: Path, day: str, native, head, release: str | None) ->
             "execution_ref": newest.get("execution_ref") if newest else None,
             "finished_at": (newest or latest or {}).get("finished_at"), "detail": {},
         }
-    return {"status": ledger_status, "registrations": registrations, "slots": slots,
+    return {"status": ledger_status, "ledger_present": ledger_status == "PLAN_LEDGER_READ" or ledger._path(day).exists(),
+            "registrations": registrations, "slots": slots,
             "task_runs": [row for row in registrations if row.get("attempt_id")],
             "recorded_window_count": sum(row["receipt_path"] is not None for row in registrations)}

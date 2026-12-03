@@ -205,7 +205,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
                     days["market"].add(_catalog_date(day))
                 elif (kind, slot) == ("pool", "d1"):
                     days["pool"].add(_catalog_date(day))
-                elif kind in {"stage", "review", "research"}:
+                elif kind in {"stage", "review", "research"} and (kind, slot) != ("research", "wechat-stage-a"):
                     days[kind].add(_catalog_date(day))
         elif publication_id is not None:
             raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
@@ -441,12 +441,20 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         composite = native and publication_index.native.manifests.claimed()
         if publication_id is not None and not composite:
             raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
+        needs_cross_day_proof = False
         if composite:
             target_date = date or shanghai_request_date().isoformat()
             publications = publication_index.native
             try:
                 if publication_id is not None:
-                    bound, _ = publications.snapshot_records(request_day(target_date), publication_id=publication_id)
+                    try:
+                        bound, _ = publications.snapshot_records(request_day(target_date), publication_id=publication_id)
+                    except PublicationUnavailable as exc:
+                        if str(exc) != "NATIVE_COMPOSITE_DATE_UNBOUND":
+                            raise
+                        # Some qualified evening events publish only into their next session.
+                        bound = publications.manifests.resolve(publication_id)
+                        needs_cross_day_proof = True
                 else:
                     bound = publications.manifests.active()
             except PublicationUnavailable as exc:
@@ -468,7 +476,14 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         if native:
             plan = read_plan_status(request.app.state.config.logs_dir, iso_date, publication_index.native, bound,
                                     facts.get("release_manifest_sha256"))
-        if bound or (plan and plan["status"] == "PLAN_LEDGER_READ"):
+        if needs_cross_day_proof and not any(
+            evidence["role"] == "PREPARED_D1"
+            for attempt in plan["task_runs"] if attempt["result_code"] in {"DONE", "PARTIAL"}
+            for evidence in attempt.get("native_publication_evidence", ())
+        ):
+            raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
+        plan_owned = bool(plan and plan["ledger_present"])
+        if bound or plan_owned:
             runs, slots = plan["task_runs"], plan["slots"]
             a_bars = hk_bars = None
         else:
@@ -507,17 +522,13 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
                     "receipt_path": exec_ref,
                 }
             )
-        uses_plan = bool(plan and (bound or plan["status"] == "PLAN_LEDGER_READ"))
         historical = schedule_registrations(
             request.app.state.config.logs_dir, iso_date, publication_index, snapshot=bound
-        ) if native else {}
+        ) if native and not plan_owned else {}
         historical_count = len(historical.get("timeline", {}))
         historical_rows = historical.get("registrations", [])
-        active_registrations = (
-            [*plan["registrations"], *(row for row in historical_rows if row.get("receipt_path"))]
-            if uses_plan else historical_rows
-        )
-        plan_observation = uses_plan and (plan["status"] == "PLAN_LEDGER_READ" or not historical_count)
+        plan_observation = plan_owned or bool(plan and bound and not historical_count)
+        active_registrations = plan["registrations"] if plan_observation else historical_rows
         logical_rows.extend(active_registrations)
         recorded = [node for node in timeline_nodes if node["execution_ref"]]
         finished_count = sum(bool(node["finished_at"]) for node in recorded)
