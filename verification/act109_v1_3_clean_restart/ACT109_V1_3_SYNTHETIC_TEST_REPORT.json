@@ -1,0 +1,177 @@
+{
+  "task": "ACT-109",
+  "version": "ACT086_FORWARD_RECORDER_V1_3",
+  "recorder_source_sha256": "f4a0d1d61fbcad8b993dd108a5ed5404d28c51ddf59081f6b976f7f1d6f9e283",
+  "test_source_sha256": "19d5a39f5bba57705cc527ca6772c9f56cbfefd236bf1bde946a0f26df8506c5",
+  "status": "PASS",
+  "tests_passed": 22,
+  "tests_total": 22,
+  "tests": [
+    {
+      "test": "test_amount_star_tags_j_and_ties",
+      "status": "PASS",
+      "id": "T01",
+      "tested_path": "V1_PINNED"
+    },
+    {
+      "test": "test_book_exact_exit_one_and_r2_open_deferral",
+      "status": "PASS",
+      "id": "T02",
+      "tested_path": "V1_PINNED"
+    },
+    {
+      "test": "test_date_gate_has_no_backfill_or_pre_close",
+      "status": "PASS",
+      "id": "T03",
+      "tested_path": "V1_PINNED"
+    },
+    {
+      "test": "test_denominator_and_tracker_database_isolation",
+      "status": "PASS",
+      "id": "T04",
+      "tested_path": "V1_PINNED"
+    },
+    {
+      "test": "test_nested_match_timestamp_cannot_exceed_execution_bundle",
+      "status": "PASS",
+      "id": "T05",
+      "tested_path": "V1_PINNED"
+    },
+    {
+      "test": "test_owner_feature_math_800_window_synthetic",
+      "status": "PASS",
+      "id": "T06",
+      "tested_path": "V1_PINNED"
+    },
+    {
+      "test": "test_raw_price_gap_keeps_candidate_record",
+      "status": "PASS",
+      "id": "T07",
+      "tested_path": "V1_PINNED"
+    },
+    {
+      "test": "test_same_auction_price_before_order_and_round_lot",
+      "status": "PASS",
+      "id": "T08",
+      "tested_path": "V1_PINNED"
+    },
+    {
+      "test": "test_unknown_execution_does_not_invent_book",
+      "status": "PASS",
+      "id": "T09",
+      "tested_path": "V1_PINNED"
+    },
+    {
+      "test": "test_T10_persistent_fail_closed",
+      "status": "PASS",
+      "id": "T10",
+      "tested_path": "V1_1_PINNED"
+    },
+    {
+      "test": "test_T11_append_only_recovery",
+      "status": "PASS",
+      "id": "T11",
+      "tested_path": "V1_1_PINNED"
+    },
+    {
+      "test": "test_T12_legacy_snapshot_to_cross_year",
+      "status": "PASS",
+      "id": "T12",
+      "tested_path": "V1_1_PINNED"
+    },
+    {
+      "test": "test_T13_illegal_rollover_fail_closed",
+      "status": "PASS",
+      "id": "T13",
+      "tested_path": "V1_1_PINNED"
+    },
+    {
+      "test": "test_T14_three_clocks_and_unexited_exposure",
+      "status": "PASS",
+      "id": "T14",
+      "tested_path": "V1_1_PINNED"
+    },
+    {
+      "test": "test_T15_cash_and_successor_rehashed",
+      "status": "PASS",
+      "id": "T15",
+      "tested_path": "V1_3_REPLAY"
+    },
+    {
+      "test": "test_T16_holdings_and_custody_rehashed",
+      "status": "PASS",
+      "id": "T16",
+      "tested_path": "V1_3_REPLAY"
+    },
+    {
+      "test": "test_T17_pending_rehashed_and_missing_authority",
+      "status": "PASS",
+      "id": "T17",
+      "tested_path": "V1_3_REPLAY"
+    },
+    {
+      "test": "test_T18_separated_and_blank_clocks_after_reopen",
+      "status": "PASS",
+      "id": "T18",
+      "tested_path": "V1_3_REPLAY"
+    },
+    {
+      "test": "test_T19_empty_clean_epoch_ordinal_zero",
+      "status": "PASS",
+      "id": "T19",
+      "tested_path": "V1_3_EPOCH"
+    },
+    {
+      "test": "test_T20_pre_epoch_gap_freeze_and_calendar_refusals",
+      "status": "PASS",
+      "id": "T20",
+      "tested_path": "V1_3_EPOCH"
+    },
+    {
+      "test": "test_T21_epoch_rechain_and_unauthorized_custody",
+      "status": "PASS",
+      "id": "T21",
+      "tested_path": "V1_3_EPOCH"
+    },
+    {
+      "test": "test_T22_recovery_and_cross_year_state_and_ordinals",
+      "status": "PASS",
+      "id": "T22",
+      "tested_path": "V1_3_EPOCH"
+    }
+  ],
+  "guards": {
+    "RESEARCH_ONLY": true,
+    "S_FIT": 0,
+    "B_FIT": 0,
+    "PRODUCTION_ALLOWED": false,
+    "buy_gate_updated": false,
+    "orders_sent": false,
+    "adoption": "NOT_RUN",
+    "deployment": "NOT_RUN",
+    "prepare_release_in_real_environment": "NOT_RUN",
+    "initialize_in_real_environment": "NOT_RUN",
+    "recover_in_real_environment": "NOT_RUN",
+    "handover_in_real_environment": "NOT_RUN"
+  },
+  "baseline_v12": {
+    "status": "REPRODUCED",
+    "code": "P0-108-01",
+    "ordinal": 2,
+    "recorded_days": 0,
+    "refusal": "No backfill. The signed preceding session sequence has a gap"
+  },
+  "isolation": {
+    "bind": "OS_DENIED",
+    "connect": "OS_DENIED",
+    "sendto": "OS_DENIED",
+    "nonallowlisted_read": "OS_DENIED",
+    "nonallowlisted_write": "OS_DENIED",
+    "synthetic_only": true,
+    "historical_market_bytes": 0,
+    "market_bytes_2024_plus": 0,
+    "real_ledger_reads": 0,
+    "real_ledger_writes": 0,
+    "canonical_capture_calls": 0
+  }
+}
