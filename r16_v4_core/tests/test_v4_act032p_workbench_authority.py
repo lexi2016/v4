@@ -45,7 +45,7 @@ def _dates(count):
 
 
 def _managed_source(run, monkeypatch, *, time="15:39:55", empty=False, prefix_gap=False,
-                    wrong_roster=False, wrong_perfect_generation=False, include_long=False, pattern_ref=None):
+                    wrong_roster=False, wrong_perfect_generation=False, include_long=False, pattern_ref=None, unknown_group=None):
     source = _close_input()
     del source["history"]
     source.update(schema=MANAGED_SCHEMA, history_price_basis="QFQ_ASOF_20261130",
@@ -62,13 +62,18 @@ def _managed_source(run, monkeypatch, *, time="15:39:55", empty=False, prefix_ga
         for row in source["rows"]:
             row["group_states"] = {"b23_entry": "FALSE", "pb2_confirm": "FALSE"}
     lists = {"b23_entry": [] if empty else [STOCK], "pb2_confirm": [] if empty else [PEER]}
+    if unknown_group is not None:
+        lists[unknown_group] = None
+        for row in source["rows"]:
+            states = row.setdefault("group_states", {"b23_entry": "UNKNOWN", "pb2_confirm": "UNKNOWN"})
+            states[unknown_group] = "UNKNOWN"
     source_id = {"source_date": DAY, "market": "A", "generation": "a" * 64,
                  "input_sha256": "f" * 64 if wrong_perfect_generation else "b" * 64}
-    counts = {k: len(v) for k, v in lists.items()}
+    counts = {k: len(v) if v is not None else None for k, v in lists.items()}
     formula = {"schema": ROSTER_SCHEMA, "observation_date": TARGET, "selector_sha256": refs["selector_close"]["sha256"],
                "numeric_manifest": {"sha256": "3" * 64}, "formula_sha256": APPROVED_FORMULA_SHA256,
                "group_counts": counts, "rows": [{"symbol": code, "groups": [group]}
-                                             for group, codes in lists.items() for code in codes],
+                                             for group, codes in lists.items() for code in (codes or ())],
                **source_id, **SAFETY_FLAGS}
     formula_ref, _ = _protected_member(run, formula)
     refs["formula_evaluation"].update(**formula_ref, group_counts=counts, numeric_generation=source_id["generation"],
@@ -80,13 +85,17 @@ def _managed_source(run, monkeypatch, *, time="15:39:55", empty=False, prefix_ga
     lists["top200"] = [row["symbol"] for row in ranked[:200]]
     lists["perfect_pattern"] = [PERFECT_ONLY]
     roster_sources = {"top200": refs["selector_close"]["sha256"], "perfect_pattern": refs["perfect_pattern"]["sha256"]}
-    rosters = {k: {"count": len(v), "symbols_sha256": _digest(v),
-                   "source_sha256": roster_sources.get(k, refs["formula_evaluation"]["sha256"])}
-               for k, v in lists.items()}
+    rosters = {
+        k: {"count": len(v), "symbols_sha256": _digest(v),
+            "source_sha256": roster_sources.get(k, refs["formula_evaluation"]["sha256"])}
+        if v is not None else {"count": None, "status": "CANNOT_CONFIRM",
+                               "source_sha256": refs["formula_evaluation"]["sha256"]}
+        for k, v in lists.items()
+    }
     rosters["perfect_pattern"].update(version=refs["perfect_pattern"]["publication_version"], risk_status="NOT_AVAILABLE")
     if wrong_roster:
         rosters["top200"]["symbols_sha256"] = "0" * 64
-    scope = {symbol for codes in lists.values() for symbol in codes}
+    scope = {symbol for codes in lists.values() for symbol in (codes or ())}
     short, long = _dates(120), _dates(7052) if include_long else None
     members = {}
     for row in ranked:
@@ -299,3 +308,29 @@ def test_managed_official_gain_ties_follow_symbol_and_exclude_source_flagged_row
     higher.pop("official_close_rank_eligible")
     with pytest.raises(ValueError, match="WORKBENCH_OFFICIAL_CLOSE_RANK_ELIGIBILITY_UNKNOWN"):
         validate_workbench_input(source, DAY, calendar=pinned_calendar)
+
+
+
+def test_managed_partial_group_keeps_verified_roster_and_original_chart(capture_home, pinned_calendar, monkeypatch):
+    run = Run(capture_home, pinned_calendar, _at(DAY, "15:39:59"), origin="NATURAL_ADMITTED_OWNER")
+    source, _authority, _path = _managed_source(run, monkeypatch, unknown_group="pb2_confirm")
+    _stage(run.owner, DAY, ROLE, "15:39:55", source)
+    report = run.tick("15:40:00", "a_daily_primary")
+    record = run.owner.publications.read(DAY, "workbench", "daily")
+    assert record is not None, report
+    assert record["payload"]["status"] == "PARTIAL"
+    with TestClient(create_app(config=run.cfg, default_ui_compat=True)) as api:
+        base = f"/api/v4/research/workbench/days/{DAY}"
+        day = api.get(base).json()
+        group = day["formula_groups"]
+        assert group["status"] == "PARTIAL"
+        assert group["group_counts"] == {"b23_entry": 1, "pb2_confirm": None}
+        assert group["group_evidence"]["pb2_confirm"]["status"] == "CANNOT_CONFIRM"
+        assert [row["symbol"] for row in day["rows"]] == [STOCK]
+        assert day["rows"][0]["group_states"]["pb2_confirm"] == "UNKNOWN"
+        assert day["authority_panel"]["group_rosters"]["pb2_confirm"]["count"] is None
+        assert day["d35c_coverage"]["groups"]["pb2_confirm"]["status"] == "CANNOT_CONFIRM"
+        chart = api.get(base + f"/formula-daily-k/{STOCK}", params={"revision": day["revision"], "limit": 60}).json()
+        assert chart["status"] == "READY" and chart["generation"] == day["generation"]
+        assert chart["d35c_coverage"]["groups"] == ["b23_entry", "top200"]
+        assert len(chart["original_marks"]["lines"]["白线"]) == len(chart["original_marks"]["lines"]["黄线"]) == 60

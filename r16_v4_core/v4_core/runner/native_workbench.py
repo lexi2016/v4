@@ -180,16 +180,20 @@ def validate_workbench_input(value, day, *, calendar=None):
 
     counts = {group: sum(row["group_states"][group] == "TRUE" for row in candidates) for group in FORMULA_LABELS}
     declared = (evaluator or {}).get("group_counts")
-    if declared is not None and (not isinstance(declared, dict) or declared.keys() != counts.keys()
-                                 or any(type(value) is not int for value in declared.values())
-                                 or declared != counts):
-        raise ValueError("WORKBENCH_FORMULA_GROUP_COUNT_UNBOUND")
-    # A legacy positive match proves evaluation for that group. An empty result
-    # additionally requires the evaluator's explicit zero and a known row state.
+    if declared is not None:
+        if not isinstance(declared, dict) or declared.keys() != counts.keys():
+            raise ValueError("WORKBENCH_FORMULA_GROUP_COUNT_UNBOUND")
+        for group, count in declared.items():
+            if count is None and value["schema"] == MANAGED_SCHEMA:
+                if any(row["group_states"][group] != "UNKNOWN" for row in session_rows.values()):
+                    raise ValueError(f"WORKBENCH_UNKNOWN_FORMULA_GROUP_ROW_CONFLICT:{group}")
+            elif type(count) is not int or count != counts[group]:
+                raise ValueError("WORKBENCH_FORMULA_GROUP_COUNT_UNBOUND")
+    # An empty result requires both an attested zero and an evaluated row.
     ready_groups = {
         group for group, count in counts.items()
-        if count > 0 or (declared is not None and any(row["group_states"][group] == "FALSE"
-                                                    for row in session_rows.values()))
+        if count > 0 or (declared is not None and declared[group] == 0
+                         and any(row["group_states"][group] == "FALSE" for row in session_rows.values()))
     }
     nominal_count = len(session_rows)
     if rank_ref:
@@ -380,7 +384,7 @@ def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None):
     symbols = coverage["symbols"] if automatic else {row["symbol"] for row in rows}
     close_reference = {symbol: close_reference[symbol] for symbol in symbols if symbol in close_reference}
     if automatic:
-        if not ready_groups or (managed and ready_groups != FORMULA_LABELS.keys()):
+        if not ready_groups:
             raise ValueError("WORKBENCH_REQUIRED_FORMULA_GROUPS_UNAVAILABLE")
         if not bound_qfq or (not managed and not histories):
             raise ValueError("WORKBENCH_REQUIRED_DISPLAY_ARTIFACTS_UNAVAILABLE:daily_k")

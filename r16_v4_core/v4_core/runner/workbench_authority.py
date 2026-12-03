@@ -120,9 +120,16 @@ def _read_formula_rosters(data_root, manifest):
         seen.add(symbol)
         for group in membership:
             groups[group].append(symbol)
-    if json_bytes(artifact.get("group_counts")) != json_bytes({key: len(items) for key, items in groups.items()}):
+    counts = artifact.get("group_counts")
+    if not isinstance(counts, dict) or counts.keys() != groups.keys():
         raise ValueError("WORKBENCH_CURRENT_AUTHORITY_FORMULA_COUNTS_UNBOUND")
-    return {key: sorted(items) for key, items in groups.items()}
+    for group, items in groups.items():
+        count = counts[group]
+        if count is None and not items:
+            continue
+        if type(count) is not int or count != len(items):
+            raise ValueError("WORKBENCH_CURRENT_AUTHORITY_FORMULA_COUNTS_UNBOUND")
+    return {key: sorted(items) if counts[key] is not None else None for key, items in groups.items()}
 
 
 def validate_authority_rosters(data_root, manifest, rows, top200, coverage, refs):
@@ -132,17 +139,22 @@ def validate_authority_rosters(data_root, manifest, rows, top200, coverage, refs
     if (not binding or view.get("source_generation") != manifest["generation"]
             or view.get("input_sha256") != manifest["input_sha256"]):
         raise ValueError("WORKBENCH_CURRENT_AUTHORITY_PERFECT_PATTERN_UNBOUND")
-    formulas = {group: sorted(row["symbol"] for row in rows if row["group_states"][group] == "TRUE")
-                for group in FORMULA_LABELS}
+    formulas = {
+        group: sorted(row["symbol"] for row in rows if row["group_states"][group] == "TRUE")
+        if coverage["groups"][group]["status"] in {"READY", "READY_EMPTY"} else None
+        for group in FORMULA_LABELS
+    }
     evaluation = refs["formula_evaluation"]
     if _read_formula_rosters(data_root, manifest) != formulas:
         raise ValueError("WORKBENCH_CURRENT_AUTHORITY_FORMULA_ROSTER_UNBOUND")
+    expected_counts = {group: len(codes) if codes is not None else None for group, codes in formulas.items()}
+    if evaluation.get("group_counts") != expected_counts:
+        raise ValueError("WORKBENCH_CURRENT_AUTHORITY_FORMULA_COUNTS_UNBOUND")
     expected = {
         group: {"count": len(codes), "symbols_sha256": _digest(codes), "source_sha256": evaluation["sha256"]}
+        if codes is not None else {"count": None, "status": "CANNOT_CONFIRM", "source_sha256": evaluation["sha256"]}
         for group, codes in formulas.items()
     }
-    if evaluation.get("group_counts") != {group: len(codes) for group, codes in formulas.items()}:
-        raise ValueError("WORKBENCH_CURRENT_AUTHORITY_FORMULA_COUNTS_UNBOUND")
     top = [row["symbol"] for row in top200]
     perfect = sorted(symbol for symbol, groups in coverage["symbols"].items() if "perfect_pattern" in groups)
     rank_ref = refs.get("top200_owner")
