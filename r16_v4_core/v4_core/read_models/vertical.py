@@ -157,14 +157,19 @@ class VerticalReads:
         stocks = payload.get("stock_pool", [])
         eligible = [dict(row) for row in stocks if STOCK.fullmatch(str(row.get("stock_code", "")))]
         quarantined = [row for row in stocks if not STOCK.fullmatch(str(row.get("stock_code", "")))]
-        timeline = [{**row, "evidence_id": row["article_id"], "event_id": row["article_id"],
+        timeline = [{**row, "evidence_id": row.get("feed_event_id", row["article_id"]),
+                     "event_id": row.get("feed_event_id", row["article_id"]),
                      "event_time": row.get("published_at")} for row in articles if isinstance(row.get("article_id"), str)]
-        zsxq = [dict(article) for article in timeline if str(article.get("source_type", "")).lower() == "zsxq"]
-        status = "LIVE_HOURLY" if known else "NOT_MATERIALIZED"
-        daily = publication.source_index.get("ALL/RESEARCH_DAILY_ARCHIVE")
+        zsxq = [dict(article) for article in payload.get("topics", timeline)
+                if str(article.get("source_type", "")).lower() == "zsxq"]
+        native_archive = payload.get("native_daily_archive") is True
+        status = payload["status"] if native_archive else "LIVE_HOURLY" if known else "NOT_MATERIALIZED"
+        daily = payload.get("daily_archive_binding") or publication.source_index.get("ALL/RESEARCH_DAILY_ARCHIVE")
+        daily_status = daily.get("status", "READY") if daily else "NOT_MATERIALIZED"
+        hourly_status = "LIVE_HOURLY" if slots else "NOT_MATERIALIZED"
         return project_report_roles({
             **self.metadata, "schema_version": "v3_5.research_lane.v1", "research_date": self.compact,
-            "status": status, "lane_status": status, "daily_archive_status": "READY" if daily else "NOT_MATERIALIZED",
+            "status": status, "lane_status": status, "daily_archive_status": daily_status,
             "daily_archive_binding": daily, "source_verified": known,
             "data_completeness": payload.get("status", "CANNOT_CONFIRM"),
             "execution_mode": binding.get("execution_mode", "OWNER_LIVE_HOURLY") if known else None,
@@ -172,7 +177,8 @@ class VerticalReads:
             **({} if known else {"reason": "RESEARCH_OWNER_PUBLICATION_UNAVAILABLE"}),
             "machine_cards": payload.get("machine_cards", []),
             "stock_research_daily": eligible, "stock_research_timeline": timeline, "research_pool_bridge": eligible,
-            "key_investment_messages": [],
+            "key_investment_messages": payload.get("key_investment_messages", []),
+            **({key: payload[key] for key in ("high_priority_status", "jyg_coverage")} if native_archive else {}),
             "external_finance": {"status": "CANNOT_CONFIRM"},
             "ai_news": {"status": "CANNOT_CONFIRM"},
             "news_workbench": {"status": "CANNOT_CONFIRM"},
@@ -180,11 +186,16 @@ class VerticalReads:
             "stock_pool_original_count": len(stocks) if known else None,
             "quarantined_row_count": len(quarantined) if known else None, "stock_pool_quarantined": quarantined,
             "source_binding": binding, "morning_news": publication.morning_news or {"status": "CANNOT_CONFIRM", "articles": []},
-            "hourly_research": {"status": status, "latest_slot": binding.get("slot"),
-                                "slot_count": len(slots) if known else None, "source_binding": binding, "slots": slots},
+            "hourly_research": {"status": hourly_status, "latest_slot": slots[-1]["slot"] if slots else None,
+                                "slot_count": len(slots) if known else None,
+                                "source_binding": slots[-1] if slots else {}, "slots": slots},
             "zsxq_hourly": {"status": status, "items": zsxq, "topic_count": len(zsxq) if known else None,
-                            "item_count": len(zsxq) if known else None, "slot_count": len(slots) if known else None},
-            "research_quality_summary": {"source_counts": payload.get("source_counts", {})},
+                            "item_count": len(zsxq) if known else None,
+                            "slot_count": len(payload.get("zsxq_feed_slots", slots)) if known else None,
+                            **({"source_scope": "EXACT_DAILY_ARCHIVE_WITH_BOUND_HOURLY_ZSXQ"} if native_archive else {})},
+            "research_quality_summary": {"source_counts": payload.get("source_counts", {}),
+                                         **({"source_count_basis": "DEDUPLICATED_SOURCE_ARTICLE",
+                                              "archive_counts": daily["counts"]} if native_archive else {})},
             "cannot_confirm": list(dict.fromkeys([*publication.gaps, *payload.get("cannot_confirm", [])])),
             "write_policy": "read_only", "recommendation_status": "RESEARCH_ONLY",
         })

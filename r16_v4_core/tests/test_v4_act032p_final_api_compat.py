@@ -85,6 +85,84 @@ def _daily_archive(*, ready=False):
         "RESEARCH_ONLY": True, **SAFE,
     }
 
+def test_research_lane_combines_exact_archive_and_bound_zsxq_without_claiming_authority(tmp_path):
+    app = native_app(tmp_path)
+    native = app.state.publication_index.native
+    archive = _daily_archive()
+    common = {"archive_date": COMPACT, "slot": "1000", "source_type": "zsxq", "stock_code": "600030",
+              "stock_name": "Exact stock", "url": "https://example.test/article-one",
+              "published_at": f"{DAY}T09:56:00+08:00", "source_title": "Exact archived title"}
+    archive["evidence_rows"] = [
+        {**common, "article_id": "archive-1", "source_row_ref": "1000:0"},
+        {**common, "article_id": "archive-2", "source_row_ref": "1000:1", "source_title": "Exact owner winner",
+         "evidence_sentence": "Canonical observed sentence"},
+        {**common, "article_id": "archive-3", "source_row_ref": "1000:2", "stock_code": "600031"},
+    ]
+    def owner_pair(winner, rows):
+        return {"pair_key": winner["stock_code"], "normalized_url": common["url"], "stock_code": winner["stock_code"],
+                "stock_name": winner["stock_name"], "duplicate_reason": "EXACT_URL_STOCK_PAIR",
+                "winner": winner, "source_refs": [{"source_row_ref": row["source_row_ref"], "slot": "1000",
+                                                  "artifact_path": "hourly/1000.json", "artifact_sha256": "a" * 64,
+                                                  "receipt_path": "receipts/1000.json", "receipt_sha256": "b" * 64,
+                                                  "source_input_sha256": "c" * 64} for row in rows],
+                "tiebreaker": {}, "occurrence_count": len(rows), "variant_count": len(rows), "source_slots": ["1000"],
+                "article_ids": [row["article_id"] for row in rows], "dedupe_keys": [winner["article_id"]],
+                "recommendation_status": "RESEARCH_ONLY"}
+    early, winner, second_stock = archive["evidence_rows"]
+    archive["mention_pairs"] = [owner_pair(winner, [early, winner]), owner_pair(second_stock, [second_stock])]
+    archive["counts"].update(raw_rows=3, evidence_rows=3, stock_rollups=2, mention_pairs=2)
+    archive["stock_rollups"] = [{"stock_code": "600030", "stock_name": "Exact stock", "mention_pair_count": 1,
+                                 "evidence_row_count": 2, "duplicate_pair_count": 1, "source_slots": ["1000"],
+                                 "urls": [common["url"]], "pair_keys": ["exact-pair"],
+                                 "recommendation_status": "RESEARCH_ONLY"}]
+    archive["stock_rollups"].append({**archive["stock_rollups"][0], "stock_code": "600031", "evidence_row_count": 1})
+    day_product = native.publish(DAY, "research", "day", archive, input_sha256="b" * 64,
+                                 observed_at=f"{DAY}T21:40:01+08:00", mode="BACKFILL", run_id="fixture-archive")
+    before_hour = native.manifests.active().publication_id
+    hour_product = native.publish(DAY, "research", "1100", {
+        "articles": [
+            {**common, "article_id": "hour-duplicate", "title": "Exact duplicate"},
+            {"article_id": "hour-new", "source_type": "ZSXQ", "title": "Bound hourly topic",
+             "url": "https://example.test/article-two", "published_at": f"{DAY}T10:41:00+08:00"},
+            {"article_id": "hour-future", "source_type": "zsxq", "title": "Future",
+             "published_at": f"{DAY}T11:41:00+08:00"},
+            {"article_id": "other-source", "source_type": "jyg", "title": "Unrelated to bound daily archive",
+             "published_at": f"{DAY}T10:41:00+08:00"},
+        ], "market_articles": [], "stock_pool": [], "cannot_confirm": [],
+        "machine_cards": [{"card_id": "bound-card", "title": "Bound machine card"}], **SAFE,
+    }, input_sha256="c" * 64, observed_at=f"{DAY}T11:01:00+08:00", mode="NATURAL", run_id="fixture-hour")
+    with TestClient(app) as client:
+        lane = client.get(f"{API}/research/lane", params={"research_date": COMPACT}).json()
+        earlier = client.get(f"{API}/research/lane", params={"research_date": COMPACT,
+                                                            "publication_id": before_hour}).json()
+    assert lane["research_date"] == COMPACT and lane["endpoint_mode"] == "EXACT"
+    assert lane["status"] == lane["daily_archive_status"] == "READY_WITH_DECLARED_GAPS"
+    assert lane["daily_archive_binding"]["payload_sha256"] == day_product["publication_id"]
+    assert lane["daily_archive_binding"]["authoritative"] is False
+    assert lane["daily_archive_binding"]["coverage"]["ready_slots"] == 1
+    assert lane["research_quality_summary"]["source_counts"] == {"zsxq": 2}
+    assert lane["research_quality_summary"]["archive_counts"]["evidence_rows"] == 3
+    assert lane["stock_pool_original_count"] == 2
+    first = lane["stock_research_timeline"][0]
+    assert first["title"] == winner["source_title"] and first["event_time"] == winner["published_at"]
+    assert first["article_id"] == winner["article_id"] and first["source_row_ref"] == winner["source_row_ref"]
+    assert first["evidence_sentence"] == winner["evidence_sentence"]
+    assert len(first["source_publications"]) == 3
+    assert {ref["publication_id"] for ref in first["source_publications"]} == {
+        day_product["publication_id"], hour_product["publication_id"]}
+    assert {ref["artifact_sha256"] for ref in first["source_publications"] if "artifact_sha256" in ref} == {"a" * 64}
+    assert lane["zsxq_hourly"]["topic_count"] == 2 and lane["zsxq_hourly"]["slot_count"] == 1
+    topic = lane["zsxq_hourly"]["items"][0]
+    assert len(topic["source_publications"]) == 4
+    assert {ref["source_row_ref"] for ref in topic["source_publications"]} == {
+        "1000:0", "1000:1", "1000:2", "hour-duplicate"}
+    assert lane["machine_cards"][0]["source_publication_id"] == hour_product["publication_id"]
+    assert lane["key_investment_messages"] == [] and lane["high_priority_status"]["registry"] == "MISSING"
+    assert "RESEARCH_FEED_ROW_NOT_BOUND_TO_DATE" in lane["cannot_confirm"]
+    assert earlier["zsxq_hourly"]["topic_count"] == 1 and earlier["machine_cards"] == []
+    assert "LANE_PERIPHERAL_NOT_MATERIALIZED:machine_cards" in earlier["cannot_confirm"]
+
+
 def test_exact_daily_archive_does_not_replace_the_hourly_snapshot(tmp_path):
     app = native_app(tmp_path)
     native = app.state.publication_index.native

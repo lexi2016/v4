@@ -8,8 +8,9 @@ from pathlib import Path
 from threading import RLock
 
 from v4_core.contracts.publication import PublicationState, SLICE_STAGE, trade_date
+from v4_core.contracts.research_day import valid_daily_archive
 from v4_core.composite_manifest import CompositeSnapshot
-from v4_core.contracts.workflows import PRODUCTS, STAGE_CLOCKS
+from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, PRODUCTS, STAGE_CLOCKS, aware_timestamp
 from v4_core.publications import NativePublications
 from v4_core.runner.evidence import EvidenceError
 from v4_core.runner.live_research_owner import (
@@ -266,7 +267,7 @@ class PublicationIndex:
                         "manifest_sha256": record["input_sha256"],
                         "artifact_sha256": record["publication_id"], "gap_reasons": group["gaps"],
                     }
-        research, news = _native_research(owned["research"])
+        research, news = _native_research(owned["research"], day)
         if news is None and owned["preopen"]:
             preopen = next(reversed(owned["preopen"].values()))
             articles = preopen["payload"].get("morning_news")
@@ -302,32 +303,123 @@ class PublicationIndex:
         return Publication(digest, day, entries, selection, research, news, names, state, gaps, stages, owned, snapshot)
 
 
-def _native_research(records: dict) -> tuple[tuple | None, dict | None]:
-    records = {slot: record for slot, record in records.items() if slot not in {"day", "wechat-stage-a"}}
-    if not records:
+def _research_binding(slot, record):
+    return {"slot": slot, "payload_sha256": record["publication_id"], "receipt_sha256": record["input_sha256"],
+            "observed_at": record["observed_at"], "execution_mode": record["execution_mode"]}
+
+
+def _native_archive_feed(day, archive, binding, hourly):
+    events, topic_events, hourly_slots = {}, {}, set()
+    pairs = archive["mention_pairs"]
+    paired = {ref.get("source_row_ref") for pair in pairs for ref in pair["source_refs"]}
+    paired.update(pair["winner"].get("source_row_ref") for pair in pairs)
+    candidates = [(pair["winner"], binding, pair) for pair in pairs]
+    candidates.extend((row, binding, None) for row in archive["evidence_rows"] if row["source_row_ref"] not in paired)
+    candidates.extend((row, ref, None) for row, ref in hourly if str(row.get("source_type", "")).lower() == "zsxq")
+    gaps = []
+    for row, ref, pair in candidates:
+        identifier = row.get("article_id") or row.get("source_row_ref")
+        if not isinstance(identifier, str) or not identifier.strip():
+            gaps.append("RESEARCH_FEED_ROW_IDENTITY_UNAVAILABLE")
+            continue
+        if (published := row.get("published_at")) is not None:
+            try:
+                moment = aware_timestamp(published)
+                if (moment.date().isoformat() != day
+                        or ref["slot"] != "day" and moment > aware_timestamp(ref["observed_at"])):
+                    raise ValueError
+            except (TypeError, ValueError):
+                gaps.append("RESEARCH_FEED_ROW_NOT_BOUND_TO_DATE")
+                continue
+        elif ref["slot"] != "day":
+            gaps.append("RESEARCH_FEED_ROW_NOT_BOUND_TO_DATE")
+            continue
+        if ref["slot"] != "day":
+            hourly_slots.add(ref["slot"])
+        source = str(row.get("source_type") or "UNKNOWN").lower()
+        url = pair["normalized_url"] if pair else row.get("url") or row.get("source_url")
+        topic_key = (source, url if isinstance(url, str) and url else identifier)
+        stock = pair["stock_code"] if pair else row.get("stock_code") or row.get("code") or ""
+        event_key = (*topic_key, str(stock))
+        publication = {"publication_id": ref["payload_sha256"], "input_sha256": ref["receipt_sha256"]}
+        original_refs = pair["source_refs"] if pair else []
+        if not original_refs:
+            original_refs = [{"slot": row.get("slot") if ref["slot"] == "day" else ref["slot"],
+                              "source_row_ref": row.get("source_row_ref") or row.get("article_id")}]
+        if event_key not in events:
+            title = row.get("source_title") or row.get("title")
+            events[event_key] = {**row, "article_id": identifier, "feed_event_id": canonical(event_key),
+                                 "title": title, "source_type": source, "source_publications": []}
+            topic_events.setdefault(topic_key, []).append(event_key)
+        refs = events[event_key]["source_publications"]
+        for original in original_refs:
+            lineage = {**original, **publication}
+            if lineage not in refs:
+                refs.append(lineage)
+    topics = []
+    for keys in topic_events.values():
+        refs = []
+        for key in keys:
+            for lineage in events[key]["source_publications"]:
+                if lineage not in refs:
+                    refs.append(lineage)
+        topics.append({**events[keys[0]], "source_publications": refs})
+    return (list(events.values()), topics, dict(Counter(source for source, _ in topic_events)),
+            gaps, sorted(hourly_slots))
+
+
+def _native_research(records: dict, day: str) -> tuple[tuple | None, dict | None]:
+    daily_record = records.get("day")
+    archive = daily_record["payload"] if daily_record else None
+    if not valid_daily_archive(archive, day.replace("-", "")):
+        archive = None
+    records = {slot: records[slot] for slot in sorted(HOURLY_RESEARCH_SLOTS & records.keys())}
+    if not records and archive is None:
         return None, None
-    articles, stocks, news, cards, gaps, slots = {}, {}, {}, {}, [], []
+    articles, stocks, news, cards, gaps, slots, hourly = {}, {}, {}, {}, [], [], []
     for slot, record in records.items():
         product = record["payload"]
-        for article in product["articles"]:
-            articles[article["article_id"]] = article
-        stocks.update({row["stock_code"]: row for row in product["stock_pool"]})
-        news.update({item["url"]: item for item in product["market_articles"]
+        ref = _research_binding(slot, record)
+        for article in product.get("articles", []):
+            if isinstance(article, dict) and isinstance(article.get("article_id"), str):
+                articles[article["article_id"]] = article
+                hourly.append((article, ref))
+        stocks.update({row["stock_code"]: row for row in product.get("stock_pool", [])
+                       if isinstance(row, dict) and "stock_code" in row})
+        news.update({item["url"]: item for item in product.get("market_articles", [])
                      if isinstance(item, dict) and item.get("url")})
-        cards.update({str(item.get("card_id") or item["document_id"]): item for item in product["machine_cards"]
+        cards.update({str(item.get("card_id") or item["document_id"]): {
+            **item, "source_publication_id": ref["payload_sha256"], "source_slot": slot,
+        } for item in product.get("machine_cards", [])
                       if isinstance(item, dict) and (item.get("card_id") or item.get("document_id"))})
-        gaps.extend(product["cannot_confirm"])
-        slots.append({"slot": slot, "payload_sha256": record["publication_id"],
-                      "receipt_sha256": record["input_sha256"], "observed_at": record["observed_at"]})
-    latest = records[slots[-1]["slot"]]
+        gaps.extend(product.get("cannot_confirm", []))
+        slots.append(ref)
+    latest = records[slots[-1]["slot"]] if slots else None
     data = {
-        **latest["payload"], "articles": list(articles.values()), "stock_pool": list(stocks.values()),
+        **(latest["payload"] if latest else {}), "articles": list(articles.values()), "stock_pool": list(stocks.values()),
         "machine_cards": list(cards.values()), "source_counts": dict(Counter(
             row.get("source_type", "UNKNOWN") for row in articles.values())),
-        "cannot_confirm": list(dict.fromkeys(str(gap) for gap in gaps)),
     }
-    binding = {**slots[-1], "execution_mode": latest["execution_mode"]}
-    morning = {"status": "READY", "articles": list(news.values()), "source_binding": binding} if news else None
+    daily_binding = _research_binding("day", daily_record) if archive is not None else None
+    if archive is not None:
+        feed, topics, counts, feed_gaps, zsxq_slots = _native_archive_feed(day, archive, daily_binding, hourly)
+        data.update(articles=feed, topics=topics, source_counts=counts, stock_pool=archive["stock_rollups"],
+                    status=archive["status"], native_daily_archive=True,
+                    zsxq_feed_slots=zsxq_slots,
+                    daily_archive_binding={**daily_binding, "archive_date": archive["archive_date"],
+                                           "status": archive["status"], "authoritative": archive["authoritative"],
+                                           "coverage": archive["coverage"], "counts": archive["counts"]},
+                    key_investment_messages=[{**row, "evidence_text": row["reason"],
+                                              "source_publication_id": daily_binding["payload_sha256"]}
+                                             for row in archive["high_priority"]],
+                    high_priority_status=archive["high_priority_status"], jyg_coverage=archive["jyg_coverage"])
+        gaps.extend(archive["cannot_confirm"])
+        gaps.extend(feed_gaps)
+        if not cards:
+            gaps.append("LANE_PERIPHERAL_NOT_MATERIALIZED:machine_cards")
+    data["cannot_confirm"] = list(dict.fromkeys(str(gap) for gap in gaps))
+    binding = daily_binding or slots[-1]
+    morning = {"status": "READY", "articles": list(news.values()), "source_binding": slots[-1]} if news else None
     return (data, binding, slots, data["cannot_confirm"]), morning
 
 

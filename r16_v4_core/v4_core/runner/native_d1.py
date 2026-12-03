@@ -1,6 +1,6 @@
 """Build isolated D-1 products from original, exact-session source-role evidence."""
 
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from csv import DictReader, Error as CSVError
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -9,18 +9,42 @@ from io import StringIO
 from pathlib import Path, PurePosixPath
 import json
 import math
+import re
+from stat import S_ISREG
 
 from v4_core.contracts.a_share_instruments import a_share_instrument_rejection
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.session_calendar import (
     CalendarCoverageError, SESSION_SEARCH_DAYS, SessionCalendar,
 )
-from v4_core.contracts.workflows import SAFE, SHA256, aware_timestamp, safe_record
+from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SAFE, SHA256, ZONE, aware_timestamp, safe_record
 from v4_core.runner.cache_lanes import STAGE7_POOL, STAGE7_ROLE
 from v4_core.runner.evidence import EvidenceError, FileEvidence, symbol
+from v4_core.runner.state import file_identity
 
+HOURLY_RESEARCH_POOL = "a_share_research_recommendation_pool"
+HOURLY_RESEARCH_ROLE = "VERIFIED_HOURLY_RESEARCH"
+_HOURLY_RESEARCH_ROOT = (Path.home() / "Library/Application Support/com.lexi.v35.local/state/data/preselection_pools")
+_HOURLY_RESEARCH_ARTICLE_ID = re.compile(r"[A-Za-z0-9._:-]+")
+_HOURLY_RESEARCH_WIRE = (
+    ("artifact_json_b64", "source_sha256", 4 * 1024**2),
+    ("receipt_json_b64", "receipt_sha256", 8192),
+    ("manifest_json_b64", "manifest_sha256", 65536),
+)
+# Exact original publication and physically observed availability for this
+# bounded replay. Neither staged bytes nor their sender chooses these pins.
+_HOURLY_RESEARCH_SEALS = {
+    ("2026-12-03", "2026-12-04"): {
+        "source_sha256": "583df08310fc37fcfb8ba5227bb233f09e52a6c8d8c9a6bd5cc37f50e965acbd",
+        "receipt_sha256": "d787b1fb5a2f1244e7b59c459b83415aa64cc11b99fa7600283908c797d0f0f5",
+        "manifest_sha256": "5a9bceed3b7bee29477f13f80b0b364ef7e9bc37ac9a2eb59674155c78704b3c",
+        "hourly_source_sha256": "d33bc3aebcf7a3a9885c2930a11837ea6ce13131ce2d70dc9b5d0ea6382f13f2",
+        "available_at": "2026-12-03T23:40:44.340732+08:00",
+        "calendar_sha256": "601cd78e386a3695b1b2eed33fc1f0033d6c6461fc7ad9a58bdc9bdbe06fbf6e",
+    }
+}
 POOL_MARKETS = {
-    "a_share_main_pool": "A", "a_share_research_recommendation_pool": "A",
+    "a_share_main_pool": "A", HOURLY_RESEARCH_POOL: "A",
     "a_share_fupan_observation_pool": "A", "a_share_video_pool": "A",
     "a_share_trend_pool": "A", "a_share_bridge_pool": "A", "a_share_quant_pool": "A",
     "hk_connect_pool": "HK",
@@ -455,6 +479,153 @@ def _top200_pool(group: dict, day: str, prior: str, asof: datetime, calendar_sha
     }
 
 
+def _hourly_research_snapshot(day: str, prior: str):
+    """Export the dated original trio outside the plan fence."""
+    compact = trade_date(day).replace("-", "")
+    folder = _HOURLY_RESEARCH_ROOT / compact
+    filename = HOURLY_RESEARCH_POOL + ".json"
+    paths = (folder / filename, folder / "receipts" / filename, folder / "manifest.json")
+    try:
+        if any(path.resolve(strict=True) != path or not S_ISREG(path.lstat().st_mode) for path in paths):
+            raise ValueError("D1_RESEARCH_OWNER_PATH_UNBOUND")
+        before = [file_identity(path) for path in paths]
+        raw = []
+        for path, (_, _, limit) in zip(paths, _HOURLY_RESEARCH_WIRE, strict=True):
+            with path.open("rb") as stream:
+                data = stream.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError("D1_RESEARCH_OWNER_FILE_TOO_LARGE")
+            raw.append(data)
+        if before != [file_identity(path) for path in paths]:
+            raise ValueError("D1_RESEARCH_OWNER_FILES_CHANGED")
+    except OSError as exc:
+        raise ValueError("D1_RESEARCH_OWNER_FILES_UNAVAILABLE") from exc
+    # The original receipt has no timestamp field. Its physical version is
+    # the availability witness. The shared manifest may advance other lanes.
+    available = datetime.fromtimestamp(max(item["mtime_ns"] for item in before[:2]) / 1e9, ZONE)
+    _, binding = _hourly_research_evidence(raw, day, prior, available.isoformat())
+    return {**binding, **{field: b64encode(data).decode("ascii")
+                         for (field, _, _), data in zip(_HOURLY_RESEARCH_WIRE, raw, strict=True)}}
+
+
+def _hourly_research_evidence(raw, day, prior, available):
+    compact = day.replace("-", "")
+    filename = HOURLY_RESEARCH_POOL + ".json"
+    artifact, receipt, manifest = (json.loads(data) for data in raw)
+    source_sha, receipt_sha, manifest_sha = (sha256(data).hexdigest() for data in raw)
+    source_identity = {"trade_date": compact, "pool_id": HOURLY_RESEARCH_POOL, "source_role": HOURLY_RESEARCH_ROLE}
+    if (not all(isinstance(value, dict) for value in (artifact, receipt, manifest))
+            or artifact.get("schema_version") != "v3_5.preselection_pool.v1"
+            or artifact.get("producer_id") != "v3_5_hourly_research_window_v1"
+            or artifact.get("status") != "RESEARCH_RECOMMENDATION_POOL_READY" or artifact.get("market") != "A"
+            or any(artifact.get(key) is not False for key in SAFE)
+            or receipt.get("schema_version") != "v3_5.preselection_pool_receipt.v1"
+            or any(artifact.get(key) != expected or receipt.get(key) != expected for key, expected in source_identity.items())
+            or receipt.get("artifact_path") != f"preselection_pools/{compact}/{filename}"
+            or receipt.get("artifact_sha256") != source_sha or manifest.get(HOURLY_RESEARCH_POOL) != source_sha
+            or receipt.get("source_sha256") != _digest(artifact.get("source_sha256"))):
+        raise ValueError("D1_RESEARCH_OWNER_RECEIPT_OR_MANIFEST_UNBOUND")
+    binding = {"source_contract": HOURLY_RESEARCH_ROLE, "signal_date": prior, "target_date": day,
+               "available_at": available, "source_sha256": source_sha, "receipt_sha256": receipt_sha,
+               "manifest_sha256": manifest_sha, "hourly_source_sha256": receipt["source_sha256"], **SAFE}
+    pin = _HOURLY_RESEARCH_SEALS.get((prior, day))
+    if pin is None or any(binding[key] != val for key, val in pin.items() if key != "calendar_sha256"):
+        raise ValueError("D1_RESEARCH_INDEPENDENT_ORIGINAL_SEAL_MISMATCH")
+    return artifact, binding
+
+
+def hourly_research_source_binding(day: str, prior: str) -> dict:
+    """Produce the sealed native wire from the original files before scheduling."""
+    return _hourly_research_snapshot(trade_date(day), trade_date(prior))
+
+
+def _hourly_research_pool(group: dict, day: str, prior: str, asof: datetime, calendar_sha: str) -> dict:
+    if not isinstance(group, dict) or group.get("source_contract") != HOURLY_RESEARCH_ROLE:
+        raise ValueError("D1_RESEARCH_SOURCE_ROLE_UNBOUND")
+    pin = _HOURLY_RESEARCH_SEALS.get((prior, day))
+    if pin is None or pin["calendar_sha256"] != calendar_sha:
+        raise ValueError("D1_RESEARCH_CALENDAR_OR_SESSION_SEAL_MISMATCH")
+    if any(group.get(key) != val for key, val in pin.items() if key != "calendar_sha256"):
+        raise ValueError("D1_RESEARCH_ORIGINAL_BINDING_MISMATCH")
+    available = aware_timestamp(pin["available_at"])
+    cutoff = aware_timestamp(f"{day}T09:25:00+08:00")
+    if available > min(cutoff, asof) or available.date().isoformat() < prior:
+        raise ValueError("D1_RESEARCH_AFTER_POINT_IN_TIME")
+    raw = []
+    for field, digest_field, limit in _HOURLY_RESEARCH_WIRE:
+        if not isinstance(group.get(field), str) or len(group[field]) > 4 * ((limit + 2) // 3):
+            raise ValueError("D1_RESEARCH_OWNER_WIRE_INVALID")
+        data = _bytes(group, field, digest_field)
+        if len(data) > limit:
+            raise ValueError("D1_RESEARCH_OWNER_WIRE_INVALID")
+        raw.append(data)
+    artifact, attested = _hourly_research_evidence(raw, day, prior, pin["available_at"])
+    if {key: val for key, val in group.items() if key not in {field for field, _, _ in _HOURLY_RESEARCH_WIRE}} != attested:
+        raise ValueError("D1_RESEARCH_ORIGINAL_BINDING_MISMATCH")
+    adjacent = (date.fromisoformat(day) - date.fromisoformat(prior)).days == 1
+    start = aware_timestamp(f"{prior}T{'08:30' if adjacent else '00:00'}:00+08:00")
+    end = aware_timestamp(f"{day}T{'08:30' if adjacent else '09:00'}:00+08:00")
+    compact, prior_compact = day.replace("-", ""), prior.replace("-", "")
+    source_path = artifact.get("source_path")
+    sources = source_path.split("|") if isinstance(source_path, str) else []
+    if not sources or sources != sorted(set(sources)):
+        raise ValueError("D1_RESEARCH_HOURLY_ARCHIVE_PATH_INVALID")
+    for source in sources:
+        parts = PurePosixPath(source).parts
+        if (len(parts) != 5 or parts[:3] != ("research", "hourly", "live")
+                or source != "/".join(parts)
+                or not prior_compact <= parts[3] <= compact or not re.fullmatch(r"[0-9]{8}", parts[3])
+                or not parts[4].endswith(".json") or parts[4][:-5] not in HOURLY_RESEARCH_SLOTS):
+            raise ValueError("D1_RESEARCH_HOURLY_ARCHIVE_PATH_INVALID")
+        slot = parts[4][:-5]
+        if aware_timestamp(f"{trade_date(parts[3])}T{slot[:2]}:{slot[2:]}:00+08:00") > available:
+            raise ValueError("D1_RESEARCH_AFTER_POINT_IN_TIME")
+
+    rows, original_gaps = artifact.get("rows"), artifact.get("cannot_confirm")
+    if (not isinstance(rows, list) or not rows or not isinstance(original_gaps, list)
+            or any(not isinstance(reason, str) or not reason for reason in original_gaps)):
+        raise ValueError("D1_RESEARCH_OWNER_ROWS_UNAVAILABLE")
+    chosen, seen, articles, last_rank_key = [], set(), set(), None
+    for rank, row in enumerate(rows, 1):
+        code = row["code"]
+        count, ids = row["article_count"], row["source_article_ids"]
+        first = aware_timestamp(row["first_source_dt"])
+        rank_key = (-count, first, code)
+        if (not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code)
+                or row.get("symbol") != f"A.{code}" or code in seen or a_share_instrument_rejection(code, row)
+                or row.get("market") != "A" or row.get("pool_id") != HOURLY_RESEARCH_POOL
+                or row.get("target_date") != compact or row.get("signal_date") != prior_compact
+                or row.get("recommendation_status") != "RESEARCH_ONLY"
+                or row.get("trade_status_contract") != "RESEARCH_ONLY_NO_BUY_GATE"
+                or row.get("entity_resolution_source") != "hourly_research_stock_code"
+                or any(row.get(key) is not False for key in SAFE)
+                or type(row.get("pool_rank")) is not int or row["pool_rank"] != rank
+                or type(count) is not int or count < 1 or type(row["pool_score"]) is not int or row["pool_score"] != count
+                or not isinstance(ids, list) or len(ids) != count
+                or any(not isinstance(item, str) or not _HOURLY_RESEARCH_ARTICLE_ID.fullmatch(item) for item in ids)
+                or len(set(ids)) != count or articles.intersection(ids)
+                or not start <= first <= available or first >= end or (last_rank_key is not None and rank_key < last_rank_key)
+                or not isinstance(row.get("stock_name"), str) or not row["stock_name"].strip()):
+            raise ValueError("D1_RESEARCH_OWNER_ROW_UNBOUND")
+        seen.add(code)
+        articles.update(ids)
+        last_rank_key = rank_key
+        exchange = "SZ" if code.startswith(("00", "30")) else "SH" if code.startswith(("60", "68")) else "BJ"
+        chosen.append({"symbol": symbol(f"{code}.{exchange}", "A"), "name": row["stock_name"], "market": "A",
+                       "signal_date": prior_compact, "target_date": compact, "trade_date": day,
+                       "pool_rank": rank, "rank": rank, "pool_score": count, "article_count": count,
+                       "first_source_dt": first.isoformat(), "source_article_ids": ids,
+                       "source_tag": HOURLY_RESEARCH_ROLE, "research_only": True,
+                       "recommendation_status": "WATCH_ONLY", **SAFE})
+    gaps = ["D1_RESEARCH_OPENING_WINDOW_NOT_COMPLETE"] if available < end else []
+    missing = sum(reason != "RESEARCH_ONLY_NO_BUY_GATE" for reason in original_gaps)
+    if missing:
+        gaps.append(f"D1_RESEARCH_UPSTREAM_GAPS_RETAINED:{missing}")
+    return {"market": "A", "rows": chosen, "status": "PARTIAL_WITH_ROWS" if gaps else "READY",
+            "data_origin": "NATIVE_FROM_VERIFIED_UPSTREAM_SIGNALS", "cannot_confirm": gaps,
+            "source_binding": {**attested, "role": HOURLY_RESEARCH_ROLE, "calendar_sha256": calendar_sha}}
+
+
 def build_d1(day: str, binding: dict, asof: datetime, *,
              calendar: SessionCalendar | None = None) -> tuple[dict, dict]:
     """Materialize authority-backed lanes separately; missing rules stay explicit."""
@@ -465,8 +636,8 @@ def build_d1(day: str, binding: dict, asof: datetime, *,
     output = {}
     rejected = {}
     for lane, group in lanes.items():
-        is_fupan, is_top200 = lane == _FUPAN_POOL, lane == TOP200_POOL
-        if lane not in _STRICT_ROLES and not (is_fupan or is_top200):
+        is_fupan, is_top200, is_research = lane == _FUPAN_POOL, lane == TOP200_POOL, lane == HOURLY_RESEARCH_POOL
+        if lane not in _STRICT_ROLES and not (is_fupan or is_top200 or is_research):
             rejected[lane] = "D1_LANE_RULE_AUTHORITY_UNAVAILABLE"
             continue
         market = "A" if is_top200 else POOL_MARKETS[lane]
@@ -475,6 +646,14 @@ def build_d1(day: str, binding: dict, asof: datetime, *,
             execution_day = asof.date().isoformat()
             if execution_day < day and (execution_day < prior or (calendar is None and execution_day != prior)):
                 raise ValueError("D1_PREPARATION_REQUIRES_PRIOR_SESSION")
+            if is_research:
+                if calendar is None:
+                    raise ValueError("D1_RESEARCH_SEALED_A_CALENDAR_REQUIRED")
+                calendar.require_native()
+                if calendars[market]["source_sha256"] != calendar.sha256:
+                    raise ValueError("D1_RESEARCH_CALENDAR_IDENTITY_UNBOUND")
+                output[lane] = _hourly_research_pool(group, day, prior, asof, calendar.sha256)
+                continue
             if is_top200:
                 if calendar is not None and calendar.sha256 != _TOP200_CALENDAR_SHA256:
                     raise ValueError("D1_TOP200_CALENDAR_IDENTITY_UNBOUND")
