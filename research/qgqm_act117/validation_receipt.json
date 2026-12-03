@@ -1,0 +1,32 @@
+{
+  "task": "ACT-117",
+  "base_commit": "16b710cca230d42a461be62b8f6c228f45f65ff1",
+  "independent_acceptance": "ACT117_INDEPENDENT_PASS",
+  "implementation_sha256": "a07126f5c98a4f7046f1b66fbbdef8020b5290819a9e123901356f1b693571dd",
+  "writer_evidence_sha256": "59c3c4e004c141b2a6386aa17295635b11a6db4a796cb93e381be7f85afe528c",
+  "synthetic_fixtures_passed": 16,
+  "synthetic_fixtures_total": 16,
+  "prefix_event_sessions": 1940,
+  "prefix_parity_mismatch_count": 0,
+  "P1_03": {
+    "position_buys": 1454,
+    "position_sells": 1445,
+    "deferred_lots": 6,
+    "missing_close_defer_days": 589,
+    "one_price_defer_days": 6,
+    "stale_mark_position_days": 600
+  },
+  "P1_05": {
+    "same_seed_matched_counterfactual_paths": 50
+  },
+  "FIT_THIS_ROUND": 0,
+  "FIT_CUMULATIVE": 291,
+  "post_2023_dynamic_feature_decoded_bytes": 0,
+  "minute_read": 0,
+  "PFT_V4_ZERO_CONTACT": true,
+  "RESEARCH_ONLY": true,
+  "runtime_allowed": false,
+  "production_allowed": false,
+  "buy_gate_updated": false,
+  "orders_sent": false
+}
