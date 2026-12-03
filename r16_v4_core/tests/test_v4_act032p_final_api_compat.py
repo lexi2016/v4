@@ -1,4 +1,6 @@
+from dataclasses import replace
 from datetime import timedelta
+from functools import partial
 import os
 
 from fastapi.testclient import TestClient
@@ -11,7 +13,7 @@ from v4_core.api.app import create_app
 from v4_core.config import V4Config
 from v4_core.contracts.research_day import COUNTS, EXCLUSIONS, PASS_SIGNAL, SCHEMA, SLOTS, WORKFLOW
 from v4_core.contracts.workflows import SAFE
-from v4_core.runner.native_capture import collect_native_inputs
+from v4_core.runner.native_capture import collect_native_inputs, collect_window_inputs
 from v4_core.runner.plan import plan_for_date
 from v4_core.runner.plan_dispatch import TaskContext
 from v4_core.runner.plan_ledger import PlanLedger
@@ -233,7 +235,9 @@ def test_exact_ledger_attempt_must_bind_same_read_pin(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["exact", "retained-parent", "no-parent", "partial", "false-done",
-                                  "source", "staging", "parent", "read-pin", "cited-pin", "attempt"])
+                                  "source", "staging", "parent", "read-pin", "cited-pin", "attempt",
+                                  "canonical-missing-pin", "canonical-missing-pin-wrong-source",
+                                  "legacy-exact-source", "legacy-wrong-source"])
 def test_hourly_recovery_is_bound_to_both_status_routes(capture_home, native_calendar, case):
     runtime = {"status": "MANIFEST_EXECUTION_FILES_VERIFIED", "pid": os.getpid(), "candidate_commit_sha": "b" * 40,
                "started_at": f"{DAY}T01:00:00+08:00", "release_manifest_sha256": RELEASE}
@@ -256,7 +260,9 @@ def test_hourly_recovery_is_bound_to_both_status_routes(capture_home, native_cal
 
     ledger.register(DAY, (event,), at=start - timedelta(minutes=1))
     recovery_at = start + timedelta(minutes=6)
-    if case == "no-parent":
+    legacy = case in {"legacy-exact-source", "legacy-wrong-source"}
+    canonical = legacy or case in {"no-parent", "canonical-missing-pin", "canonical-missing-pin-wrong-source"}
+    if canonical:
         assert ledger.claim(DAY, event.key, at=recovery_at, release_sha256=RELEASE) is None
         natural = None
     else:
@@ -273,32 +279,41 @@ def test_hourly_recovery_is_bound_to_both_status_routes(capture_home, native_cal
         ledger.complete(DAY, event.key, natural_attempt["attempt_id"], at=start + timedelta(seconds=1), status="PARTIAL",
                         refs=(f"native:{role}:{natural['publication_id']}", f"native:composite:{natural_pin}"))
 
-    partial = case in {"partial", "false-done"}
+    partial_recovery = case in {"partial", "false-done"}
     articles = [{"trade_date": DAY, "stock_code": "301391.SZ", "source_type": "zsxq", "source_title": "fixture",
-                 "event_time": start.isoformat(), "url": "https://example.test/articles/late"}] if partial else []
-    staged_pin = stage(start + timedelta(minutes=2), "PARTIAL_WITH_ROWS" if partial else "READY", articles=articles)
-    worker = NativePlanOwners(cfg, calendar=native_calendar, clock=lambda: recovery_at, ledger=ledger)
+                 "event_time": start.isoformat(), "url": "https://example.test/articles/late"}] if partial_recovery else []
+    staged_pin = stage(start + timedelta(minutes=2), "PARTIAL_WITH_ROWS" if partial_recovery else "READY", articles=articles)
+    worker = NativePlanOwners(cfg, calendar=native_calendar, clock=lambda: recovery_at, ledger=ledger,
+                              admit=partial(collect_window_inputs, staged_pin=staged_pin))
     proof = worker.resolve_recovery(ledger.read(DAY)["events"][event.key], recovery_at)
     assert proof.staging_pin == staged_pin
-    ledger.recover(DAY, event.key, at=recovery_at, evidence=proof)
+    ledger.recover(DAY, event.key, at=recovery_at, evidence=replace(proof, staging_pin=None) if legacy else proof)
     attempt = ledger.claim(DAY, event.key, at=recovery_at, release_sha256=RELEASE)
     outcome = worker.execute(TaskContext(DAY, event.key, event.task, start, None, None, attempt["attempt_id"],
                                          "RECOVERY", RELEASE, (), attempt["recovery_input"], lambda: None))
-    assert outcome.status == ("PARTIAL" if partial else "DONE")
+    assert outcome.status == ("PARTIAL" if partial_recovery else "DONE")
     ledger.complete(DAY, event.key, attempt["attempt_id"], at=recovery_at, status=outcome.status,
                     refs=outcome.refs, capture=outcome.capture)
     exact = native.manifests.active().publication_id
     slot_name = "0900" if natural is None else "0900-recovery"
     product = native.read(DAY, "research", slot_name)
     assert product["payload"].get("natural_publication_id") == (natural["publication_id"] if natural else None)
-    assert product["payload"]["recovery_stage_manifest_sha256"] == staged_pin
+    if legacy:
+        assert "recovery_stage_manifest_sha256" not in product["payload"]
+    else:
+        assert product["payload"]["recovery_stage_manifest_sha256"] == staged_pin
     execution_ref = f"native:research/{slot_name}:{product['publication_id']}"
 
-    if case in {"source", "staging", "cited-pin", "attempt", "false-done"}:
+    if case in {"source", "staging", "cited-pin", "attempt", "false-done", "canonical-missing-pin",
+                "canonical-missing-pin-wrong-source", "legacy-wrong-source"}:
         document = ledger.read(DAY)
         changed_event = document["events"][event.key]
         changed = changed_event["attempts"][-1]
-        if case == "source":
+        if case.startswith("canonical-missing-pin"):
+            del changed["recovery_input"]["staging_pin"]
+            if case.endswith("wrong-source"):
+                changed["recovery_input"]["source_sha256"] = "e" * 64
+        elif case in {"source", "legacy-wrong-source"}:
             changed["recovery_input"]["source_sha256"] = "e" * 64
         elif case == "staging":
             changed["recovery_input"]["staging_pin"] = original_pin
@@ -333,7 +348,7 @@ def test_hourly_recovery_is_bound_to_both_status_routes(capture_home, native_cal
         assert run["declared_attempt_status"] == declared
         assert run["execution_mode"] == "RECOVERY"
         slot = next(slot for slot in body[slot_key] if slot["slot_id"] == event.display_slot)
-        if case in {"exact", "retained-parent", "no-parent", "partial"}:
+        if case in {"exact", "retained-parent", "no-parent", "partial", "legacy-exact-source"}:
             assert run["status"] == declared and run["execution_ref"] == execution_ref
             assert slot["publication_bound_window_count"] == 1
         else:

@@ -27,6 +27,7 @@ _CONTEXT_ROLE = f"workbench/{CONTEXT_SLOT}"
 _OBSERVER_TASKS = {"opening_visibility", "us_close_verification", "preopen_asia_context"}
 _PREPARED_D1_TASKS = {"evening", "review", "d1_late_refresh", "stage7_carry"}
 _PREOPEN_PRODUCTS = {**_OVERNIGHT_SLOTS, "formal_preopen_publish": "0810", "preopen_pool_freeze": "0850"}
+_HOURLY_RECOVERY_MARKERS = {"recovery_stage_manifest_sha256", "recovery_executed_at", "natural_publication_id"}
 
 
 def _observer_product(task, day, role, product, observed, scheduled, spec, attempt):
@@ -119,18 +120,22 @@ def _producer_roles(task, scheduled):
 
 def _hourly_recovery_product(native, head, citations, day, spec, attempt, scheduled, completed, product):
     base_role = NativePlanOwners.role(spec["task"], scheduled)
-    role = f"research/{product['slot']}"
-    if base_role is None or role not in {base_role, f"{base_role}-recovery"} or not citations:
+    role = f"{product['kind']}/{product['slot']}"
+    if base_role is None or role not in {base_role, f"{base_role}-recovery"}:
         return False
     recovery = attempt["recovery_input"]
     body = product["payload"]
-    source, staging = recovery["source_sha256"], recovery["staging_pin"]
+    source, staging = recovery["source_sha256"], recovery.get("staging_pin")
     if (recovery["execution_date"] != day or recovery["event_key"] != spec["key"]
-            or not SHA256.fullmatch(source) or not SHA256.fullmatch(staging)
+            or not SHA256.fullmatch(source) or product["input_sha256"] != source
             or product["execution_mode"] != "RECOVERY" or product["run_id"] != attempt["attempt_id"]
-            or product["input_sha256"] != source or body.get("raw_collector_sha256") != source
-            or body.get("recovery_stage_manifest_sha256") != staging
             or (attempt["status"] == "DONE" and body.get("status") not in {"READY", "READY_EMPTY"})):
+        return False
+    staged = role != base_role or staging is not None or bool(_HOURLY_RECOVERY_MARKERS.intersection(body))
+    if not staged:
+        return True
+    if (not citations or not isinstance(staging, str) or not SHA256.fullmatch(staging)
+            or body.get("raw_collector_sha256") != source or body.get("recovery_stage_manifest_sha256") != staging):
         return False
     executed = aware_timestamp(body["recovery_executed_at"])
     start = aware_timestamp(attempt["started_at"])
@@ -139,7 +144,7 @@ def _hourly_recovery_product(native, head, citations, day, spec, attempt, schedu
         return False
     parent = body.get("natural_publication_id")
     if role == base_role:
-        return parent is None
+        return "natural_publication_id" not in body
     parent_scope = f"{day}/{base_role}"
     if (not isinstance(parent, str) or not SHA256.fullmatch(parent)
             or head.references.get(parent_scope) != parent
@@ -197,9 +202,7 @@ def _bound_products(native, head, day, spec, attempt, scheduled, completed, snap
                 valid = _observer_product(task, day, role, product, observed, scheduled, spec, attempt)
                 attribution = "OBSERVER"
             else:
-                recovery = attempt.get("recovery_input") or {}
-                if (task == "hourly_research" and attempt["execution_mode"] == "RECOVERY"
-                        and (slot.endswith("-recovery") or "staging_pin" in recovery)):
+                if task == "hourly_research" and attempt["execution_mode"] == "RECOVERY":
                     valid = (scheduled <= observed and _hourly_recovery_product(
                         native, head, citations, day, spec, attempt, scheduled, completed, product,
                     ))
