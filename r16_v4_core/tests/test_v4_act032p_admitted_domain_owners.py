@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from urllib.parse import urlsplit
 
 from fastapi.testclient import TestClient
 import pytest
@@ -12,7 +12,7 @@ import pytest
 from test_v4_act032h_native_workbench import DAY as CLOSE_DAY, PEER, STOCK, _close_input
 from test_v4_act032m_natural_chain import membership_payload, pool_publication
 from test_v4_act032p_d1_chain import stage_drop
-from test_v4_act032p_session_calendar import pinned_calendar
+from test_v4_act032p_session_calendar import native_calendar, pinned_calendar
 from v4_core.config import V4Config
 from v4_core.api.app import create_app
 from v4_core.contracts.workbench import CONTEXT_ROLE, ROLE as WORKBENCH_ROLE, SAFETY_FLAGS
@@ -20,6 +20,7 @@ from v4_core.contracts.workflows import SAFE
 from v4_core.publications import read_json_file
 from v4_core.read_models import workbench_native
 from v4_core.runner.native_capture import collect_native_inputs
+from v4_core.runner import native_source_capture
 from v4_core.runner.native_source_capture import _SSE_PAGE, _SZSE_PAGE
 from v4_core.runner.native_workbench import _display_readiness
 from v4_core.runner.plan import plan_for_date
@@ -548,9 +549,17 @@ def test_1610_manager_publishes_while_primary_lease_remains_running(capture_home
     assert native.read(day, "manager", "workbench-research")["publication_id"] == record["publication_id"]
 
 
-def test_opening_slots_publish_exact_admitted_membership_and_partial_context(capture_home, pinned_calendar):
+@pytest.mark.parametrize("context_mode", ["pinned-v2", "legacy-input", "legacy-calendar"])
+def test_opening_slots_publish_exact_admitted_membership_and_partial_context(
+    capture_home, monkeypatch, native_calendar, pinned_calendar, context_mode,
+):
     day, previous = "2026-12-02", "2026-12-01"
-    run = Run(capture_home, pinned_calendar, _at(day, "08:00:00"))
+    calendar = pinned_calendar if context_mode == "legacy-calendar" else native_calendar
+    pin = (capture_home / "exchange-calendar.json").resolve()
+    pin.write_bytes(calendar.raw)
+    monkeypatch.setenv("V4_NATIVE_SESSION_CALENDAR", str(pin))
+    monkeypatch.setenv("V4_NATIVE_SESSION_CALENDAR_SHA256", calendar.sha256)
+    run = Run(capture_home, calendar, _at(day, "08:00:00"))
     membership = membership_payload(day=day)
     urls = {"SSE": _SSE_PAGE + "&pageHelp.pageNo=1&pageHelp.beginPage=1&pageHelp.endPage=1",
             "SZSE": _SZSE_PAGE + "&PAGENO=1"}
@@ -568,25 +577,55 @@ def test_opening_slots_publish_exact_admitted_membership_and_partial_context(cap
         input_sha256=workbench_sha, observed_at=_at(previous, "19:00:00").isoformat(),
         mode="NATURAL", run_id="prior-workbench")
     recorded = _at(day, "08:30:00")
-    blob = json_bytes({"chart": {"result": [{"meta": {
-        "symbol": "^N225", "exchangeTimezoneName": "Asia/Tokyo",
-        "regularMarketTime": int(recorded.astimezone(ZoneInfo("Asia/Tokyo")).timestamp()),
-        "regularMarketPrice": 110, "chartPreviousClose": 100,
-    }}]}})
-    sha = sha256(blob).hexdigest()
-    folder = run.owner.inputs / day / "staged"
-    (folder / f"{sha}.json").write_bytes(blob)
-    context = {"schema": "v4.native_workbench_market_context_input.v1", "source_date": previous,
-               "workbench_input_sha256": workbench_sha, "RESEARCH_ONLY": True,
-               "asia": {"^N225": {"path": f"{sha}.json", "sha256": sha, "recorded_at": recorded.isoformat(),
-                                "source_url": "https://query1.finance.yahoo.com/v8/finance/chart/%5EN225"}}}
+    session = calendar.latest_completed("US", recorded)
+
+    def provider_fixture(url, _cap, *, allowed):
+        parsed = urlsplit(url)
+        assert parsed.hostname in allowed
+        symbol = parsed.path.rsplit("/", 1)[-1]
+        if parsed.hostname == "www.futunn.com":
+            stock = {"marketLabel": "US", "stockCode": symbol.removesuffix("-US")}
+            quote = {**stock, "time": int(session.close_at.timestamp() * 1000),
+                     "priceNominal": "110", "priceLastClose": "100", "changeRatio": "10.00%"}
+            packet = {"stock_info": stock, "index_quote": {"indexQuotes": [quote]}}
+            return ("已收盘 window.__INITIAL_STATE__=" + json.dumps(packet)).encode()
+        assert parsed.hostname == "query1.finance.yahoo.com"
+        zone = "Asia/Tokyo" if symbol == "^N225" else "Asia/Seoul"
+        return json_bytes({"chart": {"result": [{"meta": {
+            "symbol": symbol, "exchangeTimezoneName": zone, "regularMarketTime": int(recorded.timestamp()),
+            "regularMarketPrice": 110, "chartPreviousClose": 100,
+        }}]}})
+
+    monkeypatch.setattr(native_source_capture, "ISSUERS", ())
+    captured = native_source_capture.capture_market_context(
+        day, home=capture_home, clock=lambda: recorded, fetch=provider_fixture, calendar=calendar,
+    )
+    context = json.loads(captured["payloads"][CONTEXT_ROLE])
+    # Preserve the original one-market Asia coverage and an independently missing ADR lane.
+    context["asia"] = {"^N225": context["asia"]["^N225"]}
+    del context["us_issuer_observations"]
+    if context_mode == "legacy-input":
+        context["schema"] = "v4.native_workbench_market_context_input.v1"
+        del context["date_context"], context["us"]
     _stage(run.owner, day, CONTEXT_ROLE, "08:30:00", context)
     opening = run.tick("08:30:00", "preopen_market_context")
+    view = run.owner.publications.read(day, "workbench", "market-context")
+    if context_mode != "pinned-v2":
+        assert opening["status"] == "FAILED"
+        reason = ("MARKET_CONTEXT_HISTORICAL_REPLAY_REQUIRED" if context_mode == "legacy-input"
+                  else "EXCHANGE_CALENDAR_NATIVE_V2_REQUIRED")
+        assert reason in opening["reason"]
+        assert view is None
+        return
     assert opening["status"] == "PARTIAL"
     assert any(ref.startswith("native:workbench/market-context:") for ref in opening["refs"])
-    view = run.owner.publications.read(day, "workbench", "market-context")
-    assert view["payload"]["asia"]["^N225"]["value"] == 110
-    assert view["payload"].get("us_benchmarks") is None
+    payload = view["payload"]
+    assert {key: quote["value"] for key, quote in payload["asia"].items()} == {"^N225": 110}
+    assert {row["symbol"] for row in payload["us_benchmarks"]["rows"]} == {".DJI", ".SPX", ".IXIC"}
+    assert payload["us_benchmarks"]["calendar_ref"]["sha256"] == native_calendar.sha256
+    assert payload["date_context"]["US"]["source_session"] == previous
+    assert payload["date_context"]["US"]["execution_date"] == day
+    assert payload.get("us_issuer_observations") is None
 
 
 def test_intraday_review_never_promotes_empty_capture_and_manager_keeps_own_run(capture_home, pinned_calendar):
