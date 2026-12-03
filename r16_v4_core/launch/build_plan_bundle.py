@@ -237,7 +237,8 @@ def build_bundle(repo: Path, commit: str, output: Path, *, archived_static: tupl
                  api_runtime_dependency_sha256: str | None = None, live_api_manifest: Path | None = None,
                  live_api_sha256: str | None = None, live_web_dist: Path | None = None,
                  native_capture_roles_manifest: Path | None = None, native_capture_roles_sha256: str | None = None,
-                 futu_stage_worker_manifest: Path | None = None, futu_stage_worker_sha256: str | None = None) -> dict:
+                 futu_stage_worker_manifest: Path | None = None, futu_stage_worker_sha256: str | None = None,
+                 timed_context_owner_manifest: Path | None = None, timed_context_owner_sha256: str | None = None) -> dict:
     """Verify everything before creating a fresh candidate output directory."""
     if browser_runtime_manifest is not None or browser_runtime_sha256 is not None:
         raise ValueError("PREOPEN_CHROME_CRASHPAD_PROCESS_UNADMITTED")
@@ -318,6 +319,18 @@ def build_bundle(repo: Path, commit: str, output: Path, *, archived_static: tupl
     if worker_raw is not None:
         _futu_worker_scope(worker, capture, release_members, protected, legacy)
         files[FUTU_SCOPE] = worker_raw
+    if timed_context_owner_manifest is not None or timed_context_owner_sha256 is not None:
+        from launch.plan_public_source import ENTRY, OPERATIONS, POLICY, SCHEMA as TIMED_SCHEMA, validate_policy
+
+        timed_raw, timed = _scope_member(timed_context_owner_manifest, timed_context_owner_sha256, TIMED_SCHEMA)
+        grants = capture.get("roles_by_date") if capture else None
+        if (ENTRY not in files or not isinstance(grants, dict)
+                or any(not isinstance(roles, list) for roles in grants.values())
+                or not {role for role, _ in OPERATIONS.values()} <=
+                    {role for roles in grants.values() for role in roles}):
+            raise ValueError("CANDIDATE_TIMED_CONTEXT_OWNER_SCOPE_UNBOUND")
+        validate_policy(timed, capture["home"])
+        files[POLICY] = timed_raw
     if (runtime_dependency_manifest is None) != (runtime_dependency_sha256 is None):
         raise ValueError("CANDIDATE_RUNTIME_DEPENDENCIES_PIN_PAIR_REQUIRED")
     runtime_role = "pins/runtime-dependencies.json"
@@ -389,6 +402,8 @@ def build_bundle(repo: Path, commit: str, output: Path, *, archived_static: tupl
         release["native_capture_roles"] = CAPTURE_SCOPE
     if FUTU_SCOPE in files:
         release["futu_stage_worker"] = FUTU_SCOPE
+    if "pins/timed-context-owner.json" in files:
+        release["timed_context_owner"] = "pins/timed-context-owner.json"
     release_raw = json_bytes(release)
     output.mkdir(mode=0o700)
     for name, raw in sorted(files.items()):
@@ -426,6 +441,8 @@ def main():
     parser.add_argument("--native-capture-roles-sha256")
     parser.add_argument("--futu-stage-worker-manifest", type=Path)
     parser.add_argument("--futu-stage-worker-sha256")
+    parser.add_argument("--timed-context-owner-manifest", type=Path)
+    parser.add_argument("--timed-context-owner-sha256")
     raw = vars(parser.parse_args())
     overlay = json.loads(member(raw.pop("overlay_pins").absolute()))
     roots = tuple((prefix, Path(root).absolute()) for prefix, root in

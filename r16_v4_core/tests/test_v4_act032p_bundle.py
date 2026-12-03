@@ -141,6 +141,62 @@ def test_stage_worker_and_native_roles_have_separate_exact_release_pins(tmp_path
         BUILDER["build_bundle"](output=folder / "changed-sdk", **inputs)
 
 
+def test_standard_bundle_seals_existing_timed_source_actor_and_rejects_interactive_capture(tmp_path, bundle_input):
+    from launch.plan_public_source import ENTRY, OPERATIONS, POLICY, SCHEMA
+
+    home, day = tmp_path / "sealed" / "home", "2026-12-03"
+    capture, actor = tmp_path / "capture.json", tmp_path / "actor.json"
+    scoped = {"schema": "v4.native_capture_roles.v1", "production_switch": "NO_GO", "home": str(home),
+              "roles_by_date": {day: [role for role, _ in OPERATIONS.values()]}}
+    policy = {"schema": SCHEMA, "production_switch": "NO_GO", "home": str(home),
+              "operations": {alias: {"https_host": host, "role": role} for alias, (role, host) in OPERATIONS.items()}}
+    inputs = {**bundle_input, "native_capture_roles_manifest": capture,
+              "native_capture_roles_sha256": wire(capture, scoped), "timed_context_owner_manifest": actor}
+    denied = {**policy, "operations": {**policy["operations"], "us-close": {
+        **policy["operations"]["us-close"], "https_host": "wrong.example"}}}
+    with pytest.raises(ValueError, match="PLAN_TIMED_CONTEXT_POLICY_UNBOUND"):
+        BUILDER["build_bundle"](output=tmp_path / "wrong-host", **inputs,
+                               timed_context_owner_sha256=wire(actor, denied))
+    out = tmp_path / "timed-source"
+    receipt = BUILDER["build_bundle"](output=out, **inputs, timed_context_owner_sha256=wire(actor, policy))
+    release = json.loads((out / "release_manifest.json").read_bytes())
+    assert release["timed_context_owner"] == POLICY
+    assert release["files"][ENTRY] == sha256((out / ENTRY).read_bytes()).hexdigest()
+    env = {"V4_RELEASE_MANIFEST_SHA256": receipt["release_manifest_sha256"],
+           "V4_CANDIDATE_COMMIT_SHA": bundle_input["commit"]}
+
+    def run(action):
+        return subprocess.run([sys.executable, "-IBS", str(out / ENTRY), action],
+                              env=env, capture_output=True, timeout=12)
+
+    inspected = run("inspect")
+    assert inspected.returncode == 0, inspected.stderr.decode()
+    detail = json.loads(inspected.stdout)
+    assert detail["owner_started"] is False and detail["calendar_sha256"] == bundle_input["calendar_sha256"]
+    refused = run("us-close")
+    assert refused.returncode != 0 and b"SUPERVISOR_UNBOUND" in refused.stderr
+
+
+def test_timed_actor_python_audit_limits_dns_port_stage_and_subprocess(tmp_path):
+    from launch.plan_public_source import audit_hook
+
+    allowed_address = ("203.0.113.3", 443)
+    stage = tmp_path / "data" / "native_inputs" / "2026-12-03" / "staged"
+    audit = audit_hook("www.futunn.com", lambda address: address == allowed_address, stage,
+                       (tmp_path / "protected",), frozenset())
+    audit("socket.getaddrinfo", ("www.futunn.com", 443))
+    audit("socket.connect", (None, allowed_address))
+    with pytest.raises(PermissionError, match="EXTERNAL_IO_DENIED"):
+        audit("socket.getaddrinfo", ("query1.finance.yahoo.com", 443))
+    with pytest.raises(PermissionError, match="EXTERNAL_IO_DENIED"):
+        audit("socket.connect", (None, ("127.0.0.1", 8873)))
+    with pytest.raises(PermissionError, match="EXTERNAL_IO_DENIED"):
+        audit("subprocess.Popen", ())
+    audit("os.mkdir", (stage.parent,))
+    with pytest.raises(PermissionError, match="WRITE_OUTSIDE_STAGE"):
+        audit("os.rename", (stage / "packet.json", stage.parent / "manifest.json"))
+
+
 def test_bundle_refuses_legacy_natural_calendar_but_preserves_replay(tmp_path, bundle_input, pinned_calendar):
     bundle_input["calendar_manifest"].write_bytes(pinned_calendar.raw)
     bundle_input["calendar_sha256"] = pinned_calendar.sha256
