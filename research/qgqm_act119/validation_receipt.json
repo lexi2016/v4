@@ -1,0 +1,37 @@
+{
+  "FIT_CUMULATIVE": 291,
+  "FIT_THIS_ROUND": 0,
+  "P0-01": "CLOSED",
+  "P0-02": "CLOSED",
+  "P0-03": "OPEN_PENDING_ACT120",
+  "PFT_V4_ZERO_CONTACT": true,
+  "RESEARCH_ONLY": true,
+  "T0": null,
+  "bootstrap_allowed": false,
+  "buy_gate_updated": false,
+  "forward_observation_allowed": false,
+  "orders_sent": false,
+  "production_allowed": false,
+  "runtime_allowed": false,
+  "task": "ACT-119",
+  "independent_acceptance": "ACT119_INDEPENDENT_PASS",
+  "reviewed_evidence_sha256": "f4d239a77f2e9a3702ebff33fe86d61bde224c6227421095be71c8d9900d3b60",
+  "source_identity": {
+    "qgqm_v1_1_d2a_forward_radar.py": {
+      "bytes": 21265,
+      "sha256": "78571431505a21ec480e9d7c1eacc2f0b29a61e7800206ed46693e6462c8da55"
+    },
+    "qgqm_v1_1_forward_settlement.py": {
+      "bytes": 13331,
+      "sha256": "54418fead3a937de24cbde6450faddb2205b405722539657962ec93242228c1d"
+    }
+  },
+  "synthetic_passed": 24,
+  "synthetic_total": 24,
+  "historical_mismatches": 0,
+  "historical_sessions": 970,
+  "historical_event_sessions": 1940,
+  "raw_score_pairs": 2765899,
+  "post_2023_dynamic_feature_decoded_bytes": 0,
+  "minute_read": 0
+}
