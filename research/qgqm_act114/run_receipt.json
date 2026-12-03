@@ -1,0 +1,110 @@
+{
+  "artifacts": {
+    "ACT114_QGQM_D3_D8_TELESCOPE_REPORT_20261202.md": {
+      "bytes": 4863,
+      "sha256": "2102b55cb1a695d297826258c9d0eb861e1b0f484462296e4301f754f7e127ff"
+    },
+    "ACT114_QGQM_D3_D8_TELESCOPE_SUMMARY_20261202.json": {
+      "bytes": 278291,
+      "sha256": "e2a690760a100ca126b506cfe0c8cf043cbe1b70b96604dcac68c5e131a823d5"
+    }
+  },
+  "base": "1bbc4787016a24c38ced9936e9f3e1bdd0e324fe",
+  "bootstrap_replicates": 1999,
+  "governance": {
+    "2024+_decoded": "0B",
+    "2024_plus_decoded_bytes": 0,
+    "ACT086_V1_accessed": false,
+    "Dot_accessed": false,
+    "FIT": 0,
+    "OOS_UNLOCK_ALLOWED": false,
+    "PFT_V4_ZERO_CONTACT": true,
+    "RESEARCH_ONLY": true,
+    "buy_gate_updated": false,
+    "cumulative_FIT_frozen": 291,
+    "minute_read": 0,
+    "orders_sent": false,
+    "production_allowed": false,
+    "tactics_accessed": false,
+    "ventoy_mounted": false
+  },
+  "inputs": {
+    "act113_summary_sha256": "04dba319f414a25a35349be8c9402e120eba23f740c05aace96064cd0695295d",
+    "daily_source_pins": {
+      "CANDIDATE_HISTORY_AUTHORITY_20261202.json": "9e92983abe3480a2903458200c51d5d7695b4b142d26aea006f188063b6aea9f",
+      "LIVE_SOURCE_CONFIG_5542.json": "e6f85a920180b768c4c9e19f4e6215b1633e47bd17375149c34ae488f0efe725",
+      "checkpoint.json": "ae2fb6672c00e968358a71acc13d358149ce0e645c04666b502f4898cd40d0f1"
+    },
+    "method_sha256": "a66a767dd077050502f404a5684c30252fb5ddc12d1eb2424882cdbc196cd9af",
+    "pool_document_sha256": "f656f2c3356cd6fe07bc29983f730598fa8a1e9d8f82ab49e797a2cc96affec3",
+    "sop": {
+      "id": "1T6TNYzhWT6p6Ks_2duL8-FN2JuGFhgfJJ7J1vi-2DZs",
+      "revision": "AHj4eMRu7u_53r_-k_z_c8IE0VmPepF8a6Iki--XVNBKGDxBzoWF-Rit1hFgRZHdH0bp5ORoORaaAqKBWZYXD5WbhRTG_3mnmDUOqufhmrA",
+      "sha256": "01a006700f493b451f92c4cae2992465b538d33b76ccfe4cc75a8b8423a0d73d"
+    }
+  },
+  "limitations": [
+    "Actual halt, ST status, queue and execution are not established by the daily opening proxy.",
+    "Cross-policy overlaps and unadjusted multiple retrospective endpoint intervals are disclosed.",
+    "Conditional combination NOT_RUN under the frozen two-gate rule."
+  ],
+  "logs": [
+    "controller/writer_frozen_methods.json",
+    "controller/writer_fixtures.json",
+    "controller/writer_daily_authority.json",
+    "controller/writer_anchor.json",
+    "controller/writer_run_01.log",
+    "controller/writer_validation.json"
+  ],
+  "peak_rss_bytes": 1524236288,
+  "permutations": 199,
+  "results": {
+    "D3_VOL_ASYM_ORTHO": {
+      "corr_with_D2A": 0.07692010009866128,
+      "full_EPULLBACK_T5_PmX": -0.0004932411079697147,
+      "full_ESURGE_T5_PmX": 0.0029146946907055295,
+      "low_ESURGE_T5_PmX": -8.679782987854229e-05,
+      "stage1_ic": 0.1002750546460732,
+      "verdict": "KILL_NO_OUTCOME"
+    },
+    "D8_RET_ASYM_ORTHO": {
+      "corr_with_D2A": -0.03979061162527645,
+      "full_EPULLBACK_T5_PmX": -0.0022766673749056417,
+      "full_ESURGE_T5_PmX": 0.000536409520472577,
+      "low_ESURGE_T5_PmX": 0.002590723174019946,
+      "stage1_ic": 0.08397058017890084,
+      "verdict": "KILL_NO_OUTCOME"
+    }
+  },
+  "run": [
+    "PANEL_PYTHON -B -m research.qgqm_act114.runner --freeze",
+    "PANEL_PYTHON -B -m research.qgqm_act114.runner --profile > ../temp_cache/approved.sb",
+    "/usr/bin/time -l /usr/bin/sandbox-exec -f ../temp_cache/approved.sb PANEL_PYTHON -B -m research.qgqm_act114.runner"
+  ],
+  "seed": 107,
+  "source_files": {
+    "research/qgqm_act114/engine.py": {
+      "bytes": 19109,
+      "sha256": "29b65eadc466dbecf47bd0dff91947e38ebc8a23b82e93778bbf40ded15e5cf9"
+    },
+    "research/qgqm_act114/runner.py": {
+      "bytes": 22939,
+      "sha256": "0771800afb7b92bbf0f7838512509d190df322be83f60ea8f01b116436654c8e"
+    }
+  },
+  "state": "ACT114_REVIEW_READY",
+  "task": "ACT-114",
+  "validation": {
+    "annual_rows": 64,
+    "asymmetry_quarters": 30,
+    "exact_event_plan": true,
+    "matched_coverage_shared_between_traits": true,
+    "report_rerender": true,
+    "scope_event_horizon_trait_cells": 16,
+    "source_ast_parse_and_trailing_whitespace": true,
+    "synthetic_renderer_both_branches": true,
+    "time_stock_point_and_algebraic_effect_parity": true
+  },
+  "wall_real_seconds": 24.62,
+  "wall_runner_seconds": 24.026699000038207
+}
