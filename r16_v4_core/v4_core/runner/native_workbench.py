@@ -580,9 +580,13 @@ def _hk_source_profile(item, symbol, day):
     raise ValueError("HK_WORKBENCH_SOURCE_PROVENANCE_UNBOUND")
 
 
-def build_hk_workbench(cfg, day, source, source_sha, now, *, sealed_calendar: SessionCalendar | None = None):
+def build_hk_workbench(cfg, day, source, source_sha, now, *, sealed_calendar: SessionCalendar | None = None,
+                       historical_replay: bool = False):
     """Publish HK bars through the same stock checkpoint owner as A-share bars."""
     require_capture_config(cfg, day, roles=frozenset({HK_DAILY_ROLE}))
+    sealed_input = source.get("schema") == HK_INPUT_SCHEMA_V2
+    if not historical_replay and not sealed_input:
+        raise ValueError("HK_WORKBENCH_HISTORICAL_REPLAY_REQUIRED")
     captured = timestamp(source["captured_at"], day)
     now = aware_timestamp(now.isoformat())
     if (not safe_record(source) or source["observation_date"] != day
@@ -603,12 +607,16 @@ def build_hk_workbench(cfg, day, source, source_sha, now, *, sealed_calendar: Se
     staged = cfg.data_dir / "native_inputs" / day / "staged"
     signal_date = source_date
     date_context = None
-    if source.get("schema") == HK_INPUT_SCHEMA_V2:
-        sealed_calendar = sealed_calendar if sealed_calendar is not None else SessionCalendar.from_runtime()
+    if sealed_input:
+        raw = _read_local(staged, calendar_ref["path"], calendar_ref["sha256"], suffixes=(".json",))
+        if sealed_calendar is None:
+            sealed_calendar = (SessionCalendar.from_bytes(raw, calendar_ref["sha256"]) if historical_replay
+                               else SessionCalendar.from_runtime())
+        if not historical_replay:
+            sealed_calendar.require_native()
         hk_scope = sealed_calendar.date_context("HK", captured, observation_session=day)
         connect_scope = sealed_calendar.date_context("HK_CONNECT", captured, observation_session=day)
         date_context = {"HK": asdict(hk_scope), "HK_CONNECT": asdict(connect_scope)}
-        raw = _read_local(staged, calendar_ref["path"], calendar_ref["sha256"], suffixes=(".json",))
         start = (date.fromisoformat(hk_scope.source_session) - timedelta(days=120)).isoformat()
         if (date_context != source.get("date_context") or source_date != hk_scope.source_session
                 or source.get("source_timestamp") != hk_scope.source_close_at
@@ -617,7 +625,10 @@ def build_hk_workbench(cfg, day, source, source_sha, now, *, sealed_calendar: Se
                 or raw != sealed_calendar.raw or calendar["sha256"] != sealed_calendar.sha256):
             raise ValueError("HK_WORKBENCH_SEALED_CALENDAR_UNBOUND")
         signal_date = connect_scope.source_session
-    elif path := calendar_ref.get("path"):
+    else:
+        path = calendar_ref.get("path")
+        if not path:
+            raise ValueError("HK_WORKBENCH_HISTORICAL_CALENDAR_UNPINNED")
         _read_local(staged, path, calendar_ref["sha256"], suffixes=(".pdf",))
     publications = NativePublications(cfg.data_dir, cfg.logs_dir)
     pool = publications.read(day, "pool", "d1")
@@ -689,7 +700,7 @@ def build_hk_workbench(cfg, day, source, source_sha, now, *, sealed_calendar: Se
 
 def _materialize_hk_workbench(cfg, day, source, source_sha, now):
     """Backfill wrapper: build the HK payload and publish it explicitly."""
-    payload, details = build_hk_workbench(cfg, day, source, source_sha, now)
+    payload, details = build_hk_workbench(cfg, day, source, source_sha, now, historical_replay=True)
     publications = NativePublications(cfg.data_dir, cfg.logs_dir)
     captured = timestamp(source["captured_at"], day)
     record = publications.publish(day, KIND, HK_DAILY_SLOT, payload, input_sha256=source_sha,

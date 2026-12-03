@@ -12,6 +12,8 @@ import pytest
 from v4_core.contracts.workflows import SAFE
 from v4_core.runner.native_capture import REAL_CAPTURE, STAGING_SCHEMA
 
+from test_v4_act032p_session_calendar import native_calendar, pinned_calendar
+
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILDER = runpy.run_path(str(ROOT / "launch" / "build_plan_bundle.py"))
@@ -29,7 +31,7 @@ def git(repo, *args):
 
 
 @pytest.fixture
-def bundle_input(tmp_path):
+def bundle_input(tmp_path, native_calendar):
     folder = tmp_path.resolve()
     repo = folder / "git-fixture"
     repo.mkdir()
@@ -70,11 +72,8 @@ def bundle_input(tmp_path):
     frozen_pin = wire(frozen, {"commit": BUILDER["BASELINE_COMMIT"], "current_static_count": BUILDER["BASELINE_COUNT"],
                               "files": {name: {"after_sha256": sha256(raw).hexdigest()} for name, raw in originals.items()}})
     calendar = folder / "calendar.json"
-    calendar_pin = wire(calendar, {
-        "schema_version": "v4.exchange_session_calendar.v1",
-        "calendars": [json.loads((ROOT.parent / "contracts" / name).read_bytes()) for name in (
-            "market_calendar_2026.json", "us_equity_calendar_2026.json")],
-    })
+    calendar.write_bytes(native_calendar.raw)
+    calendar_pin = native_calendar.sha256
     dependency = folder / "dependency.json"
     dependency_pin = wire(dependency, {"production_switch": "NO_GO", "files": {"runtime_deps/mock": "a" * 64}})
     runtime_deps = folder / "local-runtime-pins.json"
@@ -140,6 +139,26 @@ def test_stage_worker_and_native_roles_have_separate_exact_release_pins(tmp_path
     (sdk / "six.py").write_text("# changed after seal")
     with pytest.raises(ValueError, match="CANDIDATE_FUTU_SDK_SHA_MISMATCH"):
         BUILDER["build_bundle"](output=folder / "changed-sdk", **inputs)
+
+
+def test_bundle_refuses_legacy_natural_calendar_but_preserves_replay(tmp_path, bundle_input, pinned_calendar):
+    bundle_input["calendar_manifest"].write_bytes(pinned_calendar.raw)
+    bundle_input["calendar_sha256"] = pinned_calendar.sha256
+    output = tmp_path.resolve() / "legacy-natural"
+    with pytest.raises(ValueError, match="CANDIDATE_SEALED_MARKET_CALENDAR_REQUIRED:EXCHANGE_CALENDAR_NATIVE_V2_REQUIRED"):
+        BUILDER["build_bundle"](output=output, **bundle_input)
+    assert not output.exists()
+    policy = bundle_input["operation_policy"]
+    operations = json.loads(policy.read_bytes())
+    operations["allow_natural_admitted_owner"] = False
+    bundle_input["operation_sha256"] = wire(policy, operations)
+    with pytest.raises(ValueError, match="CANDIDATE_SEALED_MARKET_CALENDAR_REQUIRED:EXCHANGE_CALENDAR_NATIVE_V2_REQUIRED"):
+        BUILDER["build_bundle"](output=tmp_path.resolve() / "legacy-local", **bundle_input)
+    operations["allow_local_admitted_owner"] = False
+    bundle_input["operation_sha256"] = wire(policy, operations)
+    output = tmp_path.resolve() / "legacy-replay"
+    BUILDER["build_bundle"](output=output, **bundle_input)
+    assert (output / "pins/calendar.json").read_bytes() == pinned_calendar.raw
 
 
 def test_build_is_reproducible_without_uncommitted_source_or_historical_patch(tmp_path, bundle_input):

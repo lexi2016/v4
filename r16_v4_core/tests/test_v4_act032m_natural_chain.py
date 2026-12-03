@@ -15,13 +15,14 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from v4_core.config import V4Config
-from v4_core.contracts.session_calendar import SessionCalendar
 from v4_core.contracts.workbench import CONTEXT_ROLE, HK_DAILY_SLOT, HK_HISTORY_BASIS, SAFETY_FLAGS
 from v4_core.publications import NativePublications
 from v4_core.runner import dispatch, native_capture, native_source_capture, native_workbench, schedule
 from v4_core.runner import cli as runner_cli
 from v4_core.runner.workflow_owner import WorkflowOwner, role_window
 from v4_core.runner.state import json_bytes
+
+from test_v4_act032p_session_calendar import native_calendar, pinned_calendar
 
 DAY = "2026-12-02"
 PREVIOUS = "2026-12-01"
@@ -375,11 +376,11 @@ def _tencent_fetch_factory(sessions):
     (DAY, PREVIOUS, PREVIOUS),
     ("2026-10-08", "2026-10-07", "2026-09-30"),
 ])
-def test_hk_daily_capture_builds_tencent_qfq_payload(capture_home, monkeypatch, day, source_date, signal_date):
+def test_hk_daily_capture_builds_tencent_qfq_payload(capture_home, monkeypatch, day, source_date, signal_date,
+                                                    native_calendar, pinned_calendar):
     now = datetime.fromisoformat(f"{day}T08:00:05+08:00")
     pool_publication(capture_home, day=day, signal_date=signal_date)
-    path = Path(__file__).resolve().parents[2] / "contracts" / "market_calendar_2026.json"
-    calendar = SessionCalendar.load(path, sha256(path.read_bytes()).hexdigest())
+    calendar = native_calendar
     start = (date.fromisoformat(source_date) - timedelta(days=120)).isoformat()
     sessions = calendar.session_window("HK", start, source_date)
     fake = _tencent_fetch_factory(sessions[-61:])
@@ -398,10 +399,10 @@ def test_hk_daily_capture_builds_tencent_qfq_payload(capture_home, monkeypatch, 
     cfg = SimpleNamespace(base_dir=capture_home, data_dir=capture_home / "data", logs_dir=capture_home / "logs",
                           min_free_gib=0)
     monkeypatch.setattr(native_workbench, "require_capture_config", lambda *_a, **_k: None)
-    built, details = native_workbench.build_hk_workbench(
-        cfg, day, payload, "a" * 64, datetime.fromisoformat(f"{day}T08:00:10+08:00"),
-        sealed_calendar=calendar,
-    )
+    publish_at = datetime.fromisoformat(f"{day}T08:00:10+08:00")
+    with pytest.raises(ValueError, match="NATIVE_V2_REQUIRED"):
+        native_workbench.build_hk_workbench(cfg, day, payload, "a" * 64, publish_at, sealed_calendar=pinned_calendar)
+    built, details = native_workbench.build_hk_workbench(cfg, day, payload, "a" * 64, publish_at, sealed_calendar=calendar)
     assert built["status"] == "READY"
     assert len(built["history"]) == 105
     assert len(built["scope"]) == 100
@@ -547,10 +548,22 @@ def test_workbench_manager_without_market_context_stays_partial(capture_home, mo
                               "source_url": "https://query1.finance.yahoo.com/chart", "bars": full}
                              for row in pool["payload"]["pools"]["hk_connect_pool"]["rows"]],
               **SAFETY_FLAGS}
-    # publish a 100-symbol HK panel through the real builder for this synthetic source
+    # Verify a historical source binds original calendar bytes before publishing.
     monkeypatch.setattr(native_workbench, "require_capture_config", lambda *_a, **_k: None)
+    with pytest.raises(ValueError, match="HISTORICAL_REPLAY_REQUIRED"):
+        native_workbench.build_hk_workbench(plan_cfg, day, source, "f" * 64, now)
+    with pytest.raises(ValueError, match="HISTORICAL_CALENDAR_UNPINNED"):
+        native_workbench.build_hk_workbench(plan_cfg, day, source, "f" * 64, now, historical_replay=True)
+    calendar_raw = b"%PDF archived holiday fixture"
+    calendar_sha = sha256(calendar_raw).hexdigest()
+    calendar_ref = source["source_refs"]["calendar"]
+    calendar_ref.update(path=f"{calendar_sha}.pdf", sha256=calendar_sha)
+    source["calendar"]["sha256"] = calendar_sha
+    staging = plan_cfg.data_dir / "native_inputs" / day / "staged"
+    staging.mkdir(parents=True, exist_ok=True)
+    (staging / calendar_ref["path"]).write_bytes(calendar_raw)
     payload, details = native_workbench.build_hk_workbench(
-        plan_cfg, day, source, "f" * 64, now,
+        plan_cfg, day, source, "f" * 64, now, historical_replay=True,
     )
     hk = native.publish(day, "workbench", HK_DAILY_SLOT, payload, input_sha256="f" * 64,
                         observed_at=f"{day}T08:00:05+08:00", mode="NATURAL", run_id="hk")

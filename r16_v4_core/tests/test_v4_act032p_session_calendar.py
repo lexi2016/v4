@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from v4_core.contracts.session_calendar import (
-    BEIJING, CALENDAR_SCHEMA, US_ZONE, CalendarCoverageError, SessionCalendar,
+    BEIJING, CALENDAR_SCHEMA, NATIVE_CALENDAR_SCHEMA, US_ZONE, CalendarCoverageError, SessionCalendar,
 )
 from v4_core.runner import native_market_context, native_source_capture
 from v4_core.runner.native_d1 import available_adjacent_sessions, next_stage7_calendar, prior_session
@@ -103,10 +103,13 @@ def test_missing_market_calendar_does_not_close_other_market_session(pinned_cale
     assert gaps == ("MARKET_CALENDAR_COVERAGE_UNAVAILABLE:HK_CONNECT",)
 
 
-def test_context_carries_early_us_close_separately_from_a_and_capture_date(tmp_path, monkeypatch, pinned_calendar):
+@pytest.mark.parametrize("historical_replay", [False, True], ids=["native-v2", "archived-v1"])
+def test_context_carries_early_us_close_separately_from_a_and_capture_date(tmp_path, monkeypatch, native_calendar,
+                                                                        pinned_calendar, historical_replay):
+    calendar = pinned_calendar if historical_replay else native_calendar
     day = "2026-11-30"
     capture = datetime.fromisoformat(f"{day}T08:30:08+08:00")
-    us = pinned_calendar.session("US", "2026-11-27")
+    us = calendar.session("US", "2026-11-27")
     group_digest = "b" * 64
     reads = []
 
@@ -152,7 +155,7 @@ def test_context_carries_early_us_close_separately_from_a_and_capture_date(tmp_p
         return json.dumps({"chart": {"result": [value]}}).encode()
 
     captured = native_source_capture.capture_market_context(day, home=tmp_path, clock=lambda: capture,
-                                                          fetch=fetch, calendar=pinned_calendar)
+                                                          fetch=fetch, calendar=calendar)
     raw = next(iter(captured["payloads"].values()))
     source = json.loads(raw)
     assert source["us"]["calendar"]["session_close_at"] == "2026-11-27T13:00:00-05:00"
@@ -161,7 +164,8 @@ def test_context_carries_early_us_close_separately_from_a_and_capture_date(tmp_p
     assert source["date_context"]["A"]["source_close_at"] == "2026-11-27T15:00:00+08:00"
     payload, _, observed_at = native_market_context.build_market_context_payload(
         SimpleNamespace(data_dir=tmp_path / "data", logs_dir=tmp_path / "logs"),
-        day, source, sha256(raw).hexdigest(), capture.astimezone(ZoneInfo("UTC")), calendar=pinned_calendar,
+        day, source, sha256(raw).hexdigest(), capture.astimezone(ZoneInfo("UTC")),
+        calendar=None if historical_replay else calendar, historical_replay=historical_replay,
     )
     assert reads == ["2026-11-27", "2026-11-27"]
     assert payload["us_issuer_observations"]["rows"][0]["quote"]["previous_trade_date"] == "2026-11-25"
@@ -170,9 +174,122 @@ def test_context_carries_early_us_close_separately_from_a_and_capture_date(tmp_p
     assert payload["us_benchmarks"]["rows"][0]["source_asof"] != observed_at
     assert observed_at == capture.astimezone(BEIJING).isoformat()
 
+    if historical_replay:
+        with pytest.raises(CalendarCoverageError, match="NATIVE_V2_REQUIRED"):
+            native_market_context.build_market_context_payload(
+                SimpleNamespace(data_dir=tmp_path / "data", logs_dir=tmp_path / "logs"),
+                day, source, sha256(raw).hexdigest(), capture, calendar=calendar,
+            )
     source["us"]["calendar"]["session_close_at"] = "2026-11-27T16:00:00-05:00"
     with pytest.raises(ValueError, match="MARKET_CONTEXT_US_SEALED_SESSION_UNBOUND"):
         native_market_context.build_market_context_payload(
             SimpleNamespace(data_dir=tmp_path / "data", logs_dir=tmp_path / "logs"),
-            day, source, sha256(raw).hexdigest(), capture, calendar=pinned_calendar,
+            day, source, sha256(raw).hexdigest(), capture, calendar=calendar, historical_replay=historical_replay,
         )
+
+
+_NATIVE_AUTHORITIES = {
+    "A": ("https://www.sse.com.cn/disclosure/dealinstruc/closed/", "https://one.sse.com.cn/onething/gptz/"),
+    "HK": ("https://www.hkex.com.hk/-/media/HKEX-Market/Services/Circulars-and-Notices/Participant-and-Members-Circulars/SEHK/calendar.pdf",
+           "https://www.hkex.com.hk/en/Services/Trading-hours-and-Severe-Weather-Arrangements/Trading-Hours/Securities-Market"),
+    "HK_CONNECT": ("https://www.hkex.com.hk/-/media/HKEX-Market/Mutual-Market/Stock-Connect/Reference-Materials/Southbound.pdf",
+                   "https://www.hkex.com.hk/en/Services/Trading-hours-and-Severe-Weather-Arrangements/Trading-Hours/Securities-Market"),
+    "US": ("https://www.nyse.com/trade/hours-calendars",) * 2,
+}
+_NATIVE_ZONE_KEYS = {"A": "Asia/Shanghai", "HK": "Asia/Hong_Kong", "HK_CONNECT": "Asia/Hong_Kong",
+                     "US": "America/New_York"}
+
+
+def _explicit_test_year(market, year, dates):
+    return {"market": market, "year": year, "timezone": _NATIVE_ZONE_KEYS[market],
+            "coverage_start": f"{year}-01-01", "coverage_end": f"{year}-12-31",
+            "session_basis": "CONTINUOUS_TRADING_SESSION" if market.startswith("HK") else "CORE_EQUITY_SESSION",
+            "authorities": [{"kind": kind, "url": url, "sha256": sha256(url.encode()).hexdigest()}
+                            for kind, url in zip(("TRADING_DAYS", "TRADING_HOURS"), _NATIVE_AUTHORITIES[market], strict=True)],
+            "sessions": [{"date": day, "open": "0930", "close": close} for day, close in dates]}
+
+
+def _native_bundle(*entries):
+    raw = json.dumps({"schema_version": NATIVE_CALENDAR_SCHEMA, "market_years": list(entries)}).encode()
+    return raw, sha256(raw).hexdigest()
+
+
+@pytest.fixture
+def native_calendar(pinned_calendar):
+    """Whole-year synthetic launch fixture derived from the historical fixtures only."""
+    entries = []
+    for market in _NATIVE_AUTHORITIES:
+        dates = [(day, pinned_calendar.session(market, day).close_at.strftime("%H%M"))
+                 for day in pinned_calendar.session_window(market, "2026-01-01", "2026-12-31")]
+        entries.append(_explicit_test_year(market, 2026, dates))
+    return SessionCalendar.from_bytes(*_native_bundle(*entries), require_v2=True)
+
+
+def test_native_binding_rejects_v1_even_with_matching_hash(tmp_path, monkeypatch, pinned_calendar, native_calendar):
+    path = tmp_path / "calendar.json"
+    monkeypatch.setenv("V4_NATIVE_SESSION_CALENDAR", str(path))
+    for calendar in (pinned_calendar, native_calendar):
+        path.write_bytes(calendar.raw)
+        monkeypatch.setenv("V4_NATIVE_SESSION_CALENDAR_SHA256", calendar.sha256)
+        if calendar is pinned_calendar:
+            assert SessionCalendar.load(path, calendar.sha256).session("US", "2026-11-27").open_at is None
+            with pytest.raises(CalendarCoverageError, match="NATIVE_V2_REQUIRED"):
+                SessionCalendar.from_runtime()
+        else:
+            assert SessionCalendar.from_runtime().session("US", "2026-11-27").open_at.isoformat() == "2026-11-27T09:30:00-05:00"
+    monkeypatch.setenv("V4_NATIVE_SESSION_CALENDAR_SHA256", "f" * 64)
+    with pytest.raises(ValueError, match="DIGEST_MISMATCH"):
+        SessionCalendar.from_runtime()
+
+
+def test_native_annual_records_are_independent_and_cross_year_only_in_admitted_markets():
+    a = _explicit_test_year("A", 2026, [("2026-12-30", "1500")])
+    hk = _explicit_test_year("HK", 2026, [("2026-12-29", "1600"), ("2026-12-31", "1200")])
+    connect = _explicit_test_year("HK_CONNECT", 2026, [("2026-12-31", "1200")])
+    us26 = _explicit_test_year("US", 2026, [("2026-12-31", "1600")])
+    us27 = _explicit_test_year("US", 2027, [("2027-01-04", "1600"), ("2027-07-02", "1600")])
+    calendar = SessionCalendar.from_bytes(*_native_bundle(a, hk, connect, us26, us27), require_v2=True)
+    assert calendar.session("A", "2026-12-31") is None
+    assert calendar.session("HK_CONNECT", "2026-12-31").close_at.isoformat() == "2026-12-31T12:00:00+08:00"
+    assert calendar.session("HK_CONNECT", "2026-12-29") is None
+    assert calendar.session("US", "2027-07-02").open_at.isoformat() == "2027-07-02T09:30:00-04:00"
+    context = calendar.date_context("US", datetime.fromisoformat("2027-01-01T06:00:00+08:00"),
+                                    observation_session="2027-01-04")
+    assert (context.execution_date, context.source_session, context.observation_session) == (
+        "2027-01-01", "2026-12-31", "2027-01-04",
+    )
+    for market in ("A", "HK", "HK_CONNECT"):
+        with pytest.raises(CalendarCoverageError, match=f"MARKET_YEAR_UNAVAILABLE:{market}:2027"):
+            calendar.next_session(market, "2026-12-31")
+
+
+@pytest.mark.parametrize("defect, reason", [
+    ("sse-as-connect", "V2_AUTHORITY_INVALID"),
+    ("hk-as-connect", "V2_AUTHORITY_INVALID"),
+    ("unpinned", "V2_AUTHORITY_INVALID"),
+    ("missing-open", "STRUCTURE_INVALID"),
+    ("inverted-open", "V2_SESSION_INVALID"),
+    ("duplicate-date", "V2_SESSION_INVALID"),
+    ("partial-year", "V2_ANNUAL_COVERAGE_INVALID"),
+    ("duplicate-market-year", "DUPLICATE_MARKET_YEAR"),
+])
+def test_native_authority_structural_failures(defect, reason):
+    record = _explicit_test_year("HK_CONNECT", 2026, [("2026-12-31", "1200")])
+    refs, rows = record["authorities"], record["sessions"]
+    if defect == "sse-as-connect":
+        refs[0]["url"] = _NATIVE_AUTHORITIES["A"][0]
+    elif defect == "hk-as-connect":
+        refs[0]["url"] = _NATIVE_AUTHORITIES["HK"][0]
+    elif defect == "unpinned":
+        refs[1]["sha256"] = ""
+    elif defect == "missing-open":
+        rows[0].pop("open")
+    elif defect == "inverted-open":
+        rows[0]["open"] = "1300"
+    elif defect == "duplicate-date":
+        rows.append(rows[0])
+    elif defect == "partial-year":
+        record["coverage_end"] = "2026-12-30"
+    entries = (record, record) if defect == "duplicate-market-year" else (record,)
+    with pytest.raises(ValueError, match=reason):
+        SessionCalendar.from_bytes(*_native_bundle(*entries), require_v2=True)

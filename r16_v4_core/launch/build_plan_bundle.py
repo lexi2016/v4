@@ -8,6 +8,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+import sys
 
 
 BASELINE_COMMIT = "8aa9aa9966a133b3ac201c0992727afc4f8c13c4"
@@ -269,9 +270,6 @@ def build_bundle(repo: Path, commit: str, output: Path, *, archived_static: tupl
         static[name] = changed
 
     calendar = pinned(calendar_manifest, calendar_sha256)
-    calendar_data = json.loads(calendar)
-    if calendar_data.get("schema_version") != "v4.exchange_session_calendar.v1" or not calendar_data.get("calendars"):
-        raise ValueError("CANDIDATE_SEALED_MARKET_CALENDAR_REQUIRED")
     deps = pinned(dependency_manifest, dependency_sha256)
     dependency_data = json.loads(deps)
     if (dependency_data.get("production_switch") != "NO_GO" or not any(
@@ -286,6 +284,16 @@ def build_bundle(repo: Path, commit: str, output: Path, *, archived_static: tupl
             or type(ops["allow_natural_admitted_owner"]) is not bool
             or type(ops["worker_capacity"]) is not int or not 1 <= ops["worker_capacity"] <= 16):
         raise ValueError("CANDIDATE_OPERATION_POLICY_INVALID")
+    from v4_core.contracts.session_calendar import CALENDAR_SCHEMA, SessionCalendar
+
+    try:
+        native_owner_allowed = ops["allow_natural_admitted_owner"] or ops["allow_local_admitted_owner"]
+        verified_calendar = SessionCalendar.from_bytes(calendar, calendar_sha256, require_v2=native_owner_allowed)
+        if (verified_calendar.schema_version == CALENDAR_SCHEMA
+                and json.loads(calendar).get("schema_version") != CALENDAR_SCHEMA):
+            raise ValueError("EXCHANGE_CALENDAR_REPLAY_WRAPPER_REQUIRED")
+    except ValueError as exc:
+        raise ValueError(f"CANDIDATE_SEALED_MARKET_CALENDAR_REQUIRED:{exc}") from exc
     release_members = {
         name.removeprefix("r16_v4_core/"): raw for name, raw in source.items()
         if name.startswith(("r16_v4_core/launch/", "r16_v4_core/v4_core/"))
@@ -427,4 +435,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     main()

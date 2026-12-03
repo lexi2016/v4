@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.session_calendar import SessionCalendar, US_CALENDAR_URL, US_ZONE
 from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, KIND, ROLE, SAFETY_FLAGS, SLOT
-from v4_core.contracts.workflows import SHA256, ZONE, aware_timestamp, safe_record
+from v4_core.contracts.workflows import SHA256, ZONE, aware_timestamp, safe_record, timestamp
 from v4_core.publications import NativePublications
 from v4_core.runner.native_capture import _object, _read_local
 from v4_core.runner.native_capture_scope import require_capture_config
@@ -212,14 +212,17 @@ def _issuer_observations(root, day, source, benchmarks, now, *, sealed_calendar:
             "rows": rows, **SAFETY_FLAGS}
 
 
-def build_market_context_payload(cfg, day, source, input_sha, now, *, calendar: SessionCalendar | None = None):
-    """Validate one market-context source and return its publication payload."""
+def build_market_context_payload(cfg, day, source, input_sha, now, *, calendar: SessionCalendar | None = None,
+                                 historical_replay: bool = False):
+    """Validate exact observation evidence; the legacy contract is isolated to backfill."""
     day = trade_date(day)
     require_capture_config(cfg, day, roles=frozenset({CONTEXT_ROLE}))
     if not isinstance(input_sha, str) or not SHA256.fullmatch(input_sha):
         raise ValueError("MARKET_CONTEXT_INPUT_SHA256_INVALID")
     root = cfg.data_dir / "native_inputs" / day / "staged"
     legacy = source.get("schema") == "v4.native_workbench_market_context_input.v1"
+    if legacy and not historical_replay:
+        raise ValueError("MARKET_CONTEXT_HISTORICAL_REPLAY_REQUIRED")
     now = aware_timestamp(now.isoformat())
     if ((not legacy and source.get("schema") != "v4.native_workbench_market_context_input.v2")
             or source.get("trade_date") != day or source.get("RESEARCH_ONLY") is not True
@@ -241,8 +244,15 @@ def build_market_context_payload(cfg, day, source, input_sha, now, *, calendar: 
     if not legacy:
         if not isinstance(ref, dict):
             raise ValueError("MARKET_CONTEXT_DATE_CONTEXT_UNBOUND")
-        calendar = calendar if calendar is not None else SessionCalendar.from_runtime()
-        observed = aware_timestamp(ref["calendar"]["recorded_at"])
+        if calendar is None:
+            if historical_replay:
+                calendar_raw, archived_ref = _read_source_bytes(root, day, ref["calendar"])
+                calendar = SessionCalendar.from_bytes(calendar_raw, archived_ref["sha256"])
+            else:
+                calendar = SessionCalendar.from_runtime()
+        if not historical_replay:
+            calendar.require_native()
+        observed = timestamp(ref["calendar"]["recorded_at"], day)
         us_session = calendar.latest_completed("US", observed)
         next_us = calendar.next_session("US", us_session.date)
         a_context = calendar.date_context("A", observed, observation_session=day)
@@ -297,7 +307,9 @@ def materialize_market_context(cfg, day, input_sha, *, clock=None):
     root = cfg.data_dir / "native_inputs" / day / "staged"
     source = _object(_read_local(root, f"{input_sha}.json", input_sha))
     now = datetime.now(ZONE) if clock is None else clock
-    payload, details, observed_at = build_market_context_payload(cfg, day, source, input_sha, now)
+    payload, details, observed_at = build_market_context_payload(
+        cfg, day, source, input_sha, now, historical_replay=True,
+    )
     publications = NativePublications(cfg.data_dir, cfg.logs_dir)
     result = publications.publish(day, KIND, CONTEXT_SLOT, payload, input_sha256=input_sha, observed_at=observed_at,
                                   mode="BACKFILL", run_id=f"market-context-{input_sha[:16]}", executed_at=now.isoformat())
