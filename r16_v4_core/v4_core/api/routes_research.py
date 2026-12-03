@@ -1,7 +1,7 @@
 """Pure V4 Unified Research & Announcements Index router (Domain 3: 研报指挥台域, 38 routes, strict UI validator parity)."""
 from __future__ import annotations
 
-from datetime import date as dt_date
+from datetime import date as dt_date, time, timedelta
 from hashlib import sha256
 import json
 import math
@@ -19,10 +19,12 @@ from v4_core.api.workflows import manager_envelope, stock_symbol, workflow_reads
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.contracts.http_v1 import us_mapping_row_id_v1
-from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, shanghai_request_date
+from v4_core.contracts.session_calendar import US_CALENDAR_URL, US_ZONE
+from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, shanghai_request_date, timestamp
 from v4_core.decoupled.wechat_archive import ArchiveError
 from v4_core.strategies.manager_us.common import membership
 from v4_core.read_models.research_projections import CARD_LIMIT, machine_cards_v1, string_list, unavailable_stock_clues_v1
+from v4_core.runner.state import json_bytes
 from v4_core.storage.db import V4Store, normalize_compact_date, normalize_iso_date, normalize_symbol
 
 
@@ -45,6 +47,98 @@ def _evidence_date(value: Any) -> str | None:
     except ValueError:
         return None
     return compact
+
+
+_US_BENCHMARK_SYMBOLS = (".DJI", ".SPX", ".IXIC")
+_US_CLOSE_SCHEMA = "v4.native_us_close_evidence.v1"
+_US_CLOSE_GAPS = ["BOUND_OFFICIAL_SECTOR_MARKET_ARCHIVE_UNAVAILABLE", "BOUND_US_ISSUER_MARKET_ARCHIVE_UNAVAILABLE"]
+_US_CLOSE_REF = re.compile(r"staged:workbench/context-us-close:(\d{4}-\d{2}-\d{2}):([0-9a-f]{64}):([0-9a-f]{64})")
+
+
+def _us_close_ref_evidence(reference, day, expected) -> str | None:
+    if not isinstance(reference, dict):
+        return None
+    digest = reference.get("sha256")
+    if (not isinstance(digest, str) or not SHA256.fullmatch(digest)
+            or digest != expected
+            or reference.get("path") != f"/native_inputs/{day}/staged/{digest}.json"):
+        return None
+    return digest
+
+
+def _native_us_close_projection(record, day) -> dict:
+    """Validate the sealed 06:30 packet without opening owner inputs or discovering other publications."""
+    body = record["payload"]
+    if (record["execution_mode"] != "NATURAL"
+            or body["schema"] != "v4.native_overnight_checkpoint.v1" or body["checkpoint"] != "0630"
+            or body["trade_date"] != day or any(body.get(flag) is not False for flag in _NO_SIDE_EFFECTS)
+            or sha256(json_bytes(body)).hexdigest() != record["input_sha256"]):
+        raise ValueError("US_CLOSE_CHECKPOINT_UNBOUND")
+    cutoff = timestamp(body["cutoff_at"], day)
+    observed = timestamp(record["observed_at"], day)
+    if cutoff.time() != time(6, 30) or not cutoff <= observed < cutoff + timedelta(minutes=2):
+        raise ValueError("US_CLOSE_CHECKPOINT_CLOCK_UNBOUND")
+
+    packet, refs = body["us_close_benchmarks"], body["us_close_refs"]
+    if (not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], str)
+            or body["refs"]["verified_us"] != refs or not (binding := _US_CLOSE_REF.fullmatch(refs[0]))):
+        raise ValueError("US_CLOSE_SOURCE_REF_UNBOUND")
+    capture_day, stage_sha, raw_sha = binding.groups()
+    us_session = dt_date.fromisoformat(body["source_session"]).isoformat()
+    close_text = packet["session_close_at"]
+    close = aware_timestamp(close_text)
+    recorded = timestamp(packet["recorded_at"], capture_day)
+    if (not us_session < capture_day <= day or body["source_session"] != us_session
+            or close.date().isoformat() != capture_day
+            or close.astimezone(US_ZONE).isoformat() != close_text
+            or close.astimezone(US_ZONE).date().isoformat() != us_session
+            or not close <= recorded <= cutoff
+            or packet["schema"] != "V4_WORKBENCH_US_BENCHMARKS_V1" or packet["status"] != "DATED_US_BENCHMARKS"
+            or packet["provider"] != "Futunn" or packet["observation_date"] != capture_day
+            or packet["market_context_research_date"] != capture_day.replace("-", "")
+            or packet["us_session_date"] != us_session.replace("-", "")
+            or packet.get("RESEARCH_ONLY") is not True
+            or any(packet.get(flag) is not False for flag in _NO_SIDE_EFFECTS)
+            or not _us_close_ref_evidence(packet["raw_ref"], capture_day, raw_sha)
+            or not _us_close_ref_evidence(packet["calendar_ref"], capture_day, body["calendar_sha256"])
+            or packet["calendar_ref"]["source_url"] != US_CALENDAR_URL):
+        raise ValueError("US_CLOSE_SOURCE_SESSION_UNBOUND")
+
+    rows = []
+    if not isinstance(packet["rows"], list) or len(packet["rows"]) != len(_US_BENCHMARK_SYMBOLS):
+        raise ValueError("US_CLOSE_BENCHMARK_SET_UNBOUND")
+    for symbol, row in zip(_US_BENCHMARK_SYMBOLS, packet["rows"], strict=True):
+        raw_ref = _us_close_ref_evidence(row["raw_ref"], capture_day, row["raw_sha256"])
+        values = (row["value"], row["previous_close"], row["change_pct"])
+        if (row["symbol"] != symbol or row["status"] != "DATED_CLOSE" or row["provider"] != "Futunn"
+                or row["source_url"] != f"https://www.futunn.com/index/{symbol}-US"
+                or row["session_date"] != packet["us_session_date"] or row["timezone"] != US_ZONE.key
+                or row["source_asof"] != close_text
+                or not close < timestamp(row["read_at"], capture_day) <= recorded
+                or raw_ref is None
+                or any(type(value) not in (int, float) or not math.isfinite(value) for value in values)
+                or min(values[:2]) <= 0 or abs((values[0] / values[1] - 1) * 100 - values[2]) > 0.015):
+            raise ValueError("US_CLOSE_BENCHMARK_ROW_UNBOUND")
+        rows.append({key: row[key] for key in (
+            "symbol", "status", "provider", "value", "previous_close", "change_pct", "source_url",
+            "session_date", "timezone", "source_asof", "read_at", "raw_sha256",
+        )})
+    return {
+        "status": "PARTIAL", "source_date": packet["us_session_date"], "source_session": us_session,
+        "capture_session_date": capture_day.replace("-", ""), "capture_phase": "POST_CLOSE",
+        "provider": "Futunn", "provider_session_dates": [packet["us_session_date"]],
+        "provider_session_times": [close_text], "source_response_sha256": raw_sha,
+        "execution_mode": record["execution_mode"], "checkpoint_publication_id": record["publication_id"],
+        "calendar_sha256": body["calendar_sha256"], "staging_manifest_sha256": stage_sha,
+        "observed_at": record["observed_at"], "source_recorded_at": packet["recorded_at"],
+        "rows": rows, "items": rows,
+        "quotes": [{"symbol": row["symbol"], "exchange": "US", "session_date": row["session_date"],
+                    "session_time": row["source_asof"], "last": row["value"], "previous_close": row["previous_close"],
+                    "change_pct": row["change_pct"], "provider": row["provider"]} for row in rows],
+        "coverage": {"benchmarks_available": len(rows), "benchmarks_requested": len(_US_BENCHMARK_SYMBOLS),
+                     "official_sector_archive": "CANNOT_CONFIRM", "issuer_archive": "CANNOT_CONFIRM"},
+        "cannot_confirm": _US_CLOSE_GAPS,
+    }
 
 
 _MANAGER_DISPLAY_LANES = {"announcement": "ANNOUNCEMENT", "us_mapping": "US_MAPPING", "oversold": "OVERSOLD",
@@ -1198,12 +1292,27 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
 
     @router.get("/research/us-market")
     def get_research_us_market(research_date: str | None = Query(default=None), publication_id: str | None = None):
-        if snapshot := snapshot_for_read(publication_id):
-            day = request_day(research_date).replace("-", "") if research_date else None
-            return {"publication_id": snapshot.publication_id, "research_date": day, "target_date": day,
-                    "source_date": None, "status": "CANNOT_CONFIRM", "rows": [], "items": [],
-                    "cannot_confirm": ["BOUND_OFFICIAL_SECTOR_MARKET_ARCHIVE_UNAVAILABLE"],
-                    "RESEARCH_ONLY": True, "recommendation_status": "RESEARCH_ONLY", **_NO_SIDE_EFFECTS}
+        snapshot = snapshot_for_read(publication_id)
+        if native:
+            day = request_day(research_date) if research_date is not None else None
+            compact = day.replace("-", "") if day else None
+            response = {"schema_version": _US_CLOSE_SCHEMA, "publication_id": snapshot.publication_id if snapshot else None,
+                        "research_date": compact, "target_date": compact, "source_date": None, "source_session": None,
+                        "status": "CANNOT_CONFIRM", "rows": [], "items": [], "quotes": [],
+                        "coverage": {"benchmarks_available": None, "benchmarks_requested": len(_US_BENCHMARK_SYMBOLS),
+                                     "official_sector_archive": "CANNOT_CONFIRM", "issuer_archive": "CANNOT_CONFIRM"},
+                        "RESEARCH_ONLY": True, "recommendation_status": "RESEARCH_ONLY", **_NO_SIDE_EFFECTS}
+            reason = "BOUND_US_CLOSE_0630_PUBLICATION_UNAVAILABLE"
+            if day is None:
+                reason = "US_CLOSE_EXACT_RESEARCH_DATE_REQUIRED"
+            elif snapshot is not None:
+                try:
+                    record = publication_index.native.read_pinned(snapshot, day, "preopen", "0630")
+                    if record and isinstance(record.get("payload"), dict) and "us_close_benchmarks" in record["payload"]:
+                        return {**response, **_native_us_close_projection(record, day)}
+                except (PublicationUnavailable, KeyError, TypeError, ValueError, OverflowError):
+                    reason = "BOUND_US_CLOSE_0630_EVIDENCE_UNVERIFIED"
+            return {**response, "cannot_confirm": [reason, *_US_CLOSE_GAPS]}
         target_date = research_date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().isoformat())
         items = store.query_research_materials(source_type="us_market", trade_date=target_date, limit=50)
         return {"research_date": target_date, "status": "READY" if items else "EMPTY", "items": items}
