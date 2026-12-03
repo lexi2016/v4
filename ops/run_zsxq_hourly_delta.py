@@ -10,11 +10,15 @@ import argparse
 import hashlib
 import json
 import os
+import stat
+import struct
 import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any, Callable, Iterable, Mapping
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from infrastructure.data_store import NativeDataStore
@@ -52,6 +56,170 @@ SAFETY = {
 }
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 Analyzer = Callable[[dict[str, Any], Path, Path], dict[str, Any]]
+_PROVIDER_TELEMETRY_SCHEMA = "v4.zsxq_owner_parent_telemetry.v1"
+_MACHO_DYLIB_COMMANDS = {0xC, 0x18, 0x1F, 0x20, 0x23}
+
+
+def _fingerprint(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _identity_matches(path, marker) -> bool:
+    try:
+        return _fingerprint(path.stat()) == marker
+    except OSError:
+        return False
+
+
+def _macho_link_names(stream) -> list[str] | None:
+    header = stream.read(32)
+    if len(header) != 32 or header[:4] != b"\xcf\xfa\xed\xfe":
+        return None
+    commands, size = struct.unpack_from("<II", header, 16)
+    if commands > 1_024 or size > 128 * 1024:
+        return None
+    data = stream.read(size)
+    if len(data) != size:
+        return None
+    names, offset = [], 0
+    for _ in range(commands):
+        if offset + 8 > size:
+            return None
+        command, length = struct.unpack_from("<II", data, offset)
+        if length < 8 or offset + length > size:
+            return None
+        if (command & 0x7fffffff) in _MACHO_DYLIB_COMMANDS:
+            name_at = struct.unpack_from("<I", data, offset + 8)[0] if length >= 24 else length
+            if not 24 <= name_at < length:
+                return None
+            name, nul, _ = data[offset + name_at:offset + length].partition(b"\0")
+            if not name or not nul:
+                return None
+            names.append(name.decode("utf-8", errors="strict"))
+        offset += length
+    return sorted(set(names)) if offset == size else None
+
+
+def _file_hash(path: Path) -> str:
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size > 64 * 1024 * 1024:
+            raise ValueError("ZSXQ_EXECUTABLE_HASH_SCOPE")
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if _fingerprint(os.fstat(stream.fileno())) != _fingerprint(before):
+            raise ValueError("ZSXQ_EXECUTABLE_CHANGED_DURING_HASH")
+    return digest
+
+
+def _provider_observation(cli, runner):
+    scoped = runner is None
+    executable, digest, names, marker = Path(cli), None, None, None
+    if scoped:
+        try:
+            resolved = executable.resolve(strict=True)
+            preimage = _fingerprint(resolved.stat())
+            digest = _file_hash(resolved)
+            with resolved.open("rb") as stream:
+                names = _macho_link_names(stream)
+            if _fingerprint(resolved.stat()) != preimage:
+                raise ValueError("ZSXQ_EXECUTABLE_CHANGED_DURING_HASH")
+            executable, marker = resolved, preimage
+        except (OSError, ValueError):
+            digest, names = None, None
+    dependencies = []
+    for name in names or ():
+        path, linked_sha = Path(name), None
+        if path.is_relative_to("/usr/lib") or path.is_relative_to("/System/Library"):
+            try:
+                linked_sha = _file_hash(path.resolve(strict=True))
+            except (OSError, ValueError):
+                pass
+        dependencies.append({"install_name": name, "sha256": linked_sha,
+                             "identity": "STATIC_FILE_SHA256" if linked_sha else "UNAVAILABLE_SYSTEM_IMAGE"})
+    telemetry = {"schema": _PROVIDER_TELEMETRY_SCHEMA, "method": "group +topics",
+        "observation_scope": "PARENT_PROCESS_ATTEMPTS" if scoped else "CONTROLLED_RUNNER",
+        "owner_pid": os.getpid() if scoped else None,
+        "executable_sha256": digest, "linked_dependencies": dependencies,
+        "dependency_scope": "MACHO_STATIC_LOAD_COMMANDS" if names is not None else "UNKNOWN",
+        "attempted_page_calls": 0, "completed_page_calls": 0, "failed_page_calls": 0,
+        "parent_retry_calls": 0, "attempts": [], "whole_tree_coverage": "UNKNOWN",
+        "descendant_exec_attempts": None, "internal_http_requests": None,
+        "internal_network_attempts": None, "internal_futu_history_calls": None, **SAFETY}
+    return executable, marker, telemetry
+
+
+def _observed_cli_page(command, *, timeout, capture_output, check, **options):
+    if not capture_output or check:
+        raise ValueError("ZSXQ_CLI_PAGE_OPTIONS_UNBOUND")
+    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+    try:
+        stdout, stderr = child.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        try:
+            child.kill()
+            child.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        error.pid, error.reaped = child.pid, child.returncode is not None
+        raise
+    finally:
+        child.stdout.close()
+        child.stderr.close()
+    result = subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
+    result.pid, result.reaped = child.pid, True
+    return result
+
+
+def _read_provider_page(command, runner, telemetry, marker, group_number, page_number):
+    observed = telemetry["observation_scope"] == "PARENT_PROCESS_ATTEMPTS"
+    start = monotonic()
+    attempt = {"group_ordinal": group_number, "page_ordinal": page_number,
+               "started_at": datetime.now(SHANGHAI).isoformat(),
+               "pid": None, "process_reaped": None, "returncode": None, "outcome": "PROCESS_START_FAILED",
+               "launch_identity_stable": None}
+    telemetry["attempted_page_calls"] += 1
+    telemetry["attempts"].append(attempt)
+    executable = Path(command[0])
+    try:
+        if marker is not None and not _identity_matches(executable, marker):
+            attempt["outcome"] = "EXECUTABLE_IDENTITY_CHANGED"
+            raise ValueError("ZSXQ_CLI_EXECUTABLE_IDENTITY_CHANGED")
+        completed = runner(command, timeout=30, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", check=False, shell=False)
+        attempt["returncode"] = completed.returncode
+        if observed:
+            attempt["pid"], attempt["process_reaped"] = completed.pid, completed.reaped
+        if completed.returncode != 0:
+            attempt["outcome"] = "NONZERO_EXIT"
+            raise RuntimeError(f"ZSXQ_CLI_GROUP_FAILED:{group_number}:exit={completed.returncode}")
+        try:
+            payload = json.loads((completed.stdout or "").lstrip("\ufeff"))
+        except json.JSONDecodeError as error:
+            attempt["outcome"] = "INVALID_JSON"
+            raise RuntimeError(f"ZSXQ_CLI_JSON_INVALID:{group_number}") from error
+        rows = (payload.get("topics_brief") or payload.get("topics") or []) if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            attempt["outcome"] = "INVALID_ROWS"
+            raise RuntimeError(f"ZSXQ_CLI_ROWS_INVALID:{group_number}")
+        if marker is not None:
+            attempt["launch_identity_stable"] = _identity_matches(executable, marker)
+            if not attempt["launch_identity_stable"]:
+                attempt["outcome"] = "EXECUTABLE_IDENTITY_CHANGED"
+                raise ValueError("ZSXQ_CLI_EXECUTABLE_IDENTITY_CHANGED")
+        attempt["outcome"] = "PAGE_COMPLETED"
+        return payload, rows
+    except subprocess.TimeoutExpired as error:
+        attempt["outcome"] = "TIMEOUT"
+        if observed:
+            attempt["pid"], attempt["process_reaped"] = getattr(error, "pid", None), getattr(error, "reaped", None)
+        raise
+    finally:
+        if marker is not None and attempt["pid"] is not None and attempt["launch_identity_stable"] is None:
+            attempt["launch_identity_stable"] = _identity_matches(executable, marker)
+        attempt["completed_at"] = datetime.now(SHANGHAI).isoformat()
+        attempt["duration_ms"] = max(0, round((monotonic() - start) * 1_000))
+        outcome = "completed_page_calls" if attempt["outcome"] == "PAGE_COMPLETED" else "failed_page_calls"
+        telemetry[outcome] += 1
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -83,7 +251,8 @@ def collect_paginated_topics(
     since: datetime,
     page_limit: int = 30,
     max_pages: int = 20,
-    process_runner: Runner = subprocess.run,
+    process_runner: Runner | None = None,
+    provider_telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if as_of.tzinfo is None or since.tzinfo is None:
         raise ValueError("ZSXQ pagination boundaries must be timezone-aware")
@@ -91,11 +260,16 @@ def collect_paginated_topics(
         raise ValueError("ZSXQ pagination lower boundary exceeds cutoff")
     limit = max(1, min(30, int(page_limit)))
     page_cap = max(1, int(max_pages))
+    executable, marker, observation = _provider_observation(cli, process_runner)
+    if provider_telemetry is not None:
+        provider_telemetry.update(observation)
+        observation = provider_telemetry
+    runner = _observed_cli_page if process_runner is None else process_runner
     collected: dict[str, dict[str, Any]] = {}
     group_results: list[dict[str, Any]] = []
     bounded_has_more = False
     total_pages = 0
-    for group_id, group_name in groups:
+    for group_number, (group_id, group_name) in enumerate(groups, start=1):
         cursor = ""
         pages = 0
         group_keys: set[str] = set()
@@ -103,7 +277,7 @@ def collect_paginated_topics(
         reached_since = False
         while pages < page_cap:
             command = [
-                str(cli),
+                str(executable),
                 "group",
                 "+topics",
                 "--group-id",
@@ -114,27 +288,7 @@ def collect_paginated_topics(
             ]
             if cursor:
                 command.extend(["--end-time", cursor])
-            completed = process_runner(
-                command,
-                timeout=30,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                shell=False,
-            )
-            if completed.returncode != 0:
-                raise RuntimeError(
-                    f"ZSXQ_CLI_GROUP_FAILED:{group_id}:{(completed.stderr or '')[-300:]}"
-                )
-            try:
-                payload = json.loads((completed.stdout or "").lstrip("\ufeff"))
-            except json.JSONDecodeError as error:
-                raise RuntimeError(f"ZSXQ_CLI_JSON_INVALID:{group_id}") from error
-            rows = payload.get("topics_brief") or payload.get("topics") or []
-            if not isinstance(rows, list):
-                raise RuntimeError(f"ZSXQ_CLI_ROWS_INVALID:{group_id}")
+            payload, rows = _read_provider_page(command, runner, observation, marker, group_number, pages + 1)
             pages += 1
             total_pages += 1
             page_times: list[tuple[datetime, str]] = []
@@ -192,6 +346,7 @@ def collect_paginated_topics(
         "group_results": group_results,
         "page_count": total_pages,
         "bounded_has_more": bounded_has_more,
+        "provider_parent_telemetry": observation,
     }
 
 
@@ -268,7 +423,7 @@ def materialize_zsxq_hourly_delta(
     page_limit: int = 30,
     max_pages: int = 20,
     lookback_days: int = 4,
-    process_runner: Runner = subprocess.run,
+    process_runner: Runner | None = None,
     analyzer: Analyzer | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -295,25 +450,33 @@ def materialize_zsxq_hourly_delta(
     floor = as_of - timedelta(days=max(1, int(lookback_days)))
     previous = _previous_success_time(Path(data_root), trade_date, slot)
     since = max(floor, previous) if previous is not None else floor
-    fetched = collect_paginated_topics(
-        cli=Path(cli),
-        groups=groups,
-        as_of=as_of,
-        since=since,
-        page_limit=page_limit,
-        max_pages=max_pages,
-        process_runner=process_runner,
-    )
-    recent = {
-        "success": bool(fetched["topics"]),
-        "count": len(fetched["topics"]),
-        "has_more": bool(fetched["bounded_has_more"]),
-        "topics_brief": fetched["topics"],
-    }
-    summary = (analyzer or _default_analyzer)(
-        recent, Path(selector_panel), Path(refetch_root)
-    )
     run_id = observed.strftime(f"{trade_date}_{slot}00_%H%M%S%f")
+    store = NativeDataStore(data_root)
+    telemetry: dict[str, Any] = {}
+    phase = "PAGE_COLLECTION"
+    try:
+        fetched = collect_paginated_topics(
+            cli=Path(cli), groups=groups, as_of=as_of, since=since, page_limit=page_limit, max_pages=max_pages,
+            process_runner=process_runner, provider_telemetry=telemetry,
+        )
+        phase = "ANALYZER"
+        recent = {
+            "success": bool(fetched["topics"]),
+            "count": len(fetched["topics"]),
+            "has_more": bool(fetched["bounded_has_more"]),
+            "topics_brief": fetched["topics"],
+        }
+        summary = (analyzer or _default_analyzer)(recent, Path(selector_panel), Path(refetch_root))
+    except Exception as error:
+        if telemetry:
+            relative = f"external_sources/zsxq_hourly_attempts/{run_id}-{uuid4().hex}.json"
+            try:
+                store._write(relative, {"trade_date": trade_date, "slot": slot, "run_id": run_id,
+                    "phase": phase, "outcome": "FAILED", "error_type": type(error).__name__,
+                    "provider_parent_telemetry": telemetry, **SAFETY})
+            except OSError as write_error:
+                error.add_note(f"ZSXQ_OWNER_TELEMETRY_WRITE_FAILED:{type(write_error).__name__}")
+        raise
     output_relative = f"external_sources/zsxq_hourly/{run_id}"
     output_dir = resolve_owned_path(data_root, output_relative)
     output_dir.mkdir(parents=True, exist_ok=False)
@@ -324,6 +487,7 @@ def materialize_zsxq_hourly_delta(
         "count": len(fetched["topics"]),
         "page_count": fetched["page_count"],
         "groups": fetched["group_results"],
+        "provider_parent_telemetry": telemetry,
         **SAFETY,
     }
     NativeDataStore(data_root)._write(
@@ -383,7 +547,6 @@ def materialize_zsxq_hourly_delta(
         "reused": False,
         **SAFETY,
     }
-    store = NativeDataStore(data_root)
     store._write(status_relative, payload)
     store._write(
         "research_module/runtime_outputs/zsxq_hourly/latest_zsxq_hourly_status.json",

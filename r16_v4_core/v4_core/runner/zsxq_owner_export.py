@@ -105,6 +105,62 @@ def _group_evidence(fetch):
     return evidence
 
 
+def _parent_telemetry(fetch, groups, *, fetched, observed, pages):
+    telemetry = fetch.get("provider_parent_telemetry")
+    if telemetry is None:
+        return {}
+    if (not isinstance(telemetry, dict) or telemetry.get("schema") != "v4.zsxq_owner_parent_telemetry.v1"
+            or telemetry.get("method") != "group +topics" or not _safe(telemetry)):
+        raise ValueError("ZSXQ_OWNER_PARENT_TELEMETRY_UNBOUND")
+    scope = telemetry.get("observation_scope")
+    if scope == "CONTROLLED_RUNNER":
+        return {"provider_parent_telemetry_status": "CONTROLLED_ONLY"}
+    attempts, dependencies = telemetry.get("attempts"), telemetry.get("linked_dependencies")
+    executable = telemetry.get("executable_sha256")
+    unknown = ("descendant_exec_attempts", "internal_http_requests", "internal_network_attempts",
+               "internal_futu_history_calls")
+    if (scope != "PARENT_PROCESS_ATTEMPTS" or not isinstance(attempts, list) or len(attempts) != pages
+            or not isinstance(dependencies, list) or len(dependencies) > 64
+            or (executable is not None and not isinstance(executable, str))
+            or (executable is not None and not re.fullmatch(r"[a-f0-9]{64}", executable))
+            or telemetry.get("whole_tree_coverage") != "UNKNOWN" or any(telemetry.get(key) is not None for key in unknown)
+            or _count(telemetry.get("attempted_page_calls"), pages) != pages
+            or _count(telemetry.get("completed_page_calls"), pages) != pages
+            or _count(telemetry.get("failed_page_calls"), pages) != 0
+            or _count(telemetry.get("parent_retry_calls"), pages) != 0
+            or _count(telemetry.get("owner_pid"), 2**31 - 1) == 0):
+        raise ValueError("ZSXQ_OWNER_PARENT_TELEMETRY_UNBOUND")
+    ordinals = ((g, p) for g, group in enumerate(groups.values(), start=1)
+                for p in range(1, group["completed_pages"] + 1))
+    last, stable, pids = fetched, True, []
+    for (group, page), attempt in zip(ordinals, attempts, strict=True):
+        if (not isinstance(attempt, dict) or attempt.get("group_ordinal") != group
+                or attempt.get("page_ordinal") != page or attempt.get("outcome") != "PAGE_COMPLETED"
+                or attempt.get("process_reaped") is not True or type(attempt.get("returncode")) is not int
+                or attempt["returncode"] != 0 or not (pid := _count(attempt.get("pid"), 2**31 - 1))):
+            raise ValueError("ZSXQ_OWNER_PARENT_PAGE_TELEMETRY_UNBOUND")
+        started, completed = (aware_timestamp(attempt[key]) for key in ("started_at", "completed_at"))
+        if not last <= started <= completed <= observed:
+            raise ValueError("ZSXQ_OWNER_PARENT_PAGE_CLOCK_UNBOUND")
+        last = completed
+        stable &= attempt.get("launch_identity_stable") is True
+        pids.append(pid)
+    links = []
+    for dependency in dependencies:
+        if not isinstance(dependency, dict):
+            raise ValueError("ZSXQ_OWNER_PARENT_DYLIB_TELEMETRY_INVALID")
+        name, digest = dependency.get("install_name"), dependency.get("sha256")
+        if (not isinstance(name, str) or not re.fullmatch(r"(?:/|@[a-z_]+/)[a-zA-Z0-9_/.-]{1,250}", name)
+                or (digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)))):
+            raise ValueError("ZSXQ_OWNER_PARENT_DYLIB_TELEMETRY_INVALID")
+        links.append({"install_name": name, "sha256": digest})
+    return {"provider_parent_telemetry_status": "PARENT_PROCESS_ATTEMPTS_VERIFIED",
+            "provider_attempted_calls": pages, "provider_parent_failures": 0, "provider_parent_retries": 0,
+            "provider_direct_child_starts": pages, "provider_direct_child_pids": pids,
+            "provider_executable_at_receipt_verified": stable and executable == KNOWN_BINARY_SHA256,
+            "provider_reported_executable_sha256": executable, "provider_reported_static_dependencies": links}
+
+
 def _load(root: Path, day: str, slot: str, before: datetime):
     day = trade_date(day)
     if slot not in OWNER_SLOTS:
@@ -175,6 +231,7 @@ def _load(root: Path, day: str, slot: str, before: datetime):
         "exporter_provider_calls": 0, "exporter_child_process_calls": 0, "exporter_network_calls": 0,
         "RESEARCH_ONLY": True, **SAFE,
     }
+    evidence.update(_parent_telemetry(fetch, groups, fetched=fetched, observed=observed, pages=pages))
     return rows, groups, evidence, cutoff, observed
 
 
