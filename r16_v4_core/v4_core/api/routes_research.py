@@ -19,6 +19,10 @@ from v4_core.api.workflows import manager_envelope, stock_symbol, workflow_reads
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.contracts.http_v1 import us_mapping_row_id_v1
+from v4_core.contracts.research_day import (
+    COUNTS as DAILY_COUNTS, EXCLUSIONS as DAILY_EXCLUSIONS, PASS_SIGNAL as DAILY_PASS, SCHEMA as DAILY_SCHEMA,
+    SLOTS as DAILY_SLOTS, WORKFLOW as DAILY_WORKFLOW, valid_daily_archive,
+)
 from v4_core.contracts.session_calendar import US_CALENDAR_URL, US_ZONE
 from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, shanghai_request_date, timestamp
 from v4_core.decoupled.wechat_archive import ArchiveError
@@ -976,55 +980,38 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
             compact = request_day(requested).replace("-", "") if requested is not None else None
             metadata = {}
         # A whole-day product must have its own role under this read's composite manifest.
-        schema = "v3_5.research_day_product.v1"
-        slots = [f"{hour:02d}00" for hour in range(10, 18)]
         record = reads.publication.owned.get("research", {}).get("day") if reads and reads.snapshot else None
-        if record and (payload := record["payload"]):
-            lists = ("evidence_rows", "mention_pairs", "stock_rollups", "slot_matrix", "high_priority", "cannot_confirm")
-            objects = ("counts", "coverage", "excluded_by_date", "high_priority_status", "jyg_coverage")
-            state = payload.get("status")
-            if (payload.get("schema_version") == payload.get("contract_id") == schema
-                    and payload.get("workflow_name") == "V4_DAILY_RESEARCH_AUTHORITY_V1"
-                    and payload.get("pass_signal") == "V4_DAILY_RESEARCH_AUTHORITY_PASS_V1"
-                    and payload.get("archive_date") == compact and payload.get("date_mode") == "EXACT"
-                    and payload.get("timezone") == "Asia/Shanghai" and payload.get("expected_slots") == slots
-                    and payload.get("RESEARCH_ONLY") is True and payload.get("write_policy") == "read_only"
-                    and all(payload.get(key) is value for key, value in _NO_SIDE_EFFECTS.items())
-                    and all(isinstance(payload.get(key), list) for key in lists)
-                    and all(isinstance(payload.get(key), dict) for key in objects)
-                    and (state == "READY" and payload.get("authoritative") is True
-                         and payload["coverage"].get("complete") is True or
-                         state == "READY_WITH_DECLARED_GAPS" and payload.get("authoritative") is False
-                         and bool(payload["cannot_confirm"]))):
-                origin = payload.get("execution_origin")
-                if origin not in {"AUTO_RETRY", "MANUAL_RECOVERY"} and not (
-                    origin == "NATURAL" and record.get("execution_mode") == "NATURAL"
-                ):
-                    origin = "CANNOT_CONFIRM"
-                return {**payload, **metadata, "execution_origin": origin,
-                        "endpoint_mode": mode, "requested_date": compact if mode == "EXACT" else None,
-                        "resolved_date": compact, "archive_date": compact, "is_full_day": True, "loading_complete": True,
-                        "source_publication_id": record["publication_id"], "source_input_sha256": record["input_sha256"],
-                        "source_execution_mode": record["execution_mode"], "source_observed_at": record["observed_at"],
-                        "source_executed_at": record.get("executed_at")}
+        source = {
+            "source_publication_id": record["publication_id"] if record else None,
+            "source_input_sha256": record["input_sha256"] if record else None,
+            "source_execution_mode": record["execution_mode"] if record else None,
+            "source_observed_at": record["observed_at"] if record else None,
+            "source_executed_at": record.get("executed_at") if record else None,
+        }
+        if record and valid_daily_archive(payload := record["payload"], compact):
+            origin = payload.get("execution_origin")
+            if origin not in ("AUTO_RETRY", "MANUAL_RECOVERY") and not (
+                origin == "NATURAL" and record["execution_mode"] == "NATURAL"
+            ):
+                origin = "CANNOT_CONFIRM"
+            return {**payload, **metadata, **source, "execution_origin": origin, "endpoint_mode": mode,
+                    "requested_date": compact if mode == "EXACT" else None, "resolved_date": compact,
+                    "archive_date": compact, "is_full_day": True, "loading_complete": True}
         gap = "BOUND_RESEARCH_DAY_ARCHIVE_INVALID" if record else "BOUND_RESEARCH_DAY_ARCHIVE_UNAVAILABLE"
-        return {**metadata, "schema_version": schema, "contract_id": schema,
-                "workflow_name": "V4_DAILY_RESEARCH_AUTHORITY_V1",
-                "pass_signal": "V4_DAILY_RESEARCH_AUTHORITY_PASS_V1",
+        slots = list(DAILY_SLOTS)
+        return {**metadata, **source, "schema_version": DAILY_SCHEMA, "contract_id": DAILY_SCHEMA,
+                "workflow_name": DAILY_WORKFLOW, "pass_signal": DAILY_PASS,
                 "date_mode": "EXACT", "timezone": "Asia/Shanghai", "execution_origin": "CANNOT_CONFIRM",
                 "status": "NOT_MATERIALIZED", "authoritative": False, "endpoint_mode": mode,
                 "archive_date": compact, "requested_date": compact if mode == "EXACT" else None, "resolved_date": None,
-                "source_publication_id": None, "source_input_sha256": None, "source_execution_mode": None,
-                "source_observed_at": None, "source_executed_at": None,
                 "is_full_day": True, "loading_complete": True, "expected_slots": slots,
                 "coverage": {"complete": False, "expected_slots": len(slots), "ready_slots": 0,
                              "missing_slots": slots, "slot_matrix": []},
-                "counts": dict.fromkeys(("raw_rows", "evidence_rows", "excluded_rows", "mention_pairs", "urls",
-                                          "stock_rollups", "high_priority", "duplicate_pairs"), 0),
+                "counts": dict.fromkeys(DAILY_COUNTS, 0), "exclusions": dict.fromkeys(DAILY_EXCLUSIONS, 0),
                 "excluded_by_date": {}, "evidence_rows": [], "slot_matrix": [], "stock_rollups": [],
                 "mention_pairs": [], "high_priority": [],
                 "high_priority_status": {"status": "CANNOT_CONFIRM", "rule_id": None,
-                                         "registry": "CANNOT_CONFIRM", "cannot_confirm": gap},
+                                         "registry": "MISSING", "cannot_confirm": gap},
                 "jyg_coverage": {"status": "CANNOT_CONFIRM", "articles": None, "expected_articles": None,
                                  "stock_mentions": None, "registry": "MISSING", "gap": gap},
                 "lineage": None, "cannot_confirm": [gap], "RESEARCH_ONLY": True, **_NO_SIDE_EFFECTS,

@@ -120,6 +120,8 @@ const readyWithGap = {
     registry: "MISSING",
     cannot_confirm: "JYG_STOCK_MENTIONS_REGISTRY_MISSING",
   },
+  jyg_coverage: { status: "CANNOT_CONFIRM", articles: null, expected_articles: null,
+    stock_mentions: null, registry: "MISSING", gap: "JYG_STOCK_MENTIONS_REGISTRY_MISSING" },
   lineage: {
     source_refs: { "1700": { artifact_sha256: "a".repeat(64) } },
     artifact_sha256: "d".repeat(64),
@@ -176,6 +178,8 @@ const notMaterialized = {
     duplicate_pairs: 0,
   },
   excluded_by_date: {},
+  exclusions: { date_mismatch: 0, pit_violation: 0, invalid_row: 0 },
+  lineage: null,
   slot_matrix: [],
   evidence_rows: [],
   mention_pairs: [],
@@ -287,7 +291,12 @@ describe("DailyResearchCommandView", () => {
     const oldResponse = new Promise((resolve) => { resolveOld = resolve; });
     const fetchMock = vi.fn((url: string) => {
       if (url.includes("20260824")) return oldResponse;
-      return Promise.resolve(response({ ...readyWithGap, archive_date: "20260825", requested_date: "20260825", resolved_date: "20260825" }));
+      return Promise.resolve(response({ ...readyWithGap, archive_date: "20260825", requested_date: "20260825",
+        resolved_date: "20260825",
+        evidence_rows: readyWithGap.evidence_rows.map((row) => ({ ...row, archive_date: "20260825" })),
+        mention_pairs: readyWithGap.mention_pairs.map((pair) =>
+          ({ ...pair, winner: { ...pair.winner, archive_date: "20260825" } })),
+      }));
     });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -331,11 +340,14 @@ describe("DailyResearchCommandView", () => {
         workflow_name: "V4_DAILY_RESEARCH_AUTHORITY_V1", pass_signal: "V4_DAILY_RESEARCH_AUTHORITY_PASS_V1",
         endpoint_mode: "EXACT", date_mode: "EXACT", timezone: "Asia/Shanghai", status: "NOT_MATERIALIZED",
         archive_date: "20261201", requested_date: "20261201", resolved_date: null, authoritative: false,
-        is_full_day: true, expected_slots: slots, coverage: notMaterialized.coverage,
+        is_full_day: true, loading_complete: true, execution_origin: "CANNOT_CONFIRM",
+        expected_slots: slots, coverage: notMaterialized.coverage,
         counts: notMaterialized.counts, excluded_by_date: {}, evidence_rows: [], slot_matrix: [],
         stock_rollups: [], mention_pairs: [], high_priority: [],
-        high_priority_status: { status: "CANNOT_CONFIRM", rule_id: null, registry: "CANNOT_CONFIRM" },
-        jyg_coverage: { status: "CANNOT_CONFIRM", articles: null, stock_mentions: null, registry: "MISSING" },
+        high_priority_status: { status: "CANNOT_CONFIRM", rule_id: null,
+          registry: "MISSING", cannot_confirm: "BOUND_RESEARCH_DAY_ARCHIVE_UNAVAILABLE" },
+        jyg_coverage: { status: "CANNOT_CONFIRM", articles: null, expected_articles: null,
+          stock_mentions: null, registry: "MISSING", gap: "BOUND_RESEARCH_DAY_ARCHIVE_UNAVAILABLE" },
         lineage: null, cannot_confirm: ["BOUND_RESEARCH_DAY_ARCHIVE_UNAVAILABLE"],
         write_policy: "read_only", recommendation_status: "RESEARCH_ONLY", RESEARCH_ONLY: true,
         production_allowed: false, buy_gate_updated: false, orders_sent: false,
@@ -409,6 +421,43 @@ describe("DailyResearchCommandView", () => {
     expect(screen.getByText("execution_origin=CANNOT_CONFIRM")).toBeTruthy();
     expect(screen.getByText("source_execution_mode=BACKFILL")).toBeTruthy();
     expect(screen.queryByText("REJECTED")).toBeNull();
+  });
+
+  it("renders a complete natural archive through the shared DTO validator", async () => {
+    window.history.replaceState({}, "", "/daily-research-command/?date=20260824");
+    vi.stubGlobal("fetch", vi.fn(async () => response({
+      ...readyWithGap, status: "READY", authoritative: true, source_execution_mode: "NATURAL", cannot_confirm: [],
+    })));
+    const { container } = render(DailyResearchCommandView);
+    await waitFor(() => expect(container.querySelector("main")?.getAttribute("data-state")).toBe("READY"));
+    expect(screen.getByText("source_execution_mode=NATURAL")).toBeTruthy();
+  });
+
+  it("renders a pinned invalid-archive gap with BACKFILL lineage and no archive rows", async () => {
+    window.history.replaceState({}, "", "/daily-research-command/?date=20260823");
+    const publication_id = "a".repeat(64);
+    const fetchMock = vi.fn(async (url: string) => url === "/api/v1/runs/date-list"
+      ? response({ publication_id })
+      : response({ ...notMaterialized, publication_id, execution_origin: "CANNOT_CONFIRM", source_execution_mode: "BACKFILL",
+        cannot_confirm: ["BOUND_RESEARCH_DAY_ARCHIVE_INVALID"],
+      }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { container } = render(DailyResearchCommandView);
+    await waitFor(() => expect(container.querySelector("main")?.getAttribute("data-state")).toBe("NOT_MATERIALIZED"));
+    expect(screen.getByText("BOUND_RESEARCH_DAY_ARCHIVE_INVALID")).toBeTruthy();
+    expect(screen.getByText("source_execution_mode=BACKFILL")).toBeTruthy();
+    expect(screen.queryByText("平安银行")).toBeNull();
+    expect(fetchMock.mock.calls[1][0]).toContain("publication_id=" + publication_id);
+  });
+
+  it("rejects a raw incomplete archive before rendering stale evidence", async () => {
+    window.history.replaceState({}, "", "/daily-research-command/?date=20260824");
+    const { raw_rows: _omitted, ...counts } = readyWithGap.counts;
+    vi.stubGlobal("fetch", vi.fn(async () => response({ ...readyWithGap, counts })));
+    const { container } = render(DailyResearchCommandView);
+    await waitFor(() => expect(container.querySelector("main")?.getAttribute("data-state")).toBe("REJECTED"));
+    expect(screen.getAllByText("research day counts.raw_rows is invalid").length).toBeGreaterThan(0);
+    expect(screen.queryByText("平安银行")).toBeNull();
   });
 
   it("accepts a native missing archive with an explicitly unknown provenance", async () => {

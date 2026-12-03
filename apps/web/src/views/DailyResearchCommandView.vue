@@ -2,6 +2,8 @@
 import { onMounted, onBeforeUnmount, ref } from "vue";
 import { assertPublicationPin, loadPublicationCatalog, pinnedUrl, publicationPin, type PublicationCatalog } from "../api/publicationPin";
 
+import { validateResearchDayResponse } from "../api/research_lane";
+
 import DailyResearchAlertPanel from "../components/daily-research-command/DailyResearchAlertPanel.vue";
 import DailyResearchHourlyDiagnostic from "../components/daily-research-command/DailyResearchHourlyDiagnostic.vue";
 import DailyResearchHero from "../components/daily-research-command/DailyResearchHero.vue";
@@ -199,6 +201,13 @@ async function loadDate(date: string, captured?: PublicationCatalog) {
         ? "CANNOT_CONFIRM"
         : "REJECTED";
       errorMessage.value = wireIssues.join("; ");
+      return;
+    }
+    try {
+      validateResearchDayResponse(body, "EXACT", date);
+    } catch (error) {
+      state.value = "REJECTED";
+      errorMessage.value = error instanceof Error ? error.message : String(error);
       return;
     }
     const nextPayload = body as DailyResearchPayload;

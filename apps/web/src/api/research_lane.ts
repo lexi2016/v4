@@ -452,6 +452,117 @@ function researchDayDate(payload: Record<string, unknown>): string {
   return "";
 }
 
+const V4_DAILY_SLOTS = ["1000", "1100", "1200", "1300", "1400", "1500", "1600", "1700"];
+
+function validateV4ResearchDayContent(payload: Record<string, unknown>): void {
+  const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
+  const count = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value >= 0;
+  const digest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+  const records = (value: unknown): value is Record<string, unknown>[] =>
+    Array.isArray(value) && value.every(isRecord);
+  const strings = (value: unknown) => Array.isArray(value) && value.every(text);
+  const nullable = (record: Record<string, unknown>, keys: string[], check: (value: unknown) => boolean) =>
+    keys.every((key) => record[key] === null || check(record[key]));
+  const allowedSlot = (value: unknown) => text(value) && V4_DAILY_SLOTS.includes(value);
+  const isEvidence = (row: unknown) => isRecord(row) && row.archive_date === payload.archive_date
+    && allowedSlot(row.slot) && text(row.source_row_ref);
+  const list = (key: string, predicate: (row: Record<string, unknown>) => boolean) => {
+    const rows = payload[key];
+    if (!records(rows) || !rows.every(predicate)) invalidResponse(`research day ${key} is invalid`);
+    return rows;
+  };
+
+  if (payload.contract_id !== RESEARCH_DAY_SCHEMA || payload.pass_signal !== "V4_DAILY_RESEARCH_AUTHORITY_PASS_V1"
+      || payload.timezone !== "Asia/Shanghai" || payload.date_mode !== "EXACT" || payload.RESEARCH_ONLY !== true
+      || payload.is_full_day !== true || payload.loading_complete !== true
+      || !Array.isArray(payload.expected_slots)
+      || payload.expected_slots.length !== V4_DAILY_SLOTS.length
+      || !V4_DAILY_SLOTS.every((slot, index) => (payload.expected_slots as unknown[])[index] === slot)) {
+    invalidResponse("research day V4 envelope is invalid");
+  }
+  if (!strings(payload.cannot_confirm)) invalidResponse("research day cannot_confirm is invalid");
+  if (payload.alerts !== undefined && (!records(payload.alerts) || payload.alerts.some((alert) =>
+    ["alert_id", "severity", "code", "status", "message"].some((key) =>
+      key in alert && typeof alert[key] !== "string")
+    || (alert.slot != null && typeof alert.slot !== "string")
+    || ["blocks_publish", "blocks_consumer"].some((key) => key in alert && typeof alert[key] !== "boolean")
+  ))) invalidResponse("research day alerts are invalid");
+  const hourly = payload.hourly_latest;
+  if (hourly !== undefined && (!isRecord(hourly)
+      || (hourly.endpoint_mode !== "EXACT_SLOT" && hourly.endpoint_mode !== "LATEST_SLOT")
+      || (hourly.slot !== null && !text(hourly.slot))
+      || !count(hourly.row_count) || hourly.is_full_day !== false)) {
+    invalidResponse("research day hourly diagnostic is invalid");
+  }
+  validateResearchDayCounts(payload);
+  validateResearchDayCoverage(payload);
+  const matrix = list("slot_matrix", (row) => allowedSlot(row.slot) && row.status === "READY"
+    && [row.raw_rows, row.exact_rows, row.excluded_rows].every(count)
+    && [row.artifact_path, row.receipt_path].every(text)
+    && [row.artifact_sha256, row.receipt_sha256, row.source_input_sha256].every(digest));
+  const evidence = list("evidence_rows", isEvidence);
+  const pairs = list("mention_pairs", (row) => [row.pair_key, row.normalized_url, row.stock_code, row.stock_name,
+    row.duplicate_reason].every((value) => typeof value === "string")
+    && isEvidence(row.winner) && records(row.source_refs) && isRecord(row.tiebreaker)
+    && [row.occurrence_count, row.variant_count].every(count)
+    && [row.source_slots, row.article_ids, row.dedupe_keys].every(strings)
+    && row.recommendation_status === "RESEARCH_ONLY");
+  const rollups = list("stock_rollups", (row) => text(row.stock_code) && typeof row.stock_name === "string"
+    && [row.mention_pair_count, row.evidence_row_count, row.duplicate_pair_count].every(count)
+    && [row.source_slots, row.urls, row.pair_keys].every(strings)
+    && row.recommendation_status === "RESEARCH_ONLY");
+  const priority = list("high_priority", (row) => [row.stock_code, row.reason, row.rule_id].every(text)
+    && count(row.rank) && row.recommendation_status === "RESEARCH_ONLY");
+
+  const excluded = payload.excluded_by_date;
+  const exclusions = payload.exclusions;
+  const priorityStatus = payload.high_priority_status;
+  const jyg = payload.jyg_coverage;
+  if (!isRecord(excluded) || !Object.values(excluded).every(count)
+      || (exclusions !== undefined && (!isRecord(exclusions)
+        || ![exclusions.date_mismatch, exclusions.pit_violation, exclusions.invalid_row].every(count)))
+      || !isRecord(priorityStatus) || !text(priorityStatus.status) || !text(priorityStatus.registry)
+      || !nullable(priorityStatus, ["rule_id", "cannot_confirm"], text)
+      || !isRecord(jyg) || !["VALIDATED", "CANNOT_CONFIRM"].some((state) => state === jyg.status)
+      || !["VALIDATED", "MISSING"].some((state) => state === jyg.registry)
+      || !nullable(jyg, ["articles", "expected_articles", "stock_mentions"], count)
+      || !nullable(jyg, ["gap"], text)) {
+    invalidResponse("research day coverage or priority diagnostics are invalid");
+  }
+  const lineage = payload.lineage;
+  if (lineage !== null && (!isRecord(lineage) || !isRecord(lineage.source_refs)
+      || !Object.values(lineage.source_refs).every(isRecord)
+      || ![lineage.artifact_sha256, lineage.manifest_sha256, lineage.receipt_sha256,
+        lineage.transformer_identity_sha256].every(digest)
+      || !nullable(lineage, ["current_sha256"], digest))) {
+    invalidResponse("research day lineage is invalid");
+  }
+
+  const coverage = payload.coverage as Record<string, unknown>;
+  const ready = matrix.map((row) => row.slot);
+  const missing = V4_DAILY_SLOTS.filter((slot) => !ready.includes(slot));
+  if (coverage.expected_slots !== V4_DAILY_SLOTS.length || coverage.ready_slots !== ready.length
+      || coverage.complete !== (missing.length === 0) || !Array.isArray(coverage.slot_matrix)
+      || coverage.slot_matrix.length !== ready.length
+      || !Array.isArray(coverage.missing_slots) || coverage.missing_slots.join() !== missing.join()
+      || new Set(ready).size !== ready.length) {
+    invalidResponse("research day slot coverage is inconsistent");
+  }
+  if (payload.status === "READY_WITH_DECLARED_GAPS"
+      && (payload.authoritative !== false || !strings(payload.cannot_confirm)
+        || (payload.cannot_confirm as string[]).length === 0)) {
+    invalidResponse("research day partial archive must declare its gaps");
+  }
+  if (payload.status === "NOT_MATERIALIZED" || payload.status === "CANNOT_CONFIRM") {
+    const counts = payload.counts as Record<string, unknown>;
+    if (payload.authoritative !== false || lineage !== null || matrix.length || evidence.length || pairs.length
+        || rollups.length || priority.length || RESEARCH_DAY_COUNT_FIELDS.some((key) => counts[key] !== 0)
+        || !strings(payload.cannot_confirm) || (payload.cannot_confirm as string[]).length === 0) {
+      invalidResponse("research day gap envelope contains materialized evidence");
+    }
+  }
+}
+
 /** Validate the exact-date day product before it is rendered beside hourly data. */
 export function validateResearchDayResponse(
   value: unknown,
@@ -461,7 +572,9 @@ export function validateResearchDayResponse(
   if (!isRecord(value)) invalidResponse("research day response must be an object");
   if (hasOwn(value, "error")) invalidResponse("research day response contains a top-level error");
   if (value.schema_version !== RESEARCH_DAY_SCHEMA) invalidResponse("research day schema_version is invalid");
-  if (typeof value.status !== "string" || !RESEARCH_DAY_STATUSES.has(value.status)) {
+  const v4 = value.workflow_name === "V4_DAILY_RESEARCH_AUTHORITY_V1";
+  if (typeof value.status !== "string"
+      || (!RESEARCH_DAY_STATUSES.has(value.status) && !(v4 && value.status === "CANNOT_CONFIRM"))) {
     invalidResponse("research day status is invalid");
   }
   if (value.endpoint_mode !== "EXACT" && value.endpoint_mode !== "LATEST") {
@@ -491,7 +604,9 @@ export function validateResearchDayResponse(
   for (const safetyField of ["production_allowed", "buy_gate_updated", "orders_sent"]) {
     if (value[safetyField] !== false) invalidResponse(`research day ${safetyField} must be false`);
   }
-  if (value.status !== "NOT_MATERIALIZED") {
+  if (v4) {
+    validateV4ResearchDayContent(value);
+  } else if (value.status !== "NOT_MATERIALIZED") {
     if (value.is_full_day !== true) invalidResponse("research day is_full_day is invalid");
     validateResearchDayCounts(value);
     validateResearchDayCoverage(value);

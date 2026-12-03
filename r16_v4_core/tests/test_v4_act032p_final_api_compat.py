@@ -2,9 +2,11 @@ from datetime import timedelta
 import os
 
 from fastapi.testclient import TestClient
+import pytest
 
 from v4_core.api.app import create_app
 from v4_core.config import V4Config
+from v4_core.contracts.research_day import COUNTS, EXCLUSIONS, PASS_SIGNAL, SCHEMA, SLOTS, WORKFLOW
 from v4_core.contracts.workflows import SAFE
 from v4_core.runner.plan import plan_for_date
 from v4_core.runner.plan_ledger import PlanLedger
@@ -44,6 +46,35 @@ def test_native_no_manifest_full_contracts_do_not_promote_material_summary(tmp_p
         assert client.get(f"{API}/research/wechat/materials", params={"cursor": "unbound"}).status_code == 422
 
 
+
+def _daily_archive(*, ready=False):
+    matrix = [{
+        "slot": slot, "status": "READY", "raw_rows": int(slot == "1000"), "exact_rows": int(slot == "1000"),
+        "excluded_rows": 0, "artifact_path": f"hourly/{slot}.json", "artifact_sha256": "a" * 64,
+        "receipt_path": f"receipts/{slot}.json", "receipt_sha256": "b" * 64, "source_input_sha256": "c" * 64,
+    } for slot in (SLOTS if ready else SLOTS[:1])]
+    return {
+        "schema_version": SCHEMA, "contract_id": SCHEMA, "workflow_name": WORKFLOW, "pass_signal": PASS_SIGNAL,
+        "archive_date": COMPACT, "date_mode": "EXACT", "timezone": "Asia/Shanghai", "expected_slots": list(SLOTS),
+        "status": "READY" if ready else "READY_WITH_DECLARED_GAPS", "authoritative": ready,
+        "counts": {**dict.fromkeys(COUNTS, 0), "evidence_rows": 1, "raw_rows": 1},
+        "coverage": {"complete": ready, "expected_slots": len(SLOTS), "ready_slots": len(matrix),
+                     "missing_slots": [] if ready else list(SLOTS[1:]), "slot_matrix": matrix},
+        "evidence_rows": [{"article_id": "fixture", "archive_date": COMPACT, "slot": "1000",
+                           "source_row_ref": "1000:0"}],
+        "mention_pairs": [], "stock_rollups": [], "high_priority": [], "slot_matrix": matrix,
+        "cannot_confirm": [] if ready else ["FIXTURE_HOUR_GAP"],
+        "exclusions": dict.fromkeys(EXCLUSIONS, 0), "excluded_by_date": {},
+        "high_priority_status": {"status": "CANNOT_CONFIRM", "rule_id": None,
+                                 "registry": "MISSING", "cannot_confirm": "FIXTURE_RULE_GAP"},
+        "jyg_coverage": {"status": "CANNOT_CONFIRM", "articles": None, "expected_articles": None,
+                         "stock_mentions": None, "registry": "MISSING", "gap": "FIXTURE_RULE_GAP"},
+        "lineage": {"source_refs": {}, "artifact_sha256": "d" * 64, "manifest_sha256": "e" * 64,
+                    "receipt_sha256": "f" * 64, "current_sha256": None, "transformer_identity_sha256": "1" * 64},
+        "execution_origin": "NATURAL", "write_policy": "read_only", "recommendation_status": "RESEARCH_ONLY",
+        "RESEARCH_ONLY": True, **SAFE,
+    }
+
 def test_exact_daily_archive_does_not_replace_the_hourly_snapshot(tmp_path):
     app = native_app(tmp_path)
     native = app.state.publication_index.native
@@ -51,26 +82,17 @@ def test_exact_daily_archive_does_not_replace_the_hourly_snapshot(tmp_path):
                                              "market_articles": [], "machine_cards": [], "cannot_confirm": [], **SAFE},
                    input_sha256="a" * 64, observed_at=f"{DAY}T10:00:30+08:00", mode="NATURAL", run_id="fixture-hour")
     prior = native.manifests.active().publication_id
-    schema = "v3_5.research_day_product.v1"
-    slots = [f"{hour:02d}00" for hour in range(10, 18)]
-    native.publish(DAY, "research", "day", {
-        "schema_version": schema, "contract_id": schema, "workflow_name": "V4_DAILY_RESEARCH_AUTHORITY_V1",
-        "pass_signal": "V4_DAILY_RESEARCH_AUTHORITY_PASS_V1", "archive_date": COMPACT, "date_mode": "EXACT",
-        "timezone": "Asia/Shanghai", "expected_slots": slots, "status": "READY_WITH_DECLARED_GAPS",
-        "authoritative": False, "counts": {"evidence_rows": 1}, "coverage": {"complete": False},
-        "evidence_rows": [{"article_id": "fixture"}], "mention_pairs": [], "stock_rollups": [],
-        "high_priority": [], "slot_matrix": [], "cannot_confirm": ["FIXTURE_HOUR_GAP"],
-        "excluded_by_date": {}, "high_priority_status": {}, "jyg_coverage": {},
-        "execution_origin": "NATURAL", "write_policy": "read_only", "RESEARCH_ONLY": True, **SAFE,
-    }, input_sha256="b" * 64, observed_at=f"{DAY}T21:40:01+08:00", executed_at="2026-12-03T01:00:00+08:00",
-        mode="BACKFILL", run_id="fixture-transfer")
+    archive = _daily_archive()
+    native.publish(DAY, "research", "day", archive, input_sha256="b" * 64,
+                   observed_at=f"{DAY}T21:40:01+08:00", executed_at="2026-12-03T01:00:00+08:00",
+                   mode="BACKFILL", run_id="fixture-transfer")
     pinned = native.manifests.active().publication_id
     with TestClient(app) as client:
         exact = client.get(f"{API}/research/day", params={"archive_date": DAY, "publication_id": pinned}).json()
         assert exact["publication_id"] == pinned and exact["execution_origin"] == "CANNOT_CONFIRM"
         assert exact["source_execution_mode"] == "BACKFILL" and exact["source_executed_at"] == "2026-12-03T01:00:00+08:00"
         assert exact["status"] == "READY_WITH_DECLARED_GAPS" and exact["authoritative"] is False
-        assert exact["evidence_rows"] == [{"article_id": "fixture"}] and exact["counts"]["evidence_rows"] == 1
+        assert exact["evidence_rows"] == archive["evidence_rows"] and exact["counts"]["evidence_rows"] == 1
         previous = client.get(f"{API}/research/day", params={"archive_date": DAY, "publication_id": prior}).json()
         assert previous["publication_id"] == prior and previous["status"] == "NOT_MATERIALIZED"
         hourly = client.get(f"{API}/research/hourly", params={"archive_date": DAY, "publication_id": pinned}).json()
@@ -78,6 +100,58 @@ def test_exact_daily_archive_does_not_replace_the_hourly_snapshot(tmp_path):
         latest = client.get(f"{API}/research/hourly/latest", params={"publication_id": pinned}).json()
         assert latest == hourly
 
+
+
+def test_complete_natural_daily_archive_preserves_materialized_complete_dto(tmp_path):
+    app = native_app(tmp_path)
+    native = app.state.publication_index.native
+    archive = _daily_archive(ready=True)
+    record = native.publish(DAY, "research", "day", archive, input_sha256="b" * 64,
+                            observed_at=f"{DAY}T21:40:01+08:00", mode="NATURAL", run_id="fixture-complete")
+    with TestClient(app) as client:
+        result = client.get(f"{API}/research/day", params={"archive_date": DAY}).json()
+    assert result["status"] == "READY" and result["authoritative"] is True
+    assert result["coverage"] == archive["coverage"] and result["evidence_rows"] == archive["evidence_rows"]
+    assert result["source_publication_id"] == record["publication_id"]
+    assert result["execution_origin"] == result["source_execution_mode"] == "NATURAL"
+
+
+@pytest.mark.parametrize(("keys", "mode"), [
+    (("recommendation_status",), "BACKFILL"),
+    (("counts", "raw_rows"), "BACKFILL"),
+    (("coverage", "slot_matrix"), "RECOVERY"),
+    (("jyg_coverage", "expected_articles"), "NATURAL"),
+    (("high_priority_status", "cannot_confirm"), "BACKFILL"),
+    (("lineage", "receipt_sha256"), "BACKFILL"),
+    (("evidence_rows", 0, "source_row_ref"), "BACKFILL"),
+    (("hourly_latest", "row_count"), "BACKFILL"),
+])
+def test_invalid_daily_archive_returns_complete_gap_and_keeps_exact_source(tmp_path, keys, mode):
+    app = native_app(tmp_path)
+    native = app.state.publication_index.native
+    archive = _daily_archive()
+    archive["hourly_latest"] = {"endpoint_mode": "LATEST_SLOT", "slot": "1000", "row_count": 1, "is_full_day": False}
+    parent = archive
+    for key in keys[:-1]:
+        parent = parent[key]
+    del parent[keys[-1]]
+    record = native.publish(DAY, "research", "day", archive, input_sha256="b" * 64,
+                            observed_at=f"{DAY}T21:40:01+08:00", mode=mode, run_id="fixture-invalid")
+    pin = native.manifests.active().publication_id
+    with TestClient(app) as client:
+        response = client.get(f"{API}/research/day", params={"archive_date": DAY, "publication_id": pin})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == "NOT_MATERIALIZED" and result["cannot_confirm"] == ["BOUND_RESEARCH_DAY_ARCHIVE_INVALID"]
+    assert result["archive_date"] == result["requested_date"] == COMPACT and result["resolved_date"] is None
+    assert result["publication_id"] == pin and result["source_publication_id"] == record["publication_id"]
+    assert result["source_input_sha256"] == record["input_sha256"] and result["source_execution_mode"] == mode
+    assert result["execution_origin"] == "CANNOT_CONFIRM" and result["loading_complete"] is True
+    assert result["evidence_rows"] == result["high_priority"] == result["slot_matrix"] == []
+    assert result["counts"] == dict.fromkeys(COUNTS, 0) and result["exclusions"] == dict.fromkeys(EXCLUSIONS, 0)
+    assert result["lineage"] is None and result["recommendation_status"] == "RESEARCH_ONLY"
+    assert result["coverage"] == {"complete": False, "expected_slots": len(SLOTS), "ready_slots": 0,
+                                  "missing_slots": list(SLOTS), "slot_matrix": []}
 
 def test_exact_compat_pool_counts_all_rows_before_pages_and_keeps_market_split(tmp_path):
     app = native_app(tmp_path)
