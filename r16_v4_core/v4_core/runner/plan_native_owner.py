@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from hashlib import sha256
+from itertools import islice
 from math import isfinite
 from typing import Callable
 
@@ -21,7 +22,7 @@ from v4_core.runner.native_source_capture import ASIA_OPEN_ROLE, US_CLOSE_ROLE, 
 from v4_core.runner.plan import CLAIM_WINDOW, SessionScope, beijing_time
 from v4_core.runner.plan_dispatch import SourceDecision, TaskContext, TaskResult
 from v4_core.runner.plan_dynamic_events import US_CLOSE_BUFFER
-from v4_core.runner.plan_ledger import CaptureEvidence, PlanConflict, PlanLedger
+from v4_core.runner.plan_ledger import CaptureEvidence, PlanConflict, PlanLedger, RecoveryInput
 from v4_core.runner.schedule import MAIN_STAGES
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workflow_owner import WorkflowOwner
@@ -177,6 +178,109 @@ class NativePlanOwners:
         if not scopes:
             return SourceDecision("BLOCKED", "NATIVE_PLAN_STAGE_MARKETS_CLOSED")
         return SourceDecision("READY", "NATIVE_EXACT_STAGE_ADMISSION", scopes)
+
+    def resolve_recovery(self, event: dict, now: datetime) -> RecoveryInput | None:
+        spec = event["spec"]
+        day, key = spec["execution_date"], spec["key"]
+        task = spec["task"]
+        used = {(attempt.get("recovery_input") or {}).get("source_sha256")
+                for attempt in event["attempts"]}
+        if task == "stage7_carry":
+            try:
+                stage = self._stage7_primary_pin(day)
+                digest = self.owner_factory(self.config).stage7_recovery_sha(day, stage, asof=now,
+                                                                            calendar=self.calendar)
+            except (AttributeError, KeyError, OSError, TypeError, ValueError):
+                return None
+            return RecoveryInput(day, key, digest, now) if digest not in used else None
+        if task == "hourly_research":
+            start = timestamp(spec["scheduled_for"], day)
+            role = self.role(task, start)
+            if role is None:
+                return None
+            try:
+                selected = self.owner_factory(self.config).hourly_recovery_source(
+                    day, role.split("/")[1], start=start, asof=now, used=used)
+            except (AttributeError, KeyError, OSError, TypeError, ValueError):
+                return None
+            if selected:
+                staging_pin, digest = selected
+                return RecoveryInput(day, key, digest, now, staging_pin=staging_pin)
+        return None
+
+    def resolve_committed(self, event: dict, now: datetime) -> TaskResult | None:
+        """Read exact already-committed primary products after a ledger-side interruption."""
+        spec, attempt = event["spec"], event["attempts"][-1]
+        day, task, run_id = spec["execution_date"], spec["task"], attempt["attempt_id"]
+        start, mode = timestamp(spec["scheduled_for"], day), attempt["execution_mode"]
+        role = self.role(task, start)
+        direct = role is not None
+        if task == "opening_visibility":
+            return None
+        slots = {**_OVERNIGHT_SLOTS, "formal_preopen_publish": "0810", "preopen_pool_freeze": "0850"}
+        if task in slots:
+            role = f"preopen/{slots[task]}"
+        elif task == "review":
+            role = "review/close"
+        recovery = attempt.get("recovery_input") or {}
+        if role:
+            product_roles = {role: (role, run_id)}
+            if role.startswith("research/") and mode == "RECOVERY" and recovery.get("staging_pin"):
+                product_roles[f"{role}-recovery"] = (role, run_id)
+        else:
+            roles, _ = self._domain_scope(task, start)
+            product_roles = {item if item != _LATE_MEMBERSHIP else _MEMBERSHIP: (item, _product_run(run_id, item))
+                             for item in roles}
+        if not product_roles:
+            return None
+        owner = self.owner_factory(self.config)
+        publications = owner.publications
+        head = publications.manifests.active()
+        if not head:
+            return None
+        observed, contacts = {}, set()
+        started, lease_end = (aware_timestamp(attempt[key]) for key in ("started_at", "lease_expires_at"))
+        for snapshot in islice(publications.manifests.history(head), 256):
+            for product, (source_role, expected_run) in product_roles.items():
+                identifier = snapshot.references.get(f"{day}/{product}")
+                if not identifier or product in observed or (product, identifier) in contacts:
+                    continue
+                contacts.add((product, identifier))
+                kind, slot = product.split("/")
+                record = publications.read_pinned(snapshot, day, kind, slot)
+                if record["run_id"] != expected_run or record["execution_mode"] != mode:
+                    continue
+                self.require_scope(self.config, day, roles=frozenset({source_role}))
+                actual = aware_timestamp(record["payload"].get("recovery_executed_at") or record["observed_at"])
+                if started <= actual < lease_end and actual <= now:
+                    observed[product] = (snapshot, record)
+            if len(observed) == len(product_roles):
+                break
+        if not observed:
+            return None
+        refs, ready, capture = [], True, None
+        for product, (snapshot, record) in observed.items():
+            if spec["recovery"] == "IN_WINDOW_ONLY":
+                binding = owner._manifest(day)[role]
+                source, digest = owner._source(day, role, binding, aware_timestamp(record["observed_at"]))
+                source_at = timestamp(source.get("source_timestamp"), day)
+                if (record["input_sha256"] != digest or not aware_timestamp(spec["capture_from"]) <= source_at
+                        <= aware_timestamp(spec["capture_through"]) <= aware_timestamp(record["observed_at"])):
+                    return None
+                capture = CaptureEvidence(digest, source_at)
+            if recovery.get("staging_pin"):
+                evidence_asof = replay_asof(day, now)
+                digest, evidence, _ = owner._hourly_recovery_payload(day, start.strftime("%H%M"),
+                    recovery["staging_pin"], evidence_asof, start)
+                if digest != record["input_sha256"] or digest != recovery["source_sha256"]:
+                    return None
+                capture = CaptureEvidence(digest, aware_timestamp(evidence["observed_at"]))
+            reference = product if direct and not recovery.get("staging_pin") else f"{product}:{day}"
+            refs.extend(self._refs({**record, "composite_publication_id": snapshot.publication_id}, reference, mode=mode))
+            ready &= owner.product_status(record) in {"READY", "READY_EMPTY"}
+        expected_count = len({source for source, _ in product_roles.values()})
+        status = "DONE" if ready and len(observed) == expected_count and task != "review" else "PARTIAL"
+        return TaskResult(status, tuple(dict.fromkeys(refs)), capture=capture)
 
     def preflight_a_daily(self, context: TaskContext) -> TaskResult:
         day, start = context.execution_date, context.scheduled_for
@@ -421,6 +525,20 @@ class NativePlanOwners:
         roles = frozenset({role})
         self.require_scope(self.config, context.execution_date, roles=roles)
         executed = beijing_time(self.clock())
+        recovery = context.recovery_input or {}
+        if role.startswith("research/") and context.execution_mode == "RECOVERY" and recovery.get("staging_pin"):
+            try:
+                owner = self.owner_factory(self.config)
+                record, composite, evidence = owner.recover_hourly_research(
+                    context.execution_date, role.split("/")[1], start=context.scheduled_for, asof=executed,
+                    run_id=context.attempt_id, staging_pin=recovery["staging_pin"], source_sha256=recovery["source_sha256"])
+                refs = self._refs({**record, "composite_publication_id": composite},
+                                  f"research/{record['slot']}:{context.execution_date}", mode="RECOVERY")
+                capture = CaptureEvidence(evidence["sha256"], aware_timestamp(evidence["observed_at"]))
+                status = "DONE" if owner.product_status(record) in {"READY", "READY_EMPTY"} else "PARTIAL"
+                return TaskResult(status, refs, capture=capture)
+            except (KeyError, OSError, TypeError, ValueError) as exc:
+                return TaskResult("FAILED", reason=bounded_error_reason(exc))
         asof = (replay_asof(context.execution_date, executed) if context.execution_mode == "RECOVERY"
                 else timestamp(executed.isoformat(), context.execution_date))
         intake = self.admit(self.config, context.scheduled_for, asof, requested_roles=roles)
@@ -839,20 +957,26 @@ class NativePlanOwners:
         return TaskResult("DONE" if outcome["status"] == "READY" else "PARTIAL", refs,
                           "|".join(outcome["cannot_confirm"])[:500])
 
+    def _stage7_primary_pin(self, day):
+        if self.ledger is None:
+            raise ValueError("NATIVE_STAGE7_PLAN_LEDGER_UNBOUND")
+        entry = self.ledger.read(day)["events"]["fixed:1500:main_stage7"]
+        last = entry["attempts"][-1] if entry["attempts"] else {}
+        prefix = "native:stage/STAGE_1445_1500:"
+        pins = [ref.removeprefix(prefix) for ref in last.get("refs", ()) if ref.startswith(prefix)]
+        if (entry["state"] not in {"DONE", "PARTIAL"} or last.get("execution_mode") != "NATURAL"
+                or len(pins) != 1 or not SHA256.fullmatch(pins[0])):
+            raise ValueError("NATIVE_STAGE7_PRIMARY_PLAN_REFERENCE_UNBOUND")
+        return pins[0]
+
     def carry_stage7(self, context: TaskContext) -> TaskResult:
-        if self.ledger is None or context.scheduled_for.strftime("%H%M") != "1502":
+        if context.scheduled_for.strftime("%H%M") != "1502":
             return TaskResult("FAILED", reason="NATIVE_STAGE7_PLAN_LEDGER_UNBOUND")
         day = context.execution_date
         try:
-            entry = self.ledger.read(day)["events"]["fixed:1500:main_stage7"]
-            last = entry["attempts"][-1] if entry["attempts"] else {}
-            prefix = "native:stage/STAGE_1445_1500:"
-            pins = [ref.removeprefix(prefix) for ref in last.get("refs", ()) if ref.startswith(prefix)]
-            if (entry["state"] not in {"DONE", "PARTIAL"} or last.get("execution_mode") != "NATURAL"
-                    or len(pins) != 1 or not SHA256.fullmatch(pins[0])):
-                raise ValueError("NATIVE_STAGE7_PRIMARY_PLAN_REFERENCE_UNBOUND")
+            stage = self._stage7_primary_pin(day)
             recovery_sha = (context.recovery_input or {}).get("source_sha256") if context.execution_mode == "RECOVERY" else None
-            result = self.owner_factory(self.config).carry_stage7(day, stage_publication_id=pins[0],
+            result = self.owner_factory(self.config).carry_stage7(day, stage_publication_id=stage,
                                                                  asof=self.clock(), calendar=self.calendar,
                                                                  recovery_sha=recovery_sha)
             refs = self._refs(result, f"pool/d1_stage7:{result['trade_date']}", mode=PREPARED_MODE)

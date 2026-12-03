@@ -122,6 +122,86 @@ def stage_research(owner, day, clock):
     })
 
 
+def test_scheduler_autorecovers_hourly_partial_from_new_owner_input(capture_home, pinned_calendar):
+    cfg = config(capture_home)
+    owner = WorkflowOwner(cfg)
+    started = at(PRIOR, "22:00")
+    now = [started]
+    ledger = PlanLedger(cfg.logs_dir / "hourly-autorecovery")
+    adapter = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: now[0], ledger=ledger)
+    worker = PlanDispatcher(ledger, clock=lambda: now[0], release_sha256=RELEASE, owners=adapter.tasks,
+        resolve_source=adapter.resolve_source, recovery_resolver=adapter.resolve_recovery)
+    event = "fixed:2200:hourly_research"
+    stamp = started.isoformat()
+    first = {"source_type": "zsxq", "source_name": "知识星球", "title": "卡莱特行业调研",
+             "raw_text": "卡莱特发布行业调研信息。", "url": "https://example.test/articles/1",
+             "published_at": stamp, "crawl_time": stamp}
+    second = {**first, "title": "卡莱特产品调研", "raw_text": "卡莱特发布产品调研信息。",
+              "url": "https://example.test/articles/2"}
+
+    def stage(rows):
+        return stage_drop(owner, PRIOR, "research/2200", {"slot": "2200", "status": "PARTIAL_WITH_ROWS",
+            "observed_at": now[0].isoformat(), "source_timestamp": stamp, "source_rows": rows,
+            "stock_master": {"301391.SZ": {"name": "卡莱特"}}})
+
+    stage([first])
+    natural = worker.tick()["events"][f"{PRIOR}/{event}"]
+    published = owner.publications.read(PRIOR, "research", "2200")
+    assert (natural["status"], natural["execution_mode"]) == ("PARTIAL", "NATURAL")
+    assert published["payload"]["article_count"] == 1
+    initial_attempt = ledger.read(PRIOR)["events"][event]["attempts"][0]
+    now[0] = started + timedelta(minutes=3)
+    assert f"{PRIOR}/{event}" not in worker.tick()["events"]
+    pin = stage([first, second])
+    recovered = worker.tick()["events"][f"{PRIOR}/{event}"]
+    improved = owner.publications.read(PRIOR, "research", "2200-recovery")
+    assert (recovered["status"], recovered["execution_mode"]) == ("PARTIAL", "RECOVERY")
+    assert improved["payload"]["article_count"] == 2
+    assert improved["payload"]["natural_publication_id"] == published["publication_id"]
+    assert improved["payload"]["recovery_stage_manifest_sha256"] == pin
+    assert owner.publications.read(PRIOR, "research", "2200") == published
+    attempts = ledger.read(PRIOR)["events"][event]["attempts"]
+    assert len(attempts) == 2 and attempts[0] == initial_attempt
+    assert attempts[1]["recovery_input"]["source_sha256"] == improved["input_sha256"]
+    assert f"{PRIOR}/{event}" not in worker.tick()["events"]
+
+
+def test_scheduler_restores_committed_primary_without_second_natural_attempt(capture_home, pinned_calendar, monkeypatch):
+    cfg = config(capture_home)
+    owner = WorkflowOwner(cfg)
+    now = [at(PRIOR, "22:00")]
+    ledger = PlanLedger(cfg.logs_dir / "reconcile-commit")
+    adapter = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: now[0], ledger=ledger)
+    worker = PlanDispatcher(ledger, clock=lambda: now[0], release_sha256=RELEASE, owners=adapter.tasks,
+        resolve_source=adapter.resolve_source, recovery_resolver=adapter.resolve_recovery,
+        committed_resolver=adapter.resolve_committed)
+    key = "fixed:2200:hourly_research"
+    stage_research(owner, PRIOR, "22:00")
+    worker.due()
+    with monkeypatch.context() as patch:
+        def lost_response(*args, **kwargs):
+            raise RuntimeError("controlled crash between immutable commit and ledger completion")
+
+        patch.setattr(ledger, "complete", lost_response)
+        with pytest.raises(RuntimeError, match="immutable commit"):
+            worker.run_due(PRIOR, key)
+    committed = owner.publications.read(PRIOR, "research", "2200")
+    attempt = ledger.read(PRIOR)["events"][key]["attempts"][0]
+    assert committed["run_id"] == attempt["attempt_id"]
+    assert attempt["status"] == "RUNNING"
+
+    now[0] += timedelta(minutes=11)
+    result = worker.tick()
+    assert result["reconciled"][f"{PRIOR}/{key}"] == "PARTIAL"
+    repaired, = ledger.read(PRIOR)["events"][key]["attempts"]
+    assert (repaired["attempt_id"], repaired["execution_mode"], repaired["status"]) == (
+        attempt["attempt_id"], "NATURAL", "PARTIAL")
+    assert repaired["reconciliation"]["prior_reason"] == "ATTEMPT_LEASE_EXPIRED"
+    assert repaired["refs"][0] == f"native:research/2200:{committed['publication_id']}"
+    assert owner.publications.read(PRIOR, "research", "2200") == committed
+    assert f"{PRIOR}/{key}" not in result["events"]
+
+
 @pytest.mark.parametrize("clock", ["22:00", "23:00"])
 @pytest.mark.parametrize("has_original", [True, False])
 def test_actual_late_hour_native_owner_admits_only_its_exact_fixture(capture_home, pinned_calendar, clock, has_original):
@@ -133,7 +213,7 @@ def test_actual_late_hour_native_owner_admits_only_its_exact_fixture(capture_hom
     result = worker.tick()["events"][f"{PRIOR}/fixed:{slot}:hourly_research"]
     stored = owner.publications.read(PRIOR, "research", slot)
     if has_original:
-        assert result["status"] == "DONE"
+        assert result["status"] == "PARTIAL"
         assert stored["payload"]["articles"][0]["stock_code"] == "301391.SZ"
         assert stored["payload"]["source_cutoff_at"] == now[0].isoformat()
     else:

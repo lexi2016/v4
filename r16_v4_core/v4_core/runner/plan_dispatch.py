@@ -9,7 +9,7 @@ from typing import Callable, Mapping
 
 from v4_core.runner.plan import OVERNIGHT_PREREQUISITES, PlanEvent, SessionScope, beijing_time, plan_for_date
 from v4_core.runner.plan_dynamic_events import CalendarPlanEvents, SourceEvents
-from v4_core.runner.plan_ledger import CaptureEvidence, ClaimExpectation, PlanConflict, PlanDamaged, PlanLedger
+from v4_core.runner.plan_ledger import CaptureEvidence, ClaimExpectation, PlanConflict, PlanDamaged, PlanLedger, RecoveryInput
 from v4_core.runner.state import WriterBusy
 
 
@@ -62,12 +62,16 @@ class TaskContext:
 Owner = Callable[[TaskContext], TaskResult]
 ScopeResolver = Callable[[dict, datetime, str], SourceDecision]
 EventSource = Callable[[str, datetime], SourceEvents]
+RecoveryResolver = Callable[[dict, datetime], RecoveryInput | None]
+CommittedResolver = Callable[[dict, datetime], TaskResult | None]
 
 
 class PlanDispatcher:
     def __init__(self, ledger: PlanLedger, *, clock: Callable[[], datetime], release_sha256: str,
                  resolve_source: ScopeResolver, owners: Mapping[str, Owner],
-                 auxiliary: Mapping[str, Owner] | None = None, event_source: EventSource | None = None):
+                 auxiliary: Mapping[str, Owner] | None = None, event_source: EventSource | None = None,
+                 recovery_resolver: RecoveryResolver | None = None,
+                 committed_resolver: CommittedResolver | None = None):
         self.ledger = ledger
         self.clock = clock
         self.release_sha256 = release_sha256
@@ -75,6 +79,8 @@ class PlanDispatcher:
         self.owners = dict(owners)
         self.auxiliary = dict(auxiliary or {})
         self.event_source = event_source
+        self.recovery_resolver = recovery_resolver
+        self.committed_resolver = committed_resolver
 
     def _now(self) -> datetime:
         return beijing_time(self.clock())
@@ -244,6 +250,45 @@ class PlanDispatcher:
                 "execution_mode": context.execution_mode, "refs": saved["refs"],
                 "reason": saved["reason"], "auxiliary_status": auxiliary_status}
 
+    def _admit_recoveries(self, day, events, now) -> dict[str, str]:
+        changes = {}
+        if self.recovery_resolver is None:
+            return changes
+        for key, event in events.items():
+            if not self.ledger.recovery_due(event, now):
+                continue
+            try:
+                proof = self.recovery_resolver(deepcopy(event), now)
+                if proof is None:
+                    continue
+                if not isinstance(proof, RecoveryInput):
+                    raise PlanConflict("PLAN_AUTOMATIC_RECOVERY_PROOF_INVALID")
+                self.ledger.recover(day, key, at=self._now(), evidence=proof)
+            except (AttributeError, KeyError, OSError, TypeError, ValueError, WriterBusy):
+                continue
+            changes[key] = "RECOVERY"
+        return changes
+
+    def _restore_committed(self, day, events, now) -> dict[str, str]:
+        changes = {}
+        if self.committed_resolver is None:
+            return changes
+        for key, event in events.items():
+            if not self.ledger.reconciliation_due(event):
+                continue
+            try:
+                primary = self.committed_resolver(deepcopy(event), now)
+                if primary is None:
+                    continue
+                if not isinstance(primary, TaskResult):
+                    raise PlanConflict("PLAN_COMMITTED_RESULT_PROOF_INVALID")
+                self.ledger.restore_committed(day, key, event["attempts"][-1]["attempt_id"], at=self._now(),
+                    status=primary.status, refs=primary.refs, capture=primary.capture)
+            except (AttributeError, KeyError, OSError, TypeError, ValueError, WriterBusy):
+                continue
+            changes[key] = primary.status
+        return changes
+
     def due(self) -> tuple[dict[str, str], list[tuple[str, str, dict]], dict[str, dict]]:
         """Scan the date ledger without starting any owner work."""
         now = self._now()
@@ -259,6 +304,14 @@ class PlanDispatcher:
                                               "conditions": list(gaps)}
                 reconciled = self.ledger.reconcile(day, at=now)
                 events = self.ledger.read(day)["events"]
+                restored = self._restore_committed(day, events, now)
+                if restored:
+                    reconciled.update(restored)
+                    events = self.ledger.read(day)["events"]
+                recovered = self._admit_recoveries(day, events, now)
+                if recovered:
+                    reconciled.update(recovered)
+                    events = self.ledger.read(day)["events"]
             except WriterBusy:
                 continue
             except PlanDamaged as exc:

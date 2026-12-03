@@ -77,12 +77,17 @@ class RecoveryInput:
     event_key: str
     source_sha256: str
     available_at: datetime
+    staging_pin: str | None = None
 
     def record(self) -> dict:
-        if not SHA256.fullmatch(self.source_sha256):
+        if (not SHA256.fullmatch(self.source_sha256)
+                or (self.staging_pin is not None and not SHA256.fullmatch(self.staging_pin))):
             raise PlanConflict("PLAN_RECOVERY_SOURCE_SHA_INVALID")
-        return {**asdict(self), "execution_date": trade_date(self.execution_date),
-                "available_at": beijing_time(self.available_at).isoformat()}
+        record = {"execution_date": trade_date(self.execution_date), "event_key": self.event_key,
+                  "source_sha256": self.source_sha256, "available_at": beijing_time(self.available_at).isoformat()}
+        if self.staging_pin is not None:
+            record["staging_pin"] = self.staging_pin
+        return record
 
 
 def _event_record(event: PlanEvent) -> dict:
@@ -363,3 +368,44 @@ class PlanLedger:
                 raise PlanConflict("PLAN_RECOVERY_INPUT_ALREADY_USED")
             event["pending_recovery"] = {**proof, "admitted_at": now.isoformat()}
             _change(event, "RECOVERY", now, "VERIFIED_DURABLE_INPUT_ADMITTED")
+
+    @staticmethod
+    def recovery_due(event: dict, now: datetime) -> bool:
+        spec = event["spec"]
+        return (spec["recovery"] == "DURABLE_INPUT" and event["state"] in _RECOVERABLE
+                and now >= datetime.fromisoformat(spec["claim_before"]))
+
+    @staticmethod
+    def reconciliation_due(event: dict) -> bool:
+        attempt = event["attempts"][-1] if event["attempts"] else {}
+        reason = attempt.get("reason", "")
+        return (event["state"] == "FAILED" and attempt.get("status") == "FAILED"
+                and not attempt.get("refs") and not attempt.get("rejected_result")
+                and (reason == "ATTEMPT_LEASE_EXPIRED" or reason.startswith("OWNER_EXCEPTION:")
+                     or reason == "NATIVE_PLAN_ATTEMPT_PUBLICATION_UNBOUND"))
+
+    def restore_committed(self, day, key, attempt_id, *, at, status, refs, capture=None) -> None:
+        """Repair the original result only after verifying its exact committed identity."""
+        now = beijing_time(at)
+        refs = tuple(refs)
+        if (status not in {"DONE", "PARTIAL"} or not refs or len(set(refs)) != len(refs)
+                or any(not isinstance(ref, str) or not ref.strip() or len(ref) > 500 for ref in refs)):
+            raise PlanConflict("PLAN_RECONCILED_RESULT_INVALID")
+        with self._edit(day) as records:
+            event = records[key]
+            if not self.reconciliation_due(event):
+                raise PlanConflict("PLAN_RECONCILIATION_NO_LONGER_DUE")
+            original = event["attempts"][-1]
+            if original["attempt_id"] != attempt_id or now < datetime.fromisoformat(original["completed_at"]):
+                raise PlanConflict("PLAN_RECONCILIATION_ATTEMPT_UNBOUND")
+            spec = event["spec"]
+            if spec["recovery"] == "IN_WINDOW_ONLY" and (capture is None
+                    or not datetime.fromisoformat(spec["capture_from"]) <= beijing_time(capture.observed_at)
+                        <= datetime.fromisoformat(spec["capture_through"])):
+                raise PlanConflict("PLAN_RECONCILIATION_EPHEMERAL_CAPTURE_INVALID")
+            original["reconciliation"] = {"reconciled_at": now.isoformat(), "prior_status": original["status"],
+                                          "prior_reason": original["reason"], "prior_completed_at": original["completed_at"]}
+            original.update(status=status, refs=list(refs), reason="VERIFIED_COMMITTED_PRIMARY_RESTORED")
+            if capture is not None:
+                original["capture"] = capture.record()
+            _change(event, status, now, original["reason"])

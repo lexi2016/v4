@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 from copy import deepcopy
 from hashlib import sha256
+import json
 
 import pytest
 
@@ -360,3 +361,41 @@ def test_stage7_carry_is_independent_uses_original_and_preserves_main(capture_ho
     with pytest.raises(ValueError, match="TARGET_FREEZE_PASSED"):
         owner.carry_stage7(STAGE_DAY, stage_publication_id=record["publication_id"],
                             asof=at(CARRY_TARGET, "09:25"), calendar=pinned_calendar)
+
+
+def test_scheduler_recovers_stage7_automatically_when_exact_raw_arrives(capture_home, pinned_calendar):
+    cfg = config(capture_home)
+    owner = WorkflowOwner(cfg)
+    source_sha = _admit_stage(owner, "complete")
+    original = json.loads((owner.inputs / STAGE_DAY / "exact.json").read_bytes())
+    (owner.inputs / STAGE_DAY / "manifest.json").unlink()
+    stage_drop(owner, STAGE_DAY, ROLE, original)
+    receipt, = (owner.inputs / STAGE_DAY / "raw").glob("runs/*/*/*/receipt.json")
+    late = receipt.with_name("receipt-after-window.json")
+    receipt.rename(late)
+    times = [at(STAGE_DAY, "15:00") + timedelta(seconds=56)]
+    ledger = PlanLedger(cfg.logs_dir / "stage7-autorecovery")
+    bindings = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: times[0], ledger=ledger)
+    dispatch = PlanDispatcher(ledger, clock=lambda: times[0], release_sha256=RELEASE,
+                              resolve_source=bindings.resolve_source, owners=bindings.tasks,
+                              recovery_resolver=bindings.resolve_recovery)
+    primary, carry = "fixed:1500:main_stage7", "dynamic:stage7_carry:close-stage"
+    natural = dispatch.tick()["events"][f"{STAGE_DAY}/{primary}"]
+    original_pub = owner.publications.read(STAGE_DAY, "stage", "STAGE_1445_1500")
+    assert natural["execution_mode"] == "NATURAL"
+    assert original_pub["input_sha256"] == source_sha
+    original_attempt = ledger.read(STAGE_DAY)["events"][primary]["attempts"]
+    times[0] = at(STAGE_DAY, "15:02")
+    assert dispatch.tick()["events"][f"{STAGE_DAY}/{carry}"]["status"] == "FAILED"
+    times[0] = at(STAGE_DAY, "15:05")
+    assert f"{STAGE_DAY}/{carry}" not in dispatch.tick()["events"]
+    late.rename(receipt)
+    recovered = dispatch.tick()["events"][f"{STAGE_DAY}/{carry}"]
+    assert (recovered["status"], recovered["execution_mode"]) == ("DONE", "RECOVERY")
+    events = ledger.read(STAGE_DAY)["events"]
+    assert events[carry]["attempts"][-1]["recovery_input"]["source_sha256"] == sha256(receipt.read_bytes()).hexdigest()
+    assert events[primary]["attempts"] == original_attempt
+    saved = owner.publications.read(CARRY_TARGET, "pool", "d1_stage7")
+    assert saved["payload"]["stage_publication_id"] == original_pub["publication_id"]
+    assert saved["payload"]["carry_available_at"] == times[0].isoformat()
+    assert f"{STAGE_DAY}/{carry}" not in dispatch.tick()["events"]

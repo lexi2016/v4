@@ -815,6 +815,82 @@ class WorkflowOwner:
                 "market_articles": _array(source.get("morning_news", []), "NATIVE_MORNING_NEWS_INVALID"),
                 "machine_cards": _array(source.get("machine_cards", []), "NATIVE_MACHINE_CARDS_INVALID")}
 
+    def _hourly_recovery_payload(self, day, slot, pin, asof, start):
+        role = f"research/{slot}"
+        roles = frozenset({role})
+        root = self.inputs / day / "staged"
+        members, evidence = _staged(root, pin, day, asof, roles, earliest=start - timedelta(minutes=15))
+        identity = evidence[role]
+        digest = identity["sha256"]
+        member = json.loads(members[role])
+        payload = self._research(day, slot, member, f"staged/{digest}.json", digest, asof)
+        return digest, identity, payload
+
+    def _hourly_recovery_improves(self, day, slot, source, payload):
+        original = self.publications.read(day, "research", slot)
+        prior = self.publications.read(day, "research", f"{slot}-recovery") or original
+        if prior is None:
+            return True
+        previous = prior["payload"]
+        prior_keys = {item["dedupe_key"] for item in previous["articles"]}
+        keys = {item["dedupe_key"] for item in payload["articles"]}
+        return (previous.get("status") != "READY" and prior["input_sha256"] != source
+                and previous.get("raw_collector_sha256") != source and prior_keys <= keys
+                and (prior_keys != keys or payload["status"] == "READY"))
+
+    def hourly_recovery_source(self, day, slot, *, start, asof, used) -> tuple[str, str] | None:
+        """Identify one new, improving, immutable input in the existing hourly intake."""
+        day = trade_date(day)
+        role = f"research/{slot}"
+        require_capture_config(self.config, day, roles=frozenset({role}))
+        root = self.inputs / day / "staged"
+        if not root.is_dir():
+            return None
+        selected = None
+        evidence_asof = replay_asof(day, asof)
+        for checked, path in enumerate(root.iterdir(), start=1):
+            if checked > 512:
+                raise ValueError("NATIVE_HOURLY_RECOVERY_SEARCH_LIMIT")
+            if (path.suffix != ".json" or not SHA256.fullmatch(path.stem) or path.is_symlink()
+                    or not path.is_file() or path.stat().st_size > 64 * 1024):
+                continue
+            try:
+                index = json.loads(_read_local(root, path.name, path.stem))
+                if (not isinstance(index, dict) or index.get("schema") != STAGING_SCHEMA
+                        or set(index["sources"]) != {role} or index["sources"][role]["sha256"] in used):
+                    continue
+                digest, _, payload = self._hourly_recovery_payload(day, slot, path.stem, evidence_asof, start)
+            except (KeyError, OSError, TypeError, ValueError):
+                continue
+            if self._hourly_recovery_improves(day, slot, digest, payload):
+                if selected is not None:
+                    raise ValueError("NATIVE_HOURLY_RECOVERY_INPUT_AMBIGUOUS")
+                selected = (path.stem, digest)
+        return selected
+
+    def recover_hourly_research(self, day, slot, *, start, asof, run_id, staging_pin, source_sha256):
+        """Publish the recovered work item while retaining any original natural publication."""
+        day, actual = trade_date(day), aware_timestamp(asof.isoformat())
+        require_capture_config(self.config, day, roles=frozenset({f"research/{slot}"}))
+        evidence_asof = replay_asof(day, actual)
+        digest, evidence, payload = self._hourly_recovery_payload(day, slot, staging_pin, evidence_asof, start)
+        if digest != source_sha256:
+            raise ValueError("NATIVE_PLAN_RECOVERY_INPUT_SHA_MISMATCH")
+        with self.publications.transaction() as commit:
+            original = self.publications.read(day, "research", slot)
+            if not self._hourly_recovery_improves(day, slot, digest, payload):
+                raise ValueError("NATIVE_HOURLY_RECOVERY_NO_EVIDENCE_ADVANCE")
+            natural = original is not None and original["execution_mode"] == "NATURAL"
+            result_slot = f"{slot}-recovery" if natural else slot
+            if natural:
+                payload["natural_publication_id"] = original["publication_id"]
+            payload.update(recovery_executed_at=actual.isoformat(), recovery_stage_manifest_sha256=staging_pin)
+            record = self.publications.publish(day, "research", result_slot, payload, input_sha256=digest,
+                observed_at=evidence_asof.isoformat(), mode="RECOVERY", run_id=run_id)
+            if record["run_id"] != run_id:
+                raise ValueError("NATIVE_HOURLY_RECOVERY_PUBLICATION_UNBOUND")
+        return record, commit.publication_id, evidence
+
     def _research_pool(self, day: str, binding: dict, asof: datetime, *, prepare: bool = False) -> tuple[list, list]:
         """Preserve the source producer's prior-session-to-opening-window convention."""
         prior_day = trade_date(binding.get("prior_session"))
@@ -1173,11 +1249,7 @@ class WorkflowOwner:
     def _prepare_next_stage7(self, record, binding, asof, *, calendar: SessionCalendar | None = None,
                              available_at: datetime | None = None, recovery_sha: str | None = None):
         day = record["trade_date"]
-        role = "stage/STAGE_1445_1500"
-        source, source_sha = self._source(day, role, binding, asof)
-        if record["input_sha256"] != source_sha or not source.get("upstream_evidence", {}).get("A"):
-            raise ValueError("D1_STAGE7_EXACT_A_MINUTE_SOURCE_UNAVAILABLE")
-        proof = verify_native_stage7_minutes(self.inputs / day, day, source)
+        source, source_sha, proof = self._stage7_input(record, binding, asof)
         if recovery_sha is not None and recovery_sha not in {record["publication_id"], proof["raw_receipt_sha256"]}:
             raise ValueError("NATIVE_STAGE7_RECOVERY_SOURCE_PIN_MISMATCH")
         if calendar is None:
@@ -1208,23 +1280,40 @@ class WorkflowOwner:
         return self.publications.publish(target, "pool", "d1_stage7", carry, input_sha256=digest,
             observed_at=observed_at, mode=PREPARED_MODE, run_id=f"d1-stage7-{digest[:16]}")
 
+    def _stage7_input(self, record, binding, asof):
+        day = record["trade_date"]
+        source, source_sha = self._source(day, "stage/STAGE_1445_1500", binding, asof)
+        if record["input_sha256"] != source_sha or not source.get("upstream_evidence", {}).get("A"):
+            raise ValueError("D1_STAGE7_EXACT_A_MINUTE_SOURCE_UNAVAILABLE")
+        return source, source_sha, verify_native_stage7_minutes(self.inputs / day, day, source)
+
+    def _stage7_carry_scope(self, day, stage_publication_id, bound, calendar):
+        role = "stage/STAGE_1445_1500"
+        require_capture_config(self.config, day, roles=frozenset({role}))
+        target = next_market_session_binding(day, "A", calendar)["target_date"]
+        if bound >= d1_preparation_cutoff(target):
+            raise ValueError("D1_STAGE7_CARRY_TARGET_FREEZE_PASSED")
+        require_capture_config(self.config, target, roles=frozenset({"pool/d1_stage7"}))
+        original = self.publications.read(day, "stage", "STAGE_1445_1500", publication_id=stage_publication_id)
+        cutoff = role_cutoff(day, role)
+        if (not original or original["execution_mode"] != "NATURAL"
+                or not cutoff <= timestamp(original["observed_at"], day) <= bound):
+            raise ValueError("D1_STAGE7_PINNED_NATURAL_STAGE_UNAVAILABLE")
+        return original, self._manifest(day)[role], target
+
+    def stage7_recovery_sha(self, day, stage_publication_id, *, asof, calendar) -> str:
+        """Verify every authoritative minute member without publishing or acquiring."""
+        day, bound = trade_date(day), aware_timestamp(asof.isoformat())
+        original, binding, _ = self._stage7_carry_scope(day, stage_publication_id, bound, calendar)
+        _, _, proof = self._stage7_input(original, binding, replay_asof(day, bound))
+        return proof["raw_receipt_sha256"]
+
     def carry_stage7(self, day: str, *, stage_publication_id: str, asof: datetime, calendar: SessionCalendar,
                      recovery_sha: str | None = None) -> dict:
         """Independently carry an exact committed Natural stage with verified minutes."""
-        day = trade_date(day)
-        role = "stage/STAGE_1445_1500"
-        require_capture_config(self.config, day, roles=frozenset({role}))
-        bound = aware_timestamp(asof.isoformat())
-        target = next_market_session_binding(day, "A", calendar)["target_date"]
-        if bound >= datetime.fromisoformat(f"{target}T09:25:00+08:00"):
-            raise ValueError("D1_STAGE7_CARRY_TARGET_FREEZE_PASSED")
+        day, bound = trade_date(day), aware_timestamp(asof.isoformat())
         with self.publications.transaction() as commit:
-            original = self.publications.read(day, "stage", "STAGE_1445_1500", publication_id=stage_publication_id)
-            cutoff = role_cutoff(day, role)
-            if (not original or original["execution_mode"] != "NATURAL"
-                    or not cutoff <= timestamp(original["observed_at"], day) <= bound):
-                raise ValueError("D1_STAGE7_PINNED_NATURAL_STAGE_UNAVAILABLE")
-            binding = self._manifest(day)[role]
+            original, binding, target = self._stage7_carry_scope(day, stage_publication_id, bound, calendar)
             carry = self._prepare_next_stage7(original, binding, replay_asof(day, bound), calendar=calendar,
                                                available_at=bound, recovery_sha=recovery_sha)
             if carry["execution_mode"] != PREPARED_MODE or carry["payload"].get("stage_publication_id") != stage_publication_id:
@@ -1712,6 +1801,8 @@ class WorkflowOwner:
                                           ("kind", "slot", "run_id", "publication_id", "input_sha256")})
                 if role == WORKBENCH_ROLE and record["payload"]["status"] == "PARTIAL":
                     gaps[role] = ",".join(record["payload"]["cannot_confirm"]) or "WORKBENCH_PARTIAL"
+                if kind == "research" and record["payload"]["status"] == "PARTIAL":
+                    gaps[role] = "NATIVE_HOURLY_ARCHIVE_PARTIAL"
             except DisplayReadbackFailure:
                 # Abort the transaction, including its staged pointer update.
                 raise

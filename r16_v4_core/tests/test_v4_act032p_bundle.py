@@ -210,7 +210,7 @@ def test_bundle_recurring_plist_and_controlled_admitted_owner(tmp_path, bundle_i
     assert receipt["history_calls_basis"] == "DENY_POLICY_NOT_A_RUNTIME_COUNT"
     assert type(receipt["external_io_evidence"]["launcher_python_audit_denials"]) is int
     assert receipt["external_io_evidence"]["runtime_telemetry"]["futu_history_calls"] is None
-    assert row["status"] == "DONE", row
+    assert row["status"] == "PARTIAL", row
     assert row["refs"][0].startswith("native:research/2200:")
     assert (home / "logs" / "plan_ledger" / day / "plan.json").is_file()
     assert not (workspace / "plan_natural_admitted_home").exists()
@@ -276,7 +276,7 @@ def test_sealed_scratch_api_reads_publication_from_the_plan_home(tmp_path, bundl
                           text=True, timeout=12)
     assert tick.returncode == 0, tick.stderr
     row = json.loads(tick.stdout)["events"][f"{day}/fixed:2200:hourly_research"]
-    assert row["status"] == "DONE" and row["refs"][0].startswith("native:research/2200:")
+    assert row["status"] == "PARTIAL" and row["refs"][0].startswith("native:research/2200:")
 
     def request(method, path):
         connection = HTTPConnection("127.0.0.1", port, timeout=3)

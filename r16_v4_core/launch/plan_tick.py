@@ -671,6 +671,8 @@ def main() -> None:
     owners = {task: (lambda context: TaskResult("DONE", (f"dry-run:{context.event_key}",)))
               for task in scenario.get("simulate_tasks", ())}
     origin = "CANDIDATE_DRY_RUN"
+    recovery_resolver = None
+    committed_resolver = None
     clock = lambda: selected_clock or datetime.now(ZoneInfo("Asia/Shanghai"))
     resolver = lambda *_: SourceDecision("READY", "CANDIDATE_FIXTURE")
     ledger = PlanLedger(root / STATE_DIR, origin=origin)
@@ -685,6 +687,8 @@ def main() -> None:
         require_capture_config(config, beijing_time(clock()).date().isoformat(), roles=frozenset())
         ledger = PlanLedger(config.logs_dir / "plan_ledger", origin=origin)
         bindings = NativePlanOwners(config, calendar=calendar_store, clock=clock, ledger=ledger)
+        recovery_resolver = bindings.resolve_recovery
+        committed_resolver = bindings.resolve_committed
         owners, resolver = _bind_preopen_gate(
             bindings, logs=config.logs_dir, ledger=ledger, release=release, seal=seal, commit=commit, natural=natural,
         )
@@ -692,6 +696,8 @@ def main() -> None:
         ledger, clock=clock,
         release_sha256=seal, resolve_source=resolver,
         owners=owners, event_source=CalendarPlanEvents(calendar_store) if calendar_store is not None else None,
+        recovery_resolver=recovery_resolver,
+        committed_resolver=committed_resolver,
     )
     def report(outcome):
         print(json.dumps({**outcome, **_SAFE, "origin": origin,
