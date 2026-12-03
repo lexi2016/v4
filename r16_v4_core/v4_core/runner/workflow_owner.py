@@ -1474,7 +1474,7 @@ class WorkflowOwner:
         return None, []
 
     def publish_overnight_checkpoint(self, day, slot, *, asof, scheduled_for, run_id, calendar, verified_us=(),
-                                     refreshed_d1=None):
+                                     us_close=None, refreshed_d1=None):
         """Publish cutoff-bound references to native evidence already produced by its owner."""
         day = trade_date(day)
         moment, cutoff = timestamp(asof.isoformat(), day), timestamp(scheduled_for.isoformat(), day)
@@ -1518,10 +1518,16 @@ class WorkflowOwner:
                         gaps.append("OVERNIGHT_INDUSTRY_SCOPE_SAME_ISSUER_ONLY")
                     else:
                         gaps.append("OVERNIGHT_ATTRIBUTED_BUSINESS_MAPPING_UNBOUND")
-                elif verified_us:
-                    refs["verified_us"] = list(verified_us)
                 else:
-                    gaps.append("OVERNIGHT_COMPLETED_US_SESSION_CONTEXT_UNBOUND")
+                    if verified_us:
+                        refs["verified_us"] = list(verified_us)
+                    if us_close is None:
+                        gaps.append("OVERNIGHT_COMPLETED_US_SESSION_CONTEXT_UNBOUND")
+                    else:
+                        if us_close["us_close_refs"] != refs.get("verified_us"):
+                            raise ValueError("NATIVE_OVERNIGHT_US_CLOSE_REFERENCE_MISMATCH")
+                        for key in ("us_close_benchmarks", "source_session", "us_close_refs"):
+                            evidence[key] = us_close[key]
 
             if not refs and not any(evidence.values()):
                 raise ValueError("NATIVE_OVERNIGHT_NO_VERIFIED_EVIDENCE:" + "|".join(gaps))

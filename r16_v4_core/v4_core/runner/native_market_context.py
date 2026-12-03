@@ -84,8 +84,8 @@ def _us_benchmarks(root, day, source, now, input_artifact, *, sealed_calendar: S
         stamp = datetime.fromtimestamp(row["time"] / 1000, US_ZONE)
         value = _number(float(row["priceNominal"]), positive=True)
         previous = _number(float(row["priceLastClose"]), positive=True)
-        change = _number(float(row["changeRatio"].removesuffix("%")))
-        if stamp != closed or abs((value / previous - 1) * 100 - change) > 0.015:
+        change = float(row["changeRatio"].removesuffix("%"))
+        if not math.isfinite(change) or stamp != closed or abs((value / previous - 1) * 100 - change) > 0.015:
             raise ValueError("MARKET_CONTEXT_US_FUTU_CLOSE_MISMATCH")
         rows.append({"symbol": symbol, "status": "DATED_CLOSE", "provider": "Futunn", "value": value,
                      "previous_close": previous, "change_pct": change, "source_url": source_url,

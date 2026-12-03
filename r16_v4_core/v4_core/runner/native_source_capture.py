@@ -553,13 +553,14 @@ def _verify_timed_context(root, day, role, packet, digest, scheduled, cutoff, ca
             {"path": f"/native_inputs/{day}/staged/{digest}.json", "sha256": digest}, sealed_calendar=calendar)
         if any(aware_timestamp(row["read_at"]) < scheduled for row in verified["rows"]):
             raise ValueError("TIMED_CONTEXT_US_SOURCE_CAPTURE_PRECEDES_WINDOW")
-    else:
-        if packet.get("source_session") != day or set(packet["asia"]) != set(_ASIA_OPEN_SYMBOLS):
-            raise ValueError("TIMED_CONTEXT_JP_KR_SOURCE_UNBOUND")
-        rows = [_asia_quote(root, day, symbol, packet["asia"][symbol], captured) for symbol in _ASIA_OPEN_SYMBOLS]
-        times = [aware_timestamp(row["source_asof"]) for row in rows]
-        if min(times) < scheduled or max(times) != aware_timestamp(packet.get("source_timestamp")):
-            raise ValueError("TIMED_CONTEXT_JP_KR_SESSION_QUOTE_UNBOUND")
+        return verified
+    if packet.get("source_session") != day or set(packet["asia"]) != set(_ASIA_OPEN_SYMBOLS):
+        raise ValueError("TIMED_CONTEXT_JP_KR_SOURCE_UNBOUND")
+    rows = [_asia_quote(root, day, symbol, packet["asia"][symbol], captured) for symbol in _ASIA_OPEN_SYMBOLS]
+    times = [aware_timestamp(row["source_asof"]) for row in rows]
+    if min(times) < scheduled or max(times) != aware_timestamp(packet.get("source_timestamp")):
+        raise ValueError("TIMED_CONTEXT_JP_KR_SESSION_QUOTE_UNBOUND")
+    return None
 
 
 def capture_timed_context(home: Path, role: str, scheduled: datetime, *, calendar: SessionCalendar,
@@ -606,9 +607,8 @@ def capture_timed_context(home: Path, role: str, scheduled: datetime, *, calenda
     return stage_sources(home, day, {role: raw})
 
 
-def timed_context_ref(home: Path, role: str, scheduled: datetime, cutoff: datetime, *, calendar: SessionCalendar,
-                      expected: str | None = None) -> str | None:
-    """Resolve the exact staged owner packet, or revalidate an already bound ref."""
+def _resolve_timed_context(home: Path, role: str, scheduled: datetime, cutoff: datetime, *, calendar: SessionCalendar,
+                           expected: str | None) -> tuple[str, dict | None] | None:
     day = scheduled.date().isoformat()
     require_capture_home(home, day, roles=frozenset({role}))
     root = home / "data" / "native_inputs" / day / "staged"
@@ -648,8 +648,25 @@ def timed_context_ref(home: Path, role: str, scheduled: datetime, cutoff: dateti
     reference = f"{prefix}{pins[0]}:{digest}"
     if expected is not None and reference != expected:
         raise ValueError("TIMED_CONTEXT_REFERENCE_UNBOUND")
-    _verify_timed_context(root, day, role, json.loads(members[role]), digest, scheduled, cutoff, calendar)
-    return reference
+    packet = json.loads(members[role])
+    benchmarks = _verify_timed_context(root, day, role, packet, digest, scheduled, cutoff, calendar)
+    evidence = ({"us_close_benchmarks": benchmarks, "source_session": packet["source_session"],
+                 "us_close_refs": [reference]} if benchmarks is not None else None)
+    return reference, evidence
+
+
+def timed_context_ref(home: Path, role: str, scheduled: datetime, cutoff: datetime, *, calendar: SessionCalendar,
+                      expected: str | None = None) -> str | None:
+    """Resolve the exact staged owner packet, or revalidate an already bound ref."""
+    resolved = _resolve_timed_context(home, role, scheduled, cutoff, calendar=calendar, expected=expected)
+    return resolved[0] if resolved is not None else None
+
+
+def timed_us_close_evidence(home: Path, scheduled: datetime, cutoff: datetime, *, calendar: SessionCalendar,
+                            expected: str) -> dict | None:
+    """Project benchmark evidence from an exact, already bound timed US archive."""
+    resolved = _resolve_timed_context(home, US_CLOSE_ROLE, scheduled, cutoff, calendar=calendar, expected=expected)
+    return resolved[1] if resolved is not None else None
 
 
 def capture_market_context(day: str, *, home: Path, clock=_now, fetch=_fetch_bytes,

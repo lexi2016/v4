@@ -6,7 +6,7 @@ import runpy
 
 import pytest
 
-from test_v4_act032p_session_calendar import pinned_calendar
+from test_v4_act032p_session_calendar import native_calendar, pinned_calendar
 
 from v4_core.config import V4Config
 from v4_core.contracts.session_calendar import SessionCalendar, US_CALENDAR_URL
@@ -125,34 +125,70 @@ def test_source_wrapper_requires_the_signed_slots_and_exact_exchange_clock(tmp_p
     assert schedule(release, DAY, "0830", str(home), asia.replace(minute=30))[1] is None
 
 
-def test_timed_native_us_archive_is_consumed_before_0830(capture_home, pinned_calendar):
-    owner, _, times, worker = setup(capture_home, pinned_calendar)
+@pytest.mark.parametrize("mixed_ref", [False, True])
+def test_timed_native_us_archive_is_consumed_before_0830(capture_home, native_calendar, monkeypatch, mixed_ref):
+    owner, ledger, times, worker = setup(capture_home, native_calendar)
     assert worker.tick()["events"][f"{DAY}/{KEY}"]["status"] == "WAITING_INPUT"
     times[0] += timedelta(seconds=18)
-    close = pinned_calendar.session("US", SESSION).close_at
-    calls = []
+    close = native_calendar.session("US", SESSION).close_at
+    originals = {}
 
     def fetch(url, cap, *, allowed):
         code = url.rsplit("/", 1)[1].removesuffix("-US")
         assert (cap, allowed) == (1_200_000, {"www.futunn.com"})
-        calls.append(code)
         stock = {"marketLabel": "US", "stockCode": code}
+        change = {".DJI": 1, ".SPX": 2, ".IXIC": -3}[code]
         row = {**stock, "time": int(close.timestamp() * 1_000),
-               "priceNominal": "101", "priceLastClose": "100", "changeRatio": "1.00%"}
-        return "已收盘 window.__INITIAL_STATE__=".encode() + json_bytes(
+               "priceNominal": str(100 + change), "priceLastClose": "100", "changeRatio": f"{change:.2f}%"}
+        originals[code] = "已收盘 window.__INITIAL_STATE__=".encode() + json_bytes(
             {"stock_info": stock, "index_quote": {"indexQuotes": [row]}})
+        return originals[code]
 
-    staged = capture_timed_context(capture_home, US_CLOSE_ROLE, START, calendar=pinned_calendar,
+    staged = capture_timed_context(capture_home, US_CLOSE_ROLE, START, calendar=native_calendar,
                                    clock=lambda: times[0], fetch=fetch)
-    assert calls == [".DJI", ".SPX", ".IXIC"]
+    assert list(originals) == [".DJI", ".SPX", ".IXIC"]
     ref = f"staged:{US_CLOSE_ROLE}:{DAY}:{staged['pin']}:{staged['sources'][US_CLOSE_ROLE]}"
     result = worker.tick()["events"][f"{DAY}/{KEY}"]
     assert (result["status"], result["refs"]) == ("DONE", [ref])
     assert owner.publications.read(DAY, KIND, CONTEXT_SLOT) is None
+    if mixed_ref:
+        times[0] += timedelta(seconds=7)
+        later_archive = capture_timed_context(capture_home, US_CLOSE_ROLE, START, calendar=native_calendar,
+                                              clock=lambda: times[0], fetch=fetch)
+        wrong_member = later_archive["sources"][US_CLOSE_ROLE]
+        assert wrong_member != staged["sources"][US_CLOSE_ROLE]
+        read = ledger.read
+
+        def mix_attempt_members(day):
+            document = read(day)
+            if day == DAY:
+                document["events"][KEY]["attempts"][-1]["refs"] = [f"{ref.rsplit(':', 1)[0]}:{wrong_member}"]
+            return document
+
+        monkeypatch.setattr(ledger, "read", mix_attempt_members)
+
     times[0] = datetime.fromisoformat(f"{DAY}T06:30:00+08:00")
-    worker.tick()
+    event = worker.tick()["events"][f"{DAY}/fixed:0630:preopen_cross_check"]
     summary = owner.publications.read(DAY, "preopen", "0630")
-    assert summary["payload"]["refs"]["verified_us"] == [ref]
+    reason = "OVERNIGHT_COMPLETED_US_SESSION_CONTEXT_UNBOUND"
+    if mixed_ref:
+        assert summary is None and event["status"] == "FAILED"
+        assert event["reason"].startswith("VALUE_ERROR:NATIVE_OVERNIGHT_NO_VERIFIED_EVIDENCE:")
+        return
+
+    assert summary["execution_mode"] == "NATURAL"
+    payload = summary["payload"]
+    assert payload["refs"]["verified_us"] == payload["us_close_refs"] == [ref]
+    assert payload["source_session"] == SESSION and reason not in payload["cannot_confirm"]
+    benchmarks = payload["us_close_benchmarks"]
+    assert benchmarks["us_session_date"] == SESSION.replace("-", "")
+    assert benchmarks["observation_date"] == DAY
+    assert benchmarks["calendar_ref"]["sha256"] == payload["calendar_sha256"] == native_calendar.sha256
+    assert benchmarks["raw_ref"]["sha256"] == staged["sources"][US_CLOSE_ROLE]
+    assert [(row["symbol"], row["value"], row["change_pct"], row["raw_sha256"]) for row in benchmarks["rows"]] == [
+        (code, 100 + change, change, digest(originals[code]))
+        for code, change in ((".DJI", 1), (".SPX", 2), (".IXIC", -3))
+    ]
 
 
 def test_us_due_waits_for_actual_bound_source_and_only_verifies_read_only(capture_home, pinned_calendar):
@@ -168,6 +204,12 @@ def test_us_due_waits_for_actual_bound_source_and_only_verifies_read_only(captur
     assert confirmed["refs"] == [f"native:workbench/market-context:{DAY}:{record['publication_id']}",
                                  f"native:composite:{head}"]
     assert owner.publications.manifests.active().publication_id == head
+    times[0] = datetime.fromisoformat(f"{DAY}T06:30:00+08:00")
+    worker.tick()
+    payload = owner.publications.read(DAY, "preopen", "0630")["payload"]
+    assert payload["refs"]["verified_us"] == confirmed["refs"]
+    assert not {"us_close_benchmarks", "source_session", "us_close_refs"} & payload.keys()
+    assert "OVERNIGHT_COMPLETED_US_SESSION_CONTEXT_UNBOUND" in payload["cannot_confirm"]
 
 
 def test_us_0830_context_requires_independently_pinned_recovery(capture_home, pinned_calendar):

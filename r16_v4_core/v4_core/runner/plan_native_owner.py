@@ -18,7 +18,9 @@ from v4_core.runner.native_capture import (
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.native_d1 import PREPARED_MODE, available_adjacent_sessions
 from v4_core.runner.native_market_context import _asia_quote, _us_benchmarks
-from v4_core.runner.native_source_capture import ASIA_OPEN_ROLE, US_CLOSE_ROLE, timed_context_ref
+from v4_core.runner.native_source_capture import (
+    ASIA_OPEN_ROLE, US_CLOSE_ROLE, timed_context_ref, timed_us_close_evidence,
+)
 from v4_core.runner.plan import CLAIM_WINDOW, SessionScope, beijing_time
 from v4_core.runner.plan_dispatch import SourceDecision, TaskContext, TaskResult
 from v4_core.runner.plan_dynamic_events import US_CLOSE_BUFFER
@@ -915,47 +917,49 @@ class NativePlanOwners:
             return TaskResult("FAILED", reason=bounded_error_reason(exc))
         return TaskResult("DONE" if outcome["status"] == "READY" else "PARTIAL", refs)
 
-    def _overnight_us_refs(self, cutoff, publications):
+    def _overnight_us_evidence(self, cutoff, publications) -> tuple[tuple[str, ...], dict | None]:
         if self.ledger is None:
-            return ()
+            return (), None
         session = self.calendar.latest_completed("US", cutoff)
         due = beijing_time(session.close_at + US_CLOSE_BUFFER)
         if due > cutoff:
-            return ()
+            return (), None
         day = due.date().isoformat()
         key = f"dynamic:us_close_verification:nyse-{session.date}"
         try:
             row = self.ledger.read(day)["events"][key]
         except (PlanConflict, KeyError):
-            return ()
+            return (), None
         if row["state"] != "DONE" or not row["attempts"]:
-            return ()
+            return (), None
         attempt = row["attempts"][-1]
         scope = [{"market": "US", "source_session": session.date, "observation_date": session.date}]
         if (attempt.get("status") != "DONE" or attempt.get("session_scopes") != scope
                 or aware_timestamp(attempt["completed_at"]) > cutoff
                 or row["spec"].get("condition_ref") != f"nyse-calendar:{self.calendar.sha256}:{session.date}"):
-            return ()
+            return (), None
         refs = tuple(attempt["refs"])
         if len(refs) == 1 and refs[0].startswith(f"staged:{US_CLOSE_ROLE}:{day}:"):
             if attempt["execution_mode"] != "NATURAL":
-                return ()
+                return (), None
             try:
-                retained = timed_context_ref(self.config.base_dir, US_CLOSE_ROLE, due,
+                evidence = timed_us_close_evidence(self.config.base_dir, due,
                     aware_timestamp(attempt["completed_at"]), expected=refs[0], calendar=self.calendar)
             except (AttributeError, KeyError, OSError, TypeError, ValueError):
-                return ()
-            return (retained,) if retained else ()
+                return (), None
+            return (refs, evidence) if evidence is not None else ((), None)
         prefixes = (f"native:workbench/{CONTEXT_SLOT}:{day}:", "native:composite:")
         if len(refs) != len(prefixes) or not all(ref.startswith(prefix)
                 and SHA256.fullmatch(ref.removeprefix(prefix)) for ref, prefix in zip(refs, prefixes)):
-            return ()
+            return (), None
         try:
             snapshot = publications.manifests.resolve(refs[1].removeprefix(prefixes[1]))
             source = publications.read_pinned(snapshot, day, KIND, CONTEXT_SLOT)
         except (OSError, ValueError):
-            return ()
-        return refs if source and source["publication_id"] == refs[0].removeprefix(prefixes[0]) else ()
+            return (), None
+        if not source or source["publication_id"] != refs[0].removeprefix(prefixes[0]):
+            return (), None
+        return refs, None
 
     def overnight_checkpoint(self, context: TaskContext) -> TaskResult:
         slot = _OVERNIGHT_SLOTS.get(context.task)
@@ -964,10 +968,11 @@ class NativePlanOwners:
         try:
             owner = self.owner_factory(self.config)
             refreshed, staged = self._refresh_preopen_d1(owner, context)
-            verified = self._overnight_us_refs(context.scheduled_for, owner.publications) if slot == "0630" else ()
+            verified, us_close = (self._overnight_us_evidence(context.scheduled_for, owner.publications)
+                                  if slot == "0630" else ((), None))
             outcome = owner.publish_overnight_checkpoint(context.execution_date, slot, asof=self.clock(),
                 scheduled_for=context.scheduled_for, run_id=context.attempt_id, calendar=self.calendar,
-                verified_us=verified, refreshed_d1=refreshed)
+                verified_us=verified, us_close=us_close, refreshed_d1=refreshed)
             refs = (*self._refs(outcome, f"preopen/{slot}:{context.execution_date}", mode="NATURAL"), *staged)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             return TaskResult("FAILED", reason=bounded_error_reason(exc))
