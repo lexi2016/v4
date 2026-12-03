@@ -5,18 +5,22 @@ from datetime import date as dt_date
 from hashlib import sha256
 import json
 import math
+import re
 import uuid
 from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, HTTPException, Query
+from starlette.responses import JSONResponse, Response
 
 from v4_core.api.mapping_catalog import native_mapping_catalog
+from v4_core.api.wechat_stage_a import STAGE_A_SLOT, open_stage_a_archive
 from v4_core.api.workflows import manager_envelope, stock_symbol, workflow_reads
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.contracts.http_v1 import us_mapping_row_id_v1
 from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, shanghai_request_date
+from v4_core.decoupled.wechat_archive import ArchiveError
 from v4_core.strategies.manager_us.common import membership
 from v4_core.read_models.research_projections import CARD_LIMIT, machine_cards_v1, string_list, unavailable_stock_clues_v1
 from v4_core.storage.db import V4Store, normalize_compact_date, normalize_iso_date, normalize_symbol
@@ -26,6 +30,8 @@ _CLUE_SOURCE_LIMIT = 500
 _TITLE_LIMIT = 5
 _CONFIRM_REASONS = {"CODE", "CONTEXT", "COHERENCE"}
 _NO_SIDE_EFFECTS = {"production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
+_WECHAT_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+_WECHAT_ARTIFACT = re.compile(r"(?:report|coverage|mentions|unmapped|summary|source_[A-Z0-9_]+)\Z")
 
 
 def _evidence_date(value: Any) -> str | None:
@@ -181,7 +187,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
 
     def available_research_dates(snapshot, *, through, hourly=False):
         return sorted({d for key in snapshot.references for d, kind, slot in (key.split("/"),)
-                       if kind == "research" and (not hourly or slot != "day")
+                       if kind == "research" and slot != STAGE_A_SLOT and (not hourly or slot != "day")
                        and (through is None or d <= through)}, reverse=True)
 
     def exact_research(day, publication_id):
@@ -227,6 +233,20 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         raise HTTPException(404, {"code": "BOUND_WECHAT_STAGE_A_ARCHIVE_UNAVAILABLE",
                                   "record_id": record_id, "artifact_id": artifact_id,
                                   **({"publication_id": snapshot.publication_id} if snapshot else {})})
+
+    def wechat_archive_call(snapshot, method, *args, **kwargs):
+        try:
+            archive = open_stage_a_archive(publication_index, snapshot)
+            return getattr(archive, method)(*args, **kwargs) if archive is not None else None
+        except ArchiveError as exc:
+            raise HTTPException(exc.status_code, {"code": exc.code, "publication_id": snapshot.publication_id},
+                                headers=_WECHAT_HEADERS) from exc
+
+    def wechat_archive_response(snapshot, value, *, date=None):
+        if date is not None and "query" in value:
+            value = {**value, "query": {**value["query"], "date": date}}
+        return JSONResponse({**value, "publication_id": snapshot.publication_id,
+                            "archive_scope": "BOUND_ORIGINAL_RECORDS"}, headers=_WECHAT_HEADERS)
 
     # --- Baimao observations (2) ---
 
@@ -889,7 +909,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
                     origin = "CANNOT_CONFIRM"
                 return {**payload, **metadata, "execution_origin": origin,
                         "endpoint_mode": mode, "requested_date": compact if mode == "EXACT" else None,
-                        "resolved_date": compact, "archive_date": compact,
+                        "resolved_date": compact, "archive_date": compact, "is_full_day": True, "loading_complete": True,
                         "source_publication_id": record["publication_id"], "source_input_sha256": record["input_sha256"],
                         "source_execution_mode": record["execution_mode"], "source_observed_at": record["observed_at"],
                         "source_executed_at": record.get("executed_at")}
@@ -902,7 +922,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
                 "archive_date": compact, "requested_date": compact if mode == "EXACT" else None, "resolved_date": None,
                 "source_publication_id": None, "source_input_sha256": None, "source_execution_mode": None,
                 "source_observed_at": None, "source_executed_at": None,
-                "is_full_day": True, "expected_slots": slots,
+                "is_full_day": True, "loading_complete": True, "expected_slots": slots,
                 "coverage": {"complete": False, "expected_slots": len(slots), "ready_slots": 0,
                              "missing_slots": slots, "slot_matrix": []},
                 "counts": dict.fromkeys(("raw_rows", "evidence_rows", "excluded_rows", "mention_pairs", "urls",
@@ -958,7 +978,8 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
                 day = dates[0] if dates else None
             kind_prefix = f"{day}/research/"
             chosen = slot or max((key.split("/")[2] for key in snapshot.references
-                                  if key.startswith(kind_prefix) and not key.endswith("/day")), default=None)
+                                  if key.startswith(kind_prefix) and key.split("/")[2] in HOURLY_RESEARCH_SLOTS),
+                                 default=None)
             try:
                 record = (publication_index.native.read_pinned(snapshot, day, "research", chosen)
                           if day and chosen else None)
@@ -1191,16 +1212,21 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
     def get_wechat_materials(
         date: str | None = Query(default=None),
         date_basis: str | None = Query(default=None),
-        q: str | None = Query(default=None),
-        cursor: str | None = Query(default=None),
+        q: str | None = Query(default=None, max_length=500),
+        cursor: str | None = Query(default=None, max_length=4000),
         limit: int = Query(default=50),
         publication_id: str | None = None,
     ):
         snapshot = snapshot_for_read(publication_id)
         basis = date_basis or "article"
-        if date is not None:
-            request_day(date)
-        if basis not in {"article", "received"} or not 1 <= limit <= 200 or cursor is not None:
+        compact = request_day(date).replace("-", "") if date is not None else None
+        if basis not in {"article", "received"} or not 1 <= limit <= 200:
+            raise HTTPException(422, "WECHAT_STAGE_A_QUERY_UNAVAILABLE")
+        value = wechat_archive_call(snapshot, "list_materials", date=compact, date_basis=basis,
+                                    q=q or "", cursor=cursor, limit=limit)
+        if value is not None:
+            return wechat_archive_response(snapshot, value, date=date)
+        if cursor is not None:
             raise HTTPException(422, "WECHAT_STAGE_A_QUERY_UNAVAILABLE")
         return {"schema_version": "v4.wechat_materials.stage_a.v1", "status": "NOT_INDEXED",
                 **({"publication_id": snapshot.publication_id} if snapshot else {}),
@@ -1215,16 +1241,21 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         date: str | None = Query(default=None),
         date_basis: str | None = Query(default=None),
         market: str | None = Query(default=None),
-        q: str | None = Query(default=None),
-        cursor: str | None = Query(default=None),
+        q: str | None = Query(default=None, max_length=500),
+        cursor: str | None = Query(default=None, max_length=4000),
         limit: int = Query(default=50),
         publication_id: str | None = None,
     ):
         snapshot = snapshot_for_read(publication_id)
-        if cursor is not None or date_basis not in {None, "article"} or not 1 <= limit <= 200:
+        if date_basis not in {None, "article"} or not 1 <= limit <= 200:
             raise HTTPException(422, "WECHAT_MENTIONS_STAGE_A_QUERY_UNAVAILABLE")
-        if date is not None:
-            request_day(date)
+        compact = request_day(date).replace("-", "") if date is not None else None
+        value = wechat_archive_call(snapshot, "list_mentions", date=compact, market=market, q=q or "", cursor=cursor,
+                                    limit=limit)
+        if value is not None:
+            return wechat_archive_response(snapshot, value, date=date)
+        if cursor is not None:
+            raise HTTPException(422, "WECHAT_MENTIONS_STAGE_A_QUERY_UNAVAILABLE")
         if native:
             # SQLite material summaries do not bind an original mentions.csv archive.
             return {
@@ -1244,23 +1275,43 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
 
     @router.get("/research/wechat/materials/{record_id}")
     def get_wechat_material_detail(record_id: str, publication_id: str | None = None):
-        wechat_record_missing(snapshot_for_read(publication_id), record_id)
+        snapshot = snapshot_for_read(publication_id)
+        if (value := wechat_archive_call(snapshot, "detail", record_id)) is not None:
+            return wechat_archive_response(snapshot, value)
+        wechat_record_missing(snapshot, record_id)
 
     @router.get("/research/wechat/materials/{record_id}/artifacts/{artifact_id}")
     def get_wechat_material_artifact(record_id: str, artifact_id: str, publication_id: str | None = None):
-        wechat_record_missing(snapshot_for_read(publication_id), record_id, artifact_id)
+        snapshot = snapshot_for_read(publication_id)
+        if not _WECHAT_ARTIFACT.fullmatch(artifact_id):
+            raise HTTPException(422, "WECHAT_ARTIFACT_ID_INVALID")
+        if (value := wechat_archive_call(snapshot, "artifact", record_id, artifact_id)) is not None:
+            content, name, mime = value
+            return Response(content, media_type=mime, headers={
+                **_WECHAT_HEADERS, "Content-Disposition": f'attachment; filename="{name}"',
+                "Content-Security-Policy": "sandbox; default-src 'none'; frame-ancestors 'none'",
+                "X-V4-Publication-Id": snapshot.publication_id,
+            })
+        wechat_record_missing(snapshot, record_id, artifact_id)
 
     @router.get("/research/wechat/materials/{record_id}/mentions")
     def get_wechat_material_record_mentions(
         record_id: str,
         market: str | None = Query(default=None),
-        q: str | None = Query(default=None),
-        cursor: str | None = Query(default=None),
+        q: str | None = Query(default=None, max_length=500),
+        cursor: str | None = Query(default=None, max_length=4000),
         limit: int = Query(default=50),
         publication_id: str | None = None,
     ):
-        if cursor is not None or not 1 <= limit <= 200:
+        snapshot = snapshot_for_read(publication_id)
+        if not 1 <= limit <= 200:
             raise HTTPException(422, "WECHAT_MENTIONS_STAGE_A_QUERY_UNAVAILABLE")
-        wechat_record_missing(snapshot_for_read(publication_id), record_id)
+        value = wechat_archive_call(snapshot, "list_mentions", record_id=record_id,
+                                    market=market, q=q or "", cursor=cursor, limit=limit)
+        if value is not None:
+            return wechat_archive_response(snapshot, value)
+        if cursor is not None:
+            raise HTTPException(422, "WECHAT_MENTIONS_STAGE_A_QUERY_UNAVAILABLE")
+        wechat_record_missing(snapshot, record_id)
 
     return router

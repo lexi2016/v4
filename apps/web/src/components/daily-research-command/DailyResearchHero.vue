@@ -122,6 +122,7 @@ function statusLabel(state: DailyResearchCommandState) {
       <div class="daily-research-command__origin-strip" aria-label="execution origin">
         <span class="daily-research-command__origin-label">execution_origin</span>
         <span class="daily-research-command__origin-tag">execution_origin={{ origin }}</span>
+        <span v-if="payload?.source_execution_mode" class="daily-research-command__origin-tag">source_execution_mode={{ payload.source_execution_mode }}</span>
       </div>
       <div class="daily-research-command__safety-strip" aria-label="research safety flags">
         <span

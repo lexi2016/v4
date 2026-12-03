@@ -397,6 +397,33 @@ describe("DailyResearchCommandView", () => {
     expect(screen.queryByText("execution_origin=MANUAL_RECOVERY")).toBeNull();
   });
 
+  it("renders exact partial archived evidence with separate unknown origin and BACKFILL provenance", async () => {
+    window.history.replaceState({}, "", "/daily-research-command/?date=20260824");
+    vi.stubGlobal("fetch", vi.fn(async () => response({
+      ...readyWithGap, execution_origin: "CANNOT_CONFIRM", source_execution_mode: "BACKFILL",
+    })));
+
+    render(DailyResearchCommandView);
+
+    expect(await screen.findByText("READY_WITH_DECLARED_GAPS")).toBeTruthy();
+    expect(screen.getByText("execution_origin=CANNOT_CONFIRM")).toBeTruthy();
+    expect(screen.getByText("source_execution_mode=BACKFILL")).toBeTruthy();
+    expect(screen.queryByText("REJECTED")).toBeNull();
+  });
+
+  it("accepts a native missing archive with an explicitly unknown provenance", async () => {
+    window.history.replaceState({}, "", "/daily-research-command/?date=20260823");
+    vi.stubGlobal("fetch", vi.fn(async () => response({
+      ...notMaterialized, execution_origin: "CANNOT_CONFIRM", source_execution_mode: null,
+    })));
+
+    const { container } = render(DailyResearchCommandView);
+
+    await waitFor(() => expect(container.querySelector("main")?.getAttribute("data-state")).toBe("NOT_MATERIALIZED"));
+    expect(screen.getByText("execution_origin=CANNOT_CONFIRM")).toBeTruthy();
+    expect(screen.getByText("RESEARCH_DAY_PRODUCT_NOT_MATERIALIZED:20260823")).toBeTruthy();
+  });
+
   it.each([
     ["RESEARCH_ONLY", undefined],
     ["RESEARCH_ONLY", false],

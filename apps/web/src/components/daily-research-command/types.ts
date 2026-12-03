@@ -32,6 +32,7 @@ export const DAILY_RESEARCH_ORIGINS = [
   "NATURAL",
   "AUTO_RETRY",
   "MANUAL_RECOVERY",
+  "CANNOT_CONFIRM",
 ] as const;
 
 export type DailyResearchOrigin = (typeof DAILY_RESEARCH_ORIGINS)[number];
@@ -63,7 +64,6 @@ export type DailyResearchHourlyDiagnostic = Pick<
 >;
 
 export type DailyResearchPayload = ResearchDayProduct & {
-  execution_origin?: "NATURAL" | "AUTO_RETRY" | "MANUAL_RECOVERY";
   alerts?: DailyResearchAlert[];
   hourly_latest?: DailyResearchHourlyDiagnostic;
   requested_date?: string | null;

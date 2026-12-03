@@ -163,6 +163,11 @@ export type ResearchDayProduct = {
   resolved_date?: string | null;
   is_full_day?: boolean;
   loading_complete?: true;
+  source_publication_id?: string | null;
+  source_input_sha256?: string | null;
+  source_execution_mode?: "NATURAL" | "BACKFILL" | "RECOVERY" | null;
+  source_observed_at?: string | null;
+  source_executed_at?: string | null;
   write_policy: "read_only";
   recommendation_status: "RESEARCH_ONLY";
   expected_slots: string[];

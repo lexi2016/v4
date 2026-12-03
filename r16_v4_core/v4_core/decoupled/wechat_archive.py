@@ -542,9 +542,26 @@ def make_snapshot(receipt: dict, refs: dict, *, receipt_sha: str, indexed_at: st
 
 
 class WechatResearchArchive:
-    def __init__(self, archive_root: Path | str | None, index_root: Path | str):
+    def __init__(self, archive_root: Path | str | None, index_root: Path | str, *,
+                 pinned_records: dict[str, str] | None = None, source_archive_root_sha256: str | None = None,
+                 publication_id: str | None = None):
         self.archive_root = Path(archive_root).expanduser().absolute() if archive_root else None
         self.index_root = Path(index_root).expanduser().absolute()
+        self.pinned_records = dict(pinned_records) if pinned_records is not None else None
+        self.source_archive_root_sha256 = source_archive_root_sha256
+        self.publication_id = _sha(publication_id) if publication_id is not None else None
+        if self.pinned_records is not None:
+            _sha(source_archive_root_sha256)
+            if len(self.pinned_records) > MAX_RECORDS:
+                raise ArchiveError('INDEX_LIMIT_EXCEEDED', 503)
+            for record_id, record_sha in self.pinned_records.items():
+                _sha(record_id)
+                _sha(record_sha)
+
+    def _revision(self, members):
+        if self.publication_id is not None:
+            members = {"publication_id": self.publication_id, "members": members}
+        return digest(canonical(members))
 
     def require_roots(self):
         if self.archive_root is None:
@@ -597,6 +614,8 @@ class WechatResearchArchive:
 
     def _records(self) -> list[dict]:
         self.require_roots()
+        if self.pinned_records is not None:
+            return [self._record(record_id) for record_id in sorted(self.pinned_records)]
         try:
             with directory(self.index_root/'records') as fd:
                 names=sorted(os.listdir(fd))
@@ -613,14 +632,22 @@ class WechatResearchArchive:
 
     def _record(self, record_id: str) -> dict:
         if not SHA.fullmatch(record_id): raise ArchiveError('INVALID_RECORD_ID',422)
+        expected = None
+        if self.pinned_records is not None:
+            expected = self.pinned_records.get(record_id)
+            if expected is None:
+                raise ArchiveError('RECORD_NOT_FOUND', 404)
         try:
-            record=parse_json(read_bytes(self.index_root,'records/'+record_id+'.json'), 'INDEX_INVALID')
+            record=parse_json(read_bytes(self.index_root,'records/'+record_id+'.json',expected), 'INDEX_INVALID')
         except ArchiveError as exc:
             if exc.code=='SOURCE_MISSING': raise ArchiveError('RECORD_NOT_FOUND',404) from exc
             raise
+        origin = record.get('archive_root')
+        origin_matches = (origin == str(self.archive_root) if self.pinned_records is None
+                          else isinstance(origin, str) and digest(origin.encode()) == self.source_archive_root_sha256)
         if (record.get('schema_version')!=INDEX_SCHEMA or record.get('record_id')!=record_id
                 or digest(canonical(record.get('fingerprint')))!=record_id
-                or record.get('archive_root')!=str(self.archive_root)
+                or not origin_matches
                 or not isinstance(record.get('snapshot'),dict)
                 or record.get('snapshot_sha256')!=digest(canonical(record.get('snapshot')))
                 or not isinstance(record.get('receipt'),dict)
@@ -876,7 +903,7 @@ class WechatResearchArchive:
                 )).casefold()]
         revisions = [{'record_id': doc['record']['record_id'],
                       'mentions_sha256': doc['provenance'][0]['sha256']} for doc in ready]
-        revision = digest(canonical(revisions))
+        revision = self._revision(revisions)
         offset = 0
         if cursor:
             try:
@@ -927,7 +954,7 @@ class WechatResearchArchive:
               'items':[],'total':0,'returned':0,'next_cursor':None,'index_revision':None,**SAFETY}
         if self.archive_root is None: return {**base,'status':'NOT_CONFIGURED'}
         records=self._records()
-        revision=digest(canonical(records))
+        revision=self._revision(records)
         base['index_revision']=revision
         offset=0
         if cursor:
@@ -945,10 +972,14 @@ class WechatResearchArchive:
             t=card['received_at']
             return datetime.fromisoformat(t.replace('Z','+00:00')).astimezone(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%d') if t else None
         selected=[]
+        date_found = date is None
         for r in records:
             c=r['snapshot']
+            if date is not None and date_for(c) != date:
+                continue
+            date_found = True
             hay=' '.join(str(v or '') for v in [*c['article'].values(),*c['identity'].values()]).casefold()
-            if (date is None or date_for(c)==date) and query['q'].casefold() in hay:
+            if query['q'].casefold() in hay:
                 selected.append(r)
         selected.sort(key=lambda r:(datetime.fromisoformat(r['snapshot']['received_at'].replace('Z','+00:00')).timestamp()
                                     if r['snapshot']['received_at'] else float('-inf'),r['record_id']),reverse=True)
@@ -958,5 +989,8 @@ class WechatResearchArchive:
         nxt=None
         if next_offset<len(selected):
             nxt=base64.urlsafe_b64encode(canonical({'query':query,'revision':revision,'offset':next_offset})).decode().rstrip('=')
-        return {**base,'status':'READY' if records else 'NOT_INDEXED','items':items,'total':len(selected),
+        indexed = bool(records) and (self.pinned_records is None or date_found)
+        if self.pinned_records is not None and not indexed:
+            base['cannot_confirm'] = ['BOUND_ORIGINAL_RECORDS_FOR_REQUESTED_DATE_UNAVAILABLE']
+        return {**base,'status':'READY' if indexed else 'NOT_INDEXED','items':items,'total':len(selected),
                 'returned':len(items),'next_cursor':nxt}

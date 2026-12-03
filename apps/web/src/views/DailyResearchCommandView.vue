@@ -128,6 +128,13 @@ function strictWireIssues(body: Partial<DailyResearchPayload>, date: string): st
   if (!["NOT_MATERIALIZED", "CANNOT_CONFIRM"].includes(body.status ?? "") && body.resolved_date !== date) issues.push(`resolved_date=${displayWireValue(body.resolved_date)}`);
   if (body.write_policy !== "read_only") issues.push(`write_policy=${displayWireValue(body.write_policy)}`);
   if (body.recommendation_status !== "RESEARCH_ONLY") issues.push(`recommendation_status=${displayWireValue(body.recommendation_status)}`);
+  const sourceMode = body.source_execution_mode;
+  if (sourceMode != null && !["NATURAL", "BACKFILL", "RECOVERY"].includes(sourceMode)) {
+    issues.push(`source_execution_mode=${displayWireValue(sourceMode)}`);
+  }
+  if (body.execution_origin === "NATURAL" && sourceMode !== undefined && sourceMode !== "NATURAL") {
+    issues.push("execution_origin=NATURAL 未绑定自然来源");
+  }
   return [...issues, ...safetyIssues(body), ...executionOriginIssues(body).issues];
 }
 

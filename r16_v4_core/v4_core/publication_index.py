@@ -303,7 +303,7 @@ class PublicationIndex:
 
 
 def _native_research(records: dict) -> tuple[tuple | None, dict | None]:
-    records = {slot: record for slot, record in records.items() if slot != "day"}
+    records = {slot: record for slot, record in records.items() if slot not in {"day", "wechat-stage-a"}}
     if not records:
         return None, None
     articles, stocks, news, cards, gaps, slots = {}, {}, {}, {}, [], []
