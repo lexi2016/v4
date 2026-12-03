@@ -144,6 +144,10 @@ def _read_local(root: Path, relative: str, digest: str, *, suffixes: tuple[str, 
             os.close(fd)
 
 
+def d1_preparation_cutoff(day: str) -> datetime:
+    return timestamp(f"{day}T09:25:00+08:00", day)
+
+
 def validate_capture_member(item: dict, day: str, role: str, observed_before: datetime) -> dict:
     if (trade_date(item.get("trade_date")) != day or item.get("role") != role
             or item.get("capture_mode") != REAL_CAPTURE or item.get("fixture", False) is not False
@@ -154,9 +158,9 @@ def validate_capture_member(item: dict, day: str, role: str, observed_before: da
         inputs = item.get("native_d1_inputs")
         if (role != "pool/d1" or not isinstance(inputs, dict) or inputs.get("schema") != SOURCE_SCHEMA
                 or not isinstance(inputs.get("calendars"), dict) or not inputs["calendars"]
-                or item.get("pools") or observed.date().isoformat() >= day
-                or observed.date().isoformat() not in
-                    {prior_session(day, cal) for cal in inputs["calendars"].values()}):
+                or item.get("pools") or observed >= d1_preparation_cutoff(day)
+                or observed.date().isoformat() <
+                    min(prior_session(day, cal) for cal in inputs["calendars"].values())):
             raise ValueError("D1_PREPARATION_CAPTURE_SCOPE_INVALID")
     else:
         observed = timestamp(item.get("observed_at"), day)
@@ -817,8 +821,8 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
     if a_daily_retry is not None and (not staged_pin or not admit or materialize or hkex or prepare_d1
                                       or staged_roles != {WORKBENCH_ROLE}):
         raise ValueError("A_DAILY_RETRY_CAPTURE_SCOPE_INVALID")
-    if prepare_d1 and (not staged_pin or hkex or not admit or
-                       before.date().isoformat() >= day):
+    if prepare_d1 and (not staged_pin or hkex or not admit or before >= d1_preparation_cutoff(day)
+                       or (materialize and before.date().isoformat() == day)):
         raise ValueError("D1_PREPARATION_REQUIRES_PRIOR_SESSION_STAGED_POOL")
     asof = before if prepare_d1 else replay_asof(day, before)
     owner = WorkflowOwner(cfg)
@@ -855,8 +859,8 @@ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=Fals
         return result
     export_time = aware_timestamp(clock().isoformat())
     if prepare_d1:
-        if export_time.date().isoformat() != before.date().isoformat():
-            raise ValueError("D1_PREPARATION_EXECUTION_DATE_CHANGED")
+        if not before <= export_time < d1_preparation_cutoff(day):
+            raise ValueError("D1_PREPARATION_EXECUTION_WINDOW_CHANGED")
     else:
         replay_asof(day, export_time)
     assert_disk_space(cfg.base_dir, cfg.min_free_gib)

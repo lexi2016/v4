@@ -11,7 +11,8 @@ from v4_core.contracts.session_calendar import SessionCalendar
 from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, HK_DAILY_ROLE, KIND, ROLE as WORKBENCH_ROLE
 from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, timestamp
 from v4_core.runner.native_capture import (
-    bounded_error_reason, collect_native_inputs, collect_window_inputs, replay_asof, role_cutoff, window_staged_pin,
+    bounded_error_reason, collect_native_inputs, collect_window_inputs, d1_preparation_cutoff,
+    replay_asof, role_cutoff, window_staged_pin,
 )
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.native_d1 import PREPARED_MODE, available_adjacent_sessions
@@ -596,6 +597,31 @@ class NativePlanOwners:
             raise ValueError("NATIVE_PLAN_PRODUCT_COMPOSITE_PIN_UNAVAILABLE")
         return f"native:{product}:{body}", f"native:composite:{composite}"
 
+    def _admit_d1_generation(self, owner, target, cutoff):
+        role, roles = "pool/d1", frozenset({"pool/d1"})
+        staged = owner.staged_d1_source(target, asof=cutoff, calendar=self.calendar)
+        if staged is None:
+            return None, None
+        pin, expected = staged
+        intake = collect_native_inputs(self.config, target, staged_pin=pin, staged_roles=roles,
+                                       admit=True, prepare_d1=True, clock=self.clock)
+        receipt = intake.get("admission")
+        if (not isinstance(receipt, dict) or receipt.get("status") != "ADMITTED"
+                or intake.get("sources", {}).get(role, {}).get("sha256") != expected):
+            raise ValueError("NATIVE_D1_STAGED_ADMISSION_UNBOUND")
+        return pin, expected
+
+    def _refresh_preopen_d1(self, owner, context):
+        day, cutoff = context.execution_date, context.scheduled_for
+        now = beijing_time(self.clock())
+        if not cutoff <= now < cutoff + CLAIM_WINDOW:
+            raise ValueError("NATIVE_PREOPEN_D1_REFRESH_CLAIM_WINDOW_CLOSED")
+        pin, source = self._admit_d1_generation(owner, day, cutoff)
+        if pin is None:
+            return None, ()
+        outcome = owner.prepare_d1(day, asof=self.clock(), calendar=self.calendar, expected_source_sha256=source)
+        return outcome["publication_id"], (f"staged:pool/d1:{day}:{pin}:{source}",)
+
     def prepare_evening(self, context: TaskContext) -> TaskResult:
         expected = {"evening": {"1900"}, "review": {"2115"}, "d1_late_refresh": {"2200", "2300"}}.get(context.task, ())
         if (context.scheduled_for.strftime("%H%M") not in expected or not context.session_scopes
@@ -637,7 +663,7 @@ class NativePlanOwners:
 
         for target in sorted({scope.observation_date for scope in context.session_scopes}):
             try:
-                if now >= datetime.fromisoformat(f"{target}T09:25:00+08:00"):
+                if now >= d1_preparation_cutoff(target):
                     raise ValueError("NATIVE_D1_TARGET_FREEZE_PASSED")
                 role = "pool/d1"
                 roles = frozenset({role})
@@ -647,18 +673,12 @@ class NativePlanOwners:
                 if context.execution_mode == "RECOVERY" and expected_source != recovery_sha:
                     raise ValueError("NATIVE_D1_RECOVERY_SOURCE_PIN_MISMATCH")
                 if context.execution_mode == "NATURAL":
-                    staged = owner.staged_d1_source(target, source_day=day, asof=asof, calendar=self.calendar)
-                    if staged:
-                        staged_pin, expected_source = staged
-                        intake = collect_native_inputs(self.config, target, staged_pin=staged_pin, staged_roles=roles,
-                                                       admit=True, prepare_d1=True, clock=lambda: asof)
-                        receipt = intake.get("admission")
-                        if (not isinstance(receipt, dict) or receipt.get("status") != "ADMITTED"
-                                or intake.get("sources", {}).get(role, {}).get("sha256") != expected_source):
-                            raise ValueError("NATIVE_D1_STAGED_ADMISSION_UNBOUND")
+                    staged_pin, staged_source = self._admit_d1_generation(owner, target, asof)
+                    if staged_pin:
+                        expected_source = staged_source
                 if expected_source is None:
                     raise ValueError("NATIVE_D1_EXACT_STAGED_SOURCE_UNAVAILABLE")
-                outcome = owner.prepare_d1(target, asof=asof, calendar=self.calendar,
+                outcome = owner.prepare_d1(target, asof=self.clock() if staged_pin else asof, calendar=self.calendar,
                                            expected_source_sha256=expected_source)
                 refs.extend(self._refs(outcome, f"pool/d1:{target}", mode=PREPARED_MODE))
                 if staged_pin:
@@ -737,11 +757,12 @@ class NativePlanOwners:
             return TaskResult("FAILED", reason="NATIVE_PREOPEN_CHECKPOINT_PROVENANCE_INVALID")
         owner = self.owner_factory(self.config)
         try:
+            refreshed, staged = self._refresh_preopen_d1(owner, context) if slot == "0810" else (None, ())
             asia = self._preopen_asia_ref(context.execution_date, context.scheduled_for, owner.publications)
             outcome = owner.publish_preopen_checkpoint(context.execution_date, slot, asof=self.clock(),
                 scheduled_for=context.scheduled_for, run_id=context.attempt_id, calendar=self.calendar,
-                verified_asia=asia)
-            refs = self._refs(outcome, f"preopen/{slot}:{context.execution_date}", mode="NATURAL")
+                verified_asia=asia, refreshed_d1=refreshed)
+            refs = (*self._refs(outcome, f"preopen/{slot}:{context.execution_date}", mode="NATURAL"), *staged)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             return TaskResult("FAILED", reason=bounded_error_reason(exc))
         return TaskResult("DONE" if outcome["status"] == "READY" else "PARTIAL", refs)
@@ -785,11 +806,12 @@ class NativePlanOwners:
             return TaskResult("FAILED", reason="NATIVE_OVERNIGHT_CHECKPOINT_PROVENANCE_INVALID")
         try:
             owner = self.owner_factory(self.config)
+            refreshed, staged = self._refresh_preopen_d1(owner, context)
             verified = self._overnight_us_refs(context.scheduled_for, owner.publications) if slot == "0630" else ()
             outcome = owner.publish_overnight_checkpoint(context.execution_date, slot, asof=self.clock(),
                 scheduled_for=context.scheduled_for, run_id=context.attempt_id, calendar=self.calendar,
-                verified_us=verified)
-            refs = self._refs(outcome, f"preopen/{slot}:{context.execution_date}", mode="NATURAL")
+                verified_us=verified, refreshed_d1=refreshed)
+            refs = (*self._refs(outcome, f"preopen/{slot}:{context.execution_date}", mode="NATURAL"), *staged)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             return TaskResult("FAILED", reason=bounded_error_reason(exc))
         return TaskResult("DONE" if outcome["status"] == "READY" else "PARTIAL", refs,

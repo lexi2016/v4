@@ -32,7 +32,8 @@ from v4_core.runner.native_d1 import (
     available_adjacent_sessions, next_market_session_binding, next_stage7_calendar, stage7_review_pool, stage7_supplement,
 )
 from v4_core.runner.native_capture import (
-    REAL_CAPTURE, STAGING_SCHEMA, _read_local, _staged, bounded_error_reason, futu_close_review, replay_asof,
+    REAL_CAPTURE, STAGING_SCHEMA, _read_local, _staged, bounded_error_reason, d1_preparation_cutoff,
+    futu_close_review, replay_asof,
     role_cutoff, validate_capture_member,
 )
 from v4_core.runner.native_capture_scope import require_capture_config
@@ -288,8 +289,8 @@ class WorkflowOwner:
             raise ValueError("NATIVE_WORKFLOW_DROP_ROLES_INVALID")
         require_capture_config(self.config, day, roles=validate_roles)
         acquired_asof = aware_timestamp(asof.isoformat())
-        if prepare_d1 and not acquired_asof.date().isoformat() < day:
-            raise ValueError("D1_PREPARATION_TARGET_NOT_FUTURE")
+        if prepare_d1 and acquired_asof >= d1_preparation_cutoff(day):
+            raise ValueError("D1_PREPARATION_TARGET_FROZEN")
         asof = acquired_asof if prepare_d1 else replay_asof(day, acquired_asof)
         if a_daily_retry is not None:
             scheduled, calendar = a_daily_retry
@@ -1030,13 +1031,12 @@ class WorkflowOwner:
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             return None
 
-    def staged_d1_source(self, day: str, *, source_day: str, asof: datetime,
-                         calendar: SessionCalendar) -> tuple[str, str] | None:
+    def staged_d1_source(self, day: str, *, asof: datetime, calendar: SessionCalendar) -> tuple[str, str] | None:
         """Find one advancing receipt-bound generation in the exact target-day intake."""
-        day, source_day = trade_date(day), trade_date(source_day)
-        asof = timestamp(asof.isoformat(), source_day)
-        sessions, _ = available_adjacent_sessions(calendar, source_day)
-        if day not in sessions.values():
+        day, asof = trade_date(day), aware_timestamp(asof.isoformat())
+        sessions, _ = available_adjacent_sessions(calendar, day, previous=True)
+        cutoff = d1_preparation_cutoff(day)
+        if not sessions or asof >= cutoff:
             raise ValueError("D1_STAGED_SOURCE_SESSION_UNBOUND")
         role = "pool/d1"
         roles = frozenset({role})
@@ -1048,13 +1048,17 @@ class WorkflowOwner:
 
         previous_sha, previous_at = None, None
         if (folder / "manifest.json").exists() and role in self._manifest(day):
-            binding, _ = self._d1_source_at(day, asof)
-            previous, previous_sha = self._source(day, role, binding, asof)
-            previous_at = aware_timestamp(previous["observed_at"])
+            try:
+                binding, _ = self._d1_source_at(day, asof)
+            except ValueError as exc:
+                if str(exc) != "NATIVE_D1_SOURCE_NOT_YET_ADMITTED":
+                    raise
+            else:
+                previous, previous_sha = self._source(day, role, binding, asof)
+                previous_at = aware_timestamp(previous["observed_at"])
 
         match = None
         dated_indexes = 0
-        target_start = datetime.combine(date.fromisoformat(day), time.min, ZONE)
         for checked, path in enumerate(staged.iterdir(), 1):
             if checked > 512:
                 raise ValueError("D1_STAGED_INDEX_SEARCH_LIMIT")
@@ -1076,15 +1080,17 @@ class WorkflowOwner:
                 raise ValueError("D1_STAGED_GENERATION_SEARCH_LIMIT")
             if isinstance(ref := sources[role], dict) and ref.get("sha256") == previous_sha and previous_sha is not None:
                 continue
-            members, evidence = _staged(staged, pin, day, target_start, roles, role_filter=roles)
+            members, evidence = _staged(staged, pin, day, cutoff, roles, role_filter=roles)
             observed = aware_timestamp(evidence[role]["observed_at"])
-            if observed.date().isoformat() != source_day or observed > asof or (previous_at and observed < previous_at):
+            if observed > asof or (previous_at and observed < previous_at):
                 continue
             if match is not None or observed == previous_at:
                 raise ValueError("D1_STAGED_GENERATION_AMBIGUOUS")
             source = json.loads(members[role])
             lanes, _ = build_d1(day, source["native_d1_inputs"], observed, calendar=calendar)
-            if not lanes or any(lane["source_binding"]["signal_date"] != source_day for lane in lanes.values()):
+            if not lanes or any(lane["source_binding"]["signal_date"] !=
+                    sessions.get("HK_CONNECT" if lane["market"] == "HK" else lane["market"])
+                    for lane in lanes.values()):
                 raise ValueError("D1_STAGED_GENERATION_NO_EXACT_OWNER_LANES")
             match = (pin, evidence[role]["sha256"])
         return match
@@ -1095,8 +1101,8 @@ class WorkflowOwner:
         day = trade_date(day)
         require_capture_config(self.config, day, roles=frozenset({"pool/d1"}))
         asof = aware_timestamp(asof.isoformat())
-        if asof.date().isoformat() >= day:
-            raise ValueError("D1_PREPARATION_TARGET_NOT_FUTURE")
+        if asof >= d1_preparation_cutoff(day):
+            raise ValueError("D1_PREPARATION_TARGET_FROZEN")
         with self.publications.transaction() as commit:
             role = "pool/d1"
             binding, generation = self._d1_source_at(day, asof)
@@ -1114,12 +1120,19 @@ class WorkflowOwner:
             if generation is not None:
                 payload["owner_source_generation"] = generation["generation"]
                 payload["owner_drop_sha256"] = generation["drop_sha256"]
+                payload["owner_source_observed_at"] = source["observed_at"]
+                payload["owner_source_admitted_at"] = generation["available_at"]
             previous = self.publications.read(day, kind, slot)
             if (previous and previous["execution_mode"] == PREPARED_MODE
                     and aware_timestamp(previous["observed_at"]) <= asof
                     and previous["payload"].get("calendar_sha256") == payload.get("calendar_sha256")
                     and previous["payload"].get("target_date") == day):
                 retained = {}
+                old_generation = previous["payload"].get("owner_source_generation", 0)
+                if generation is not None and old_generation < generation["generation"]:
+                    payload["prior_d1_publication_id"] = previous["publication_id"]
+                elif prior_id := previous["payload"].get("prior_d1_publication_id"):
+                    payload["prior_d1_publication_id"] = prior_id
                 prior_refs = previous["payload"].get("retained_lane_publications", {})
                 for lane, rows in previous["payload"]["pools"].items():
                     if lane not in payload["pools"]:
@@ -1243,6 +1256,45 @@ class WorkflowOwner:
                     return previous
         return None
 
+    def _checkpoint_d1(self, day, cutoff, moment, calendar, refreshed_d1):
+        if refreshed_d1 is None:
+            return self._available_overnight_product(day, "pool", "d1", cutoff)
+        base = self.publications.read(day, "pool", "d1", publication_id=refreshed_d1)
+        if not base:
+            raise ValueError("NATIVE_PREOPEN_REFRESHED_D1_UNBOUND")
+        body = base["payload"]
+        binding, generation = self._d1_source_at(day, moment)
+        if (not generation or base["execution_mode"] != PREPARED_MODE
+                or body.get("calendar_sha256") != calendar.sha256
+                or body.get("owner_source_sha256") != binding["sha256"]
+                or body.get("owner_drop_sha256") != generation["drop_sha256"]
+                or body.get("owner_source_generation") != generation["generation"]
+                or not aware_timestamp(body.get("owner_source_observed_at")) <= cutoff
+                or not aware_timestamp(body.get("owner_source_admitted_at")) ==
+                    aware_timestamp(generation["available_at"]) <= aware_timestamp(base["observed_at"]) <= moment):
+            raise ValueError("NATIVE_PREOPEN_REFRESHED_D1_UNBOUND")
+        return base
+
+    def _d1_is_predecessor(self, base, predecessor):
+        """Validate the exact prior publication, preserving earlier checkpoint inputs."""
+        if not base or not isinstance(predecessor, str) or not SHA256.fullmatch(predecessor):
+            return False
+        day, calendar = base["trade_date"], base["payload"].get("calendar_sha256")
+        for _ in range(32):
+            if base["publication_id"] == predecessor:
+                return True
+            prior_id = base["payload"].get("prior_d1_publication_id")
+            if not isinstance(prior_id, str) or not SHA256.fullmatch(prior_id):
+                return False
+            prior = self.publications.read(day, "pool", "d1", publication_id=prior_id)
+            if (not prior or prior["execution_mode"] != PREPARED_MODE
+                    or prior["payload"].get("target_date") != day
+                    or prior["payload"].get("calendar_sha256") != calendar
+                    or aware_timestamp(prior["observed_at"]) >= aware_timestamp(base["observed_at"])):
+                return False
+            base = prior
+        return False
+
     def _overnight_materials(self, active, day, cutoff):
         # Inspect only the preceding market sessions and intervening natural days.
         start = date.fromisoformat(min(active.values()))
@@ -1329,7 +1381,8 @@ class WorkflowOwner:
                 return record["publication_id"], rows
         return None, []
 
-    def publish_overnight_checkpoint(self, day, slot, *, asof, scheduled_for, run_id, calendar, verified_us=()):
+    def publish_overnight_checkpoint(self, day, slot, *, asof, scheduled_for, run_id, calendar, verified_us=(),
+                                     refreshed_d1=None):
         """Publish cutoff-bound references to native evidence already produced by its owner."""
         day = trade_date(day)
         moment, cutoff = timestamp(asof.isoformat(), day), timestamp(scheduled_for.isoformat(), day)
@@ -1343,7 +1396,7 @@ class WorkflowOwner:
 
         with self.publications.transaction() as commit:
             refs, gaps, evidence = {}, list(calendar_gaps), {}
-            base = self._available_overnight_product(day, "pool", "d1", cutoff)
+            base = self._checkpoint_d1(day, cutoff, moment, calendar, refreshed_d1)
             if (base and base["execution_mode"] == PREPARED_MODE and base["payload"].get("target_date") == day
                     and base["payload"].get("calendar_sha256") == calendar.sha256):
                 refs["d1"] = base["publication_id"]
@@ -1360,7 +1413,8 @@ class WorkflowOwner:
                     prior = self._available_overnight_product(day, "preopen", previous, cutoff)
                     body = prior["payload"] if prior else {}
                     if (body.get("schema") == "v4.native_overnight_checkpoint.v1"
-                            and body.get("source_sessions") == active and body.get("refs", {}).get("d1") == refs.get("d1")):
+                            and body.get("source_sessions") == active
+                            and self._d1_is_predecessor(base, body.get("refs", {}).get("d1"))):
                         refs[previous] = prior["publication_id"]
                         gaps.extend(f"{previous}:{gap}" for gap in body["cannot_confirm"])
                     else:
@@ -1391,7 +1445,8 @@ class WorkflowOwner:
                 "composite_publication_id": commit.publication_id, "cannot_confirm": gaps, **SAFE}
 
     def publish_preopen_checkpoint(self, day: str, slot: str, *, asof: datetime, scheduled_for: datetime,
-                                  run_id: str, calendar: SessionCalendar, verified_asia: str | None = None) -> dict:
+                                  run_id: str, calendar: SessionCalendar, verified_asia: str | None = None,
+                                  refreshed_d1: str | None = None) -> dict:
         """Publish an exact formal delivery or freeze using durable owner references."""
         day = trade_date(day)
         moment, scheduled = timestamp(asof.isoformat(), day), timestamp(scheduled_for.isoformat(), day)
@@ -1420,7 +1475,7 @@ class WorkflowOwner:
                 gaps.extend(f"0810:{gap}" for gap in body["cannot_confirm"])
 
             base = (self.publications.read(day, "pool", "d1", publication_id=base_id) if base_id
-                    else self._available_overnight_product(day, "pool", "d1", scheduled))
+                    else self._checkpoint_d1(day, scheduled, moment, calendar, refreshed_d1))
             if (not base or base["execution_mode"] != PREPARED_MODE
                     or base["payload"].get("calendar_sha256") != calendar.sha256
                     or base["payload"].get("target_date") != day):
@@ -1454,7 +1509,7 @@ class WorkflowOwner:
             summary = overnight["payload"] if overnight else {}
             if (summary.get("schema") == "v4.native_overnight_checkpoint.v1"
                     and summary.get("source_sessions") == active
-                    and summary.get("refs", {}).get("d1") == base["publication_id"]):
+                    and self._d1_is_predecessor(base, summary.get("refs", {}).get("d1"))):
                 refs["overnight_0630"] = overnight["publication_id"]
                 gaps.extend(f"0630:{gap}" for gap in summary["cannot_confirm"])
             else:

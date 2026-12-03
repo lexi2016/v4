@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from copy import deepcopy
 from hashlib import sha256
 
@@ -191,6 +191,65 @@ def test_late_d1_worker_extends_owner_generation_and_keeps_verified_lanes(captur
     delivery = owner.publications.read(TARGET, "preopen", "0810")
     assert delivery["payload"]["refs"]["d1"] == after["publication_id"]
     assert delivery["payload"]["refs"]["overnight_0630"] == qualified["publication_id"]
+
+
+def test_next_morning_source_is_admitted_at_real_clock_and_freeze_keeps_exact_delivery(capture_home, pinned_calendar):
+    cfg = config(capture_home)
+    owner = WorkflowOwner(cfg)
+    ledger = PlanLedger(cfg.logs_dir / "d1-next-morning")
+    clock = [at(PRIOR, "19:00")]
+    adapters = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: clock[0], ledger=ledger)
+    worker = PlanDispatcher(ledger, clock=lambda: clock[0], release_sha256=RELEASE,
+                            resolve_source=adapters.resolve_source, owners=adapters.tasks)
+    original = binding()
+    original["calendars"] = {side: {**next_market_session_binding(PRIOR, market, pinned_calendar),
+                                      "source_sha256": token * 64}
+                             for side, market, token in (("A", "A", "8"), ("HK", "HK_CONNECT", "9"))}
+    evening = deepcopy(original)
+    evening["lanes"].pop("hk_connect_pool")
+    morning = deepcopy(original)
+    morning["lanes"].pop("a_share_main_pool")
+    stage_d1(owner, TARGET, clock[0], evening)
+    worker.tick()
+    previous = owner.publications.read(TARGET, "pool", "d1")
+    assert previous["payload"]["owner_source_generation"] == 1
+    for slot, label in (("01:00", "0100"), ("02:00", "0200")):
+        clock[0] = at(TARGET, slot)
+        worker.tick()
+        assert owner.publications.read(TARGET, "preopen", label)["payload"]["refs"]["d1"] == previous["publication_id"]
+
+    original_arrived = at(TARGET, "06:29")
+    morning_pin = stage_d1(owner, TARGET, original_arrived, morning)
+    clock[0] = at(TARGET, "06:30") + timedelta(seconds=16)
+    event = worker.tick()["events"][f"{TARGET}/fixed:0630:preopen_cross_check"]
+    refreshed = owner.publications.read(TARGET, "pool", "d1")
+    data = refreshed["payload"]
+    assert refreshed["observed_at"] == clock[0].isoformat()
+    assert data["owner_source_observed_at"] == original_arrived.isoformat()
+    assert data["owner_source_admitted_at"] == clock[0].isoformat()
+    assert data["target_date"] == TARGET
+    assert data["owner_source_generation"] == 2
+    assert data["prior_d1_publication_id"] == previous["publication_id"]
+    assert {lane["source_binding"]["signal_date"] for lane in data["pools"].values()} == {PRIOR}
+    assert event["refs"][-1] == f"staged:pool/d1:{TARGET}:{morning_pin}:{data['owner_source_sha256']}"
+    assert owner._available_overnight_product(TARGET, "pool", "d1", at(TARGET, "06:30")) == previous
+    summary = owner.publications.read(TARGET, "preopen", "0630")
+    assert set(summary["payload"]["refs"]) >= {"0100", "0200", "d1"}
+    assert summary["payload"]["refs"]["d1"] == refreshed["publication_id"]
+
+    clock[0] = at(TARGET, "08:10")
+    worker.tick()
+    delivery = owner.publications.read(TARGET, "preopen", "0810")
+    assert delivery["payload"]["refs"]["d1"] == refreshed["publication_id"]
+    assert delivery["payload"]["refs"]["overnight_0630"] == summary["publication_id"]
+    stage_d1(owner, TARGET, at(TARGET, "08:11"), original)
+    clock[0] = at(TARGET, "08:50")
+    worker.tick()
+    frozen = owner.publications.read(TARGET, "preopen", "0850")["payload"]["refs"]
+    assert frozen["formal_delivery"] == delivery["publication_id"]
+    assert frozen["d1"] == refreshed["publication_id"]
+    assert owner.publications.read(TARGET, "pool", "d1") == refreshed
+    assert len(owner._manifest_data(TARGET)["d1_source_versions"]) == 2
 
 
 def test_conflicting_staged_d1_generations_leave_the_previous_owner_product_intact(capture_home, pinned_calendar):

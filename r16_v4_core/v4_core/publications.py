@@ -33,11 +33,22 @@ _TRANSACTION = ContextVar("native_publication_transaction", default=None)
 def _publication_instant(value, day, kind, slot, mode, payload):
     if mode == PREPARED_MODE:
         observed = aware_timestamp(value)
-        targets = (kind, slot) == ("pool", "d1") or (
+        prior_day = observed.date().isoformat() < day
+        d1 = (kind, slot) == ("pool", "d1") and (prior_day or (
+            observed < timestamp(f"{day}T09:25:00+08:00", day)
+            and observed.date().isoformat() == day
+            and type(payload.get("owner_source_generation")) is int
+            and payload["owner_source_generation"] > 0
+            and all(SHA256.fullmatch(str(payload.get(key, ""))) for key in (
+                "owner_source_sha256", "owner_drop_sha256", "calendar_sha256"))
+            and aware_timestamp(payload.get("owner_source_observed_at")) <=
+                aware_timestamp(payload.get("owner_source_admitted_at")) <= observed
+        ))
+        stage7 = prior_day and (
             (kind, slot) == ("pool", "d1_stage7") and payload.get("schema") == STAGE7_CARRY_SCHEMA
             and payload.get("signal_date") == observed.date().isoformat()
         )
-        if (not targets or observed.date().isoformat() >= day
+        if (not (d1 or stage7)
                 or payload.get("target_date") != day
                 or aware_timestamp(payload.get("prepared_evidence_asof")) != observed):
             raise ValueError("NATIVE_D1_PREPARED_PUBLICATION_SCOPE_INVALID")
