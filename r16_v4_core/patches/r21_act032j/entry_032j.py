@@ -25,6 +25,8 @@ SCHEDULERS = {
 }
 STARTED_AT = datetime.now(ZONE).isoformat(timespec="seconds")
 SAFE = {"RESEARCH_ONLY": True, "production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
+_TIMED_CONTEXT_SLOTS = ("0800-context", "us-close")
+_TIMED_CONTEXT_CALENDAR = "rollout/native-session-calendar.json"
 
 
 def sha(path):
@@ -255,6 +257,41 @@ def observe(seal,release,local):
                  protected_roots=release["protected_roots"])
 
 
+def public_source_schedule(release, day, window, home, local):
+    from v4_core.contracts.session_calendar import SessionCalendar
+    from v4_core.runner.native_source_capture import SOURCE_WINDOWS
+    from v4_core.runner.plan_dynamic_events import US_CLOSE_BUFFER
+
+    if day != release["trade_date"] or local.date().isoformat() != day or home != str(HOME):
+        raise SystemExit("ACT032J_PUBLIC_SOURCE_SCOPE_MISMATCH")
+    if window in SOURCE_WINDOWS:
+        hour, minute = int(window[:2]), int(window[2:])
+        bound = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if [hour, minute] not in release["native_windows"] or not 0 <= (local - bound).total_seconds() <= 119:
+            raise SystemExit("ACT032J_PUBLIC_SOURCE_OUTSIDE_BOUND_WINDOW")
+        return bound, None
+    if window not in _TIMED_CONTEXT_SLOTS:
+        raise SystemExit("ACT032J_PUBLIC_SOURCE_SCOPE_MISMATCH")
+    capability = release.get("timed_public_context")
+    if (not isinstance(capability, dict) or set(capability) != {"schema", "slots", "calendar", "calendar_sha256"}
+            or capability["schema"] != "v4.timed_public_context_capability.v1"
+            or capability["slots"] != list(_TIMED_CONTEXT_SLOTS)
+            or capability["calendar"] != _TIMED_CONTEXT_CALENDAR
+            or not re.fullmatch(r"[0-9a-f]{64}", str(capability["calendar_sha256"]))
+            or release["files"].get(_TIMED_CONTEXT_CALENDAR) != capability["calendar_sha256"]):
+        raise SystemExit("ACT032J_TIMED_CONTEXT_CAPABILITY_UNSEALED")
+    calendar = SessionCalendar.load(ROOT / _TIMED_CONTEXT_CALENDAR, capability["calendar_sha256"], require_v2=True)
+    if window == "us-close":
+        bound = (calendar.latest_completed("US", local).close_at + US_CLOSE_BUFFER).astimezone(ZONE)
+    else:
+        bound = local.replace(hour=8, minute=0, second=0, microsecond=0)
+        if [8, 0] not in release["native_windows"]:
+            raise SystemExit("ACT032J_TIMED_CONTEXT_ASIA_SLOT_UNSEALED")
+    if bound.date().isoformat() != day or not 0 <= (local - bound).total_seconds() < 120:
+        raise SystemExit("ACT032J_PUBLIC_SOURCE_OUTSIDE_BOUND_WINDOW")
+    return bound, calendar
+
+
 def main():
     roles = {"web", "dispatch", "observer", "self-check", "public-source"}
     if len(sys.argv) < 2 or sys.argv[1] not in roles or len(sys.argv) != (5 if sys.argv[1] == "public-source" else 2):
@@ -301,13 +338,15 @@ def main():
         from v4_core.runner import native_source_capture
 
         day, window, home = sys.argv[2:]
-        if (day != release["trade_date"] or local.date().isoformat() != day
-                or home != str(HOME) or window not in native_source_capture.SOURCE_WINDOWS):
-            raise SystemExit("ACT032J_PUBLIC_SOURCE_SCOPE_MISMATCH")
-        hour, minute = int(window[:2]), int(window[2:])
-        bound = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if [hour, minute] not in release["native_windows"] or not 0 <= (local - bound).total_seconds() <= 119:
-            raise SystemExit("ACT032J_PUBLIC_SOURCE_OUTSIDE_BOUND_WINDOW")
+        bound, calendar = public_source_schedule(release, day, window, home, local)
+        if calendar is not None:
+            role = native_source_capture.US_CLOSE_ROLE if window == "us-close" else native_source_capture.ASIA_OPEN_ROLE
+            try:
+                result = native_source_capture.capture_timed_context(HOME, role, bound, calendar=calendar)
+            except (KeyError, OSError, TypeError, ValueError) as exc:
+                result = {"status": "CANNOT_CONFIRM", "reason": native_source_capture._bounded(exc)}
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+            return
         sys.argv = [sys.argv[0], day, window, home]
         raise SystemExit(native_source_capture.main())
     due = any(0 <= (local - local.replace(hour=h, minute=m, second=0, microsecond=0)).total_seconds() <= 119

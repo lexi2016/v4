@@ -47,7 +47,6 @@ ANNOUNCEMENTS_ROLE = "announcements/exact"
 US_CLOSE_ROLE = "workbench/context-us-close"
 ASIA_OPEN_ROLE = "workbench/context-asia-open"
 _TIMED_CONTEXT_SCHEMA = "v4.native_timed_context_input.v1"
-_TIMED_CONTEXT_WINDOWS = {"us-close": US_CLOSE_ROLE, "0800-context": ASIA_OPEN_ROLE}
 _ASIA_OPEN_SYMBOLS = ("^N225", "^KS11")
 CHILD_TIMEOUT_SECONDS = 300
 SOURCE_WINDOWS = {
@@ -831,8 +830,7 @@ def main() -> int:
         print(json.dumps({"status": "CANNOT_CONFIRM", "reason": "SOURCE_CAPTURE_ARGUMENTS_INVALID"}))
         return 2
     day, window, home = trade_date(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
-    timed_role = _TIMED_CONTEXT_WINDOWS.get(window)
-    roles = (timed_role,) if timed_role else SOURCE_WINDOWS.get(window)
+    roles = SOURCE_WINDOWS.get(window)
     if roles is None:
         print(json.dumps({"status": "CANNOT_CONFIRM", "reason": "SOURCE_CAPTURE_WINDOW_UNKNOWN"}))
         return 2
@@ -840,15 +838,6 @@ def main() -> int:
     payloads, errors = {}, {}
     try:
         require_capture_home(home, day, roles=frozenset(roles))
-        if timed_role:
-            calendar = SessionCalendar.from_runtime()
-            now = timestamp(_observed_at(day, _now), day)
-            scheduled = (calendar.latest_completed("US", now).close_at + US_CLOSE_BUFFER).astimezone(ZONE) \
-                if timed_role == US_CLOSE_ROLE else timestamp(f"{day}T08:00:00+08:00", day)
-            if scheduled.date().isoformat() != day:
-                raise ValueError("TIMED_CONTEXT_EXECUTION_DAY_UNBOUND")
-            print(json.dumps(capture_timed_context(home, timed_role, scheduled, calendar=calendar), sort_keys=True))
-            return 0
         if HK_DAILY_ROLE in roles:
             try:
                 captured = capture_hk_daily(day, home=home)

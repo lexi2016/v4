@@ -2,13 +2,14 @@ from dataclasses import asdict
 from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
+import runpy
 
 import pytest
 
 from test_v4_act032p_session_calendar import pinned_calendar
 
 from v4_core.config import V4Config
-from v4_core.contracts.session_calendar import US_CALENDAR_URL
+from v4_core.contracts.session_calendar import SessionCalendar, US_CALENDAR_URL
 from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, KIND
 from v4_core.contracts.workflows import SAFE
 from v4_core.runner.native_capture import REAL_CAPTURE
@@ -86,6 +87,42 @@ def setup(capture_home, calendar):
                             resolve_source=adapter.resolve_source, owners=adapter.tasks,
                             event_source=CalendarPlanEvents(calendar))
     return owner, ledger, times, worker
+
+
+def test_source_wrapper_requires_the_signed_slots_and_exact_exchange_clock(tmp_path, monkeypatch, pinned_calendar):
+    entry = Path(__file__).resolve().parents[1] / "patches" / "r21_act032j" / "entry_032j.py"
+    schedule = runpy.run_path(str(entry))["public_source_schedule"]
+    monkeypatch.setitem(schedule.__globals__, "ROOT", tmp_path)
+    home = tmp_path / "release_home"
+    monkeypatch.setitem(schedule.__globals__, "HOME", home)
+    calendar_path = "rollout/native-session-calendar.json"
+    loaded = []
+
+    def load(path, digest, *, require_v2):
+        loaded.append((path, digest, require_v2))
+        return pinned_calendar
+
+    monkeypatch.setattr(SessionCalendar, "load", load)
+    release = {"trade_date": DAY, "native_windows": [[8, 0], [8, 30]],
+               "files": {calendar_path: pinned_calendar.sha256}}
+    with pytest.raises(SystemExit, match="TIMED_CONTEXT_CAPABILITY_UNSEALED"):
+        schedule(release, DAY, "us-close", str(home), START)
+    assert not loaded
+    release["timed_public_context"] = {"schema": "v4.timed_public_context_capability.v1",
+        "calendar": calendar_path, "calendar_sha256": pinned_calendar.sha256, "slots": ["0800-context", "us-close"]}
+    due, pinned = schedule(release, DAY, "us-close", str(home), START + timedelta(seconds=20))
+    assert (due, pinned) == (START, pinned_calendar)
+    asia = START.replace(hour=8, minute=0)
+    due, pinned = schedule(release, DAY, "0800-context", str(home), asia + timedelta(seconds=119, milliseconds=500))
+    assert (due, pinned) == (asia, pinned_calendar)
+    assert loaded[-1] == (tmp_path / calendar_path, pinned_calendar.sha256, True)
+    with pytest.raises(SystemExit, match="OUTSIDE_BOUND_WINDOW"):
+        schedule(release, DAY, "us-close", str(home), START + timedelta(minutes=2))
+    with pytest.raises(SystemExit, match="SCOPE_MISMATCH"):
+        schedule(release, DAY, "0300-context", str(home), START.replace(hour=3, minute=0))
+    with pytest.raises(SystemExit, match="SCOPE_MISMATCH"):
+        schedule(release, DAY, "0800-context", str(tmp_path), asia)
+    assert schedule(release, DAY, "0830", str(home), asia.replace(minute=30))[1] is None
 
 
 def test_timed_native_us_archive_is_consumed_before_0830(capture_home, pinned_calendar):
