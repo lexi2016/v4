@@ -1,6 +1,8 @@
 """Exercise the real 17:20–18:00 native owner on isolated date-bound evidence."""
 from datetime import datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
+import runpy
 import json
 
 import pytest
@@ -10,6 +12,11 @@ from v4_core.composite_manifest import CompositeManifests, PublicationConflict
 from v4_core.config import V4Config
 from v4_core.contracts.workflows import HK_CLOSE_ROLES, SAFE
 from v4_core.runner.cache_lanes import HK_CACHE_ROLE, read_hk_cache
+from v4_core.runner.hk_original_owner import (
+    CACHE_STORE, CAPTURE_OWNER, LEGACY_RELEASE, OriginalOwnerPending, active_cache_claim,
+    dispatch_receipt_digest, panel_fields, stage_original,
+)
+from v4_core.runner.native_capture import REAL_CAPTURE, STAGING_SCHEMA
 from v4_core.runner.plan_dispatch import PlanDispatcher
 from v4_core.runner.plan_ledger import PlanLedger
 from v4_core.runner.plan_native_owner import NativePlanOwners
@@ -18,7 +25,6 @@ from v4_core.runner.workflow_owner import WorkflowOwner
 from v4_core.storage.db import V4Store
 
 from test_v4_act032p_a2_plan_reads import _app, _statuses
-from test_v4_act032p_d1_chain import stage_drop
 from test_v4_act032p_session_calendar import native_calendar, pinned_calendar
 
 DAY = "2026-12-03"
@@ -30,29 +36,83 @@ def at(clock, day=DAY):
     return datetime.fromisoformat(f"{day}T{clock}+08:00")
 
 
-def hk_bars(day=DAY):
-    return [{"symbol": "00700.HK", "trade_date": day, "market": "HK", "open": 100,
-             "high": 120, "low": 90, "close": 110, "amount": 1000, "volume": 100}]
+def staged_bars(day=DAY, *, finished="17:20:05"):
+    data_date = DAY.replace("-", "")
+    panel = json_bytes({"schema_version": "v3.macos.research_panel_receipt.v1", "target_date": data_date, "lane": "HK", "status": "READY", "row_count": 1,
+                        "source_sha256": "c" * 64,
+                        "rows": [{"code": "HK.00700", "trade_date": day.replace("-", ""), "open": 100,
+                                  "high": 120, "low": 90, "close": 110, "turnover": 1000, "volume": 100}],
+                        **SAFE})
+    observed = at(finished).isoformat()
+    dispatch = {"release_id": LEGACY_RELEASE, "slot": "1720", "mode": "LIVE", "status": "SUCCEEDED",
+                           "business_date": data_date, "scheduled_date": data_date, "target_date": data_date,
+                           "finished_at": observed, "prev_ledger_sha256": "", "run_id": "d" * 32, **SAFE,
+                           "workload_results": [{"workload_id": "research_panel_daily_hk", "status": "SUCCEEDED",
+                            **SAFE, "_authoritative_payload": {"target_date": data_date, "lane": "HK", "status": "READY",
+                             **SAFE, "lanes": {"HK": {"status": "READY", "receipt_bytes": len(panel),
+                                                       "receipt_sha256": sha256(panel).hexdigest()}}}}]}
+    dispatch["ledger_sha256"] = dispatch_receipt_digest(dispatch)
+    return {"observed_at": observed, "source_timestamp": observed,
+            "original_owner": panel_fields(json_bytes(dispatch), panel)}
 
 
-def staged_cache(target=NEXT_DAY):
-    raw = (f"trade_date,signal_date,code_norm,rank,score_prob_active,history_resolution_identity\n"
-           f"{target},{DAY},00700,1,0.8,exact-history-source\n")
-    finished = at("17:30:05").isoformat()
+def staged_cache(target=NEXT_DAY, *, finished="17:30:05"):
+    proof = "fixture-exact-history-proof"
+    history_id = sha256(proof.encode()).hexdigest()
+    raw = "trade_date,signal_date,code_norm,rank,score_prob_active,history_resolution_identity\n"
+    raw += "".join(f"{target},{DAY},{rank:05d},{rank},0.8,{history_id}\n" for rank in range(1, 101))
+    observed = at(finished).isoformat()
     artifact_sha = sha256(raw.encode()).hexdigest()
-    manifest = json_bytes({"trade_date": target, "signal_date": DAY, "provenance": {"signal_date": DAY},
+    manifest = json_bytes({"schema_version": "v3_shared_data.manifest.v1", "trade_date": target, "signal_date": DAY,
+                           "provenance": {"signal_date": DAY, "source_contract": "tdx_vipdoc_71_day_prob_active",
+                                          "history_resolution_proof": proof},
                            "market": "HK_CONNECT", "stage_id": "D1_PREMARKET", "temporal_cutoff_safe": True,
-                           "captured_at": finished, "cutoff_at": "17:30:00", "row_count": 1,
+                           "captured_at": observed, "cutoff_at": "17:30:00", "row_count": 100,
                            "artifact_sha256": artifact_sha}).decode()
-    receipt = json_bytes({"trade_date": target, "role": HK_CACHE_ROLE, "stage_id": "D1_PREMARKET",
-                          "status": "READY", "run_id": "original-hk-cache", "finished_at": finished,
+    run_id = "original-hk-cache"
+    receipt = json_bytes({"schema_version": "v3_shared_data.receipt.v1", "owner": "v3_shared_data", "trade_date": target, "role": HK_CACHE_ROLE, "stage_id": "D1_PREMARKET",
+                          "status": "READY", "run_id": run_id, "finished_at": observed,
                           "manifest_sha256": sha256(manifest.encode()).hexdigest(),
                           "artifact_sha256": artifact_sha, **SAFE}).decode()
-    files = {"artifact.csv": raw, "manifest.json": manifest, "receipt.json": receipt}
-    binding = {"source_date": DAY, "target_date": target}
-    for name, content in files.items():
-        binding[name.split(".")[0]] = {"path": name, "sha256": sha256(content.encode()).hexdigest()}
-    return {"observed_at": finished, "source_timestamp": finished, "hk_cache": binding, "files": files}
+    root = f"runs/{target.replace('-', '')}/{HK_CACHE_ROLE}/{run_id}"
+    files = {f"{root}/artifact.csv": raw, f"{root}/manifest.json": manifest, f"{root}/receipt.json": receipt}
+    pointer = {"owner": "v3_shared_data", "status": "READY", "run_id": run_id, "idempotency_key": "f" * 64,
+               "updated_at": observed}
+    for path, content in files.items():
+        kind = Path(path).stem
+        pointer[f"{kind}_relative"] = path
+        pointer[f"{kind}_sha256"] = sha256(content.encode()).hexdigest()
+    return {"observed_at": observed, "source_timestamp": observed, "files": files,
+            "original_owner": {"pointer": pointer, "pointer_sha256": sha256(json_bytes(pointer)).hexdigest()}}
+
+
+def stage_drop(owner, role, fields, *, capture_owner=CAPTURE_OWNER):
+    stage = owner.inputs / DAY / "staged"
+    stage.mkdir(parents=True, exist_ok=True)
+    raw = json_bytes({"trade_date": DAY, "role": role, "capture_mode": REAL_CAPTURE, **fields, **SAFE})
+    digest = sha256(raw).hexdigest()
+    index = json_bytes({"schema": STAGING_SCHEMA, "trade_date": DAY, "capture_mode": REAL_CAPTURE,
+                        "capture_owner": capture_owner, "sources": {role: {"path": f"{digest}.json", "sha256": digest}},
+                        **SAFE})
+    pin = sha256(index).hexdigest()
+    (stage / f"{digest}.json").write_bytes(raw)
+    (stage / f"{pin}.json").write_bytes(index)
+    return pin
+
+
+def write_original_tree(old, bars, cache):
+    compact = DAY.replace("-", "")
+    dispatch = old / "dispatcher/receipts/live" / compact / "1720" / ("d" * 32 + ".dispatch-receipt.json")
+    panel = old / "research_panel_daily/receipts" / f"hk-{compact}.json"
+    objects = {dispatch: bars["original_owner"]["dispatch_receipt"], panel: bars["original_owner"]["panel_receipt"]}
+    shared = old / CACHE_STORE
+    objects.update({shared / k: v for k, v in cache["files"].items()})
+    latest = {"schema_version": "v3_shared_data.latest.v1",
+              "entries": {f"{NEXT_DAY.replace('-', '')}/{HK_CACHE_ROLE}": cache["original_owner"]["pointer"]}}
+    objects[shared / "latest.json"] = json_bytes(latest).decode()
+    for path, content in objects.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
 
 
 @pytest.fixture
@@ -72,20 +132,22 @@ def chain(capture_home, native_calendar):
         runner.tick()
         return ledger.read(DAY)["events"][f"fixed:{clock}:{task}"]
 
-    return owner, live, run
+    return owner, live, run, moment
 
 
-def test_natural_evening_hk_ingest_cache_write_read(chain, monkeypatch):
-    owner, live, run = chain
-    raw = {"observed_at": at("17:17:01").isoformat(), "source_timestamp": at("16:10:00").isoformat(),
-           "bars": hk_bars()}
-    ingest_pin = stage_drop(owner, DAY, "hk/1720", raw)
+def test_natural_evening_hk_ingest_cache_write_read(chain, monkeypatch, tmp_path):
+    owner, live, run, _ = chain
+    old = tmp_path / "original-owner"
+    write_original_tree(old, staged_bars(), staged_cache())
+    bars = stage_original(old, live.config.base_dir, live.calendar, "1720", at("17:20:10"))
+    ingest_pin = bars["staging_sha256"]
+    assert stage_original(old, live.config.base_dir, live.calendar, "1720", at("17:20:15")) == bars
     assert run("hk_ingest")["state"] == "DONE"
     assert len(V4Store(live.config.db_path).get_date_bars("HK", DAY, table="daily_bars")) == 1
     ingest = owner.publications.read(DAY, "hk", "1720")
     assert ingest["execution_mode"] == "NATURAL" and ingest["payload"]["staging_sha256"] == ingest_pin
 
-    stage_drop(owner, DAY, "hk/1730", staged_cache())
+    cache = stage_original(old, live.config.base_dir, live.calendar, "1730", at("17:30:10"))
     written = run("hk_cache_write")
     read = run("hk_cache_read")
     assert written["state"] == read["state"] == "DONE"
@@ -93,7 +155,7 @@ def test_natural_evening_hk_ingest_cache_write_read(chain, monkeypatch):
     first = owner.publications.read(DAY, "hk", "1730")
     last = owner.publications.read(DAY, "hk", "1800")
     disk, rows = read_hk_cache(live.config.data_dir, DAY, NEXT_DAY)
-    assert len(rows) == 1
+    assert len(rows) == 100 and first["payload"]["staging_sha256"] == cache["staging_sha256"]
     assert first["payload"]["cache_sha256"] == last["payload"]["cache_sha256"] == disk["cache_sha256"]
     assert last["payload"]["writer_publication_id"] == first["publication_id"]
     assert first["input_sha256"] == last["input_sha256"]
@@ -120,8 +182,8 @@ def test_natural_evening_hk_ingest_cache_write_read(chain, monkeypatch):
 
 
 def test_cache_read_retries_only_composite_cas(chain, monkeypatch):
-    owner, live, run = chain
-    stage_drop(owner, DAY, "hk/1730", staged_cache())
+    owner, live, run, _ = chain
+    stage_drop(owner, "hk/1730", staged_cache())
     assert run("hk_cache_write")["state"] == "DONE"
     original_commit = CompositeManifests.commit
     original_read = read_hk_cache
@@ -144,40 +206,55 @@ def test_cache_read_retries_only_composite_cas(chain, monkeypatch):
 
 
 @pytest.mark.parametrize("mutation,reason", [
-    ("stale-bars", "HK_EXACT_CLOSE_ROWS_INVALID"),
-    ("pre-close", "HK_EXACT_CLOSE_SOURCE_PIN_MISMATCH"),
+    ("stale-bars", "HK_ORIGINAL_1720_PANEL_ROWS_INVALID"),
+    ("pre-close-original", "HK_ORIGINAL_1720_RECEIPT_OUTSIDE_NATURAL_WINDOW"),
     ("stale-drop", "CAPTURE_MEMBER_PRECEDES_WINDOW"),
+    ("wrong-owner", "HK_EXACT_ORIGINAL_OWNER_ID_UNBOUND"),
+    ("distorted-original", "HK_ORIGINAL_1720_PANEL_RECEIPT_NOT_CITED"),
+    ("wrong-ledger-sha", "HK_ORIGINAL_1720_DISPATCH_LEDGER_SHA_MISMATCH"),
 ])
 def test_invalid_hk_ingest_is_not_published(chain, mutation, reason):
-    owner, _, run = chain
-    payload = {"observed_at": at("17:17:00").isoformat(), "source_timestamp": at("16:10:00").isoformat(),
-               "bars": hk_bars()}
-    if mutation == "stale-bars":
-        payload["bars"] = hk_bars("2026-12-02")
-    elif mutation == "pre-close":
-        payload["source_timestamp"] = at("15:00:00").isoformat()
-    else:
-        payload["observed_at"] = at("16:45:00").isoformat()
-    stage_drop(owner, DAY, "hk/1720", payload)
+    owner, _, run, _ = chain
+    payload = staged_bars(day="2026-12-02" if mutation == "stale-bars" else DAY,
+                          finished="15:59:00" if mutation == "pre-close-original" else "17:20:05")
+    if mutation == "pre-close-original":
+        payload["observed_at"] = payload["source_timestamp"] = at("17:20:05").isoformat()
+    elif mutation == "stale-drop":
+        payload["observed_at"] = payload["source_timestamp"] = at("16:45:00").isoformat()
+    elif mutation == "distorted-original":
+        upstream = payload["original_owner"]
+        payload["original_owner"] = panel_fields(upstream["dispatch_receipt"].encode(),
+                                                (upstream["panel_receipt"] + "\n").encode())
+    elif mutation == "wrong-ledger-sha":
+        upstream = payload["original_owner"]
+        dispatch = json.loads(upstream["dispatch_receipt"])
+        dispatch["ledger_sha256"] = "a" * 64
+        payload["original_owner"] = panel_fields(json_bytes(dispatch), upstream["panel_receipt"].encode())
+    stage_drop(owner, "hk/1720", payload,
+               capture_owner="unexpected-producer" if mutation == "wrong-owner" else CAPTURE_OWNER)
     failed = run("hk_ingest")
     assert failed["state"] == "FAILED" and failed["attempts"][-1]["reason"] == reason
     assert owner.publications.read(DAY, "hk", "1720") is None
 
 
 @pytest.mark.parametrize("mutation,reason", [
-    ("wrong-date", "HK_CACHE_SOURCE_SESSION_MISMATCH"),
+    ("wrong-date", "HK_ORIGINAL_1730_CACHE_PATH_UNBOUND"),
+    ("pre-close-original", "HK_ORIGINAL_1730_RECEIPT_OUTSIDE_NATURAL_WINDOW"),
     ("wrong-artifact-pin", "HK_CACHE_ARTIFACT_SHA_MISMATCH"),
     ("mutated-cache", "HK_CACHE_WRITER_OUTPUT_SHA_MISMATCH"),
     ("wrong-writer-composite", "HK_CACHE_WRITER_NATURAL_PIN_UNBOUND"),
 ])
 def test_hk_cache_refuses_wrong_scope_or_mutated_bytes(chain, mutation, reason):
-    owner, live, run = chain
-    source = staged_cache("2026-12-07" if mutation == "wrong-date" else NEXT_DAY)
+    owner, live, run, _ = chain
+    source = staged_cache("2026-12-07" if mutation == "wrong-date" else NEXT_DAY,
+                          finished="16:00:00" if mutation == "pre-close-original" else "17:30:05")
     if mutation == "wrong-artifact-pin":
-        source["files"]["artifact.csv"] += "\n"
-    stage_drop(owner, DAY, "hk/1730", source)
+        source["files"][source["original_owner"]["pointer"]["artifact_relative"]] += "\n"
+    elif mutation == "pre-close-original":
+        source["observed_at"] = source["source_timestamp"] = at("17:30:05").isoformat()
+    stage_drop(owner, "hk/1730", source)
     written = run("hk_cache_write")
-    if mutation in {"wrong-date", "wrong-artifact-pin"}:
+    if mutation in {"wrong-date", "wrong-artifact-pin", "pre-close-original"}:
         failed = written
     else:
         assert written["state"] == "DONE"
@@ -196,7 +273,7 @@ def test_hk_cache_refuses_wrong_scope_or_mutated_bytes(chain, mutation, reason):
 
 
 def test_missing_source_waits_and_holiday_or_replay_does_not_activate(chain):
-    _, live, run = chain
+    _, live, run, _ = chain
     missing = run("hk_ingest")
     assert missing["state"] == "WAITING_INPUT" and not missing["attempts"]
     spec = missing["spec"]
@@ -205,3 +282,77 @@ def test_missing_source_waits_and_holiday_or_replay_does_not_activate(chain):
     holiday = {**spec, "execution_date": "2026-12-25", "scheduled_for": at("17:20:00", "2026-12-25").isoformat()}
     decision = live.resolve_source(holiday, at("17:20:00", "2026-12-25") + timedelta(seconds=1), "NATURAL")
     assert decision.status == "BLOCKED" and decision.reason == "HK_CLOSE_MARKET_SESSION_UNBOUND"
+
+
+def test_exporter_refuses_past_clock_waits_for_new_receipt_and_limits_io(chain, tmp_path):
+    _, live, _, _ = chain
+    old = tmp_path / "upstream"
+    old.mkdir()
+    with pytest.raises(ValueError, match="OUTSIDE_NATURAL_WINDOW"):
+        stage_original(old, live.config.base_dir, live.calendar, "1720", at("17:22:00"))
+    with pytest.raises(OriginalOwnerPending):
+        stage_original(old, live.config.base_dir, live.calendar, "1720", at("17:20:01"))
+    write_original_tree(old, staged_bars(), staged_cache())
+    with pytest.raises(OriginalOwnerPending, match="RECEIPT_AFTER_POLL"):
+        stage_original(old, live.config.base_dir, live.calendar, "1720", at("17:20:01"))
+    with pytest.raises(ValueError, match="OUTSIDE_NATURAL_WINDOW"):
+        stage_original(old, live.config.base_dir, live.calendar, "1720", at("17:21:59"),
+                       clock=lambda: at("17:22:00"))
+
+    hook_factory = runpy.run_path(str(Path(__file__).resolve().parents[1] / "launch/plan_hk_export.py"))["audit_hook"]
+    stage = live.config.data_dir / "native_inputs" / DAY / "staged"
+    permitted = old / "research_panel_daily/receipts" / f"hk-{DAY.replace('-', '')}.json"
+    protected = old / "private"
+    check = hook_factory(stage, (permitted,), (old,), ())
+    check("open", (str(permitted), "r", 0))
+    for event, args in [
+        ("open", (str(protected), "r", 0)),
+        ("open", (str(permitted), "w", 1)),
+        ("subprocess.Popen", ("/usr/bin/curl",)),
+        ("socket.connect", ((127, 0, 0, 1),)),
+    ]:
+        with pytest.raises(PermissionError, match="PLAN_HK_EXPORT_IO_DENIED"):
+            check(event, args)
+
+
+def test_1730_claims_at_original_clock_and_accepts_independent_1733_source(chain, tmp_path, monkeypatch):
+    owner, live, run, moment = chain
+    old = tmp_path / "old"
+    write_original_tree(old, staged_bars(), staged_cache(finished="17:33:46"))
+    start, late = at("17:30:00"), at("17:33:46")
+    actions = []
+
+    def clock_sleep(seconds):
+        moment[0] += timedelta(seconds=seconds)
+        if moment[0] >= late and not actions:
+            with pytest.raises(ValueError, match="NATURAL_CLAIM_UNBOUND"):
+                active_cache_claim(live.ledger, DAY, start, moment[0], "f" * 64)
+            claim_at = active_cache_claim(live.ledger, DAY, start, moment[0], RELEASE)
+            actions.append(stage_original(old, live.config.base_dir, live.calendar, "1730", moment[0],
+                                          claimed_at=claim_at))
+
+    monkeypatch.setattr("v4_core.runner.native_hk_windows.sleep", clock_sleep)
+    result = run("hk_cache_write")
+    assert result["state"] == "DONE" and actions
+    attempt = result["attempts"][-1]
+    assert attempt["execution_mode"] == "NATURAL"
+    assert attempt["started_at"] == at("17:30:10").isoformat()
+    assert attempt["completed_at"] == late.isoformat()
+    cache = owner.publications.read(DAY, "hk", "1730")
+    assert cache["payload"]["available_at"] == late.isoformat()
+
+
+def test_1730_missing_source_heartbeats_then_stops_without_late_claim(chain, monkeypatch):
+    owner, live, run, moment = chain
+
+    def clock_sleep(_):
+        moment[0] += timedelta(seconds=30)
+
+    monkeypatch.setattr("v4_core.runner.native_hk_windows.sleep", clock_sleep)
+    result = run("hk_cache_write")
+    attempt = result["attempts"][-1]
+    assert result["state"] == "FAILED" and attempt["reason"] == "HK_CACHE_ORIGINAL_RECEIPT_DEADLINE"
+    assert datetime.fromisoformat(attempt["lease_expires_at"]) > at("17:45:00")
+    assert owner.publications.read(DAY, "hk", "1730") is None
+    assert not (live.config.data_dir / "hk_cache" / f"{DAY}.json").exists()
+    assert live.resolve_source(result["spec"], at("17:32:00"), "NATURAL").status == "BLOCKED"

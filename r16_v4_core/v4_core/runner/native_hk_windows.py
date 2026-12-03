@@ -1,15 +1,19 @@
 """Connect the evening HK plan windows to the existing dated ingestion and cache contracts."""
-from hashlib import sha256
+from datetime import timedelta
 from time import sleep
 
 from v4_core.composite_manifest import PublicationConflict
 
-from v4_core.contracts.workflows import HK_CLOSE_ROLES, SAFE, SHA256, aware_timestamp
+from v4_core.contracts.workflows import HK_CLOSE_ROLES, SAFE, aware_timestamp
 from v4_core.runner.cache_lanes import read_hk_cache, write_hk_cache
-from v4_core.runner.evidence import DatedInputs, FileEvidence, iso_date, mapping, require
+from v4_core.runner.evidence import require
+from v4_core.runner.hk_original_owner import (
+    CAPTURE_OWNER, active_cache_claim, verified_original_bars, verified_original_cache,
+)
 from v4_core.runner.native_capture import bounded_error_reason
 from v4_core.runner.plan import CLAIM_WINDOW, SessionScope
 from v4_core.runner.plan_dispatch import SourceDecision, TaskResult
+from v4_core.runner.schedule import dispatch_evidence_deadline
 from v4_core.runner.slots import _same_day_hk_rows, run_slot
 from v4_core.runner.state import WriterBusy, json_bytes, writer_lease
 
@@ -20,26 +24,6 @@ _READ = HK_CLOSE_ROLES["hk_cache_read"]
 
 class _HkInputsPending(LookupError):
     """The independent original owner or exact prior run has not published."""
-
-
-def _cache_inputs(directory, day, target, source, digest):
-    entry = mapping(source.get("hk_cache"), "HK_CACHE_SOURCE_UNAVAILABLE")
-    require(iso_date(entry.get("source_date")) == day and iso_date(entry.get("target_date")) == target,
-            "HK_CACHE_SOURCE_SESSION_MISMATCH")
-    content = mapping(source.get("files"), "HK_CACHE_OWNER_BYTES_UNAVAILABLE")
-    files = {}
-    for kind in ("artifact", "manifest", "receipt"):
-        ref = mapping(entry.get(kind), "HK_CACHE_SOURCE_FILE_UNBOUND")
-        name = ref.get("path")
-        require(isinstance(name, str) and name and name not in files and isinstance(content.get(name), str),
-                "HK_CACHE_SOURCE_FILE_UNBOUND")
-        raw = content[name].encode("utf-8")
-        expected = ref.get("sha256")
-        require(isinstance(expected, str) and SHA256.fullmatch(expected)
-                and sha256(raw).hexdigest() == expected, f"HK_CACHE_{kind.upper()}_SHA_MISMATCH")
-        files[name] = (FileEvidence(name, expected, raw), None)
-    require(set(files) == set(content), "HK_CACHE_OWNER_BYTES_UNEXPECTED")
-    return DatedInputs(directory, day, {"hk_cache": entry}, digest, files)
 
 
 class HkCloseWindows:
@@ -89,6 +73,10 @@ class HkCloseWindows:
     def resolve_source(self, task, day, start, now, mode):
         try:
             role, scope, _ = self._scope(task, day, start, now, mode)
+            if role == _WRITE:
+                # Admission still uses the original NATURAL claim window. This
+                # one owner can then wait for its independently timed input.
+                return SourceDecision("READY", "HK_CACHE_NATURAL_CLAIM_BOUNDED_SOURCE_WAIT", (scope,))
             if role == _READ:
                 owner = self.owner_factory(self.config)
                 self._writer_record(owner, day, scope.observation_date)
@@ -100,9 +88,9 @@ class HkCloseWindows:
             return SourceDecision("BLOCKED", bounded_error_reason(exc))
         return SourceDecision("READY", "HK_EXACT_WINDOW_INPUT_BOUND", (scope,))
 
-    def _admitted_drop(self, owner, start, now, role, close_at):
+    def _admitted_drop(self, owner, start, now, role, close_at, staged=None):
         roles = frozenset({role})
-        staged = self.find_staged(self.config, start, roles=roles)
+        staged = staged or self.find_staged(self.config, start, roles=roles)
         require(staged is not None, "HK_EXACT_OWNER_DROP_UNAVAILABLE")
         receipt = self.admit(self.config, start, now, staged_pin=staged, requested_roles=roles)
         evidence = receipt.get("sources", {}).get(role) if receipt.get("new_capture_verified") is True else None
@@ -110,9 +98,25 @@ class HkCloseWindows:
         day = start.date().isoformat()
         binding = owner._manifest(day)[role]
         source, digest = owner._source(day, role, binding, now)
+        require(evidence.get("capture_owner") == CAPTURE_OWNER, "HK_EXACT_ORIGINAL_OWNER_ID_UNBOUND")
         require(digest == evidence["sha256"] and close_at <= aware_timestamp(source["source_timestamp"]) <= now,
                 "HK_EXACT_CLOSE_SOURCE_PIN_MISMATCH")
         return source, digest, staged, evidence["capture_owner"]
+
+    def _wait_cache_drop(self, context, now):
+        start = context.scheduled_for
+        deadline = dispatch_evidence_deadline(start, "hk_cache_write")
+        next_heartbeat = now + timedelta(seconds=30)
+        while now < deadline:
+            pin = self.find_staged(self.config, start, roles=frozenset({_WRITE}))
+            if pin is not None:
+                return pin, now
+            if now >= next_heartbeat:
+                context.heartbeat()
+                next_heartbeat = now + timedelta(seconds=30)
+            sleep(min(1, (deadline - now).total_seconds()))
+            now = self.clock()
+        raise ValueError("HK_CACHE_ORIGINAL_RECEIPT_DEADLINE")
 
     def execute(self, context):
         cfg = self.config
@@ -126,13 +130,16 @@ class HkCloseWindows:
                 prior = self._writer_record(owner, day, target)
                 source, digest, staged, capture_owner = prior["payload"], prior["input_sha256"], None, None
             else:
-                source, digest, staged, capture_owner = self._admitted_drop(owner, start, now, role, close_at)
+                if role == _WRITE:
+                    require(self.ledger is not None, "HK_CACHE_WRITER_LEDGER_UNBOUND")
+                pending, now = self._wait_cache_drop(context, now) if role == _WRITE else (None, now)
+                source, digest, staged, capture_owner = self._admitted_drop(owner, start, now, role, close_at, pending)
             with writer_lease(cfg.data_dir, cfg.logs_dir, f"{day}/{role}") as lease:
                 payload = {"source_date": day, "target_date": target, "market": scope.market, **SAFE}
                 if role == _INGEST:
-                    raw_rows = source.get("bars")
-                    rows = _same_day_hk_rows(raw_rows, day)
-                    require(rows and len(rows) == len(raw_rows), "HK_EXACT_CLOSE_ROWS_INVALID")
+                    finished, rows = verified_original_bars(day, start, now, source)
+                    self._verify_carried_clock(source, finished)
+                    _same_day_hk_rows(rows, day)
                     result = run_slot(cfg, day, "slot_5_hk_and_evening", phase="hk_ingest",
                                       hk_bars_data=json_bytes(rows), lease=lease)
                     require(result["status"] in {"DONE", "PARTIAL"},
@@ -140,8 +147,14 @@ class HkCloseWindows:
                     status = "READY" if result["status"] == "DONE" else "PARTIAL"
                     payload.update(result, status=status)
                 elif role == _WRITE:
-                    inputs = _cache_inputs(cfg.data_dir, day, target, source, digest)
-                    result = write_hk_cache(cfg.data_dir, inputs, asof=aware_timestamp(source["observed_at"]))
+                    finished, inputs = verified_original_cache(cfg.data_dir, day, target, start, now, source, digest)
+                    self._verify_carried_clock(source, finished)
+                    before_write = self.clock()
+                    require(before_write < dispatch_evidence_deadline(start, "hk_cache_write"),
+                            "HK_CACHE_ORIGINAL_RECEIPT_DEADLINE")
+                    active_cache_claim(self.ledger, day, start, before_write, context.release_sha256,
+                                       attempt_id=context.attempt_id)
+                    result = write_hk_cache(cfg.data_dir, inputs, asof=finished)
                     payload.update(result, cache_source=inputs.entry("hk_cache"))
                 else:
                     # Recheck after entering the global writer lease before reading the cache bytes.
@@ -156,6 +169,11 @@ class HkCloseWindows:
             return TaskResult("DONE" if payload["status"] == "READY" else "PARTIAL", refs)
         except (LookupError, OSError, TypeError, ValueError, KeyError, WriterBusy) as exc:
             return TaskResult("FAILED", reason=bounded_error_reason(exc))
+
+    @staticmethod
+    def _verify_carried_clock(source, finished):
+        require(aware_timestamp(source["observed_at"]) == aware_timestamp(source["source_timestamp"]) == finished,
+                "HK_ORIGINAL_OWNER_CLOCK_PIN_MISMATCH")
 
     def _publish(self, owner, day, role, payload, digest, attempt_id):
         observed = self.clock().isoformat()
