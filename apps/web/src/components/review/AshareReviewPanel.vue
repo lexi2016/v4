@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
 import AshareHistoryPanel from "./AshareHistoryPanel.vue";
 import type { AShareCloseBoard, AShareCloseModel, AShareCloseRole, AShareRichRow, AShareReview } from "../../contracts/review";
 
-const props = defineProps<{ review: AShareReview }>();
+const props = defineProps<{ review: AShareReview; archiveDate?: string; publicationPin?: string }>();
 const model = computed<AShareCloseModel>(() => props.review.model_review ?? {});
 const modelReady = computed(() => model.value.status === "INDEPENDENT_CLOSE_REVIEW_READY");
 const market = computed(() => model.value.market_summary ?? {});
@@ -24,6 +24,104 @@ const richAnchors = computed<readonly AShareRichRow[]>(() => (
     : (props.review.anchor_role_v3_rows ?? [])
 ));
 const richHandoffs = computed<readonly AShareRichRow[]>(() => props.review.intraday_handoff_rows ?? []);
+const editableFields = {
+  prior_plan_rows: "tomorrow_scenario",
+  board_rows: "next_trigger",
+  intraday_handoff_rows: "afternoon_handoff",
+} as const;
+type EditSection = keyof typeof editableFields;
+type ReviewEdit = {
+  key: string; section: EditSection; row_index: number; field: string;
+  original: string; value: string; revision: string | null;
+};
+type ReviewEditIdentity = { archive_sha256: string; close_publication_id: string };
+const scratchEditPath = "/api/v4/review/scratch-edits";
+const scratchScope = computed(() => {
+  if (typeof window === "undefined" || window.location.host !== "127.0.0.1:18875"
+      || !props.archiveDate || !props.publicationPin || !/^[a-f0-9]{64}$/.test(props.publicationPin)) return "";
+  return new URLSearchParams({ date: props.archiveDate, publication_id: props.publicationPin }).toString();
+});
+function emptyReviewEdits(): Record<EditSection, Record<number, ReviewEdit>> {
+  return { prior_plan_rows: {}, board_rows: {}, intraday_handoff_rows: {} };
+}
+const scratchRows = ref(emptyReviewEdits());
+const scratchDrafts = ref<Record<string, string>>({});
+const scratchIdentity = ref<ReviewEditIdentity>();
+const scratchSaving = ref("");
+const scratchMessage = ref("");
+
+async function readReviewEdits(response: Response, scope: string) {
+  if (!response.ok) throw new Error("隔离复盘编辑无法保存或读取。");
+  const data = await response.json();
+  const requested = new URLSearchParams(scope);
+  if (data.scope !== "SCRATCH_A_REVIEW_TEXT_EDIT" || data.publication_id !== requested.get("publication_id")
+      || (data.date ?? "").replaceAll("-", "") !== requested.get("date")?.replaceAll("-", "")
+      || data.production_allowed !== false || data.buy_gate_updated !== false || data.orders_sent !== false
+      || data.RESEARCH_ONLY !== true || !/^[a-f0-9]{64}$/.test(data.archive_sha256)
+      || !/^[a-f0-9]{64}$/.test(data.close_publication_id) || !data.entries || typeof data.entries !== "object") {
+    throw new Error("返回内容与当前复盘档案不一致。");
+  }
+  return data as ReviewEditIdentity & { entries: Record<string, Omit<ReviewEdit, "key">> };
+}
+
+watch(scratchScope, async (scope, _previous, onCleanup) => {
+  scratchRows.value = emptyReviewEdits();
+  scratchDrafts.value = {};
+  scratchIdentity.value = undefined;
+  scratchSaving.value = "";
+  scratchMessage.value = "";
+  if (!scope) return;
+  const controller = new AbortController();
+  onCleanup(() => controller.abort());
+  try {
+    const response = await fetch(`${scratchEditPath}?${scope}`, { signal: controller.signal, cache: "no-store" });
+    if (response.status === 404) return;
+    const data = await readReviewEdits(response, scope);
+    if (controller.signal.aborted) return;
+    for (const [key, row] of Object.entries(data.entries)) {
+      if (!Object.hasOwn(editableFields, row.section) || editableFields[row.section] !== row.field
+          || !Number.isInteger(row.row_index) || row.row_index < 0 || !/^[a-f0-9]{64}$/.test(key)) continue;
+      scratchRows.value[row.section][row.row_index] = { key, ...row };
+      scratchDrafts.value[key] = row.value;
+    }
+    scratchIdentity.value = { archive_sha256: data.archive_sha256, close_publication_id: data.close_publication_id };
+  } catch (error) {
+    if (!controller.signal.aborted) scratchMessage.value = error instanceof Error ? error.message : "隔离复盘编辑暂不可用。";
+  }
+}, { immediate: true });
+
+function canEditRow(section: EditSection, index: number, row: AShareRichRow) {
+  const entry = scratchRows.value[section][index];
+  return entry && row[entry.field] === entry.original;
+}
+
+async function saveReviewEdit(entry: ReviewEdit) {
+  const scope = scratchScope.value;
+  const identity = scratchIdentity.value;
+  const value = scratchDrafts.value[entry.key]?.trim();
+  if (!scope || !identity || !value || scratchSaving.value || value === entry.value) return;
+  scratchSaving.value = entry.key;
+  scratchMessage.value = "";
+  try {
+    const data = await readReviewEdits(await fetch(`${scratchEditPath}/${entry.key}?${scope}`, {
+      method: "PUT", credentials: "same-origin", cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...identity, expected_revision: entry.revision, value }),
+    }), scope);
+    if (scratchScope.value !== scope) return;
+    const saved = data.entries[entry.key];
+    if (!saved || saved.value !== value || !saved.revision || data.archive_sha256 !== identity.archive_sha256
+        || data.close_publication_id !== identity.close_publication_id) throw new Error("保存读回与本次编辑不一致。");
+    scratchRows.value[entry.section][entry.row_index] = { key: entry.key, ...saved };
+    scratchDrafts.value[entry.key] = saved.value;
+    scratchMessage.value = "已保存隔离编辑";
+  } catch (error) {
+    if (scratchScope.value === scope) scratchMessage.value = error instanceof Error ? error.message : "保存暂不可用。";
+  } finally {
+    if (scratchScope.value === scope) scratchSaving.value = "";
+  }
+}
+
 const richTriggers = computed<readonly AShareRichRow[]>(() => {
   if (props.review.trigger_rows?.length) return props.review.trigger_rows;
   return props.review.next_day_trigger_tree ?? [];
@@ -136,6 +234,8 @@ function videoStatus(): string {
 
 <template>
   <section class="review-a-panel" aria-label="A-share review" data-testid="a-review-rich-surface" :data-surface-tier="reviewSurface.tier" :data-surface-status="reviewSurface.status" :data-surface-trade-date="reviewSurface.trade_date || review.trade_date">
+    <p v-if="scratchIdentity">隔离复盘编辑，原档案保持只读。</p>
+    <p v-if="scratchMessage" role="status" data-testid="scratch-review-status">{{ scratchMessage }}</p>
     <div class="section-heading">
       <div><span class="eyebrow">A_SHARE_REVIEW</span><h2>A股复盘</h2></div>
       <p><span>{{ review.headline || review.trade_date }}</span><small> · {{ partialStage ? "阶段证据富复盘 · CANNOT_CONFIRM" : (richReady ? "Review Core 富复盘" : (review.source_role || "未确认")) }}</small></p>
@@ -170,14 +270,30 @@ function videoStatus(): string {
       <section class="review-row-section product-section" data-testid="a-rich-section-prior-plan">
         <h3>【红框一、昨日预案兑现回顾】</h3>
         <div class="review-table-wrap"><table><thead><tr><th>昨日方向</th><th>计划锚点</th><th>开盘兑现</th><th>收盘结果</th><th>明日回写</th></tr></thead>
-          <tbody><tr v-for="row in richPlans" :key="String(row.id ?? row.mapped_theme ?? row.planned_anchor)" data-testid="rich-plan-row"><td>{{ richValue(row, "mapped_theme", "theme", "direction") }}</td><td>{{ richValue(row, "planned_anchor", "anchor") }}</td><td>{{ richValue(row, "open_realization") }}</td><td>{{ richValue(row, "close_result") }}</td><td>{{ richValue(row, "tomorrow_scenario", "cannot_confirm") }}</td></tr><tr v-if="!richPlans.length"><td colspan="5">CANNOT_CONFIRM · 昨日正式预案未物化，不用今日强势方向倒推。</td></tr></tbody>
+          <tbody><tr v-for="(row, index) in richPlans" :key="String(row.id ?? row.mapped_theme ?? row.planned_anchor)" data-testid="rich-plan-row"><td>{{ richValue(row, "mapped_theme", "theme", "direction") }}</td><td>{{ richValue(row, "planned_anchor", "anchor") }}</td><td>{{ richValue(row, "open_realization") }}</td><td>{{ richValue(row, "close_result") }}</td><td>
+            <form v-if="canEditRow('prior_plan_rows', index, row)" class="review-scratch-edit"
+              :data-testid="'scratch-review-prior-plan-rows-' + index"
+              @submit.prevent="saveReviewEdit(scratchRows.prior_plan_rows[index])">
+              <label>明日情景<input v-model="scratchDrafts[scratchRows.prior_plan_rows[index].key]" maxlength="400" required /></label>
+              <button type="submit" :disabled="!!scratchSaving || !scratchDrafts[scratchRows.prior_plan_rows[index].key]?.trim() || scratchDrafts[scratchRows.prior_plan_rows[index].key]?.trim() === scratchRows.prior_plan_rows[index].value">保存明日情景</button>
+            </form>
+            <template v-else>{{ richValue(row, "tomorrow_scenario", "cannot_confirm") }}</template>
+          </td></tr><tr v-if="!richPlans.length"><td colspan="5">CANNOT_CONFIRM · 昨日正式预案未物化，不用今日强势方向倒推。</td></tr></tbody>
         </table></div>
       </section>
 
       <section class="review-row-section product-section" data-testid="a-rich-section-board-coverage">
         <h3>【红框二、全板块覆盖表】</h3>
         <div class="review-table-wrap"><table><thead><tr><th>板块/方向</th><th>今日角色</th><th>本地量价证据</th><th>核心/锚点</th><th>明日触发</th><th>降级/失效</th></tr></thead>
-          <tbody><tr v-for="row in richBoards" :key="String(row.id ?? boardName(row))" data-testid="rich-board-row"><td>{{ boardName(row) }}</td><td>{{ label(row.today_role ?? row.role) }}</td><td>{{ richValue(row, "local_evidence", "evidence") }}</td><td>{{ richValue(row, "anchors", "core_or_leader", "capacity_or_risk_anchor") }}</td><td>{{ richValue(row, "next_trigger", "trigger") }}</td><td>{{ richValue(row, "cannot_confirm", "counterevidence") }}</td></tr><tr v-if="!richBoards.length"><td colspan="6">CANNOT_CONFIRM · 全板块正式覆盖表未物化。</td></tr></tbody>
+          <tbody><tr v-for="(row, index) in richBoards" :key="String(row.id ?? boardName(row))" data-testid="rich-board-row"><td>{{ boardName(row) }}</td><td>{{ label(row.today_role ?? row.role) }}</td><td>{{ richValue(row, "local_evidence", "evidence") }}</td><td>{{ richValue(row, "anchors", "core_or_leader", "capacity_or_risk_anchor") }}</td><td>
+            <form v-if="canEditRow('board_rows', index, row)" class="review-scratch-edit"
+              :data-testid="'scratch-review-board-rows-' + index"
+              @submit.prevent="saveReviewEdit(scratchRows.board_rows[index])">
+              <label>明日触发<input v-model="scratchDrafts[scratchRows.board_rows[index].key]" maxlength="400" required /></label>
+              <button type="submit" :disabled="!!scratchSaving || !scratchDrafts[scratchRows.board_rows[index].key]?.trim() || scratchDrafts[scratchRows.board_rows[index].key]?.trim() === scratchRows.board_rows[index].value">保存明日触发</button>
+            </form>
+            <template v-else>{{ richValue(row, "next_trigger", "trigger") }}</template>
+          </td><td>{{ richValue(row, "cannot_confirm", "counterevidence") }}</td></tr><tr v-if="!richBoards.length"><td colspan="6">CANNOT_CONFIRM · 全板块正式覆盖表未物化。</td></tr></tbody>
         </table></div>
       </section>
 
@@ -199,7 +315,15 @@ function videoStatus(): string {
       <section class="review-row-section product-section" data-testid="a-rich-section-handoff">
         <h3>【红框五、盘中交接】</h3>
         <div class="review-table-wrap"><table><thead><tr><th>方向</th><th>早盘锚</th><th>早盘状态</th><th>午后接棒</th><th>收盘角色</th><th>不能确认</th></tr></thead>
-          <tbody><tr v-for="row in richHandoffs" :key="String(row.id ?? row.theme ?? row.direction)"><td>{{ richValue(row, "theme", "direction") }}</td><td>{{ richValue(row, "morning_anchor") }}</td><td>{{ richValue(row, "morning_status") }}</td><td>{{ richValue(row, "afternoon_handoff") }}</td><td>{{ richValue(row, "close_role") }}</td><td>{{ richValue(row, "cannot_confirm") }}</td></tr><tr v-if="!richHandoffs.length"><td colspan="6">CANNOT_CONFIRM · 盘中交接未物化；只保留日线/分钟代理边界。</td></tr></tbody>
+          <tbody><tr v-for="(row, index) in richHandoffs" :key="String(row.id ?? row.theme ?? row.direction)"><td>{{ richValue(row, "theme", "direction") }}</td><td>{{ richValue(row, "morning_anchor") }}</td><td>{{ richValue(row, "morning_status") }}</td><td>
+            <form v-if="canEditRow('intraday_handoff_rows', index, row)" class="review-scratch-edit"
+              :data-testid="'scratch-review-intraday-handoff-rows-' + index"
+              @submit.prevent="saveReviewEdit(scratchRows.intraday_handoff_rows[index])">
+              <label>午后交接<input v-model="scratchDrafts[scratchRows.intraday_handoff_rows[index].key]" maxlength="400" required /></label>
+              <button type="submit" :disabled="!!scratchSaving || !scratchDrafts[scratchRows.intraday_handoff_rows[index].key]?.trim() || scratchDrafts[scratchRows.intraday_handoff_rows[index].key]?.trim() === scratchRows.intraday_handoff_rows[index].value">保存午后交接</button>
+            </form>
+            <template v-else>{{ richValue(row, "afternoon_handoff") }}</template>
+          </td><td>{{ richValue(row, "close_role") }}</td><td>{{ richValue(row, "cannot_confirm") }}</td></tr><tr v-if="!richHandoffs.length"><td colspan="6">CANNOT_CONFIRM · 盘中交接未物化；只保留日线/分钟代理边界。</td></tr></tbody>
         </table></div>
       </section>
 

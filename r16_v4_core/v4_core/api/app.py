@@ -108,12 +108,21 @@ def create_app(
     runtime_identity: dict | None = None,
     scheduler_registration: dict | None = None,
     allow_isolated_manager_annotations: bool = False,
+    allow_isolated_review_annotations: bool = False,
 ) -> FastAPI:
     cfg = config or V4Config.from_env()
     if default_ui_compat and (not cfg.native_workflows or (publication_index and publication_index.reference)):
         raise ValueError("DEFAULT_UI_COMPAT_REQUIRES_ISOLATED_NATIVE_BACKEND")
     if allow_isolated_manager_annotations and (cfg.api_port != 18875 or not cfg.native_workflows):
         raise ValueError("MANAGER_ANNOTATIONS_REQUIRE_ISOLATED_NATIVE_18875")
+    if allow_isolated_review_annotations and (
+        cfg.api_port != 18875 or not cfg.native_workflows
+        or cfg.base_dir.resolve() != cfg.base_dir or cfg.data_dir != cfg.base_dir / "data"
+        or cfg.data_dir.resolve() != cfg.data_dir
+        or cfg.base_dir.is_relative_to(Path.home() / "Library/Application Support/com.lexi.v4.local")
+        or (publication_index is not None and (publication_index.reference or publication_index.native.root != cfg.data_dir))
+    ):
+        raise ValueError("REVIEW_ANNOTATIONS_REQUIRE_ISOLATED_NATIVE_18875")
     cfg.ensure_dirs()
     store = V4Store(cfg.db_path)
     event_bus = bus or EventBus(store=store)
@@ -142,6 +151,10 @@ def create_app(
         from v4_core.api.manager_annotations import build_manager_annotations_router
 
         app.include_router(build_manager_annotations_router(cfg.data_dir, enabled=True))
+    if allow_isolated_review_annotations:
+        from v4_core.api.review_annotations import build_review_annotations_router
+
+        app.include_router(build_review_annotations_router(index.native))
 
     @app.get("/healthz")
     def healthz():

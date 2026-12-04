@@ -59,7 +59,7 @@ async function readSelectedDate() {
         <p class="review-slot-banner" data-testid="hk-close-1610">16:10 港股市场正式收盘复盘</p>
         <HkCloseReviewPanel :review="current.market_reviews.HK" />
       </template>
-      <AshareReviewPanel v-else-if="section === 'A'" :review="current.market_reviews.A" />
+      <AshareReviewPanel v-else-if="section === 'A'" :review="current.market_reviews.A" :archive-date="current.trade_date" :publication-pin="current.publication_id" />
       <DailyResearchReviewPanel v-else :review="current.research_review" :intraday="current.intraday_research" :date="current.trade_date"
         :reading="reading" :read-message="message" @read="readSelectedDate" />
     </div>
