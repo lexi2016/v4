@@ -140,3 +140,24 @@ def test_scheduler_keeps_one_stock_tasks_and_bounded_shard_affinity(monkeypatch,
     for calls in slots:
         for (first, shard), (second, none) in zip(calls[::2], calls[1::2]):
             assert shard == (first, second) and none == ()
+
+
+def test_census_reuses_only_a_canonical_unchanged_pinned_source(tmp_path):
+    path = tmp_path / 'census.py'
+    path.write_text('def analyze(answer):\n    return answer, 20261027\n')
+    context = SimpleNamespace(config={'census': product.reference(path)}, hash_cache={})
+    context.cached_sha = lambda path: product.SourceContext.cached_sha(context, path)
+    first = product.SourceContext.census(context, 20261204)
+    assert first('same') == ('same', 20261204)
+    assert product.SourceContext.census(context, 20261204) is first
+
+    symlink = tmp_path / 'alias.py'
+    symlink.symlink_to(path)
+    context.config['census'] = {**context.config['census'], 'path': str(symlink)}
+    with pytest.raises(ValueError, match='DAILY_SOURCE_PIN_DRIFT'):
+        product.SourceContext.census(context, 20261204)
+
+    context.config['census'] = product.reference(path)
+    path.write_text('def analyze(answer):\n    return answer, 20261028\n')
+    with pytest.raises(ValueError, match='DAILY_REFERENCE_CHANGED'):
+        product.SourceContext.census(context, 20261204)

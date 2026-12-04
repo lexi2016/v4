@@ -46,9 +46,9 @@ def canonical(v):return json.dumps(v,ensure_ascii=False,sort_keys=True,separator
 def digest(v):return hashlib.sha256(canonical(v)).hexdigest()
 def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 def reference(p):return dict(path=str(Path(p).resolve()),sha256=sha(p))
-def checked(r):
+def checked(r,*,fingerprint=None):
  p=Path(r['path'])
- if not p.is_absolute() or p.is_symlink() or p.resolve(strict=True)!=p or sha(p)!=r['sha256']:raise ValueError('DAILY_SOURCE_PIN_DRIFT:'+str(p))
+ if not p.is_absolute() or p.is_symlink() or p.resolve(strict=True)!=p or (fingerprint or sha)(p)!=r['sha256']:raise ValueError('DAILY_SOURCE_PIN_DRIFT:'+str(p))
  return p
 def save(p,v,immutable=False,*,compress_row=False):
  p=Path(p);raw=canonical(v)+b'\n'
@@ -342,7 +342,15 @@ def _exact_typed_end_validator(helper,helper_ref,proof,*,derive_references=True)
 
 
 def _census(r,asof,observation):
- p=checked(r);tree=ast.parse(p.read_text());fn=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='analyze')
+ p=checked(r)
+ return _compiled_census(p,r['sha256'],asof,observation)
+
+
+@lru_cache(maxsize=32)
+def _compiled_census(p,source_sha,asof,observation):
+ raw=p.read_bytes()
+ if hashlib.sha256(raw).hexdigest()!=source_sha:raise ValueError('DAILY_CENSUS_SOURCE_CHANGED:'+str(p))
+ tree=ast.parse(raw.decode());fn=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='analyze')
  class BindDate(ast.NodeTransformer):
   def visit_Constant(self,node):
    if type(node.value) is int and node.value in (20261027,20261028):return ast.copy_location(ast.Constant(asof if node.value==20261027 else observation),node)
@@ -547,7 +555,7 @@ class SourceContext:
  def timing_snapshot(self):
   return dict(self._timing)
  def cached_sha(self,p):
-  p=Path(p);s=p.stat();stamp=(s.st_size,s.st_mtime_ns,s.st_ino)
+  p=Path(p);s=p.stat();stamp=(s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
   if str(p) in self.hash_cache:
    old,h=self.hash_cache[str(p)]
    if old!=stamp:raise ValueError('DAILY_REFERENCE_CHANGED:'+str(p))
@@ -683,6 +691,9 @@ class SourceContext:
  def engine(self):
   if self._engine is None:self._engine=module(self.config['engine'],'dated_exact_original_engine');self.core=module(self.config['tri_state_core'],'dated_original_tristate')
   return self._engine
+ def census(self,asof):
+  ref=self.config['census'];path=checked(ref,fingerprint=self.cached_sha)
+  return _compiled_census(path,ref['sha256'],asof,asof)
  def g4_reference(self,symbol,date,qualification):
   # Source is an existing bound dated package; never fetch in this projection.
   date=int(date);pin=self.config.get('dated_g4_packages',{}).get(str(date))
@@ -749,7 +760,7 @@ def source_inputs(context,symbol,bars,asof,qualification,*,retain=None,prefix_re
   rows=list(prefix_reuse['rows'][:len(bars)])
  last=rows[-1];signals=context.core.signals(last['values']);breakout={r['trade_date']:tristate(engine.boolean(r['values'].get('突破'))) for r in rows}
  answer=dict(symbol=symbol,rows=rows,source_bar_exact={'amount':0},index_sha256=context.config_ref['sha256'])
- census=_census(context.config['census'],asof,asof)
+ census=context.census(asof) if isinstance(context,SourceContext) else _census(context.config['census'],asof,asof)
  summary,_=census(answer);stage=summary.get('stage','UNKNOWN')
  if stage=='UNKNOWN_NONPOSITIVE_OR_INVALID_PRICE':
   def verified_clean_suffix():

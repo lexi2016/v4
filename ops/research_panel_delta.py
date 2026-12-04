@@ -21,6 +21,17 @@ from ops.research_panel_factor_cache import QfqGateError
 
 PROJECTED = set(logical.DISPLAY) | {'raw_source_ref_sha256'}
 
+# The driver's formula fields and the canonical implementation at these pins
+# use only current and earlier bars. The as-of-only display and source-ref
+# projections are already applied by the logical Reader. New kernels get the
+# ordinary full comparison until their historical contract is established.
+_CAUSAL_APPEND_PINS = {
+    'driver_sha256': '1b5f4caa099add5f0c369b72e0c6b9d8d80c964fe245a662290971e5142dcdae',
+    'formula_sha256': '074a038699eae84d093602ee6df551b5279368c5800ad78067902a496c990258',
+    'adapter_sha256': 'e4e885b73206c818f9c9e71202677e8be5e2001cae3cdfe36a8c2c64c37fae3e',
+    'user_formula_sha256': '924ab78f0adb0ee0705e41d7824282f40ec275a97da532ffee5b61e29d2925e6',
+}
+
 
 def key_index(path):
     file = logical.physical.ParquetFile(path)
@@ -132,8 +143,11 @@ def _read_seal(q, ref):
 
 
 def _sealed_record(q, ref, code):
+    return _record_from_seal(_read_seal(q, ref), ref, code)
+
+
+def _record_from_seal(seal, ref, code):
     import copy
-    seal = _read_seal(q, ref)
     if code not in seal['records']:
         raise ValueError('DELTA_BATCH_MEMBER_MISSING')
     record = copy.deepcopy(seal['records'][code])
@@ -291,9 +305,10 @@ class _PackedWrites:
                 ref = dict(path=str(path), sha256=self.q['sha'](path))
                 # A seal is committed only after both role files exist and match
                 # their hashes. Per-stock files are small, recoverable indexes.
+                checked_seal = _read_seal(self.q, ref)
                 result = []
                 for item in pending:
-                    record = _sealed_record(self.q, ref, item['code'])
+                    record = _record_from_seal(checked_seal, ref, item['code'])
                     self.q['_json'](item['checkpoint'], _thin_record(record))
                     result.append({**item, 'record': record})
             self.pending, self.bytes = [], 0
@@ -383,6 +398,56 @@ def run_delta(q, c):
             pool.shutdown(wait=True)
 
 
+def _append_checkpoint(original, contract, old_asof, schema):
+    # The projection is inside the committed role anchor. Counts describe only
+    # full-prefix-converged stocks, and are scoped to that anchor's math.
+    if (contract.get('asof_date') != old_asof
+            or any(contract.get(key) != value for key, value in _CAUSAL_APPEND_PINS.items())
+            or not original.schema_arrow.equals(schema, check_metadata=False)
+            or original.value.get('projection', {}).get('asof_date') != old_asof):
+        return {}
+    rows = original.value['projection'].get('append_checkpoint', {})
+    return rows if isinstance(rows, dict) else {}
+
+
+def _append_candidates(q, c, codes, old_snapshot, checkpoints, resume_codes, rules):
+    if (not checkpoints or not c.get('retained_history')
+            or any(c['identity'].get(key) != value for key, value in _CAUSAL_APPEND_PINS.items())):
+        return {}
+    rule_keys = ('driver_sha256', 'formula_sha256', 'user_formula_sha256', 'field_contract_sha256')
+    if not all(all(contract.get(key) == rules[key] for key in rule_keys) for contract in c['contracts'].values()):
+        return {}
+    target, old_asof = c['target'], old_snapshot['asof_date']
+    record_size = getattr(getattr(c['driver'], 'DAY_STRUCT', None), 'size', None)
+    eligible = {}
+    for code in codes:
+        if code in resume_codes or code not in c['snapshot']['symbols']:
+            continue
+        counts = {role: members.get(code) for role, members in checkpoints.items()}
+        if not all(type(count) is int and count > 0 for count in counts.values()):
+            continue
+        item = c['snapshot']['symbols'][code]
+        previous = old_snapshot['symbols'].get(code)
+        if (previous is None or item.get('history_extension') is not True
+                or any(previous.get(key) != item.get(key) for key in
+                       ('history_extension', 'history_start_date', 'compute_start_date', 'publish_roles'))
+                or set(item.get('publish_roles', ())) != checkpoints.keys()
+                or factor_state(previous) != factor_state(item)):
+            continue
+        if _sealed_native_append(q, code, previous, item, old_asof, target, record_size):
+            eligible[code] = counts
+    return eligible
+
+
+def _read_append_bucket(q, c, old_views, bucket, codes, old_snapshot, checkpoints, resume_codes, rules):
+    append = _append_candidates(q, c, codes, old_snapshot, checkpoints, resume_codes, rules)
+    fallback_codes = [code for code in codes if code not in append]
+    if not fallback_codes:
+        return {role: {} for role in c['currents']}, append, 0.
+    frames, elapsed = _read_delta_bucket(q, c['currents'], old_views, bucket, fallback_codes, c['schemas'])
+    return frames, append, elapsed
+
+
 def _read_delta_bucket(q, currents, old_views, bucket, codes, schemas):
     import time
     started = time.perf_counter()
@@ -411,11 +476,14 @@ def _run_delta(q, c, stock_failures):
     eligible = snapshot.get('original_quarantine_eligible', {})
     prior = {}
     old_views = {}
+    append_checkpoints = {}
     all_old = set().union(*c['old_symbols'].values())
     for role, path in currents.items():
         if logical.is_logical(path):
             original = logical.LogicalFile(path)
             prior[role] = list(original.blocks)
+            append_checkpoints[role] = _append_checkpoint(original, c['contracts'][role],
+                old_snapshot['asof_date'], schemas[role])
         else:
             old_views[role] = q['spool_current'](path, run / ('current_' + role + '_buckets'), c['baseline_hashes'][role])
             groups={group:codes for view in old_views[role].values() for group,codes in view.groups.items()}
@@ -423,6 +491,8 @@ def _run_delta(q, c, stock_failures):
             for group,codes in groups.items():
                 for code in codes:index.setdefault(code,[]).append(group)
             prior[role] = [logical.descriptor(path, sha256=c['baseline_hashes'][role], key_rows=index)]
+    if set(append_checkpoints) != set(currents):
+        append_checkpoints = {}
     expected = set(snapshot['symbols'])
     ordered = sorted(all_old | expected)
     buckets = {i: [code for code in ordered if q['_bucket'](code) == i] for i in range(32)}
@@ -430,17 +500,24 @@ def _run_delta(q, c, stock_failures):
     counts = {role: dict(panel_rows=0, target_date_symbols=0, old_key_conservation=True,
                         appended_rows=0, revised_rows=0) for role in currents}
     current_symbols = {role: set() for role in currents}
+    next_append_checkpoint = {role: {} for role in currents}
     quarantine = dict(snapshot.get('quarantine_symbols', {}))
     quarantine.update({code:dict(reason=c.get('legacy_policy',{}).get('reason','LEGACY_BASIS_UNKNOWN'),
         legacy_non_target=True,policy=snapshot.get('legacy_preservation_policy')) for code in c.get('legacy_codes',[])})
     classifications, resumed, logical_written, reused_bytes = {}, 0, 0, 0
     c['sealed_records'] = _sealed_members(q, run, identity=_batch_common(c))
+    resume_codes = set(c['sealed_records']) | c.get('recovered', {}).keys()
+    resume_codes.update(path.stem.rsplit('.', 1)[0] for path in
+                        (run / 'delta_checkpoints').glob('*.json'))
     packer = _PackedWrites(q, c)
     processed_results = 0
     def accept(code, kind, record):
         for role in currents:
             counts[role]['panel_rows'] += record['logical_rows'][role]
-            if record['has_target'][role]: current_symbols[role].add(code)
+            if record['has_target'][role]:
+                current_symbols[role].add(code)
+                if record.get('full_prefix_current'):
+                    next_append_checkpoint[role][code] = record['logical_rows'][role]
             value = record['roles'].get(role)
             if value:
                 _add_scoped_block(deltas[role], code, value['block'])
@@ -476,15 +553,15 @@ def _run_delta(q, c, stock_failures):
     current_bucket = next(bucket_items, None)
     if current_bucket is not None:
         bucket, codes = current_bucket
-        bucket_future = bucket_loader.submit(_read_delta_bucket, q, currents, old_views,
-                                             bucket, codes, schemas)
+        bucket_future = bucket_loader.submit(_read_append_bucket, q, c, old_views, bucket, codes,
+                                             old_snapshot, append_checkpoints, resume_codes, source_semantics)
         c['_delta_bucket_future'] = bucket_future
     else:
         bucket_future = None
     while current_bucket is not None:
         bucket,codes=current_bucket
         wait_started=time.perf_counter()
-        frames,read_seconds=bucket_future.result()
+        frames,append_counts,read_seconds=bucket_future.result()
         bucket_wait_seconds += time.perf_counter()-wait_started
         bucket_read_seconds += read_seconds
         current_bucket = next(bucket_items, None)
@@ -492,8 +569,8 @@ def _run_delta(q, c, stock_failures):
         c.pop('_delta_bucket_future', None)
         if current_bucket is not None:
             next_bucket, next_codes = current_bucket
-            bucket_future = bucket_loader.submit(_read_delta_bucket, q, currents, old_views,
-                                                 next_bucket, next_codes, schemas)
+            bucket_future = bucket_loader.submit(_read_append_bucket, q, c, old_views, next_bucket, next_codes,
+                                                 old_snapshot, append_checkpoints, resume_codes, source_semantics)
             c['_delta_bucket_future'] = bucket_future
         for code in codes:
             if code not in expected and code not in quarantine:
@@ -506,10 +583,12 @@ def _run_delta(q, c, stock_failures):
                 if code is None:exhausted=True;break
                 if backend=='process':
                     stock_frames={role:frames[role][code]for role in frames if code in frames[role]}
-                    payload=(code,snapshot['symbols'][code],old_snapshot['symbols'].get(code),old_snapshot['asof_date'],stock_frames,c.get('recovered',{}).get(code))
+                    payload=(code,snapshot['symbols'][code],old_snapshot['symbols'].get(code),old_snapshot['asof_date'],
+                             stock_frames,c.get('recovered',{}).get(code),append_counts.get(code))
                     future=pool.submit(_delta_process_task,payload)
                 else:
-                    future=pool.submit(_stock_work,q,c,code,frames,old_snapshot,schemas,source_semantics)
+                    future=pool.submit(_stock_work,q,c,code,frames,old_snapshot,schemas,source_semantics,
+                                       append_counts.get(code))
                 pending[future]=code;maximum_inflight=max(maximum_inflight,len(pending))
             if not pending:break
             done,_=wait(pending,return_when=FIRST_COMPLETED)
@@ -591,7 +670,8 @@ def _run_delta(q, c, stock_failures):
             raise ValueError('ORIGINAL_ACCEPTED_FLOOR_FAILED:' + role)
         schema = schemas[role].with_metadata({**(schemas[role].metadata or {}), logical.META:json.dumps(meta).encode()})
         payload = logical.anchor_bytes(schema, prior[role] + deltas[role], rows=counts[role]['panel_rows'],
-                                       excluded_symbols=quarantine, projection=projection)
+                                       excluded_symbols=quarantine,
+                                       projection={**projection, 'append_checkpoint': next_append_checkpoint[role]})
         if candidate.exists():
             if candidate.read_bytes() != payload:
                 raise ValueError('DELTA_IMMUTABLE_ANCHOR_CONFLICT')
@@ -722,7 +802,8 @@ def _sealed_native_append(q, code, previous, current, old_asof, target, record_s
             and hashlib.sha256(prefix).hexdigest() == old_native['sha256'])
 
 
-def classify_delta_stock(q, c, code, frames, old_snapshot, schemas, source_semantics, *, raw_driver=None):
+def classify_delta_stock(q, c, code, frames, old_snapshot, schemas, source_semantics, *,
+                         raw_driver=None, sealed_old_end=None):
     """Read the real source and baseline once, without computing or writing."""
     snapshot,target,driver,run=c['snapshot'],c['target'],c['driver'],c['run_dir']
     currents = c['currents']
@@ -730,8 +811,9 @@ def classify_delta_stock(q, c, code, frames, old_snapshot, schemas, source_seman
     raw_driver = _RawDriver(driver) if raw_driver is None else raw_driver
     raw = _protected_read(q, 'resolved_raw_history', code, item, target, raw_driver)
     old_item = old_snapshot.get('symbols', {}).get(code)
-    old_end = max((max(int(x) for x in t['trade_date'].to_pylist()) for t in [frames[r].get(code) for r in currents]
-                   if t is not None and len(t)), default=0)
+    old_end = sealed_old_end if sealed_old_end is not None else max(
+        (max(int(x) for x in t['trade_date'].to_pylist()) for t in [frames[r].get(code) for r in currents]
+         if t is not None and len(t)), default=0)
     events_same = old_item is not None and factor_state(old_item) == factor_state(item)
     rules_same=all(all(contract.get(key)==source_semantics[key] for key in
         ('driver_sha256','formula_sha256','user_formula_sha256','field_contract_sha256')) for contract in c['contracts'].values())
@@ -741,7 +823,8 @@ def classify_delta_stock(q, c, code, frames, old_snapshot, schemas, source_seman
     record_size = getattr(getattr(raw_driver, 'DAY_STRUCT', None), 'size', None)
     sealed_append = (events_same and rules_same and shape_same and old_end == old_snapshot['asof_date']
                      and int(raw.trade_date.max()) == target
-                     and _sealed_native_append(q, code, old_item, item, old_end, target, record_size))
+                     and (sealed_old_end is not None
+                          or _sealed_native_append(q, code, old_item, item, old_end, target, record_size)))
     if old_item is not None and not sealed_append:
         before,baseline_proof = baseline_raw_history(q,code,old_item,item,old_snapshot['asof_date'],target,raw_driver)
     prefix_same = sealed_append
@@ -775,11 +858,12 @@ def classify_delta_scope(q, c, frames, old_snapshot, schemas, source_semantics, 
     return results
 
 
-def _prepare(q, c, code, frames, old_snapshot, schemas, source_semantics):
+def _prepare(q, c, code, frames, old_snapshot, schemas, source_semantics, *, sealed_old_end=None):
     snapshot,target,driver,run=c["snapshot"],c["target"],c["driver"],c["run_dir"]
     item = snapshot["symbols"][code]
     raw_driver = _RawDriver(driver)
-    classified = classify_delta_stock(q, c, code, frames, old_snapshot, schemas, source_semantics, raw_driver=raw_driver)
+    classified = classify_delta_stock(q, c, code, frames, old_snapshot, schemas, source_semantics,
+                                      raw_driver=raw_driver, sealed_old_end=sealed_old_end)
     raw,kind,baseline_proof = (classified[key] for key in ("raw", "kind", "baseline_proof"))
     from ops.research_daily_capacity import current_plan
     plan = c.get('capacity_plan') or current_plan()
@@ -1029,7 +1113,8 @@ def _calculate_roles(q,c,code,prepared,frames,schemas):
     item,kind,dependency,computed=(prepared[k]for k in ('item','kind','dependency','computed'))
     target,driver=c['target'],c['driver']
     record=dict(dependency=dependency,classification=kind,roles={},logical_rows={},has_target={},
-        baseline_prefix_proofs=prepared.get('baseline_proof',[]))
+        baseline_prefix_proofs=prepared.get('baseline_proof',[]),
+        full_prefix_current=bool(computed is not None and item.get('history_extension') and c['retained_history']))
     patches={}
     for role,schema in schemas.items():
         old=frames[role].get(code,pa.Table.from_batches([],schema=schema))
@@ -1057,12 +1142,49 @@ def _calculate_roles(q,c,code,prepared,frames,schemas):
     return record,patches
 
 
-def _stock_work(q,c,code,frames,old_snapshot,schemas,source_semantics):
+def _append_roles(q, c, code, prepared, schemas, previous_counts):
+    computed = prepared['computed']
+    if prepared['kind'] != 'APPEND' or computed is None or len(set(previous_counts.values())) != 1:
+        return None
+    target = c['target']
+    dates = computed['trade_date']
+    if (len(computed) != next(iter(previous_counts.values())) + 1
+            or int(dates.iloc[-1]) != target or not dates.iloc[:-1].lt(target).all()):
+        return None
+    tail = computed.tail(1)
+    result = dict(dependency=prepared['dependency'], classification='APPEND', roles={},
+                  logical_rows={}, has_target={}, baseline_prefix_proofs=prepared['baseline_proof'],
+                  full_prefix_current=True)
+    patches = {}
+    for role, schema in schemas.items():
+        # An unchanged factor leaves today's OHLC raw. Keep the pinned formula
+        # kernel's exact target fields, including calendar/provenance semantics.
+        # No old adjusted price/formula row is loaded, converted or compared.
+        frame = q['merge_rebuilt'](pd.DataFrame(), tail, role=role, driver=c['driver'], history_extension=True)
+        frame = c['turnover'].apply_target(code, frame)
+        if role == 'selector':
+            gate = c['driver'].validate_new_selector_rows(frame, schema, target)
+            if gate['status'] != 'PASS':
+                raise ValueError('ORIGINAL_SELECTOR_FORMULA_GATE_FAILED:' + code)
+        patches[role] = q['_table'](frame, schema, c['driver'], role, history_extension=True)
+        result['logical_rows'][role] = previous_counts[role] + 1
+        result['has_target'][role] = True
+        result['roles'][role] = dict(appended_rows=1, revised_rows=0)
+    return result, patches
+
+
+def _stock_work(q,c,code,frames,old_snapshot,schemas,source_semantics,append_counts=None):
     import os,time
     started=time.process_time()
-    prepared=_prepare(q,c,code,frames,old_snapshot,schemas,source_semantics)
+    prepared = _prepare(q, c, code, frames, old_snapshot, schemas, source_semantics,
+                        sealed_old_end=old_snapshot['asof_date'] if append_counts is not None else None)
     if not prepared['checkpoint'].is_file():
-        prepared['record'],prepared['patches']=_calculate_roles(q,c,code,prepared,frames,schemas)
+        append = _append_roles(q, c, code, prepared, schemas, append_counts) if append_counts is not None else None
+        if append_counts is not None and append is None:
+            frames, _ = _read_delta_bucket(q, c['currents'], {}, 0, [code], schemas)
+            prepared = _prepare(q, c, code, frames, old_snapshot, schemas, source_semantics)
+        prepared['record'], prepared['patches'] = (append if append is not None else
+            _calculate_roles(q,c,code,prepared,frames,schemas))
     prepared.pop('computed',None)
     prepared.update(worker_pid=os.getpid(),cpu_seconds=time.process_time()-started)
     return prepared
@@ -1084,11 +1206,11 @@ def _initialize_delta_process(state):
 
 def _delta_process_task(payload):
     from ops import research_panel_qfq as owner
-    code,item,old_item,old_asof,stock_frames,restored=payload
+    code,item,old_item,old_asof,stock_frames,restored,append_counts=payload
     c={**_PROCESS_STATE,'snapshot':dict(symbols={code:item}),'recovered':({code:restored}if restored else{})}
     old=dict(asof_date=old_asof,symbols=({code:old_item}if old_item else{}))
     frames={role:{code:table}for role,table in stock_frames.items()}
-    return _stock_work(vars(owner),c,code,frames,old,c['schemas'],c['source_semantics'])
+    return _stock_work(vars(owner),c,code,frames,old,c['schemas'],c['source_semantics'],append_counts)
 
 
 def _process_state(c,source_semantics):

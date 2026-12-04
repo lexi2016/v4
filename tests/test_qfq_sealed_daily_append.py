@@ -129,3 +129,50 @@ def test_classification_keeps_exact_owner_dependency(sources, monkeypatch):
     assert fast['raw'].equals(original['raw'])
     assert {k: v for k, v in fast.items() if k != 'raw'} == {k: v for k, v in original.items() if k != 'raw'}
     assert fast['kind'] == 'APPEND'
+
+
+def test_append_checkpoint_requires_pinned_math_arrow_schema_and_asof():
+    from types import SimpleNamespace
+
+    schema = pa.schema([('trade_date', pa.int32())])
+    checkpoint = {CODE: 5}
+    anchor = SimpleNamespace(schema_arrow=schema, value={'projection': {
+        'asof_date': PRIOR, 'append_checkpoint': checkpoint}})
+    contract = {**delta._CAUSAL_APPEND_PINS, 'asof_date': PRIOR}
+    assert delta._append_checkpoint(anchor, contract, PRIOR, schema) == checkpoint
+    assert delta._append_checkpoint(anchor, contract, TARGET, schema) == {}
+    assert delta._append_checkpoint(anchor, contract, PRIOR, pa.schema([('trade_date', pa.int64())])) == {}
+    assert delta._append_checkpoint(anchor, {**contract, 'formula_sha256': 'changed'}, PRIOR, schema) == {}
+    anchor.value['projection'].pop('append_checkpoint')
+    assert delta._append_checkpoint(anchor, contract, PRIOR, schema) == {}
+
+
+def test_sealed_append_excludes_the_stock_from_adjusted_history_bucket(sources, monkeypatch):
+    from types import SimpleNamespace
+
+    _, before, after, q = sources
+    for item in (before, after):
+        item.update(events=[], history_start_date=20261201, compute_start_date=20261201,
+                    publish_roles=['selector', 'backtest'])
+    old_snapshot = dict(asof_date=PRIOR, symbols={CODE: before})
+    rules = {**delta._CAUSAL_APPEND_PINS, 'field_contract_sha256': 'fields'}
+    roles = ('selector', 'backtest')
+    c = dict(target=TARGET, snapshot={'symbols': {CODE: after}}, retained_history=True,
+             driver=SimpleNamespace(DAY_STRUCT=DAY), identity=rules,
+             contracts={role: rules for role in roles}, currents={role: None for role in roles},
+             schemas={role: None for role in roles})
+    checkpoints = {role: {CODE: 4} for role in roles}
+    fallback = '600000.SH'
+    reads = []
+
+    def read_bucket(q, currents, old_views, bucket, codes, schemas):
+        reads.append(codes)
+        return {role: {} for role in roles}, 0.
+
+    monkeypatch.setattr(delta, '_read_delta_bucket', read_bucket)
+    _, append, _ = delta._read_append_bucket(q, c, {}, 0, [CODE, fallback], old_snapshot, checkpoints, set(), rules)
+    assert append == {CODE: {'selector': 4, 'backtest': 4}}
+    assert reads == [[fallback]]
+    _, append, _ = delta._read_append_bucket(q, c, {}, 0, [CODE, fallback], old_snapshot, checkpoints, {CODE}, rules)
+    assert append == {}
+    assert reads[-1] == [CODE, fallback]

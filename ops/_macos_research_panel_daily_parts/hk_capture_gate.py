@@ -277,7 +277,7 @@ def _run_hk_futu_capture_gate(
         )
         panel_path = (asset_root / str(manifest["panel_relative"])).resolve()
         panel_path.relative_to(asset_root)
-        panel_rows = _v4_global(_v4_scope, '_panel_frame')(panel_path)
+        panel_rows = _v4_global(_v4_scope, '_panel_frame')(panel_path, columns=("trade_date_compact", "code_norm"))
     except Exception as error:
         raise _v4_global(_v4_scope, 'SnapshotGateError')(
             "HK panel authority parquet unreadable"
@@ -536,7 +536,7 @@ def run_hk_capture_gate(
         )
         panel_path = (asset_root / str(panel_manifest["panel_relative"])).resolve()
         panel_path.relative_to(asset_root)
-        panel_rows = _v4_global(_v4_scope, '_panel_frame')(panel_path)
+        panel_rows = _v4_global(_v4_scope, '_panel_frame')(panel_path, columns=("trade_date_compact", "code_norm"))
     except Exception as error:
         raise _v4_global(_v4_scope, 'SnapshotGateError')(
             "HK TDX panel authority parquet unreadable"

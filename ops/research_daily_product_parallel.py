@@ -18,6 +18,7 @@ import time
 from ops import research_panel_daily_product as product
 
 GIB = 1024 ** 3
+MONITOR_INTERVAL_SECONDS = 1.0
 _CONTEXT = None
 _PARTS = None
 _CHARTS = False
@@ -243,6 +244,8 @@ def run_pending(context, parts, selected, pending, *, original_charts, resources
     record = parts / ('parallel_run_' + str(os.getpid()) + '_' + str(time.time_ns()) + '.json')
     product.save(record, state)
     started = time.perf_counter()
+    next_observation = next_progress = started
+    last_symbol = None
     failure = None
     gaps = {}
     timing_samples = []
@@ -281,16 +284,19 @@ def run_pending(context, parts, selected, pending, *, original_charts, resources
             for _ in range(shard_size):
                 submit_next(slot)
         while inflight:
-            done, _ = wait(inflight, return_when=FIRST_COMPLETED)
-            try:
-                observed = memory_state()
-                peak = max(peak, observed['cumulative_rss_bytes'])
-                if peak > resources['memory_guard_bytes'] or observed['available_bytes'] < resources['reserve_available_bytes']:
-                    failure = failure or MemoryError('DAILY_PARALLEL_RESOURCE_GUARD_DRAINED')
-            except Exception as error:
-                from ops.research_daily_capacity import propagate_capacity_error
-                propagate_capacity_error(error)
-                failure = failure or error
+            timeout = max(0., next_observation - time.perf_counter()) if failure is None else None
+            done, _ = wait(inflight, timeout=timeout, return_when=FIRST_COMPLETED)
+            if failure is None and time.perf_counter() >= next_observation:
+                try:
+                    observed = memory_state()
+                    peak = max(peak, observed['cumulative_rss_bytes'])
+                    if peak > resources['memory_guard_bytes'] or observed['available_bytes'] < resources['reserve_available_bytes']:
+                        failure = MemoryError('DAILY_PARALLEL_RESOURCE_GUARD_DRAINED')
+                except Exception as error:
+                    from ops.research_daily_capacity import propagate_capacity_error
+                    propagate_capacity_error(error)
+                    failure = error
+                next_observation = time.perf_counter() + MONITOR_INTERVAL_SECONDS
             available = []
             for future in done:
                 slot, symbol = inflight.pop(future)
@@ -307,11 +313,16 @@ def run_pending(context, parts, selected, pending, *, original_charts, resources
                     from ops.research_daily_capacity import propagate_capacity_error
                     propagate_capacity_error(error)
                     failure = failure or error
-                state.update(completed=complete, last_symbol=symbol, wall_seconds=time.perf_counter() - started,
+                last_symbol = symbol
+            now = time.perf_counter()
+            if (done and (now >= next_progress or not inflight)
+                    or (failure is not None and not state.get('stop_new_submissions'))):
+                state.update(completed=complete, last_symbol=last_symbol, wall_seconds=now - started,
                              peak_cumulative_rss_bytes=peak, stop_new_submissions=failure is not None)
                 product.save(record, state)
                 product.save(parts / 'progress.json', dict(completed=complete, total=len(selected), target_date=context.target,
                     generation=context.generation, workers=resources['workers'], **product.FLAGS))
+                next_progress = now + MONITOR_INTERVAL_SECONDS
             for slot in available:
                 submit_next(slot)
     state.update(status='FAILED_DRAINED' if failure else 'CHECKPOINTS_FILLED', wall_seconds=time.perf_counter() - started)

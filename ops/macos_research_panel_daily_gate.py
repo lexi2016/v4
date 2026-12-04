@@ -723,7 +723,7 @@ def main() -> int:
             manifest = json.loads((asset_root / str(authority["manifest_relative"])).read_text(encoding="utf-8"))
             panel_path = (asset_root / str(manifest["panel_relative"])).resolve()
             panel_path.relative_to(asset_root)
-            panel_rows = _panel_frame(panel_path)
+            panel_rows = _panel_frame(panel_path, columns=("trade_date_compact", "code_norm"))
         except Exception as error:
             raise SnapshotGateError("HK panel authority parquet unreadable") from error
         raw_codes = [row.get("code_norm") for row in panel_rows if _compact_datetime(row.get("trade_date_compact")) == target]

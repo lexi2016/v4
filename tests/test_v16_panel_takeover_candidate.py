@@ -265,7 +265,7 @@ def test_hk_public_entry_needs_no_a_binding_or_a_budget(tmp_path, monkeypatch, c
     monkeypatch.setattr(panel, "run_hk_0_2_authority", run_authority)
     monkeypatch.setattr(ensure_module, "_read_verified_hk_panel_authority",
                         lambda **kwargs: kwargs["authority"]["panel_sha256"])
-    monkeypatch.setattr(panel, "_panel_frame", lambda _path: [
+    monkeypatch.setattr(panel, "_panel_frame", lambda _path, *, columns: [
         {"trade_date_compact": DATE, "code_norm": f"HK.{code}"}
         for code in expected_codes
     ])

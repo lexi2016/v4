@@ -496,13 +496,13 @@ def _atomic_write(path: Path, payload: bytes) -> None:
     return _v4_impl(globals(), path, payload)
 
 
-def _panel_frame(panel_path: Path) -> list[dict[str, Any]]:
+def _panel_frame(panel_path: Path, *, columns: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
     if not panel_path.is_file():
         raise SnapshotGateError(f"A seed panel missing: {panel_path}")
     try:
         import pandas as pd
 
-        frame = pd.read_parquet(panel_path)
+        frame = pd.read_parquet(panel_path) if columns is None else pd.read_parquet(panel_path, columns=list(columns))
         return _rows(frame)
     except Exception as error:
         raise SnapshotGateError(f"A seed panel unreadable: {panel_path}") from error
