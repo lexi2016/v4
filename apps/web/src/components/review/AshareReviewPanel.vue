@@ -49,6 +49,7 @@ const scratchDrafts = ref<Record<string, string>>({});
 const scratchIdentity = ref<ReviewEditIdentity>();
 const scratchSaving = ref("");
 const scratchMessage = ref("");
+let scratchLoad: AbortController | undefined;
 
 async function readReviewEdits(response: Response, scope: string) {
   if (!response.ok) throw new Error("隔离复盘编辑无法保存或读取。");
@@ -70,8 +71,10 @@ watch(scratchScope, async (scope, _previous, onCleanup) => {
   scratchIdentity.value = undefined;
   scratchSaving.value = "";
   scratchMessage.value = "";
+  scratchLoad = undefined;
   if (!scope) return;
   const controller = new AbortController();
+  scratchLoad = controller;
   onCleanup(() => controller.abort());
   try {
     const response = await fetch(`${scratchEditPath}?${scope}`, { signal: controller.signal, cache: "no-store" });
@@ -97,28 +100,31 @@ function canEditRow(section: EditSection, index: number, row: AShareRichRow) {
 
 async function saveReviewEdit(entry: ReviewEdit) {
   const scope = scratchScope.value;
+  const load = scratchLoad;
   const identity = scratchIdentity.value;
-  const value = scratchDrafts.value[entry.key]?.trim();
-  if (!scope || !identity || !value || scratchSaving.value || value === entry.value) return;
+  const draft = scratchDrafts.value[entry.key];
+  const value = draft?.trim();
+  if (!scope || !load || load.signal.aborted || !identity || !value || scratchSaving.value || value === entry.value) return;
+  const isCurrentLoad = () => !load.signal.aborted && scratchLoad === load && scratchScope.value === scope;
   scratchSaving.value = entry.key;
   scratchMessage.value = "";
   try {
     const data = await readReviewEdits(await fetch(`${scratchEditPath}/${entry.key}?${scope}`, {
-      method: "PUT", credentials: "same-origin", cache: "no-store",
+      method: "PUT", credentials: "same-origin", cache: "no-store", signal: load.signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...identity, expected_revision: entry.revision, value }),
     }), scope);
-    if (scratchScope.value !== scope) return;
+    if (!isCurrentLoad()) return;
     const saved = data.entries[entry.key];
     if (!saved || saved.value !== value || !saved.revision || data.archive_sha256 !== identity.archive_sha256
         || data.close_publication_id !== identity.close_publication_id) throw new Error("保存读回与本次编辑不一致。");
     scratchRows.value[entry.section][entry.row_index] = { key: entry.key, ...saved };
-    scratchDrafts.value[entry.key] = saved.value;
+    if (scratchDrafts.value[entry.key] === draft) scratchDrafts.value[entry.key] = saved.value;
     scratchMessage.value = "已保存隔离编辑";
   } catch (error) {
-    if (scratchScope.value === scope) scratchMessage.value = error instanceof Error ? error.message : "保存暂不可用。";
+    if (isCurrentLoad()) scratchMessage.value = error instanceof Error ? error.message : "保存暂不可用。";
   } finally {
-    if (scratchScope.value === scope) scratchSaving.value = "";
+    if (isCurrentLoad()) scratchSaving.value = "";
   }
 }
 
@@ -274,7 +280,7 @@ function videoStatus(): string {
             <form v-if="canEditRow('prior_plan_rows', index, row)" class="review-scratch-edit"
               :data-testid="'scratch-review-prior-plan-rows-' + index"
               @submit.prevent="saveReviewEdit(scratchRows.prior_plan_rows[index])">
-              <label>明日情景<input v-model="scratchDrafts[scratchRows.prior_plan_rows[index].key]" maxlength="400" required /></label>
+              <label>明日情景<input v-model="scratchDrafts[scratchRows.prior_plan_rows[index].key]" :disabled="scratchSaving === scratchRows.prior_plan_rows[index].key" maxlength="400" required /></label>
               <button type="submit" :disabled="!!scratchSaving || !scratchDrafts[scratchRows.prior_plan_rows[index].key]?.trim() || scratchDrafts[scratchRows.prior_plan_rows[index].key]?.trim() === scratchRows.prior_plan_rows[index].value">保存明日情景</button>
             </form>
             <template v-else>{{ richValue(row, "tomorrow_scenario", "cannot_confirm") }}</template>
@@ -289,7 +295,7 @@ function videoStatus(): string {
             <form v-if="canEditRow('board_rows', index, row)" class="review-scratch-edit"
               :data-testid="'scratch-review-board-rows-' + index"
               @submit.prevent="saveReviewEdit(scratchRows.board_rows[index])">
-              <label>明日触发<input v-model="scratchDrafts[scratchRows.board_rows[index].key]" maxlength="400" required /></label>
+              <label>明日触发<input v-model="scratchDrafts[scratchRows.board_rows[index].key]" :disabled="scratchSaving === scratchRows.board_rows[index].key" maxlength="400" required /></label>
               <button type="submit" :disabled="!!scratchSaving || !scratchDrafts[scratchRows.board_rows[index].key]?.trim() || scratchDrafts[scratchRows.board_rows[index].key]?.trim() === scratchRows.board_rows[index].value">保存明日触发</button>
             </form>
             <template v-else>{{ richValue(row, "next_trigger", "trigger") }}</template>
@@ -319,7 +325,7 @@ function videoStatus(): string {
             <form v-if="canEditRow('intraday_handoff_rows', index, row)" class="review-scratch-edit"
               :data-testid="'scratch-review-intraday-handoff-rows-' + index"
               @submit.prevent="saveReviewEdit(scratchRows.intraday_handoff_rows[index])">
-              <label>午后交接<input v-model="scratchDrafts[scratchRows.intraday_handoff_rows[index].key]" maxlength="400" required /></label>
+              <label>午后交接<input v-model="scratchDrafts[scratchRows.intraday_handoff_rows[index].key]" :disabled="scratchSaving === scratchRows.intraday_handoff_rows[index].key" maxlength="400" required /></label>
               <button type="submit" :disabled="!!scratchSaving || !scratchDrafts[scratchRows.intraday_handoff_rows[index].key]?.trim() || scratchDrafts[scratchRows.intraday_handoff_rows[index].key]?.trim() === scratchRows.intraday_handoff_rows[index].value">保存午后交接</button>
             </form>
             <template v-else>{{ richValue(row, "afternoon_handoff") }}</template>
