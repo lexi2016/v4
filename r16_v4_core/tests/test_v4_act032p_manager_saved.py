@@ -3,11 +3,13 @@ from hashlib import sha256
 import json
 from types import SimpleNamespace
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
 from v4_core.api import manager_saved, routes_review
 from v4_core.api.app import create_app
+from v4_core.api.manager_annotations import build_manager_annotations_router
 from v4_core.config import V4Config
 
 
@@ -17,6 +19,36 @@ class ArchiveFixture:
     data_root: object
     path: object
     raw_sha: str
+
+
+def test_scratch_annotation_refresh_preserves_the_pinned_archive(archive_fixture):
+    path = "/api/v4/manager/saved/annotations"
+    params = {"date": manager_saved.SAVED_DATE, "phase": manager_saved.SAVED_PHASE,
+              "run_id": manager_saved.SAVED_RUN, "publication_id": archive_fixture.raw_sha}
+    symbol = "HK.00001"
+    headers = {"Origin": "http://127.0.0.1:18875"}
+
+    def client(enabled):
+        app = FastAPI()
+        app.include_router(build_manager_annotations_router(archive_fixture.data_root, enabled=enabled))
+        return TestClient(app, base_url=headers["Origin"])
+
+    with client(False) as disabled:
+        assert disabled.get(path, params=params).status_code == 404
+    with client(True) as first:
+        assert first.get(path, params=params).json()["annotations"] == {}
+        assert first.put(f"{path}/{symbol}", params=params, json={"status": "REVIEWED"}).status_code == 403
+        assert first.put(f"{path}/HK.00002", params=params, headers=headers,
+                         json={"status": "REVIEWED"}).status_code == 404
+        review = first.put(f"{path}/{symbol}", params=params, headers=headers, json={"status": "REVIEWED"})
+        assert review.status_code == 200
+        assert review.json()["annotations"][symbol]["status"] == "REVIEWED"
+    with client(True) as refreshed:
+        assert refreshed.get(path, params=params).json() == review.json()
+        marked = refreshed.put(f"{path}/{symbol}", params=params, headers=headers, json={"status": "FLAGGED"})
+        assert marked.json()["annotations"][symbol]["status"] == "FLAGGED"
+        assert refreshed.get(path, params={**params, "date": "20261207"}).status_code == 404
+    assert sha256(archive_fixture.path.read_bytes()).hexdigest() == archive_fixture.raw_sha
 
 
 @pytest.fixture

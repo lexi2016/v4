@@ -778,12 +778,13 @@ def capture_announcements(day: str, *, home: Path, clock=_now, hkex_capture=capt
             "documents": value.get("body_count"), "receipt": {k: receipt.get(k) for k in ("status", "body_count")}}
 
 
-def build_workbench_manager_input(cfg, start: datetime, *, clock=_now) -> dict:
+def workbench_manager_source(cfg, start: datetime, now: datetime, *, require_natural=False) -> tuple[dict, list[str]]:
+    """Read the same-date prerequisites from a single immutable publication head."""
     day = start.date().isoformat()
-    now = clock()
     if now.tzinfo is None or now.date().isoformat() != day or now < start:
         raise ValueError("WORKBENCH_MANAGER_BUILD_OUTSIDE_WINDOW")
     publications = NativePublications(cfg.data_dir, cfg.logs_dir)
+    snapshot = publications.manifests.active()
     required = (("hk_history", WORKBENCH_KIND, HK_DAILY_SLOT),
                 ("membership", "announcements", "connect-membership"))
     optional = (("market_context", WORKBENCH_KIND, "market-context"),
@@ -791,10 +792,23 @@ def build_workbench_manager_input(cfg, start: datetime, *, clock=_now) -> dict:
                 ("review_close", "review", "close"))
     refs = {}
     for key, kind, slot in (*required, *optional):
-        record = publications.read(day, kind, slot)
-        if record and timestamp(record["observed_at"], day) <= now:
+        if snapshot is not None:
+            record = publications.read_pinned(snapshot, day, kind, slot)
+        elif require_natural:
+            continue
+        else:
+            record = publications.read(day, kind, slot)
+        if (record and timestamp(record["observed_at"], day) <= now
+                and (not require_natural or record["execution_mode"] == "NATURAL")):
             refs[key + "_publication_id"] = record["publication_id"]
     missing = [key for key, _, _ in required if key + "_publication_id" not in refs]
+    return refs, missing
+
+
+def build_workbench_manager_input(cfg, start: datetime, *, clock=_now, require_natural=False) -> dict:
+    day = start.date().isoformat()
+    now = clock()
+    refs, missing = workbench_manager_source(cfg, start, now, require_natural=require_natural)
     if missing:
         return {"status": "CANNOT_CONFIRM", "reason": "WORKBENCH_MANAGER_REQUIRED_DEPENDENCY_UNAVAILABLE:" + ",".join(missing)}
     source = {"schema": "v4.native_workbench_manager_input.v1", "role": MANAGER_ROLE, "trade_date": day,

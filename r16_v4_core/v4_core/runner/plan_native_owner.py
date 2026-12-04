@@ -10,17 +10,19 @@ from typing import Callable
 from v4_core.config import V4Config
 from v4_core.contracts.session_calendar import SessionCalendar
 from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, HK_DAILY_ROLE, KIND, ROLE as WORKBENCH_ROLE
-from v4_core.contracts.workflows import HK_CLOSE_ROLES, HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, timestamp
+from v4_core.contracts.workflows import HK_CLOSE_ROLES, HOURLY_RESEARCH_SLOTS, SAFE, SHA256, aware_timestamp, timestamp
+from v4_core.runner.hk_original_owner import verified_original_cache
 from v4_core.runner.native_capture import (
-    bounded_error_reason, collect_native_inputs, collect_window_inputs, d1_preparation_cutoff,
+    REAL_CAPTURE, bounded_error_reason, collect_native_inputs, collect_window_inputs, d1_preparation_cutoff,
     futu_stage_role, futu_stage_worker_runtime_ready, replay_asof, role_cutoff, window_staged_pin,
 )
 from v4_core.runner.native_capture_scope import require_capture_config
-from v4_core.runner.native_d1 import PREPARED_MODE, available_adjacent_sessions
+from v4_core.runner.native_d1 import PREPARED_MODE, available_adjacent_sessions, d1_hk_close_binding
 from v4_core.runner.native_hk_windows import HkCloseWindows
 from v4_core.runner.native_market_context import _asia_quote, _us_benchmarks
 from v4_core.runner.native_source_capture import (
-    ASIA_OPEN_ROLE, US_CLOSE_ROLE, timed_context_ref, timed_us_close_evidence,
+    ASIA_OPEN_ROLE, US_CLOSE_ROLE, build_workbench_manager_input, stage_sources, timed_context_ref, timed_us_close_evidence,
+    workbench_manager_source,
 )
 from v4_core.runner.plan import CLAIM_WINDOW, SessionScope, beijing_time
 from v4_core.runner.plan_dispatch import SourceDecision, TaskContext, TaskResult
@@ -467,16 +469,25 @@ class NativePlanOwners:
                 return SourceDecision("READY", "NATIVE_A_DAILY_PRIMARY_VERIFIED_SKIP_RETRY", scopes)
         ready = []
         source_sha = (recovery or {}).get("source_sha256")
+        manager_gaps = []
         for role in roles:
             try:
                 self.require_scope(self.config, day, roles=frozenset({role}))
                 digest, pin, _ = self._domain_input(owner, role, task, start, asof, mode)
                 if (digest and (mode != "RECOVERY" or digest == source_sha)) or pin:
                     ready.append(role)
+                elif (role == _MANAGER_WORKBENCH and mode == "NATURAL"
+                        and start <= asof < start + CLAIM_WINDOW):
+                    _, manager_gaps = workbench_manager_source(self.config, start, asof, require_natural=True)
+                    if not manager_gaps:
+                        ready.append(role)
             except (OSError, ValueError, TypeError, KeyError):
                 continue
         if ready:
             return SourceDecision("READY", "NATIVE_DOMAIN_INPUT_AVAILABLE:" + ",".join(ready), scopes)
+        if manager_gaps:
+            return SourceDecision("WAITING_INPUT", "WORKBENCH_MANAGER_REQUIRED_DEPENDENCY_UNAVAILABLE:"
+                                  + ",".join(manager_gaps), scopes)
         return SourceDecision("WAITING_INPUT", "NATIVE_DOMAIN_EXACT_INPUT_UNAVAILABLE:" + ",".join(roles), scopes)
 
     def _execute_domain_product(self, owner, role, context, asof):
@@ -491,6 +502,12 @@ class NativePlanOwners:
             digest = recovery_sha
         else:
             digest, pin, derived = self._domain_input(owner, role, context.task, start, asof, mode)
+            if (role == _MANAGER_WORKBENCH and mode == "NATURAL" and not digest and not pin
+                    and start <= asof < start + CLAIM_WINDOW):
+                staged = build_workbench_manager_input(self.config, start, clock=lambda: asof, require_natural=True)
+                if staged["status"] != "STAGED":
+                    raise ValueError(staged["reason"])
+                pin = staged["pin"]
         if pin:
             retry = ({"a_daily_retry_calendar": self.calendar} if role == WORKBENCH_ROLE and
                      context.task == "a_daily_retry" and (mode == "NATURAL" or workbench_recovery) else {})
@@ -825,6 +842,32 @@ class NativePlanOwners:
             raise ValueError("NATIVE_D1_STAGED_ADMISSION_UNBOUND")
         return pin, expected
 
+    def _stage_d1_from_hk_close(self, owner, source_day, target, asof):
+        """Reuse the exact HK owner input when the combined D-1 drop did not arrive."""
+        if self.ledger is None or self.calendar.session("HK_CONNECT", source_day) is None:
+            return None
+        if self.calendar.next_session("HK_CONNECT", source_day).date != target:
+            return None
+        try:
+            record = self.hk_close._writer_record(owner, source_day, target)
+        except LookupError:
+            return None
+        if aware_timestamp(record["observed_at"]) > asof:
+            return None
+        role = HK_CLOSE_ROLES["hk_cache_write"]
+        source, digest = owner._source(source_day, role, owner._manifest(source_day)[role], asof)
+        if record["input_sha256"] != digest:
+            raise ValueError("D1_HK_CLOSE_ORIGINAL_SOURCE_PIN_MISMATCH")
+        start = timestamp(f"{source_day}T17:30:00+08:00", source_day)
+        finished, inputs = verified_original_cache(self.config.data_dir, source_day, target, start, asof, source, digest)
+        self.hk_close._verify_carried_clock(source, finished)
+        body = {"role": "pool/d1", "trade_date": target, "capture_mode": REAL_CAPTURE, "fixture": False,
+                "d1_preparation": True, "source_timestamp": finished.isoformat(), "observed_at": asof.isoformat(),
+                "native_d1_inputs": d1_hk_close_binding(inputs, source_day, target, finished, self.calendar),
+                "hk_close_publication_id": record["publication_id"], "RESEARCH_ONLY": True, **SAFE}
+        stage_sources(self.config.base_dir, target, {"pool/d1": json_bytes(body)})
+        return record["publication_id"]
+
     def _refresh_preopen_d1(self, owner, context):
         day, cutoff = context.execution_date, context.scheduled_for
         now = beijing_time(self.clock())
@@ -884,10 +927,15 @@ class NativePlanOwners:
                 self.require_scope(self.config, target, roles=roles)
                 expected_source = owner.source_digest(target, role, asof=asof)
                 staged_pin = None
+                hk_close_id = None
                 if context.execution_mode == "RECOVERY" and expected_source != recovery_sha:
                     raise ValueError("NATIVE_D1_RECOVERY_SOURCE_PIN_MISMATCH")
                 if context.execution_mode == "NATURAL":
                     staged_pin, staged_source = self._admit_d1_generation(owner, target, asof)
+                    if staged_pin is None and expected_source is None:
+                        hk_close_id = self._stage_d1_from_hk_close(owner, day, target, asof)
+                        if hk_close_id:
+                            staged_pin, staged_source = self._admit_d1_generation(owner, target, asof)
                     if staged_pin:
                         expected_source = staged_source
                 if expected_source is None:
@@ -897,6 +945,8 @@ class NativePlanOwners:
                 refs.extend(self._refs(outcome, f"pool/d1:{target}", mode=PREPARED_MODE))
                 if staged_pin:
                     refs.append(f"staged:{role}:{target}:{staged_pin}:{expected_source}")
+                if hk_close_id:
+                    refs.append(f"native:hk/1730:{hk_close_id}")
                 if outcome["status"] not in {"READY", "READY_EMPTY"}:
                     gaps.append(f"d1/{target}:PREPARED_D1_PARTIAL")
             except (OSError, ValueError, TypeError, KeyError) as exc:

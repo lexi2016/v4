@@ -509,7 +509,8 @@ def test_1610_preserves_a_partial_product_that_arrives_after_quarantine_admissio
     assert run.owner.publications.read(CLOSE_DAY, "workbench", "daily") == interleaved[0]
 
 
-def test_1610_manager_publishes_while_primary_lease_remains_running(capture_home, pinned_calendar):
+@pytest.mark.parametrize("input_mode", ["externally_staged", "bound_native_prerequisites"])
+def test_1610_manager_publishes_while_primary_lease_remains_running(capture_home, pinned_calendar, input_mode):
     day, previous = "2026-12-02", "2026-12-01"
     run = Run(capture_home, pinned_calendar, _at(day, "15:40:00"))
     run.ledger.register(day, plan_for_date(day), at=run.now)
@@ -529,10 +530,11 @@ def test_1610_manager_publishes_while_primary_lease_remains_running(capture_home
         "calendar": {"sessions": sessions, "sha256": pinned_calendar.sha256},
         "scope": {"00001.HK": "样本"}, "history": {}, "window_gaps": {},
     }, input_sha256="c" * 64, run_id="history-fixture", **execution)
-    _stage(run.owner, day, "manager/workbench-research", "16:09:50", {
-        "schema": "v4.native_workbench_manager_input.v1", "cutoff_at": _at(day, "16:10:00").isoformat(),
-        "hk_history_publication_id": hk["publication_id"], "membership_publication_id": authority["publication_id"],
-    })
+    if input_mode == "externally_staged":
+        _stage(run.owner, day, "manager/workbench-research", "16:09:50", {
+            "schema": "v4.native_workbench_manager_input.v1", "cutoff_at": _at(day, "16:10:00").isoformat(),
+            "hk_history_publication_id": hk["publication_id"], "membership_publication_id": authority["publication_id"],
+        })
 
     reports = run.tick("16:10:00")
     retry_key, manager_key = "fixed:1610:a_daily_retry", "fixed:1610:manager_workbench"
@@ -547,6 +549,24 @@ def test_1610_manager_publishes_while_primary_lease_remains_running(capture_home
     assert run.tick("16:10:01", "manager_workbench") is None
     assert len(run.ledger.read(day)["events"][manager_key]["attempts"]) == 1
     assert native.read(day, "manager", "workbench-research")["publication_id"] == record["publication_id"]
+
+
+def test_1610_manager_does_not_promote_backfill_prerequisites(capture_home, pinned_calendar):
+    day = "2026-12-02"
+    run = Run(capture_home, pinned_calendar, _at(day, "16:10:00"))
+    native = run.owner.publications
+    stamp = _at(day, "08:00:05").isoformat()
+    native.publish(day, "announcements", "connect-membership", membership_payload(day=day),
+                   input_sha256="b" * 64, run_id="membership-backfill", observed_at=stamp, mode="BACKFILL")
+    native.publish(day, "workbench", "hk-daily", {"window_gaps": {}},
+                   input_sha256="c" * 64, run_id="history-backfill", observed_at=stamp, mode="BACKFILL")
+
+    result = run.tick("16:10:00", "manager_workbench")
+
+    assert result["status"] == "WAITING_INPUT"
+    observed = run.ledger.read(day)["events"]["fixed:1610:manager_workbench"]["history"][-1]
+    assert observed["reason"] == "WORKBENCH_MANAGER_REQUIRED_DEPENDENCY_UNAVAILABLE:hk_history,membership"
+    assert native.read(day, "manager", "workbench-research") is None
 
 
 @pytest.mark.parametrize("context_mode", ["pinned-v2", "legacy-input", "legacy-calendar"])

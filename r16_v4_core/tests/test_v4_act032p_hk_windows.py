@@ -61,22 +61,27 @@ def staged_bars(day=DAY, *, finished="17:20:05"):
 def staged_cache(target=NEXT_DAY, *, finished="17:30:05"):
     proof = "fixture-exact-history-proof"
     history_id = sha256(proof.encode()).hexdigest()
-    raw = "trade_date,signal_date,code_norm,rank,score_prob_active,history_resolution_identity\n"
-    raw += "".join(f"{target},{DAY},{rank:05d},{rank},0.8,{history_id}\n" for rank in range(1, 101))
+    raw = ("trade_date,signal_date,code_norm,rank,score_prob_active,history_resolution_identity,"
+           "target_date,code,research_only,production_allowed,trade_status_contract,selected_strategy,d1_freshness_status\n")
+    raw += "".join(f"{target},{DAY},{rank:05d},{rank},0.8,{history_id},{target},HK.{rank:05d},true,false,"
+                   "WATCH_ONLY,prob_active,PASS\n" for rank in range(1, 101))
     observed = at(finished).isoformat()
     artifact_sha = sha256(raw.encode()).hexdigest()
+    run_id = "original-hk-cache"
+    root = f"runs/{target.replace('-', '')}/{HK_CACHE_ROLE}/{run_id}"
     manifest = json_bytes({"schema_version": "v3_shared_data.manifest.v1", "trade_date": target, "signal_date": DAY,
                            "provenance": {"signal_date": DAY, "source_contract": "tdx_vipdoc_71_day_prob_active",
-                                          "history_resolution_proof": proof},
+                                          "history_resolution_proof": proof, "security_master_trade_date": DAY,
+                                          "model_bundle_sha256": "3b0d5d5239342439cabf25b30012365a64d78839bc3cd4d90bad7be6ff4aaa07",
+                                          **dict.fromkeys(("panel_sha256", "daily_features_sha256",
+                                                           "security_master_artifact_sha256", "proxy_prob_active_sha256"), "6" * 64)},
                            "market": "HK_CONNECT", "stage_id": "D1_PREMARKET", "temporal_cutoff_safe": True,
                            "captured_at": observed, "cutoff_at": "17:30:00", "row_count": 100,
-                           "artifact_sha256": artifact_sha}).decode()
-    run_id = "original-hk-cache"
+                           "artifact_sha256": artifact_sha, "source_id": "fixture", "artifact_relative": f"{root}/artifact.csv"}).decode()
     receipt = json_bytes({"schema_version": "v3_shared_data.receipt.v1", "owner": "v3_shared_data", "trade_date": target, "role": HK_CACHE_ROLE, "stage_id": "D1_PREMARKET",
-                          "status": "READY", "run_id": run_id, "finished_at": observed,
+                          "status": "READY", "run_id": run_id, "finished_at": observed, "source_id": "fixture",
                           "manifest_sha256": sha256(manifest.encode()).hexdigest(),
                           "artifact_sha256": artifact_sha, **SAFE}).decode()
-    root = f"runs/{target.replace('-', '')}/{HK_CACHE_ROLE}/{run_id}"
     files = {f"{root}/artifact.csv": raw, f"{root}/manifest.json": manifest, f"{root}/receipt.json": receipt}
     pointer = {"owner": "v3_shared_data", "status": "READY", "run_id": run_id, "idempotency_key": "f" * 64,
                "updated_at": observed}
@@ -135,6 +140,27 @@ def chain(capture_home, native_calendar):
         return ledger.read(DAY)["events"][f"fixed:{clock}:{task}"]
 
     return owner, live, run, moment
+
+
+def test_evening_prepares_exact_hk_when_combined_d1_source_is_absent(chain):
+    owner, live, run, moment = chain
+    stage_drop(owner, HK_CLOSE_ROLES["hk_cache_write"], staged_cache())
+    assert run("hk_cache_write")["state"] == "DONE"
+    hk_record = owner.publications.read(DAY, "hk", "1730")
+    moment[0] = at("19:00:01")
+    assert owner.source_digest(NEXT_DAY, "pool/d1", asof=moment[0]) is None
+
+    dispatcher = PlanDispatcher(live.ledger, clock=lambda: moment[0], release_sha256=RELEASE,
+                                resolve_source=live.resolve_source, owners=live.tasks)
+    result = dispatcher.tick()["events"][f"{DAY}/fixed:1900:evening"]
+    assert result["status"] == "PARTIAL"
+    assert f"native:hk/1730:{hk_record['publication_id']}" in result["refs"]
+    d1 = owner.publications.read(NEXT_DAY, "pool", "d1")
+    assert d1["execution_mode"] == "PREPARED_D1"
+    assert set(d1["payload"]["pools"]) == {"hk_connect_pool"}
+    lane = d1["payload"]["pools"]["hk_connect_pool"]
+    assert lane["source_binding"]["receipt_sha256"] == hk_record["payload"]["source_receipt_sha256"]
+    assert [row["symbol"] for row in lane["rows"]] == [f"{i:05d}.HK" for i in range(1, 101)]
 
 
 def test_natural_evening_hk_ingest_cache_write_read(chain, monkeypatch, tmp_path):
