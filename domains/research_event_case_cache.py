@@ -7,6 +7,8 @@ Return arithmetic and causal percentiles remain owned by research_daily_statisti
 from __future__ import annotations
 
 import copy
+from collections import deque
+from dataclasses import dataclass
 import hashlib
 import inspect
 import json
@@ -14,6 +16,7 @@ import math
 from pathlib import Path
 import sqlite3
 from statistics import mean, median
+from types import MappingProxyType
 
 from domains import research_daily_statistics as stats
 
@@ -53,6 +56,16 @@ def _summary(cases, sessions):
                 reconciliation=dict(classified_total=len(cases), matches=True), cases=list(reversed(cases)))
 
 
+@dataclass(frozen=True)
+class _PreparedInputs:
+    asof: str
+    dates: tuple
+    index: MappingProxyType
+    rows: tuple
+    bydate: MappingProxyType
+    rank_fingerprints: MappingProxyType
+
+
 class EventCaseCache:
     """One SQLite store, atomic transactions, caller-owned semantic identity.
 
@@ -89,36 +102,64 @@ class EventCaseCache:
         and with these prices/calendar/identity. The offline adapter enforces that
         binding; arbitrary or revised consumer inputs must omit it.
         """
-        if any(not identity.get(key) for key in IDENTITY_FIELDS):
-            raise ValueError('INCOMPLETE_SEMANTIC_IDENTITY')
-        if not identity['symbol'].endswith('.' + identity['market']):
-            raise ValueError('SYMBOL_MARKET_CONFLICT')
-        namespace = _digest({**{key: identity[key] for key in IDENTITY_FIELDS},
-                             'statistics_source_sha256': hashlib.sha256(Path(inspect.getfile(stats)).read_bytes()).hexdigest()})
+        events = list(event_dates)
+        prepared = self.prepare(close_rows=close_rows, calendar=calendar, asof=asof,
+                                event_dates=events)
+        return self.build_prepared(identity=identity, event_dates=events, prepared=prepared,
+                                   bucket_edges=bucket_edges, accepted_seed=accepted_seed)
+
+    @staticmethod
+    def prepare(*, close_rows, calendar, asof, event_dates):
+        """Prepare one stock's identical prices and session dependencies for its groups."""
         stats._iso_date(asof, field='asof')
-        dates = list(calendar)
+        dates = tuple(calendar)
         for day in dates:
             stats._iso_date(day, field='calendar')
-        if dates != sorted(set(dates)) or asof not in dates:
+        if list(dates) != sorted(set(dates)) or asof not in dates:
             raise ValueError('INVALID_CALENDAR_OR_ASOF')
         index = {day: i for i, day in enumerate(dates)}
-        events = list(event_dates)
-        if len(set(events)) != len(events) or any(day not in index or day > asof for day in events):
+        events = set(event_dates)
+        if any(day not in index or day > asof for day in events):
             raise ValueError('INVALID_EVENT_DATES')
-        events.sort()
-        rows = list(close_rows)
+        rows = tuple(MappingProxyType(dict(date=row['date'], close=row.get('close'))) for row in close_rows)
         row_dates = [row['date'] for row in rows]
         if row_dates != sorted(set(row_dates)):
             raise ValueError('CLOSE_DATES_NOT_UNIQUE_INCREASING')
         for day in row_dates:
             stats._iso_date(day, field='close.date')
         bydate = {row['date']: row.get('close') for row in rows if row['date'] <= asof}
+        wanted = {asof, *events}
+        fingerprints = dict.fromkeys(wanted, _digest(['NO_EVENT_BAR']))
+        prefix = deque(maxlen=250)
+        for day, value in bydate.items():
+            price = _price(value)
+            if price[0] == 'valid':
+                prefix.append([day, price[1]])
+            if day in wanted:
+                fingerprints[day] = _digest(dict(valid_prefix=list(prefix), own_price=price))
+        return _PreparedInputs(asof, dates, MappingProxyType(index), rows,
+                               MappingProxyType(bydate), MappingProxyType(fingerprints))
+
+    def build_prepared(self, *, identity, event_dates, prepared,
+                       bucket_edges=DEFAULT_EDGES, accepted_seed=None):
+        """Run one group transaction with its precomputed close dependencies."""
+        if any(not identity.get(key) for key in IDENTITY_FIELDS):
+            raise ValueError('INCOMPLETE_SEMANTIC_IDENTITY')
+        if not identity['symbol'].endswith('.' + identity['market']):
+            raise ValueError('SYMBOL_MARKET_CONFLICT')
+        namespace = _digest({**{key: identity[key] for key in IDENTITY_FIELDS},
+                             'statistics_source_sha256': hashlib.sha256(Path(inspect.getfile(stats)).read_bytes()).hexdigest()})
+        asof, dates, index, bydate = prepared.asof, prepared.dates, prepared.index, prepared.bydate
+        events = list(event_dates)
+        if len(set(events)) != len(events) or any(day not in prepared.rank_fingerprints for day in events):
+            raise ValueError('INVALID_EVENT_DATES')
+        events.sort()
         edges = tuple(bucket_edges)
         if len(edges) < 2 or edges[0] != 0 or edges[-1] != 1 or any(not math.isfinite(v) for v in edges) or any(a >= b for a, b in zip(edges, edges[1:])):
             raise ValueError('INVALID_BUCKET_EDGES')
         self.counts = dict(return_evaluations=0, return_hits=0, seeded_returns=0, percentile_evaluations=0, percentile_hits=0)
         with self.db:
-            ranks = self._ranks(namespace, events, rows, asof)
+            ranks = self._ranks(namespace, events, prepared)
             horizons = {}
             for horizon, sessions in HORIZONS.items():
                 cases = []
@@ -172,24 +213,14 @@ class EventCaseCache:
     def _bucket(percentile, edges):
         return next((i for i in range(len(edges)-1) if percentile is not None and edges[i] <= percentile and (percentile < edges[i+1] or i == len(edges)-2 and percentile <= 1)), None)
 
-    def _ranks(self, namespace, events, rows, asof):
+    def _ranks(self, namespace, events, prepared):
+        asof = prepared.asof
         wanted = set(events) | {asof}
-        fingerprints = {}
-        prefix = []
-        for row in rows:
-            day = row['date']
-            if day > asof:
-                break
-            price = _price(row.get('close'))
-            if price[0] == 'valid':
-                prefix.append([day, price[1]])
-                prefix = prefix[-250:]
-            if day in wanted:
-                fingerprints[day] = _digest(dict(valid_prefix=prefix, own_price=price))
+        fingerprints = prepared.rank_fingerprints
         ranks = {}
         missing = []
         for day in sorted(wanted):
-            fingerprint = fingerprints.setdefault(day, _digest(['NO_EVENT_BAR']))
+            fingerprint = fingerprints[day]
             cached = self._get('percentile', namespace, day, '250', fingerprint)
             if cached is None:
                 missing.append(day)
@@ -200,7 +231,7 @@ class EventCaseCache:
             # Reuse the original percentile implementation. Returns here are
             # intentionally absent; it never evaluates or derives a return.
             dummy = [dict(event_date=day, status='not_matured', return_pct=None) for day in missing]
-            result = stats.stratify_event_cases_by_prefix_percentile(close_rows=rows, event_cases={'d2': dummy, 'd5': copy.deepcopy(dummy)}, asof=asof)
+            result = stats.stratify_event_cases_by_prefix_percentile(close_rows=prepared.rows, event_cases={'d2': dummy, 'd5': copy.deepcopy(dummy)}, asof=asof)
             for case in result['horizons']['d2']['cases']:
                 day = case['event_date']
                 ranks[day] = [case['price_percentile'], case['percentile_valid_closes']]

@@ -8,6 +8,7 @@ import ast,hashlib,importlib.util,json,math,os,stat,struct,sys,time,zipfile
 from collections import Counter
 from datetime import datetime,timedelta,timezone
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 from contextlib import contextmanager
 
@@ -184,7 +185,11 @@ def read_complete_daily_rows(parts,selected,target,*,workers=8,batch_size=128):
    ordered.extend(pool.map(read_one,paths[start:start+batch_size]))
  return ordered
 
-def iso(d):return datetime.strptime(str(d),'%Y%m%d').strftime('%Y-%m-%d')
+@lru_cache(maxsize=16384)
+def _iso_ymd(value):
+ return datetime.strptime(value,'%Y%m%d').strftime('%Y-%m-%d')
+
+def iso(d):return _iso_ymd(str(d))
 def tristate(v):return 'TRUE' if v is True else 'FALSE' if v is False else 'UNKNOWN'
 def config():
  p=Path(os.environ.get('V4_RESEARCH_DAILY_PRODUCT_CONFIG') or CONFIG);v=json.loads(p.read_text())
@@ -979,19 +984,24 @@ def cached_daily_statistics(context,symbol,bars,calendar,groups,store):
  basis=context.identity.get('basis')
  if not isinstance(basis,dict) or not context.reader_ref:raise ValueError('DAILY_CACHE_SEMANTIC_IDENTITY_UNBOUND')
  identity=dict(symbol=symbol,market=symbol[-2:],basis={k:v for k,v in basis.items() if k!='asof_date'},source_authority=dict(reader=getattr(context,'cache_reader_ref',context.reader_ref)),rule_sha256=groups[0]['rule_sha256'],formula_sha256=context.config['formula']['sha256'])
- cache=EventCaseCache(store);all_groups={};counters=[]
- try:
-  for original,summary in zip(groups,result['groups']):
-   events=sorted(d for d in original['event_dates'] if d<=asof)
-   value=cache.build(identity=identity,event_dates=events,close_rows=closes,calendar=dates,asof=asof)
-   all_groups[original['group_id']]=value['horizons'];counters.append(dict(group=original['group_id'],**value['cache']))
-   summary.update(status='AVAILABLE' if events else 'EMPTY_EVENT_SET',eligible_event_count=len(events))
-   for h,horizon in value['horizons'].items():
-    # Keep the established numerical contract byte-for-value; the complete
-    # cases/conditional view is saved separately for the existing API.
-    summary['horizons'][h]={k:v for k,v in horizon.items() if k not in ('conditional','cases')}
-    summary['horizons'][h]['cases']=[{k:c[k] for k in ('event_date','target_date','status','detail_status','return_pct')} for c in horizon['cases'][:20]]
- finally:cache.close()
+ event_groups=[sorted(d for d in group['event_dates'] if d<=asof) for group in groups]
+ prepared=EventCaseCache.prepare(close_rows=closes,calendar=dates,asof=asof,
+                                  event_dates={d for events in event_groups for d in events})
+ all_groups={};counters=[]
+ with event_case_cache_lock(context):
+  cache=EventCaseCache(store)
+  try:
+   values=[cache.build_prepared(identity=identity,event_dates=events,prepared=prepared)
+           for events in event_groups]
+  finally:cache.close()
+ for original,summary,events,value in zip(groups,result['groups'],event_groups,values):
+  all_groups[original['group_id']]=value['horizons'];counters.append(dict(group=original['group_id'],**value['cache']))
+  summary.update(status='AVAILABLE' if events else 'EMPTY_EVENT_SET',eligible_event_count=len(events))
+  for h,horizon in value['horizons'].items():
+   # Keep the established numerical contract byte-for-value; the complete
+   # cases/conditional view is saved separately for the existing API.
+   summary['horizons'][h]={k:v for k,v in horizon.items() if k not in ('conditional','cases')}
+   summary['horizons'][h]['cases']=[{k:c[k] for k in ('event_date','target_date','status','detail_status','return_pct')} for c in horizon['cases'][:20]]
  return result,all_groups,counters
 
 
@@ -1081,8 +1091,7 @@ def compute_stock(context,symbol,*,evaluate=None,history_dates=(),chart_capture=
  store=os.environ.get('V4_RESEARCH_EVENT_CASE_CACHE');cached_groups=None;reuse=None
  if store:
   if not Path(store).is_absolute() or not Path(store).is_file():raise ValueError('EXISTING_DAILY_EVENT_CACHE_REQUIRED')
-  with event_case_cache_lock(context):
-   statistics,cached_groups,reuse=cached_daily_statistics(context,symbol,bars,calendar,groups,Path(store))
+  statistics,cached_groups,reuse=cached_daily_statistics(context,symbol,bars,calendar,groups,Path(store))
  else:statistics=build_daily_event_statistics(close_rows=[dict(date=iso(b['trade_date']),close=float(b['close']) if b['close'] is not None else None) for b in bars],market_calendar=[iso(d) for d in calendar],asof=iso(target),event_groups=groups)
  row=dict(symbol=symbol,display_name=name,data_date=str(target),groups='|'.join(g for g in GROUPS if current['groups'][g]['status']=='TRUE'),pending_groups='|'.join(g for g in GROUPS if current['groups'][g]['status']=='UNKNOWN'),latest_new_anchor=str(next((current['groups'][g].get('anchor_date') for g in GROUPS if current['groups'][g].get('anchor_date')), '') or ''),reasons='|'.join(sorted({s for g in GROUPS for s in current['groups'][g].get('reasons',[])})),risk_clear=current.get('risk',{}).get('status','UNKNOWN'),evaluation=current,statistics=statistics,historical_coverage=cache['coverage'],qualification=q)
  if accepted_label_lineage:row['_daily_accepted_label_lineage']=accepted_label_lineage
