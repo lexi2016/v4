@@ -1,10 +1,12 @@
 """Immutable native owner products committed through a shared manifest."""
+from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
+from threading import Lock
 
 from v4_core.composite_manifest import (
     PUBLICATION_KEY, CompositeManifests, CompositeSnapshot, PublicationUnavailable, read_json_file,
@@ -32,6 +34,7 @@ class _Transaction:
 
 
 _TRANSACTION = ContextVar("native_publication_transaction", default=None)
+_VERIFIED_RECORD_HASH_LIMIT = 128
 
 
 def _canonical_record_hashes(record: dict) -> tuple[str, str]:
@@ -103,6 +106,8 @@ class NativePublications:
         self.root = data_dir.resolve()
         self.logs = logs_dir.resolve()
         self.manifests = CompositeManifests(self.root, self.logs)
+        self._verified_record_hashes: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._verified_record_hashes_lock = Lock()
 
     @staticmethod
     def _scope(day: str, kind: str, slot: str) -> Path:
@@ -279,6 +284,23 @@ class NativePublications:
         state.references[key] = digest
         return record
 
+    def _record_hashes_match(self, record: dict, publication_id: str, file_sha: str) -> bool:
+        # Each read computes file_sha from the actual bytes. Only an exact
+        # previously checked byte identity can skip canonical re-encoding.
+        identity = (publication_id, file_sha)
+        with self._verified_record_hashes_lock:
+            if identity in self._verified_record_hashes:
+                self._verified_record_hashes.move_to_end(identity)
+                return True
+        if _canonical_record_hashes(record) != identity:
+            return False
+        with self._verified_record_hashes_lock:
+            self._verified_record_hashes[identity] = None
+            self._verified_record_hashes.move_to_end(identity)
+            if len(self._verified_record_hashes) > _VERIFIED_RECORD_HASH_LIMIT:
+                self._verified_record_hashes.popitem(last=False)
+        return True
+
     def _read_record(self, scope: Path, publication_id: str | None) -> dict | None:
         _, day, kind, slot = scope.parts
         try:
@@ -286,7 +308,6 @@ class NativePublications:
                 return None
             record, file_sha = read_json_file(self.root, scope / f"{publication_id}.json")
             if (record.get("publication_id") != publication_id
-                    or _canonical_record_hashes(record) != (publication_id, file_sha)
                     or record.get("schema") != "v4.native_publication.v1"
                     or record.get("producer") != NATIVE_OWNER
                     or record.get("trade_date") != trade_date(day)
@@ -295,7 +316,7 @@ class NativePublications:
                 return None
             _publication_instant(record.get("observed_at"), trade_date(day), kind, slot,
                                  record.get("execution_mode"), record.get("payload"), record.get("executed_at"))
-            return record
+            return record if self._record_hashes_match(record, publication_id, file_sha) else None
         except (OSError, ValueError, TypeError, AttributeError):
             return None
 

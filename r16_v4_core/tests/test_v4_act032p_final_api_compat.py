@@ -85,6 +85,55 @@ def _daily_archive(*, ready=False):
         "RESEARCH_ONLY": True, **SAFE,
     }
 
+
+def test_hot_research_reads_stay_bound_during_composite_promotion(tmp_path):
+    app = native_app(tmp_path)
+    native = app.state.publication_index.native
+    archive = _daily_archive()
+    native.publish(DAY, "research", "day", archive, input_sha256="b" * 64,
+                   observed_at=f"{DAY}T21:40:01+08:00", mode="BACKFILL", run_id="fixture-archive")
+    original_head = native.manifests.active().publication_id
+    scopes = (("lane", "research_date"), ("day", "archive_date"))
+    initial = {}
+    with TestClient(app) as client:
+        for reader, date_key in scopes:
+            url = f"{API}/research/{reader}"
+            response = client.get(url, params={date_key: COMPACT})
+            assert response.status_code == 200
+            assert response.json()["publication_id"] == original_head
+            assert response.content == client.get(url, params={date_key: COMPACT}).content
+            assert client.get(url).json()["endpoint_mode"] == "LATEST"
+            initial[reader] = response.content
+
+        added = native.publish(DAY, "research", "1100", {
+            "articles": [{"article_id": "hour-new", "source_type": "zsxq", "title": "源核",
+                          "published_at": f"{DAY}T10:41:00+08:00", "_sa_hidden": "excluded by HTTP"}],
+            "market_articles": [], "stock_pool": [], "cannot_confirm": [], **SAFE,
+        }, input_sha256="c" * 64, observed_at=f"{DAY}T11:01:00+08:00", mode="NATURAL", run_id="fixture-hour")
+        promoted_head = native.manifests.active().publication_id
+        assert promoted_head != original_head
+        for reader, date_key in scopes:
+            url = f"{API}/research/{reader}"
+            current = client.get(url, params={date_key: COMPACT})
+            assert current.json()["publication_id"] == promoted_head
+            assert client.get(url, params={date_key: COMPACT, "publication_id": original_head}).content == initial[reader]
+            if reader == "lane":
+                assert "源核" in current.text and "_sa_hidden" not in current.text
+                exact_latest = client.get(url, params={"publication_id": original_head}).json()
+                assert exact_latest["publication_id"] == original_head and exact_latest["endpoint_mode"] == "LATEST"
+
+        path = native.root / "publications" / DAY / "research" / "1100" / (added["publication_id"] + ".json")
+        untouched = path.read_bytes()
+        path.write_bytes(untouched.rstrip() + b" \n")
+        for reader, date_key in scopes:
+            url = f"{API}/research/{reader}"
+            assert client.get(url, params={date_key: COMPACT}).status_code == 404
+            assert client.get(url, params={date_key: COMPACT, "publication_id": original_head}).content == initial[reader]
+        path.write_bytes(untouched)
+        for reader, date_key in scopes:
+            assert client.get(f"{API}/research/{reader}", params={date_key: COMPACT}).json()["publication_id"] == promoted_head
+
+
 def test_research_lane_combines_exact_archive_and_bound_zsxq_without_claiming_authority(tmp_path):
     app = native_app(tmp_path)
     native = app.state.publication_index.native

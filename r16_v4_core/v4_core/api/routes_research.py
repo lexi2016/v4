@@ -326,6 +326,17 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
                 "items": [], "count": None, "cannot_confirm": [reason],
                 "RESEARCH_ONLY": True, "write_policy": "read_only", **_NO_SIDE_EFFECTS, **view}
 
+    def native_research_lane(reads, endpoint_mode):
+        payload = reads.research(endpoint_mode)
+        try:
+            response = JSONResponse(payload)
+        except TypeError:
+            return payload
+        # Preserve FastAPI's SQLAlchemy-key filtering for imported metadata.
+        if b'"_sa' in response.body:
+            return payload
+        return response
+
     def wechat_record_missing(snapshot, record_id, artifact_id=None):
         if not SHA256.fullmatch(record_id):
             raise HTTPException(422, "WECHAT_RECORD_ID_INVALID")
@@ -1138,8 +1149,9 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
                     return {**material_gap(snapshot, "RESEARCH_OWNER_PUBLICATION_UNAVAILABLE"),
                             "schema_version": "v3_5.research_lane.v1", "endpoint_mode": "LATEST",
                             "research_date": "", "recommendation_status": "RESEARCH_ONLY"}
-                return workflow_reads(publication_index, dates[0], snapshot.publication_id).research(endpoint_mode)
-            return exact_research(research_date or date, publication_id).research(endpoint_mode)
+                return native_research_lane(workflow_reads(publication_index, dates[0], snapshot.publication_id),
+                                            endpoint_mode)
+            return native_research_lane(exact_research(research_date or date, publication_id), endpoint_mode)
         raw_date = research_date or date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
         if not (research_date or date) and publication_index is not None:
             today = publication_index.clock().date().isoformat()
