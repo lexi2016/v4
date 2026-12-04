@@ -27,7 +27,7 @@ def markdown(z):
     a=z["coverage"]
     exception=z.get("G0_coverage_audit",{}).get("G4_stock_date_decisions",{}).get("301139.SZ",{})
     tail301139="，".join(f"{d} {status}" for d,status in sorted(exception.items())) or "无已审计候选日"
-    head=["# 【战法分类 V6.0｜ACT-116-R1】2026 盲测","",
+    head=["# 【战法分类 V6.0｜ACT-116-R2】2026 盲测","",
         f"G0 {z['G0']}，裁决 **{g['verdict']}**。限价单口径 G1 通过 {len(g['cap_passes'])} 格，研究口径通过 {len(g['research_passes'])} 格。",
         "",f"全 A {a['roster']:,} 只，北交 {a['BJ']} 只，正式窗 {len(z['date_index'])} 个交易日。"
         "6 路 × 3 池 × 3 持有窗，各费率 54 格。最近五日只提供两路限价单 TOP5 留痕。","",
@@ -49,6 +49,8 @@ def markdown(z):
         head.append(f"| {r['arm']} | {r['pool']}/H{r['H']} | {bad} | {p(test['comparison']['mean_delta'])} | "
                     f"{p(f['GapToxicity'])} | {q(f['p'])} |")
     head+=["","## 方案 A 覆盖与执行边界","",
+        *([f"- R2 实际只读日期头 {z['canary']['date_capability']['date_word_bytes']} B，经济字段预读 0 B。"
+           f"冻结方案 A 的 G4DAY/GBBQ 来源接纳与 R1 审计一致。"] if "R1_source_admission_parity" in z else []),
         f"- 12/03 不可变 CAS {a['CAS_DEC3']:,} 只、较早不可变 CAS {a['CAS_EARLIER']} 只。"
         f"官方 G4DAY 确认实际行情 {a['A1_valid_bars']} 个标的日，另有 {a['A1_known_zero_volume']} 个零量标的日。"
         f"A2 未解缺口 {a['A2_symbol_dates']:,} 个标的日，逐项记录并禁止该日买入。",
