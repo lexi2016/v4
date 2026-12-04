@@ -1,6 +1,7 @@
 """Filesystem fence for local native capture and collector-drop admission."""
 from __future__ import annotations
 
+from datetime import datetime
 from hashlib import sha256
 import json
 import os
@@ -10,15 +11,17 @@ import stat
 
 from v4_core.config import V4Config
 from v4_core.contracts.publication import trade_date
-from v4_core.contracts.workflows import HK_CLOSE_ROLES
+from v4_core.contracts.session_calendar import CalendarCoverageError, SessionCalendar
 from v4_core.contracts.workbench import CONTEXT_ROLE, HK_DAILY_ROLE, ROLE as WORKBENCH_ROLE
-from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, STAGE_CLOCKS
+from v4_core.contracts.workflows import HK_CLOSE_ROLES, HOURLY_RESEARCH_SLOTS, STAGE_CLOCKS, ZONE
+from v4_core.runner.plan_dynamic_events import US_CLOSE_BUFFER
 
 MARKER_NAME = ".v4-native-capture-scope.json"
 MARKER_SCHEMA = "v4.native_capture_scope.v1"
 PURPOSE = "ISOLATED_NATIVE_CAPTURE"
-_LIVE_RELEASE = Path("Library/Application Support/com.lexi.v4.local/candidates/v4-core-act032p-live-20261202")
+_LIVE_CANDIDATES = Path("Library/Application Support/com.lexi.v4.local/candidates")
 _LIVE_API_PIN = "pins/live-api.json"
+_CALENDAR_PIN = "pins/calendar.json"
 FUTU_WORKER_POLICY_PIN = "pins/futu-stage-worker.json"
 FUTU_WORKER_POLICY_SCHEMA = "v4.futu_stage_worker_policy.v1"
 FUTU_WORKER_MEMBER = "v4_core/runner/futu_stage_worker.py"
@@ -27,6 +30,7 @@ NATIVE_CAPTURE_ROLES_PIN = "pins/native-capture-roles.json"
 NATIVE_CAPTURE_ROLES_SCHEMA = "v4.native_capture_roles.v1"
 _FORMAL_ROLES = frozenset({
     *(f"stage/{key}" for key in STAGE_CLOCKS),
+    *(f"observation/{key}" for key in STAGE_CLOCKS),
     *(f"research/{slot}" for slot in HOURLY_RESEARCH_SLOTS),
     *(f"preopen/{slot}" for slot in ("0100", "0200", "0630", "0700", "0810", "0850")),
     *(f"review/{slot}" for slot in ("0925", "0935", "1000", "1130", "1400", "1500", "close")),
@@ -35,10 +39,16 @@ _FORMAL_ROLES = frozenset({
     "manager/workbench-research", "workbench/context-us-close", "workbench/context-asia-open",
     WORKBENCH_ROLE, CONTEXT_ROLE, HK_DAILY_ROLE, *HK_CLOSE_ROLES.values(),
 })
-_LIVE_RESEARCH_ROLES = frozenset(f"research/{slot}" for slot in (
-    "0900", "1000", "1100", "1200", "1300", "1400", "1500", "1530",
-    "1700", "1800", "1900", "2000", "2100", "2200", "2300",
-))
+_A_SESSION_ROLES = frozenset({WORKBENCH_ROLE, "stocks/exact", "pool/d1_stage7"})
+_HK_SESSION_ROLES = frozenset({HK_CLOSE_ROLES["hk_ingest"]})
+_HK_CONNECT_SESSION_ROLES = frozenset({
+    HK_DAILY_ROLE, HK_CLOSE_ROLES["hk_cache_write"], HK_CLOSE_ROLES["hk_cache_read"],
+    "announcements/connect-membership",
+    "announcements/connect-membership-late", "manager/0925", "manager/0940",
+    "manager/1630", "manager/workbench-research",
+})
+_US_CLOSE_ROLE = "workbench/context-us-close"
+_DOMESTIC_SESSION_ROLES = _FORMAL_ROLES - _A_SESSION_ROLES - _HK_SESSION_ROLES - _HK_CONNECT_SESSION_ROLES - {_US_CLOSE_ROLE}
 _LIVE_OWNER_FILES = (
     "launch/plan_tick.py", "v4_core/runner/cli.py", "v4_core/runner/native_capture_scope.py", "v4_core/runner/native_capture.py",
     "v4_core/runner/native_d1.py", "v4_core/runner/workflow_owner.py",
@@ -131,11 +141,42 @@ def pinned_capture_roles(root: Path, release: dict, home: Path) -> dict:
     return grants
 
 
+def _calendar_roles(calendar: SessionCalendar, day: str, now: datetime) -> frozenset[str]:
+    today = now.date().isoformat()
+    if day < today:
+        return frozenset()
+    roles = set()
+    for market, market_roles in (("A", _A_SESSION_ROLES), ("HK", _HK_SESSION_ROLES),
+                                 ("HK_CONNECT", _HK_CONNECT_SESSION_ROLES)):
+        try:
+            session = calendar.session(market, today)
+            if session is None:
+                continue
+            if day == today:
+                roles.update(market_roles)
+                if market != "HK":
+                    roles.update(_DOMESTIC_SESSION_ROLES)
+            elif (market != "HK" and session.close_at <= now
+                  and calendar.next_session(market, today).date == day):
+                roles.add("pool/d1")
+                if market == "A":
+                    roles.add("pool/d1_stage7")
+        except CalendarCoverageError:
+            continue
+    if day == today:
+        try:
+            us_close = calendar.latest_completed("US", now).close_at + US_CLOSE_BUFFER
+            if us_close.astimezone(ZONE).date().isoformat() == today:
+                roles.add(_US_CLOSE_ROLE)
+        except CalendarCoverageError:
+            pass
+    return frozenset(roles)
+
+
 def _live_capture_workspace(home: Path, day: str, roles: frozenset[str]) -> Path | None:
-    old_workspace = Path.home() / _LIVE_RELEASE
     checkout = Path(__file__).resolve().parents[2]
     workspace = checkout.parent
-    if checkout.name != "runtime_source" or workspace.parent != old_workspace.parent:
+    if checkout.name != "runtime_source" or workspace.parent != Path.home() / _LIVE_CANDIDATES:
         return None
     if home != workspace / "home":
         raise ValueError("CAPTURE_LIVE_ROLE_SCOPE_UNAUTHORIZED")
@@ -146,7 +187,8 @@ def _live_capture_workspace(home: Path, day: str, roles: frozenset[str]) -> Path
     commit = os.environ.get("V4_CANDIDATE_COMMIT_SHA", "")
     if (not isinstance(release, dict) or release.get("schema") != "v4.plan_candidate_bundle.v1"
             or release.get("track") != "r21_isolated_readonly_18874" or release.get("production_switch") != "NO_GO"
-            or release.get("live_api") != _LIVE_API_PIN or not re.fullmatch(r"[a-f0-9]{40}", commit)
+            or release.get("live_api") != _LIVE_API_PIN or release.get("session_calendar") != _CALENDAR_PIN
+            or not re.fullmatch(r"[a-f0-9]{40}", commit)
             or release.get("candidate_commit_sha") != commit or release.get("RESEARCH_ONLY") is not True
             or any(release.get(key) is not False for key in ("production_allowed", "buy_gate_updated", "orders_sent"))
             or not isinstance(release.get("files"), dict)):
@@ -158,12 +200,15 @@ def _live_capture_workspace(home: Path, day: str, roles: frozenset[str]) -> Path
         raise ValueError("CAPTURE_LIVE_API_BINDING_INVALID")
     for name in _LIVE_OWNER_FILES:
         _pinned_live_file(checkout / name, pins.get(name))
-    old_grant = (workspace == old_workspace and day == "2026-12-03"
-                 and (roles == {"pool/d1"} or bool(roles) and roles <= _LIVE_RESEARCH_ROLES))
-    if not old_grant:
-        grants = pinned_capture_roles(checkout, release, home) if release.get("native_capture_roles") else {}
-        if day not in grants or not roles <= frozenset(grants[day]):
-            raise ValueError("CAPTURE_LIVE_ROLE_SCOPE_UNAUTHORIZED")
+    # The sealed v1 layout still binds the home and the separate Futu capability.
+    # Its dated entries do not authorize regular scheduler slots.
+    pinned_capture_roles(checkout, release, home)
+    calendar_pin = pins.get(_CALENDAR_PIN)
+    calendar = SessionCalendar.from_bytes(_pinned_live_file(checkout / _CALENDAR_PIN, calendar_pin),
+                                          calendar_pin, require_v2=True)
+    now = datetime.now(ZONE)
+    if not (roles <= _calendar_roles(calendar, day, now) if roles else day == now.date().isoformat()):
+        raise ValueError("CAPTURE_LIVE_ROLE_SCOPE_UNAUTHORIZED")
     return workspace
 
 

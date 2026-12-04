@@ -12,6 +12,7 @@ import pytest
 from v4_core.publications import NativePublications
 from v4_core.runner.native_capture_scope import MARKER_NAME, MARKER_SCHEMA, PURPOSE
 from v4_core.runner.state import json_bytes
+from test_v4_act032p_session_calendar import native_calendar, pinned_calendar
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,7 +36,7 @@ def runtime_pins():
     return runpy.run_path(str(ROOT / "launch/pin_runtime_dependencies.py"))["runtime_pins"]()
 
 
-def _stage_fixture(folder, *, delay, runtime_pins):
+def _stage_fixture(folder, *, delay, runtime_pins, native_calendar):
     user = folder / "fixture-user"
     workspace = user / "Library/Application Support/com.lexi.v4.local/candidates/fixture-stage-release"
     source, home, sdk = workspace / "runtime_source", workspace / "home", workspace / "futu-stage-sdk"
@@ -43,10 +44,13 @@ def _stage_fixture(folder, *, delay, runtime_pins):
     launch = source / "launch" / "plan_tick.py"
     launch.parent.mkdir()
     shutil.copyfile(ROOT / "launch" / "plan_tick.py", launch)
-    # The normal worker is sealed; the fixture changes only its wall clock and SDK.
+    # Freeze both launcher clocks and replace the SDK with a socket-free fixture.
     worker = source / WORKER
     worker.write_text(worker.read_text().replace(
         "return datetime.now(ZONE)", f'return datetime.fromisoformat("{DAY}T09:35:00+08:00")'))
+    scope = source / "v4_core/runner/native_capture_scope.py"
+    scope.write_text(scope.read_text().replace(
+        "now = datetime.now(ZONE)", f'now = datetime.fromisoformat("{DAY}T09:35:00+08:00")'))
     sdk_code = sdk / "futu/__init__.py"
     sdk_code.parent.mkdir(parents=True)
     sdk_code.write_text(f"""
@@ -100,6 +104,8 @@ class OpenQuoteContext:
         _write(source / pointers[role], value)
     pointers["runtime_dependency_manifest"] = "pins/runtime-dependencies.json"
     _write(source / pointers["runtime_dependency_manifest"], runtime_pins)
+    pointers["session_calendar"] = "pins/calendar.json"
+    (source / pointers["session_calendar"]).write_bytes(native_calendar.raw)
     release = source / "release_manifest.json"
     _write(release, {"schema": "v4.plan_candidate_bundle.v1", "track": "r21_isolated_readonly_18874",
                      "candidate_commit_sha": COMMIT, "production_switch": "NO_GO", "RESEARCH_ONLY": True,
@@ -120,8 +126,9 @@ class OpenQuoteContext:
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt")
 @pytest.mark.parametrize(("delay", "budget"), [(0, 10), (8, 4)])
-def test_default_stage_worker_under_live_shaped_audit_fence(tmp_path, delay, budget, runtime_pins):
-    user, source, seal, pool_id = _stage_fixture(tmp_path.resolve(), delay=delay, runtime_pins=runtime_pins)
+def test_default_stage_worker_under_live_shaped_audit_fence(tmp_path, delay, budget, runtime_pins, native_calendar):
+    user, source, seal, pool_id = _stage_fixture(tmp_path.resolve(), delay=delay, runtime_pins=runtime_pins,
+                                                  native_calendar=native_calendar)
     program = """
 from datetime import datetime, timedelta
 import json, os, runpy, socket, subprocess, sys

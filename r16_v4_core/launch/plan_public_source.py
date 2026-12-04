@@ -156,9 +156,6 @@ def main():
     scheduled = owner_clock(calendar, now, operation)
     role, host = OPERATIONS[operation]
     day = scheduled.date().isoformat()
-    grants = capture["roles_by_date"].get(day)
-    if not isinstance(grants, list) or role not in grants:
-        raise ValueError("PLAN_TIMED_CONTEXT_DATE_ROLE_UNBOUND")
     home = require_capture_home(Path(capture["home"]), day, roles=frozenset({role}))
     stage = home / "data" / "native_inputs" / day / "staged"
     if stage.resolve() != stage or not (home / "data").is_dir():

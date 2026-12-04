@@ -11,6 +11,7 @@ from v4_core.contracts.workflows import SAFE
 from v4_core.runner import native_capture_scope, native_d1
 from v4_core.runner.native_capture import REAL_CAPTURE, STAGING_SCHEMA, collect_native_inputs
 from v4_core.runner.state import json_bytes
+from test_v4_act032p_session_calendar import native_calendar, pinned_calendar
 
 PRIOR, TARGET = "2026-12-02", "2026-12-03"
 NOW = datetime.fromisoformat("2026-12-02T23:36:34+08:00")
@@ -119,18 +120,30 @@ def test_top200_publishes_through_the_existing_prepared_d1_owner(monkeypatch, ca
     assert lane["source_binding"]["source_sha256"] == native_d1.TOP200_SOURCE_SHA256
 
 
-def test_exact_live_home_checks_release_pins_and_12_03_roles(monkeypatch, tmp_path):
+def test_exact_live_home_derives_roles_from_pinned_calendar(monkeypatch, tmp_path, native_calendar):
     scope = native_capture_scope
     workspace = tmp_path / "candidate"
     runtime = workspace / "runtime_source"
     home = workspace / "home"
     home.mkdir(parents=True, mode=0o700)
-    monkeypatch.setattr(scope, "_LIVE_RELEASE", workspace)
+    monkeypatch.setattr(scope, "_LIVE_CANDIDATES", tmp_path)
     monkeypatch.setattr(scope, "__file__", str(runtime / "v4_core/runner/native_capture_scope.py"))
 
+    class Clock(datetime):
+        current = datetime.fromisoformat("2026-12-04T17:20:00+08:00")
+
+        @classmethod
+        def now(cls, tz):
+            return cls.current.astimezone(tz)
+
+    monkeypatch.setattr(scope, "datetime", Clock)
     files = {}
     config = json_bytes({"schema": "v4.plan_live_web_api.v1", "home": str(home), "port": 18874})
-    for name, body in [(scope._LIVE_API_PIN, config), *((name, b"fixture") for name in scope._LIVE_OWNER_FILES)]:
+    legacy_roles = json_bytes({"schema": scope.NATIVE_CAPTURE_ROLES_SCHEMA, "home": str(home),
+                               "production_switch": "NO_GO", "roles_by_date": {TARGET: ["pool/d1"]}})
+    for name, body in [(scope._LIVE_API_PIN, config), (scope.NATIVE_CAPTURE_ROLES_PIN, legacy_roles),
+                       (scope._CALENDAR_PIN, native_calendar.raw),
+                       *((name, b"fixture") for name in scope._LIVE_OWNER_FILES)]:
         path = runtime / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(body)
@@ -139,7 +152,8 @@ def test_exact_live_home_checks_release_pins_and_12_03_roles(monkeypatch, tmp_pa
     manifest = json_bytes({
         "schema": "v4.plan_candidate_bundle.v1", "track": "r21_isolated_readonly_18874",
         "candidate_commit_sha": commit, "production_switch": "NO_GO", "RESEARCH_ONLY": True,
-        "live_api": scope._LIVE_API_PIN, "files": files, **SAFE,
+        "live_api": scope._LIVE_API_PIN, "session_calendar": scope._CALENDAR_PIN,
+        "native_capture_roles": scope.NATIVE_CAPTURE_ROLES_PIN, "files": files, **SAFE,
     })
     (runtime / "release_manifest.json").write_bytes(manifest)
     monkeypatch.setenv("V4_CANDIDATE_COMMIT_SHA", commit)
@@ -151,18 +165,44 @@ def test_exact_live_home_checks_release_pins_and_12_03_roles(monkeypatch, tmp_pa
     }))
     marker.chmod(0o600)
 
-    for role in ("pool/d1", "research/0900", "research/2300"):
-        assert scope.require_capture_home(home, TARGET, roles=frozenset({role})) == home
-    for rejected in (
-        frozenset(), frozenset({"research/0900", "pool/d1"}), frozenset({"research/1600"}),
-        frozenset({"announcements/exact"}), frozenset({"workbench/daily"}),
+    today, next_session = "2026-12-04", "2026-12-07"
+    regular = frozenset({"research/0900", "workbench/daily", "manager/workbench-research", "review/close",
+                         "hk/1720", "hk/1730", "hk/1800"})
+    assert scope.require_capture_home(home, today, roles=regular) == home
+    assert scope.require_capture_home(home, next_session, roles=frozenset({"pool/d1", "pool/d1_stage7"})) == home
+    for day, rejected in (
+        (today, {"research/0910"}), (TARGET, {"pool/d1"}), (next_session, {"workbench/daily"}),
+        ("2026-12-05", {"pool/d1"}), ("2026-12-08", {"pool/d1"}),
     ):
         with pytest.raises(ValueError, match="CAPTURE_LIVE_ROLE_SCOPE_UNAUTHORIZED"):
-            scope.require_capture_home(home, TARGET, roles=rejected)
+            scope.require_capture_home(home, day, roles=frozenset(rejected))
     with pytest.raises(ValueError, match="CAPTURE_LIVE_ROLE_SCOPE_UNAUTHORIZED"):
-        scope.require_capture_home(home, PRIOR, roles=frozenset({"pool/d1"}))
+        scope.require_capture_home(workspace / "other-home", today, roles=frozenset({"pool/d1"}))
+
+    Clock.current = datetime.fromisoformat("2026-12-04T09:00:00+08:00")
     with pytest.raises(ValueError, match="CAPTURE_LIVE_ROLE_SCOPE_UNAUTHORIZED"):
-        scope.require_capture_home(workspace / "other-home", TARGET, roles=frozenset({"pool/d1"}))
-    (runtime / "launch/plan_tick.py").write_bytes(b"tampered")
+        scope.require_capture_home(home, next_session, roles=frozenset({"pool/d1"}))
+    Clock.current = datetime.fromisoformat("2026-12-05T17:20:00+08:00")
+    assert scope.require_capture_home(home, "2026-12-05") == home
+    with pytest.raises(ValueError, match="CAPTURE_LIVE_ROLE_SCOPE_UNAUTHORIZED"):
+        scope.require_capture_home(home, "2026-12-05", roles=regular)
+    Clock.current = datetime.fromisoformat("2026-12-07T17:20:00+08:00")
+    assert scope.require_capture_home(home, next_session, roles=regular) == home
+
+    (runtime / scope._CALENDAR_PIN).write_bytes(b"tampered")
     with pytest.raises(ValueError, match="CAPTURE_LIVE_FILE_DIGEST_MISMATCH"):
-        scope.require_capture_home(home, TARGET, roles=frozenset({"pool/d1"}))
+        scope.require_capture_home(home, next_session, roles=regular)
+
+
+def test_calendar_scope_keeps_a_and_hk_connect_sessions_separate(native_calendar):
+    day = "2026-12-25"
+    assert native_calendar.session("A", day) and native_calendar.session("HK_CONNECT", day) is None
+    roles = native_capture_scope._calendar_roles(native_calendar, day, datetime.fromisoformat(day + "T17:20:00+08:00"))
+    assert {"workbench/daily", "research/0900", "review/close"} <= roles
+    assert not ({"manager/workbench-research", "hk/1720", "hk/1730", "hk/1800"} & roles)
+
+    day = "2026-10-02"
+    assert native_calendar.session("HK", day) and native_calendar.session("HK_CONNECT", day) is None
+    roles = native_capture_scope._calendar_roles(native_calendar, day, datetime.fromisoformat(day + "T17:20:00+08:00"))
+    assert "hk/1720" in roles
+    assert not ({"manager/workbench-research", "hk/1730", "hk/1800"} & roles)
