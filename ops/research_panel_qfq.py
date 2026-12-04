@@ -11,9 +11,10 @@ import multiprocessing
 from contextlib import contextmanager
 import base64
 import ast
+import ctypes
 from datetime import datetime, timezone
+import errno
 import fcntl
-from functools import lru_cache
 import hashlib
 import importlib.util
 import json
@@ -21,8 +22,10 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
+import uuid
 import zlib
 from typing import Any
 
@@ -76,6 +79,382 @@ def _write(path: Path, payload: bytes) -> None:
 
 def _json(path: Path, value: Any) -> None:
     _write(path, (json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode())
+
+
+def _snapshot_file_identity(root, relative: str, *, hash_content: bool = True) -> dict | None:
+    """Stream one SHA-bound snapshot through SafeRoot without copying it into memory."""
+    from infrastructure.owned_io import OwnedIOError
+
+    try:
+        with root.parent(relative) as (parent, name):
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise OwnedIOError("ADJUSTMENT_SNAPSHOT_NOT_REGULAR")
+                digest = None
+                if hash_content:
+                    digest = hashlib.sha256()
+                    with os.fdopen(fd, "rb", closefd=False) as handle:
+                        for block in iter(lambda: handle.read(1024 * 1024), b""):
+                            digest.update(block)
+                return dict(
+                    sha256=digest.hexdigest() if digest is not None else None,
+                    size=info.st_size,
+                    device=info.st_dev,
+                    inode=info.st_ino,
+                    nlink=info.st_nlink,
+                )
+            finally:
+                os.close(fd)
+    except FileNotFoundError:
+        return None
+
+
+def _verify_adjustment_snapshot(root, relative: str, *, expected_sha256: str, expected_size: int) -> dict:
+    identity = _snapshot_file_identity(root, relative)
+    if (identity is None or identity["sha256"] != expected_sha256
+            or identity["size"] != expected_size or identity["nlink"] != 1):
+        from infrastructure.owned_io import OwnedIOError
+
+        raise OwnedIOError("ADJUSTMENT_SNAPSHOT_IDENTITY_CONFLICT:" + relative)
+    return identity
+
+
+def _fclonefileat_function():
+    """Return macOS's descriptor-bound APFS clone primitive, failing closed elsewhere."""
+    if sys.platform != "darwin":
+        raise QfqGateError("ADJUSTMENT_SNAPSHOT_APFS_CLONE_UNSUPPORTED")
+    try:
+        function = ctypes.CDLL(None, use_errno=True).fclonefileat
+    except (AttributeError, OSError) as error:
+        raise QfqGateError("ADJUSTMENT_SNAPSHOT_APFS_CLONE_UNAVAILABLE") from error
+    function.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
+    function.restype = ctypes.c_int
+    return function
+
+
+def _clonefileat(source_fd: int, destination_parent: int, destination_name: str) -> None:
+    """Create an exclusive APFS COW clone through already-open descriptors."""
+    function = _fclonefileat_function()
+    source_info = os.fstat(source_fd)
+    parent_info = os.fstat(destination_parent)
+    if not stat.S_ISREG(source_info.st_mode):
+        raise QfqGateError("ADJUSTMENT_SNAPSHOT_SOURCE_NOT_REGULAR")
+    if source_info.st_dev != parent_info.st_dev:
+        raise QfqGateError("ADJUSTMENT_SNAPSHOT_CLONE_CROSS_DEVICE")
+    ctypes.set_errno(0)
+    result = function(source_fd, destination_parent, os.fsencode(destination_name), 0)
+    if result == 0:
+        return
+    error_number = ctypes.get_errno()
+    if error_number == errno.EEXIST:
+        raise FileExistsError(error_number, os.strerror(error_number), destination_name)
+    raise OSError(error_number, os.strerror(error_number), destination_name)
+
+
+def _hash_open_file(fd: int) -> str:
+    digest = hashlib.sha256()
+    os.lseek(fd, 0, os.SEEK_SET)
+    while True:
+        block = os.read(fd, 1024 * 1024)
+        if not block:
+            break
+        digest.update(block)
+    return digest.hexdigest()
+
+
+def _verify_clone_at(parent_fd: int, name: str, *, expected_sha256: str,
+                     expected_size: int, expected_device: int) -> dict:
+    from infrastructure.owned_io import OwnedIOError
+
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+    try:
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                or before.st_dev != expected_device or before.st_size != expected_size):
+            raise OwnedIOError("ADJUSTMENT_SNAPSHOT_CLONE_METADATA_CONFLICT:" + name)
+        actual_sha256 = _hash_open_file(fd)
+        os.fsync(fd)
+        after = os.fstat(fd)
+        if ((after.st_dev, after.st_ino, after.st_nlink, after.st_size)
+                != (before.st_dev, before.st_ino, 1, expected_size)
+                or actual_sha256 != expected_sha256):
+            raise OwnedIOError("ADJUSTMENT_SNAPSHOT_CLONE_CONTENT_CONFLICT:" + name)
+        return dict(sha256=actual_sha256, size=after.st_size, device=after.st_dev,
+                    inode=after.st_ino, nlink=after.st_nlink)
+    finally:
+        os.close(fd)
+
+
+def _cleanup_snapshot_pending(root, directory: str | None) -> None:
+    """Reap only exact digest-named private clone stages left by a dead writer."""
+    import re
+
+    patterns = (
+        re.compile(r"^\.adjustment-snapshot-([0-9a-f]{64})-([0-9]+)-([0-9a-f]{32})\.pending$"),
+        re.compile(r"^\.adjustment-current-([0-9a-f]{64})-([0-9a-f]{32})\.pending$"),
+    )
+    changed = False
+    with root.directory(directory) as parent:
+        for name in os.listdir(parent):
+            kind = next((index for index, pattern in enumerate(patterns)
+                         if pattern.fullmatch(name) is not None), None)
+            match = patterns[kind].fullmatch(name) if kind is not None else None
+            if match is None:
+                continue
+            expected_sha256 = match.group(1)
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            try:
+                info = os.fstat(fd)
+                parent_info = os.fstat(parent)
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or info.st_dev != parent_info.st_dev
+                        or stat.S_IMODE(info.st_mode) != 0o600):
+                    raise QfqGateError("ADJUSTMENT_SNAPSHOT_PENDING_METADATA_CONFLICT:" + name)
+                actual_sha256 = _hash_open_file(fd)
+                if kind == 0:
+                    expected_size = int(match.group(2))
+                    if expected_size <= 0 or info.st_size > expected_size:
+                        raise QfqGateError("ADJUSTMENT_SNAPSHOT_PENDING_SIZE_CONFLICT:" + name)
+                    # A crash during the initial private write leaves a short
+                    # staging file; its exact private name/mode and singleton
+                    # inode identify it as our disposable incomplete stage.
+                    if info.st_size == expected_size and actual_sha256 != expected_sha256:
+                        raise QfqGateError("ADJUSTMENT_SNAPSHOT_PENDING_CONTENT_CONFLICT:" + name)
+                elif actual_sha256 != expected_sha256:
+                    raise QfqGateError("ADJUSTMENT_SNAPSHOT_PENDING_CONTENT_CONFLICT:" + name)
+                after = os.fstat(fd)
+                if (after.st_dev, after.st_ino, after.st_nlink, after.st_size) != (
+                        info.st_dev, info.st_ino, 1, info.st_size):
+                    raise QfqGateError("ADJUSTMENT_SNAPSHOT_PENDING_IDENTITY_DRIFT:" + name)
+            finally:
+                os.close(fd)
+            os.unlink(name, dir_fd=parent)
+            changed = True
+        if changed:
+            os.fsync(parent)
+
+
+def _create_immutable_adjustment_snapshot(root, relative: str, payload: bytes,
+                                          expected_sha256: str) -> bool:
+    """Stage once, then atomically publish an exclusive APFS clone at its immutable name."""
+    from infrastructure.owned_io import OwnedIOError
+
+    with root.parent(relative, create=True) as (parent, final_name):
+        parent_info = os.fstat(parent)
+        temporary = (".adjustment-snapshot-" + expected_sha256 + "-" + str(len(payload)) + "-"
+                     + uuid.uuid4().hex + ".pending")
+        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                     0o600, dir_fd=parent)
+        try:
+            view = memoryview(payload)
+            offset = 0
+            while offset < len(view):
+                written = os.write(fd, view[offset:])
+                if written <= 0 or written > len(view) - offset:
+                    raise OwnedIOError("ADJUSTMENT_SNAPSHOT_STAGE_WRITE_INVALID")
+                offset += written
+            os.fsync(fd)
+            staged = os.fstat(fd)
+            if (not stat.S_ISREG(staged.st_mode) or staged.st_nlink != 1
+                    or staged.st_dev != parent_info.st_dev or staged.st_size != len(payload)):
+                raise OwnedIOError("ADJUSTMENT_SNAPSHOT_STAGE_METADATA_CONFLICT")
+            source_fd = os.open(temporary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                dir_fd=parent)
+            try:
+                try:
+                    _clonefileat(source_fd, parent, final_name)
+                    created = True
+                except FileExistsError:
+                    created = False
+                except OSError as error:
+                    raise QfqGateError("ADJUSTMENT_SNAPSHOT_APFS_CLONE_FAILED:" + str(error)) from error
+            finally:
+                os.close(source_fd)
+            if created:
+                _verify_clone_at(parent, final_name, expected_sha256=expected_sha256,
+                                 expected_size=len(payload), expected_device=parent_info.st_dev)
+                os.fsync(parent)
+            return created
+        finally:
+            os.close(fd)
+            try:
+                os.unlink(temporary, dir_fd=parent)
+                os.fsync(parent)
+            except FileNotFoundError:
+                pass
+
+
+def _clone_adjustment_snapshot(root, source: str, destination: str, *,
+                               expected_sha256: str, expected_size: int) -> bool:
+    """Add an exclusive COW clone; a matching preexisting path remains untouched."""
+    from infrastructure.owned_io import OwnedIOError
+
+    try:
+        with root.parent(source) as (source_parent, source_name):
+            with root.parent(destination, create=True) as (destination_parent, destination_name):
+                source_fd = os.open(source_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                    dir_fd=source_parent)
+                try:
+                    source_info = os.fstat(source_fd)
+                    if (not stat.S_ISREG(source_info.st_mode) or source_info.st_nlink != 1
+                            or source_info.st_size != expected_size):
+                        raise OwnedIOError("ADJUSTMENT_SNAPSHOT_SOURCE_METADATA_CONFLICT")
+                    try:
+                        _clonefileat(source_fd, destination_parent, destination_name)
+                        created = True
+                    except FileExistsError:
+                        created = False
+                    if created:
+                        _verify_clone_at(destination_parent, destination_name,
+                                         expected_sha256=expected_sha256,
+                                         expected_size=expected_size,
+                                         expected_device=source_info.st_dev)
+                        os.fsync(destination_parent)
+                    return created
+                finally:
+                    os.close(source_fd)
+    except OSError as error:
+        raise QfqGateError("ADJUSTMENT_SNAPSHOT_APFS_CLONE_FAILED:" + str(error)) from error
+
+
+def _replace_adjustment_current_with_clone(root, source: str, destination: str, *,
+                                           expected_sha256: str, expected_size: int) -> None:
+    """Clone to a private stage, then atomically replace current with an independent inode."""
+    from infrastructure.owned_io import OwnedIOError
+
+    temporary = ".adjustment-current-" + expected_sha256 + "-" + uuid.uuid4().hex + ".pending"
+    try:
+        with root.parent(source) as (source_parent, source_name):
+            with root.parent(destination, create=True) as (destination_parent, destination_name):
+                source_fd = os.open(source_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                    dir_fd=source_parent)
+                try:
+                    source_info = os.fstat(source_fd)
+                    if (not stat.S_ISREG(source_info.st_mode) or source_info.st_nlink != 1
+                            or source_info.st_size != expected_size):
+                        raise OwnedIOError("ADJUSTMENT_SNAPSHOT_SOURCE_METADATA_CONFLICT")
+                    try:
+                        current_info = os.stat(destination_name, dir_fd=destination_parent,
+                                               follow_symlinks=False)
+                    except FileNotFoundError:
+                        current_info = None
+                    if current_info is not None and (not stat.S_ISREG(current_info.st_mode)
+                                                     or current_info.st_nlink != 1):
+                        raise OwnedIOError("ADJUSTMENT_CURRENT_DESTINATION_METADATA_CONFLICT")
+                    try:
+                        _clonefileat(source_fd, destination_parent, temporary)
+                    except OSError as error:
+                        raise QfqGateError("ADJUSTMENT_CURRENT_APFS_CLONE_FAILED:" + str(error)) from error
+                    _verify_clone_at(destination_parent, temporary,
+                                     expected_sha256=expected_sha256,
+                                     expected_size=expected_size,
+                                     expected_device=source_info.st_dev)
+                    os.replace(temporary, destination_name,
+                               src_dir_fd=destination_parent, dst_dir_fd=destination_parent)
+                    os.fsync(destination_parent)
+                finally:
+                    os.close(source_fd)
+    finally:
+        # Normal exceptions remove their stage; a dead process is recovered by
+        # _cleanup_snapshot_pending on the next serialized QFQ publication.
+        try:
+            with root.parent(destination) as (parent, _name):
+                os.unlink(temporary, dir_fd=parent)
+                os.fsync(parent)
+        except FileNotFoundError:
+            pass
+
+
+def publish_adjustment_snapshot(current_path: Path, snapshot: dict) -> dict:
+    """Publish canonical, byte-SHA and current names as independent APFS COW clones.
+
+    Every visible path keeps its own inode and ``st_nlink == 1`` for the
+    existing retention/compaction stamps. APFS clones share extents until a
+    write, so aliases do not trigger three full snapshot writes. Callers use
+    the existing QFQ publication lock to serialize this producer.
+    """
+    from infrastructure.owned_io import OwnedIOError, SafeRoot
+
+    current_path = Path(current_path)
+    payload = (
+        json.dumps(snapshot, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n"
+    ).encode()
+    payload_sha256 = hashlib.sha256(payload).hexdigest()
+    canonical_name = canonical_sha(snapshot) + ".json"
+    byte_sha_name = payload_sha256 + ".json"
+    canonical_relative = "adjustment_snapshots/" + canonical_name
+    byte_sha_relative = "adjustment_snapshots/" + byte_sha_name
+    root = SafeRoot(current_path.parent)
+    root.ensure_directory("adjustment_snapshots")
+    _fclonefileat_function()
+    _cleanup_snapshot_pending(root, "adjustment_snapshots")
+    _cleanup_snapshot_pending(root, None)
+
+    canonical_identity = _snapshot_file_identity(root, canonical_relative)
+    if canonical_identity is None:
+        try:
+            _create_immutable_adjustment_snapshot(root, canonical_relative, payload, payload_sha256)
+        except FileExistsError:
+            # Another exact writer completed the immutable owner first.
+            pass
+    canonical_identity = _verify_adjustment_snapshot(
+        root, canonical_relative, expected_sha256=payload_sha256, expected_size=len(payload)
+    )
+
+    if byte_sha_relative != canonical_relative:
+        byte_identity = _snapshot_file_identity(root, byte_sha_relative, hash_content=False)
+        if byte_identity is None:
+            _clone_adjustment_snapshot(root, canonical_relative, byte_sha_relative,
+                                       expected_sha256=payload_sha256, expected_size=len(payload))
+            byte_identity = _verify_adjustment_snapshot(
+                root, byte_sha_relative, expected_sha256=payload_sha256, expected_size=len(payload)
+            )
+        if byte_identity is None or byte_identity["size"] != len(payload):
+            from infrastructure.owned_io import OwnedIOError
+
+            raise OwnedIOError("ADJUSTMENT_SNAPSHOT_IDENTITY_CONFLICT:" + byte_sha_relative)
+        if (byte_identity["device"], byte_identity["inode"]) != (
+            canonical_identity["device"], canonical_identity["inode"]
+        ):
+            byte_identity = _verify_adjustment_snapshot(
+                root, byte_sha_relative, expected_sha256=payload_sha256, expected_size=len(payload)
+            )
+    else:
+        byte_identity = canonical_identity
+
+    current_identity = _snapshot_file_identity(root, current_path.name)
+    current_reused = (current_identity is not None
+                      and current_identity["sha256"] == payload_sha256
+                      and current_identity["size"] == len(payload))
+    if not current_reused:
+        _replace_adjustment_current_with_clone(root, canonical_relative, current_path.name,
+                                                expected_sha256=payload_sha256,
+                                                expected_size=len(payload))
+        current_identity = _snapshot_file_identity(root, current_path.name, hash_content=False)
+    if (current_identity is None or current_identity["size"] != len(payload)
+            or current_identity["nlink"] != 1
+            or current_identity["device"] != canonical_identity["device"]
+            or current_identity["inode"] == canonical_identity["inode"]):
+        from infrastructure.owned_io import OwnedIOError
+
+        raise OwnedIOError("ADJUSTMENT_CURRENT_SNAPSHOT_IDENTITY_CONFLICT")
+    return dict(
+        current_path=str(current_path),
+        current_sha256=payload_sha256,
+        canonical_path=str(current_path.parent / canonical_relative),
+        byte_sha_path=str(current_path.parent / byte_sha_relative),
+        bytes=len(payload),
+        current_reused=current_reused,
+        independent_paths=(len({(item["device"], item["inode"]) for item in
+                                ((canonical_identity, current_identity) if byte_sha_relative == canonical_relative
+                                 else (canonical_identity, byte_identity, current_identity))})
+                           == (2 if byte_sha_relative == canonical_relative else 3)),
+        every_path_single_link=all(item["nlink"] == 1 for item in
+                                   ((canonical_identity, current_identity) if byte_sha_relative == canonical_relative
+                                    else (canonical_identity, byte_identity, current_identity))),
+    )
 
 
 def input_path(data_root: Path) -> Path:
@@ -308,9 +687,6 @@ def load_snapshot(path: Path, target: int) -> dict:
             raise QfqGateError(f"ADJUSTMENT_EVENT_ORDER_OR_DUPLICATE:{code}")
         for ref in item["raw_files"]:
             _source(ref, owner=code)
-            for component in raw32_segments(ref):
-                if "path" in component:
-                    _source(component, owner=code)
     return value
 
 
@@ -357,210 +733,14 @@ def authorities(driver_path: Path, formula_path: Path):
 HISTORY_RESOLUTION = "ARCHIVE_PRIMARY_NATIVE_MISSING_AND_TAIL_V2"
 
 
-def raw32_segments(ref: dict) -> list[dict]:
-    """Explicit byte components; physical SHA and concatenated byte SHA differ."""
-    if ref.get("kind") != "raw32_components_v1":
-        if str(ref.get("kind", "")).startswith("raw32_") or "raw32_segments" in ref or "raw32_sha256" in ref:
-            raise QfqGateError("RAW32_COMPONENT_SCHEMA_INVALID")
-        return [dict(path=ref["path"], sha256=ref["sha256"])]
-    parts = ref.get("raw32_segments")
-    if (ref.get("source_role") != "native" or not isinstance(parts, list) or not parts
-            or parts[0] != dict(path=ref["path"], sha256=ref["sha256"])
-            or not re.fullmatch("[0-9a-f]{64}", str(ref.get("raw32_sha256", "")))):
-        raise QfqGateError("RAW32_COMPONENT_SCHEMA_INVALID")
-    for part in parts:
-        if set(part) == {"path", "sha256"}:
-            continue
-        if set(part) != {"raw32_hex", "sha256"}:
-            raise QfqGateError("RAW32_COMPONENT_SCHEMA_INVALID")
-        try:
-            payload = bytes.fromhex(part["raw32_hex"])
-        except (TypeError, ValueError) as exc:
-            raise QfqGateError("RAW32_COMPONENT_HEX_INVALID") from exc
-        if len(payload) != 32 or hashlib.sha256(payload).hexdigest() != part["sha256"]:
-            raise QfqGateError("RAW32_COMPONENT_INLINE_IDENTITY")
-    return parts
-
-
-def raw32_source_sha(ref: dict) -> str:
-    return ref["raw32_sha256"] if ref.get("kind") == "raw32_components_v1" else ref["sha256"]
-
-
-def raw32_payloads(ref: dict, *, owner: str):
-    for part in raw32_segments(ref):
-        if "path" in part:
-            payload = _source(part, owner=owner).read_bytes()
-            if hashlib.sha256(payload).hexdigest() != part["sha256"]:
-                raise QfqGateError("RAW32_COMPONENT_CHANGED_DURING_READ:" + owner)
-        else:
-            payload = bytes.fromhex(part["raw32_hex"])
-        if not payload or len(payload) % 32:
-            raise QfqGateError("RAW32_COMPONENT_BOUNDARY:" + owner)
-        yield payload
-
-
-def _native_proof_stamp(path: str) -> tuple:
-    stat = Path(path).stat()
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-
-
-@lru_cache(maxsize=8)
-def _native_proof_json(path: str, digest: str, observed: tuple) -> dict:
-    raw = _source(dict(path=path, sha256=digest), owner="native shared proof").read_bytes()
-    if hashlib.sha256(raw).hexdigest() != digest or _native_proof_stamp(path) != observed:
-        raise QfqGateError("NATIVE_SHARED_PROOF_CHANGED")
-    return json.loads(raw)
-
-
-def native_proof_json(ref: dict) -> dict:
-    return _native_proof_json(ref["path"], ref["sha256"], _native_proof_stamp(ref["path"]))
-
-
-@lru_cache(maxsize=8)
-def _native_sync_rows(path: str, digest: str, observed: tuple) -> dict:
-    rows = {}
-    for row in _native_proof_json(path, digest, observed)["symbol_reconciliation"]:
-        key = int(row["market"]), str(row["symbol"]).zfill(6)
-        if key in rows:
-            raise QfqGateError("NATIVE_SYNC_DUPLICATE_IDENTITY")
-        rows[key] = row
-    return rows
-
-
-@lru_cache(maxsize=4)
-def _native_official_package(path: str, digest: str, date: int, observed: tuple):
-    from ops._a_share_daily_sync_parts.official_daily_package import OfficialDailyPackage
-    package = OfficialDailyPackage(dict(path=path, sha256=digest), date)
-    refs = [dict(path=path, sha256=digest), package.package_ref, package.calendar_ref, package.calendar_adapter_ref]
-    if tuple(_native_proof_stamp(r["path"]) for r in refs) != observed:
-        raise QfqGateError("NATIVE_OFFICIAL_PACKAGE_CHANGED")
-    return package
-
-
-def native_official_package(ref: dict, date: int):
-    descriptor = native_proof_json(ref)
-    refs = [ref, descriptor["package"], descriptor["calendar"], descriptor["calendar_adapter"]]
-    observed = tuple(_native_proof_stamp(r["path"]) for r in refs)
-    return _native_official_package(ref["path"], ref["sha256"], date, observed)
-
-
-def retained_native_source(ref: dict, code: str, previous_snapshot: dict, target: int) -> dict:
-    """One skipped official session between a committed source and reactivation.
-
-    No stock/date exception is inferred. The explicit input must bind the
-    retained generation's direct parent and its original no-bar source proof.
-    """
-    try:
-        value = native_proof_json(ref)
-        previous = native_proof_json(previous_snapshot)
-        entry = value["symbols"][code]
-        parent = native_proof_json(value["previous_generation"])
-        source = native_proof_json(entry["source_generation"])
-        original = native_proof_json(entry["source_snapshot"])
-        keys = set(_GENERATION_TUPLE_KEYS) | {"input_sha256", "logical_reader_sha256", "delta_owner_sha256", "turnover_input_sha256"}
-        for generation, snapshot, snapshot_ref in ((parent, previous, previous_snapshot), (source, original, entry["source_snapshot"])):
-            identity = {k: generation[k] for k in keys}
-            if "computation_dependency_sha256" in generation:
-                identity["computation_dependency_sha256"] = generation["computation_dependency_sha256"]
-            if (generation.get("status") != "READY" or generation["adjustment_snapshot"] != snapshot_ref
-                    or generation["asof_date"] != snapshot["asof_date"] or generation["input_sha256"] != canonical_sha(snapshot)
-                    or generation["generation_id"] != canonical_sha(dict(target=snapshot["asof_date"],
-                        baseline_panel_sha256=generation["baseline_panel_sha256"], **identity))):
-                raise QfqGateError("RETAINED_NATIVE_GENERATION_CONFLICT:" + code)
-        if (value.get("schema") != "qfq_retained_native_recovery_v1" or value.get("target_date") != target
-                or value["previous_snapshot"] != previous_snapshot or code not in previous.get("retained_history_codes", [])
-                or code in previous.get("symbols", {}) or code in previous.get("quarantine_symbols", {})
-                or set(source["candidate_sha256"]) != {"selector", "backtest"}
-                or parent["baseline_panel_sha256"] != source["candidate_sha256"]
-                or previous["history_retention_binding"] != original["history_retention_binding"]
-                or entry["retained_sync_ref"] not in previous["source_files"]):
-            raise QfqGateError("RETAINED_NATIVE_SCOPE_CONFLICT:" + code)
-        sync_ref = entry["retained_sync_ref"]
-        sync = native_proof_json(sync_ref)
-        official = sync["official_daily_source"]
-        skipped = native_official_package(official["input_ref"], previous["asof_date"])
-        # The caller additionally binds this retained date and calendar to
-        # the current package's previous session.
-        old = original["symbols"][code]
-        native = [r for r in old["raw_files"] if r.get("source_role") == "native"]
-        market = {"SZ": 0, "SH": 1, "BJ": 2}[code[-2:]]
-        row = _native_sync_rows(sync_ref["path"], sync_ref["sha256"], _native_proof_stamp(sync_ref["path"])).get((market, code[:6]), {})
-        absent = skipped.rows.get((market, code[:6]))
-        no_bar = absent is None or (all(absent[0][k] == 0 for k in ("open", "high", "low"))
-                                  and absent[0]["vol"] == 0 and absent[0]["amount"] == 0)
-        if (len(native) != 1 or skipped.previous != original["asof_date"]
-                or str(sync["target_date"]) != str(previous["asof_date"]) or official["package"] != skipped.package_ref
-                or official["previous_session"] != skipped.previous or not no_bar
-                or row.get("reason_code") != "TARGET_DATE_MISSING" or row.get("classification") != "QUARANTINED"
-                or row.get("quarantine") is not True or row.get("target_date_ready") is not False
-                or row.get("last_date_before") != original["asof_date"] or row.get("last_date_after") != original["asof_date"]
-                or row.get("source_sha256_before") != raw32_source_sha(native[0]) or row.get("source_sha256_after") != raw32_source_sha(native[0])):
-            raise QfqGateError("RETAINED_NATIVE_SKIPPED_SESSION_UNPROVED:" + code)
-        return dict(item=old, source_snapshot=entry["source_snapshot"], source_asof=original["asof_date"],
-                    retained_asof=previous["asof_date"], calendar=skipped.calendar_ref, calendar_adapter=skipped.calendar_adapter_ref)
-    except (KeyError, TypeError, ValueError, StopIteration) as exc:
-        raise QfqGateError("RETAINED_NATIVE_BINDING_UNBOUND:" + code) from exc
-
-
-def validate_native_tail(code: str, item: dict, target: int, driver) -> None:
-    """Bind inline suffixes to the original accepted official whole bar."""
-    native = [r for r in item["raw_files"] if r.get("source_role") == "native"]
-    if not any(r.get("kind") == "raw32_components_v1" for r in native):
-        return
-    proof = item.get("native_tail_proof", {})
-    try:
-        previous = native_proof_json(proof["previous_snapshot"])
-        old = previous["symbols"][code]
-        old_native = next(r for r in old["raw_files"] if r.get("source_role") == "native")
-        sync = native_proof_json(proof["sync_ref"])
-        package = native_official_package(proof["official_input"], proof["added_dates"][0])
-        retained = None
-        if proof.get("retained_native_recovery") is not None:
-            recovery = native_proof_json(proof["retained_native_recovery"])
-            retained = retained_native_source(proof["retained_native_recovery"], code, recovery["previous_snapshot"], package.target)
-            if (retained["source_snapshot"] != proof["previous_snapshot"] or retained["item"] != old
-                    or retained["retained_asof"] != package.previous or retained["calendar"] != package.calendar_ref
-                    or retained["calendar_adapter"] != package.calendar_adapter_ref):
-                raise QfqGateError("RETAINED_NATIVE_CURRENT_SESSION_CONFLICT:" + code)
-        market = {"SZ": 0, "SH": 1, "BJ": 2}[code[-2:]]
-        sync_ref = proof["sync_ref"]
-        row = _native_sync_rows(sync_ref["path"], sync_ref["sha256"], _native_proof_stamp(sync_ref["path"])).get((market, code[:6]), {})
-        bar, _, shares = package.rows[(market, code[:6])]
-        date = package.target
-        suffix = driver.DAY_STRUCT.pack(date, *(int(round(float(bar[k]) * 100)) for k in ("open", "high", "low", "close")), float(bar["amount"]), shares, 0)
-        expected = raw32_segments(old_native) + [dict(raw32_hex=suffix.hex(), sha256=hashlib.sha256(suffix).hexdigest())]
-        if (len(native) != 1 or proof["previous_native_sha256"] != raw32_source_sha(old_native) or proof["previous_asof"] != previous["asof_date"]
-                or (retained is None and previous["asof_date"] != package.previous) or proof["added_dates"] != [date] or date > target
-                or str(sync["target_date"]) != str(date)
-                or row.get("classification") != "ACCEPTED" or row.get("target_date_ready") is not True
-                or sync["official_daily_source"]["input_ref"] != package.input_ref
-                or sync["official_daily_source"]["package"] != package.package_ref
-                or proof["official_package"] != package.package_ref or raw32_segments(native[0]) != expected
-                or [r for r in old["raw_files"] if r.get("source_role") != "native"] != [r for r in item["raw_files"] if r.get("source_role") != "native"]):
-            raise QfqGateError("NATIVE_TAIL_AUTHORITY_CONFLICT:" + code)
-    except (KeyError, TypeError, ValueError, StopIteration, OverflowError) as exc:
-        raise QfqGateError("NATIVE_TAIL_AUTHORITY_UNBOUND:" + code) from exc
-
-
 def resolved_raw_history(code: str, item: dict, target: int, driver) -> pd.DataFrame:
     """Read original whole rows, using the frozen archive-first key policy."""
     parts = []
     history = item.get("raw_resolution") == HISTORY_RESOLUTION
     if item.get("raw_resolution") and not history:
         raise QfqGateError(f"RAW_RESOLUTION_UNSUPPORTED:{code}")
-    validate_native_tail(code, item, target, driver)
     for ref in item["raw_files"]:
         path = _source(ref, owner=code)
-        if ref.get("kind") == "raw32_components_v1":
-            if not history or driver.DAY_STRUCT.size != 32:
-                raise QfqGateError("RAW32_COMPONENT_POLICY_CONFLICT:" + code)
-            from io import BytesIO
-            from types import SimpleNamespace
-            payload = b"".join(raw32_payloads(ref, owner=code))
-            if hashlib.sha256(payload).hexdigest() != raw32_source_sha(ref):
-                raise QfqGateError("RAW32_COMPONENT_LOGICAL_SHA:" + code)
-            path = SimpleNamespace(stat=lambda: SimpleNamespace(st_size=len(payload)),
-                open=lambda mode: BytesIO(payload), _raw32_cache_key=raw32_source_sha(ref))
         if path.stat().st_size % driver.DAY_STRUCT.size:
             raise QfqGateError(f"RAW_TRAILING_BYTES:{code}:{path}")
         part = driver.read_day_tail(code, path, tail_records=path.stat().st_size // driver.DAY_STRUCT.size)
@@ -570,7 +750,7 @@ def resolved_raw_history(code: str, item: dict, target: int, driver) -> pd.DataF
             if part.trade_date.duplicated().any():
                 raise QfqGateError(f"HISTORY_SOURCE_DUPLICATE_DATE:{code}")
             part["raw_source_role"] = ref["source_role"]
-            part["raw_source_ref_sha256"] = raw32_source_sha(ref)
+            part["raw_source_ref_sha256"] = ref["sha256"]
             part["raw_source_record_index"] = np.arange(len(part))
         elif ref.get("from_date_exclusive") is not None:
             part = part.loc[part.trade_date.gt(int(ref["from_date_exclusive"]))].copy()
@@ -2760,7 +2940,6 @@ def run_daily_rebuild(*, driver_path: Path, formula_path: Path, tdx_root: Path, 
                       compute_backend: str | None = None,
                       checkpoint_resume: dict | None = None, history_extension: dict | None = None,
                       tail_delta: dict | None = None, archive_additions: dict | None = None,
-                      retained_native_recovery: dict | None = None,
                       storage_layout: str = "arrow_blocks_v1") -> dict:
     """Called exclusively by the original Mac daily formula authority entry."""
     if tail_delta is not None and (history_extension is not None or refresh_inputs):
@@ -2777,8 +2956,6 @@ def run_daily_rebuild(*, driver_path: Path, formula_path: Path, tdx_root: Path, 
     logical_mode=(storage_layout=='arrow_blocks_v1' and all(x is None for x in (history_extension,tail_delta,archive_additions,same_asof_ref)))
     if not logical_mode:
         raise QfqGateError("PHYSICAL_PANEL_MATERIALIZATION_DISABLED")
-    if retained_native_recovery is not None and (not refresh_inputs or checkpoint_resume is not None):
-        raise QfqGateError("RETAINED_NATIVE_REQUIRES_ORDINARY_INPUT_REFRESH")
     requested_workers=workers
     resource_plan=None
     compute_backend=compute_backend or os.environ.get('V4_A_QFQ_COMPUTE_BACKEND','process' if logical_mode else 'thread')
@@ -2807,36 +2984,25 @@ def run_daily_rebuild(*, driver_path: Path, formula_path: Path, tdx_root: Path, 
         check_baseline(pointers, frozen_baseline)
         driver, _ = authorities(driver_path, formula_path)
         retained_history = selected_history_retention(accepted_history_retention(pointers), target=target) if history is None else None
-        if retained_native_recovery is not None and retained_history is None:
-            raise QfqGateError("RETAINED_NATIVE_HISTORY_CONTEXT_REQUIRED")
         delta_resume_control=None
         if checkpoint_resume is not None:
             from ops.research_panel_delta import fixed_delta_resume_input
             delta_resume_control=fixed_delta_resume_input(globals(),checkpoint_resume,target,snapshot_file)
-        if refresh_inputs and delta_resume_control is None:
+        from ops.research_daily_capacity import current_plan, validate_plan
+        capacity_plan = current_plan()
+        if capacity_plan is not None:
+            validate_plan(capacity_plan, phase="qfq", target=target)
+            if capacity_plan["source_identity"]["snapshot_sha256"] != sha(snapshot_file):
+                raise QfqGateError("INCREMENTAL_PREPARED_SNAPSHOT_CHANGED")
+        if refresh_inputs and delta_resume_control is None and capacity_plan is None:
             required_start = required_a_history(pointers)
             from ops.research_panel_adjustment_inputs import prepare_snapshot
             from ops.research_panel_daily_source import build_cache_configuration
             research_config = (build_cache_configuration(data_root=data_root, tdx_root=tdx_root, target=target,
                 codes=list(required_start)) if history is None else None)
-            previous_snapshot = None
-            if logical_mode and retained_history is not None:
-                committed_contracts = [panel_contract(Path(p.read_text().strip())) for p in pointers.values()]
-                committed = [contract["adjustment_snapshot"] for contract in committed_contracts]
-                if not committed or any(ref != committed[0] for ref in committed):
-                    raise QfqGateError("DAILY_NATIVE_PAIRED_BASELINE_SNAPSHOT_CONFLICT")
-                previous_snapshot = committed[0]
-                if retained_native_recovery is not None:
-                    recovery = native_proof_json(retained_native_recovery)
-                    generation = native_proof_json(recovery["previous_generation"])
-                    if (recovery["previous_snapshot"] != previous_snapshot
-                            or any(contract.get("generation_id") != generation["generation_id"] for contract in committed_contracts)):
-                        raise QfqGateError("RETAINED_NATIVE_COMMITTED_GENERATION_CONFLICT")
             prepare_snapshot(tdx_root=tdx_root, data_root=data_root, target=target, driver=driver, required_start=required_start,
                              force_refresh=False, research_cache_config_ref=research_config,
                              history_extension=history, retained_history=retained_history,
-                             previous_snapshot=previous_snapshot,
-                             retained_native_recovery=retained_native_recovery,
                              **({"same_asof_metadata_ref": same_asof_ref} if same_asof_ref is not None and target != 20261110 else {}))
         snapshot = (delta_resume_control.pop('_validated_snapshot') if delta_resume_control is not None else load_snapshot(snapshot_file, target))
         if tail_delta is None and archive_additions is None and snapshot.get("history_retention_binding") != retained_history:
