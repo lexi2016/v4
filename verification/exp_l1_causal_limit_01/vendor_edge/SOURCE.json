@@ -1,0 +1,34 @@
+{
+  "acquisition": "PINNED_AUTHOR_CODE_ONLY",
+  "commit": "729a44e27ed1ee3531166edcfb3923b6ead7443c",
+  "files": {
+    "LICENSE": {
+      "bytes": 1074,
+      "sha256": "7f480f8329cc38ed9799ea39067317e762b890f586335c0632b6e83a39b83ff0",
+      "url": "https://raw.githubusercontent.com/eguidotti/bidask/729a44e27ed1ee3531166edcfb3923b6ead7443c/LICENSE"
+    },
+    "_common.py": {
+      "bytes": 10346,
+      "sha256": "4938513e507871a2fe1aee42d1992b026fb21099046e107da4504d2650159057",
+      "url": "https://raw.githubusercontent.com/eguidotti/bidask/729a44e27ed1ee3531166edcfb3923b6ead7443c/python/bidask/_common.py"
+    },
+    "_edge.py": {
+      "bytes": 3272,
+      "sha256": "179de0f874a25b53861c7337a101dad1a4715a0ccb124dc40fddb78031e39ef8",
+      "url": "https://raw.githubusercontent.com/eguidotti/bidask/729a44e27ed1ee3531166edcfb3923b6ead7443c/python/bidask/_edge.py"
+    },
+    "edge.py": {
+      "bytes": 3558,
+      "sha256": "08305189738c2fe4b9156f23c6d8ef2c8aacd597efa415e894670aa7dc4f5f7d",
+      "url": "https://raw.githubusercontent.com/eguidotti/bidask/729a44e27ed1ee3531166edcfb3923b6ead7443c/python/bidask/edge.py"
+    },
+    "edge_rolling.py": {
+      "bytes": 5068,
+      "sha256": "6686485bb97b394a724a09e2e7d66999631a36e63dab1add71da351ba0419ca4",
+      "url": "https://raw.githubusercontent.com/eguidotti/bidask/729a44e27ed1ee3531166edcfb3923b6ead7443c/python/bidask/edge_rolling.py"
+    }
+  },
+  "license": "MIT",
+  "paper": "https://doi.org/10.1016/j.jfineco.2024.103916",
+  "repository": "https://github.com/eguidotti/bidask"
+}
