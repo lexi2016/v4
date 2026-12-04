@@ -194,6 +194,17 @@ class HistoricalNonpositivePrices(ValueError):
         self.closing_bar = closing_bar
 
 
+@lru_cache(maxsize=MAX_PREFIX_ROWS)
+def _prefix_trade_date(value):
+    # Many prefixes contain the same exchange dates. Validate each distinct
+    # date once; the per-prefix ordering and cutoff are still checked below.
+    text = str(value)
+    parsed = trade_date(f"{text[:4]}-{text[4:6]}-{text[6:]}")
+    if len(text) != 8:
+        raise ValueError("WORKBENCH_CURRENT_AUTHORITY_PREFIX_DATE_INVALID")
+    return parsed
+
+
 def read_authority_prefix(data_root, day, manifest, symbol):
     """Read exactly one current-generation canonical prefix and its row receipt."""
     ref = manifest["members"].get(symbol)
@@ -215,9 +226,8 @@ def read_authority_prefix(data_root, day, manifest, symbol):
     for row in rows:
         if not isinstance(row, dict) or set(row) != PREFIX_FIELDS or type(row["trade_date"]) is not int:
             raise ValueError("WORKBENCH_CURRENT_AUTHORITY_BAR_INVALID")
-        text = str(row["trade_date"])
-        parsed = trade_date(f"{text[:4]}-{text[4:6]}-{text[6:]}")
-        if len(text) != 8 or not previous < parsed <= day:
+        parsed = _prefix_trade_date(row["trade_date"])
+        if not previous < parsed <= day:
             raise ValueError("WORKBENCH_CURRENT_AUTHORITY_PREFIX_DATE_INVALID")
         previous = parsed
         open_, high, low, close = [_numeric_text(row[key], signed=parsed < day) for key in OHLC]

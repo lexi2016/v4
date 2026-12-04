@@ -256,13 +256,11 @@ def _prefixes(reader, selector, compact, selected, selector_sha):
             if code in quotes and code not in invalid and 120 <= len(rows) <= MAX_PREFIX_ROWS}, quotes
 
 
-def _immutable(path, raw, lease):
-    digest = sha256(raw).hexdigest()
+def _immutable(path, raw, lease, *, digest=None):
     if path.exists():
-        _raw(path, root=path.parent, digest=digest)
+        _raw(path, root=path.parent, digest=digest or sha256(raw).hexdigest())
     else:
         publish_bytes(path, raw, lease=lease, expected=None)
-    return digest
 
 
 def _write_prefixes(authority_dir, bars, identity, lease):
@@ -274,7 +272,7 @@ def _write_prefixes(authority_dir, bars, identity, lease):
         size += len(raw)
         _require(size <= MAX_PREFIX_BYTES, "A_WORKBENCH_OWNER_PREFIX_BYTE_BUDGET")
         digest = sha256(raw).hexdigest()
-        _immutable(authority_dir / f"{digest}.json", raw, lease)
+        _immutable(authority_dir / f"{digest}.json", raw, lease, digest=digest)
         engine_rows = [{key: row[key] for key in ("trade_date", *OHLC, "vol")} for row in rows]
         first = str(rows[0]["trade_date"])
         members[symbol] = {"sha256": digest, "rows": len(rows), "first_date": f"{first[:4]}-{first[4:6]}-{first[6:]}",
@@ -346,7 +344,7 @@ def stage_original_workbench(cfg, home, calendar, now, reader_factory, *, clock)
                  "A_WORKBENCH_OWNER_PROJECTION_UNBOUND")
         identity = {"source_date": day, "market": "A", "generation": formula["generation"], "input_sha256": formula["input_sha256"]}
         members, prefix_bytes = _write_prefixes(authority_dir, bars, identity, lease)
-        _immutable(authority_dir / f"{formula_sha}.json", evaluation_raw, lease)
+        _immutable(authority_dir / f"{formula_sha}.json", evaluation_raw, lease, digest=formula_sha)
         rosters = {
             group: {"count": count, "symbols_sha256": digest(sorted(groups[group])), "source_sha256": formula_sha}
             if count is not None else {"count": None, "status": "CANNOT_CONFIRM", "source_sha256": formula_sha}
@@ -364,8 +362,9 @@ def stage_original_workbench(cfg, home, calendar, now, reader_factory, *, clock)
                      "volume_basis": value["history_volume_basis"], "amount_basis": "RAW_TURNOVER",
                      "session_rows_sha256": digest(value["rows"]), "group_rosters": rosters, "members": members,
                      **identity, **SAFETY_FLAGS}
-        authority_sha = digest(authority)
-        _immutable(authority_dir / f"{authority_sha}.json", json_bytes(authority), lease)
+        authority_raw = json_bytes(authority)
+        authority_sha = sha256(authority_raw).hexdigest()
+        _immutable(authority_dir / f"{authority_sha}.json", authority_raw, lease, digest=authority_sha)
         value["authority_panel"] = {"generation": formula["generation"], "input_sha256": formula["input_sha256"], "sha256": authority_sha}
         _require(clock() < deadline, "A_WORKBENCH_OWNER_EXPORT_WINDOW_CLOSED")
         return {**submit_a_workbench_completion(cfg, day, value, top200_raw=top_raw, completed_at=completed,
