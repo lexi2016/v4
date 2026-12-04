@@ -20,6 +20,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+import hk_topk_binding_r1 as binding
+
 
 HK = ZoneInfo("Asia/Hong_Kong")
 ROOT = Path("/Users/lexi/Desktop/学习/agents调试/_active_runs")
@@ -43,7 +45,7 @@ GUARDS = {
     "SEALED_OOT_V2_TOUCH":0,"NO_GO":True,"orders":0,"production_allowed":False,
     "buy_gate_updated":False,"orders_sent":False,
 }
-OFFICIAL_HOSTS = frozenset(("www.hkex.com.hk","www.hkexnews.hk","www3.hkexnews.hk","www.sse.com.cn","www.szse.cn"))
+OFFICIAL_HOSTS = frozenset(("www.hkex.com.hk","www.hkexnews.hk","www3.hkexnews.hk","www.sse.com.cn","query.sse.com.cn","www.szse.cn"))
 
 
 def require(ok,message):
@@ -222,7 +224,7 @@ def visible_data(payload,signal,mode):
     return dates,universe,bars
 
 
-def evaluate_rank(payload,signal,mode):
+def evaluate_rank(payload,signal,mode,asset_lookup=None):
     require(payload["schema"]==INPUT_SCHEMA and day(payload["signal_date"])==signal,"rank input date or schema mismatch")
     require(mode in (FORMAL,DRYRUN),"ranking mode not allowed")
     dates,universe,bars=visible_data(payload,signal,mode)
@@ -257,6 +259,9 @@ def evaluate_rank(payload,signal,mode):
         values=[bar(old,code,date).get("amount") for old in history]
         return statistics.median(values) if len(values)==20 and all(number(x) and x>=0 for x in values) else None
 
+    def verified_class(date,row):
+        return asset_lookup(date,row) if asset_lookup is not None else None
+
     def eligible_pool(date):
         roster=universe.get(date)
         if roster is None:
@@ -270,8 +275,14 @@ def evaluate_rank(payload,signal,mode):
             if "BUY_SELL" not in (row["sh"],row["sz"]):
                 state[code]=(["NON_BUYABLE"],[])
                 continue
+            actual_class=verified_class(date,row)
+            if actual_class is not None and actual_class!="ORDINARY_EQUITY":
+                state[code]=(["PROVEN_NON_ORDINARY_EQUITY"],[])
+                continue
             item=bar(date,code,date)
             failures,unknown=[],[]
+            if actual_class is None:
+                unknown.append("ORDINARY_EQUITY_PROOF_UNAVAILABLE")
             fields=[("D_CLOSE",item.get("close"),1.),("D_AMOUNT",item.get("amount"),10_000_000.)]
             medians[code]=turnover_median(date,code)
             fields.append(("PRIOR20_MEDIAN_TURNOVER",medians[code],10_000_000.))
@@ -362,7 +373,9 @@ def evaluate_rank(payload,signal,mode):
         rank=ranks.get(code)
         result.append({
             "ticker":code,"official_buyable":code in official and is_buyable(code),
-            "qualification":official.get(code),"hard_filter_pass":code in members,
+            "qualification":official.get(code),
+            "verified_instrument_class":verified_class(signal,official[code]) if code in official else None,
+            "hard_filter_pass":code in members,
             "hard_filter_observed_failures":fail,"hard_filter_unknown_fields":gap,
             "score_field_gaps":metric_gaps.get(code,[]),"D_open":bar(signal,code,signal).get("open"),
             "D_high":bar(signal,code,signal).get("high"),"D_low":bar(signal,code,signal).get("low"),
@@ -373,7 +386,7 @@ def evaluate_rank(payload,signal,mode):
             "rank":rank,"top_3":rank is not None and rank<=3,"top_5":rank is not None and rank<=5,
             "kth_score_3":kth[3],"kth_score_5":kth[5],
             "data_quality":"RANKABLE_ARCHIVED_ENGINEERING_ONLY" if rank and mode==DRYRUN else
-                           "RANKABLE" if rank else "CANNOT_CONFIRM" if gap or metric_gaps.get(code) else "HARD_FILTER_EXCLUDED",
+                           "RANKABLE" if rank else "HARD_FILTER_EXCLUDED" if fail else "CANNOT_CONFIRM",
             "alpha_quality_status":"UNVALIDATED","low_conviction":True,"warmup_status":"WARMUP_PENDING",
             "signal_clock":"EOD_CLOSE_1630_HKT","Wilder_RSI14":wilder,"Cutler_RSI14":cutler,
             "RSIGAP":wilder-cutler if wilder is not None and cutler is not None else None,**diag,
@@ -392,6 +405,8 @@ def evaluate_rank(payload,signal,mode):
         "hard_reason_counts":dict(sorted(Counter(r for failed,unknown in checks.values() for r in failed+unknown).items())),
         "score_reason_counts":dict(sorted(Counter(r for reasons in metric_gaps.values() for r in reasons).items())),
         "rows":result,"Top3":[by_code[c] for c in sorted_codes[:3]],"Top5":[by_code[c] for c in sorted_codes[:5]],
+        "asset_class_counts":dict(sorted(Counter(row["verified_instrument_class"] or "UNKNOWN"
+                                                 for row in result if row["official_buyable"]).items())),
     }
 
 
@@ -400,23 +415,62 @@ def bytes_sha(path):
         return hashlib.file_digest(file,"sha256").hexdigest()
 
 
-def check_freeze(args,payload,script,contract):
+def projected(row, *omitted):
+    return {key:value for key,value in row.items() if key not in ("source_binding", *omitted)}
+
+
+def bind_formal_projection(bundle,payload,signal):
+    calendar=payload["calendar"]
+    require(not any(day(value)>signal for value in payload["sessions"]),
+            "formal projection includes sessions after D")
+    receipt=bundle.bind(calendar,"CALENDAR",{**projected(calendar),"sessions":payload["sessions"]})
+    require(calendar["sha256"]==receipt["raw_sha256"],"calendar SHA disagrees with raw evidence")
+    for date,snapshot in payload["universes"].items():
+        if day(date)<=signal:
+            receipt=bundle.bind(snapshot,"UNIVERSE",{**projected(snapshot),"date":date})
+            require(snapshot["sha256"]==receipt["raw_sha256"],"universe SHA disagrees with raw evidence")
+    for row in payload["bars"]:
+        if day(row["date"])>signal:
+            continue
+        returned = ("return_state","return_source_sha256","return_times","adjusted_return","return_binding")
+        bundle.bind(row,"BAR",projected(row,*returned))
+        if row.get("return_state") in ADJUSTED:
+            return_row = {key:row[key] for key in ("date","ticker","return_state","return_source_sha256")}
+            return_row.update({"times":row["return_times"],"adjusted_return":row.get("adjusted_return")})
+            receipt = bundle.bind({"source_binding":row["return_binding"]},"RETURN",return_row)
+            require(row["return_source_sha256"]==receipt["raw_sha256"],"adjusted return SHA disagrees with raw evidence")
+    for code,row in payload.get("diagnostics",{}).items():
+        bundle.bind(row,"DIAGNOSTIC",{**projected(row),"ticker":code,"date":signal.isoformat()})
+
+
+def check_freeze(args,payload,script,contract,bundle=None):
     if args.mode==DRYRUN:
         return None
-    require(args.freeze_proof and args.freeze_proof_sha256,"formal ranking requires separately pinned freeze proof")
-    freeze=json.loads(read_pinned(args.freeze_proof,args.freeze_proof_sha256,500_000))
-    require(freeze["schema"]=="hk_daily_topk_freeze.v1","incorrect freeze proof schema")
-    require(freeze["script_sha256"]==script and freeze["contract_sha256"]==contract and
-            sha_valid(freeze["input_manifest_sha256"]) and freeze["input_manifest_sha256"]==payload["input_manifest_sha256"],
-            "freeze proof does not bind current code, contract and input manifest")
-    frozen_at=moment(freeze["frozen_at"])
-    require(cutoff(args.signal_date)<=dt.datetime.now(HK),"formal EOD_CLOSE has not occurred")
-    require(day(payload["calendar"]["covered_from"])<=frozen_at.date(),
-            "official session calendar does not cover the freeze boundary")
-    candidates=[day(x) for x in payload["sessions"] if frozen_at<cutoff(day(x))<=cutoff(args.signal_date)]
-    require(candidates and candidates==sorted(set(candidates)) and day(freeze["t0"])==candidates[0],
-            "no independently bound first verified Connect EOD cutoff after freeze")
-    return candidates[0].isoformat()
+    require(bundle is not None,"formal ranking requires a separately pinned standalone manifest")
+    require(args.freeze_proof and args.freeze_proof_sha256 and args.witness_key,
+            "formal ranking requires independent dated freeze witness")
+    proof_path=binding.path_inside(bundle.root,args.freeze_proof)
+    freeze=read_pinned(proof_path,args.freeze_proof_sha256,500_000)
+    pin=os.environ.get(binding.WITNESS_PIN_VAR)
+    require(sha_valid(pin),"no approved independent witness key")
+    key_path=binding.path_inside(bundle.root,args.witness_key)
+    witness=binding.authenticate_witness(freeze,read_pinned(key_path,pin,32),script,contract,bundle.sha256)
+    formed,witnessed=moment(witness["formed_at"]),moment(witness["witnessed_at"])
+    require(formed<=witnessed and cutoff(args.signal_date)<=dt.datetime.now(HK),
+            "invalid witness sequence or formal EOD_CLOSE has not occurred")
+    witnessed_t0=day(witness["t0"])
+    require(witnessed<cutoff(witnessed_t0),"freeze witness is not pre-cutoff")
+    for kind,receipt,_ in bundle.row_cache.values():
+        require(eligible_time(receipt,witnessed),f"{kind} evidence unavailable at independent witness instant")
+    for authority in bundle.entries.values():
+        if authority["role"]=="RAW_ASSET_AUTHORITY":
+            require(eligible_time(authority,witnessed),"asset authority unavailable at independent witness instant")
+    require(day(payload["calendar"]["covered_from"])<=witnessed.date(),
+            "official session calendar does not cover the witness boundary")
+    candidates=[day(x) for x in payload["sessions"] if witnessed<cutoff(day(x))<=cutoff(args.signal_date)]
+    require(candidates and candidates==sorted(set(candidates)) and witnessed_t0==candidates[0],
+            "no independently bound first verified Connect EOD cutoff after witness")
+    return witnessed_t0.isoformat()
 
 
 def safe_output(path):
@@ -428,18 +482,28 @@ def safe_output(path):
     return dest
 
 
+def topk_ledger(report):
+    top3,top5=report["Top3"],report["Top5"]
+    require(len(top5)==report["coverage_funnel"]["N_TopK"] and top3==top5[:3]
+            and len({row["ticker"] for row in top5})==len(top5)
+            and all(row["rank"]==index and row["top_3"]==(index<=3) and row["top_5"]
+                    and row["verified_instrument_class"]=="ORDINARY_EQUITY" and row["hard_filter_pass"]
+                    for index,row in enumerate(top5,1)), "TopK ranking/report/ledger parity violation")
+    return [{"scan_date":report["signal_date"],"ticker":row["ticker"],"engine":"DAILY_TOPK_MVP_V1",
+             "rank":row["rank"],"top_3":row["top_3"],"top_5":True,"alpha_quality_status":"UNVALIDATED",
+             "instrument_class":row["verified_instrument_class"],"ledger_status":"EOD_CLOSE_OBSERVATION_ONLY",
+             "forward_status":"PENDING_D1_OPEN","entry_basis":"ENTRY_BENCHMARK"}
+            for row in top5]
+
+
 def write_results(dest,report):
+    ledger=topk_ledger(report)
     dest.parent.mkdir(parents=True,exist_ok=True)
     stage=Path(tempfile.mkdtemp(prefix=f".{dest.name}.stage-",dir=dest.parent))
     try:
         with (stage/"ranking.json").open("x",encoding="utf8") as file:
             json.dump(report,file,ensure_ascii=False,separators=(",",":"),allow_nan=False)
         if report["mode"]==FORMAL:
-            ledger=[{"scan_date":report["signal_date"],"ticker":row["ticker"],"engine":"DAILY_TOPK_MVP_V1",
-                     "rank":row["rank"],"top_3":row["top_3"],"top_5":True,"alpha_quality_status":"UNVALIDATED",
-                     "instrument_class":"ORDINARY_EQUITY","ledger_status":"EOD_CLOSE_OBSERVATION_ONLY",
-                     "forward_status":"PENDING_D1_OPEN","entry_basis":"ENTRY_BENCHMARK"}
-                    for row in report["Top5"] if row["qualification"].get("instrument_class")=="ORDINARY_EQUITY"]
             with (stage/"ledger.json").open("x",encoding="utf8") as file:
                 json.dump(ledger,file,ensure_ascii=False,separators=(",",":"),allow_nan=False)
         os.replace(stage,dest)
@@ -455,19 +519,48 @@ def main(argv=None):
     parser.add_argument("--signal-date",type=day,required=True)
     parser.add_argument("--mode",choices=(DRYRUN,FORMAL),required=True)
     parser.add_argument("--output-dir",type=Path,required=True)
+    parser.add_argument("--input-manifest",type=Path)
+    parser.add_argument("--input-manifest-sha256")
+    parser.add_argument("--bundle-root",type=Path)
+    parser.add_argument("--witness-key",type=Path)
     parser.add_argument("--freeze-proof",type=Path)
     parser.add_argument("--freeze-proof-sha256")
     args=parser.parse_args(argv)
     try:
         dest=safe_output(args.output_dir)
         require(not args.input.resolve().is_relative_to(dest),"output cannot contain input evidence")
-        payload=read_input(read_pinned(args.input,args.input_sha256))
+        bundle=None
+        manifest_args=(args.bundle_root,args.input_manifest,args.input_manifest_sha256)
+        require(not any(manifest_args) or all(manifest_args),"manifest root, file and independent pin are atomic arguments")
+        if all(manifest_args):
+            bundle_root=args.bundle_root.resolve(strict=True)
+            require(bundle_root.is_relative_to(ROOT) and bundle_root!=ROOT,
+                    "evidence bundle must be an isolated active-run child")
+            bundle=binding.Bundle(bundle_root,args.input_manifest,args.input_manifest_sha256,args.signal_date,
+                                  args.input,args.input_sha256)
+        payload=read_input(bundle.read(bundle.input_id,"RANK_INPUT") if bundle else
+                           read_pinned(args.input,args.input_sha256))
+        require("input_manifest_sha256" not in payload,
+                "embedded manifest digest forbidden; standalone manifest binds payload from outside")
         script=bytes_sha(Path(__file__))
-        contract=bytes_sha(Path(__file__).with_name("hk_daily_topk_mvp_v1_contract.json"))
-        t0=check_freeze(args,payload,script,contract)
+        contract_path=Path(__file__).with_name("hk_daily_topk_mvp_v1_contract.json")
+        contract=bytes_sha(contract_path)
+        contract_document=json.loads(contract_path.read_bytes())
+        require(contract_document["r1_binding_script_sha256"]==bytes_sha(Path(binding.__file__)),
+                "binding verifier differs from frozen contract")
+        if args.mode==FORMAL:
+            require(bundle is not None,"formal ranking requires a separately pinned standalone manifest")
+            bind_formal_projection(bundle,payload,args.signal_date)
+        t0=check_freeze(args,payload,script,contract,bundle)
+        lookup_class=None if bundle is None else lambda date,row:bundle.asset_class(
+            date,row,args.mode==FORMAL,eligible_time,cutoff)
         started=time.perf_counter()
-        report=evaluate_rank(payload,args.signal_date,args.mode)
+        report=evaluate_rank(payload,args.signal_date,args.mode,lookup_class)
+        ledger=topk_ledger(report)
         report.update({"script_sha256":script,"contract_sha256":contract,"input_sha256":args.input_sha256,
+                       "input_manifest_sha256":bundle.sha256 if bundle else None,
+                       "topk_ledger_parity":{"rank_top5":len(report["Top5"]),"report_TopK":report["coverage_funnel"]["N_TopK"],
+                                             "formal_ledger_count":len(ledger) if args.mode==FORMAL else None},
                        "t0":t0,"pure_compute_seconds":time.perf_counter()-started,
                        "rss_bytes":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss})
         write_results(dest,report)

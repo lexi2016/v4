@@ -1,0 +1,45 @@
+{
+  "schema": "hk_daily_topk_prospective_evaluation_r1.v1",
+  "status": "PREREGISTERED_DEFINITION_PENDING_INDEPENDENT_LIVE_FREEZE",
+  "scoring_version": "daily_topk_mvp_v1",
+  "rule_revision": "HK-012C-R1",
+  "signal_clock": "EOD_CLOSE_1630_HKT",
+  "alternate_1930": "UNVALIDATED_NOT_AUTHORIZED",
+  "t0": null,
+  "sample_inclusion": "Only independent natural Connect days from a separately verified T0, exact version and contemporaneous manifest lineage. CONTRACT_DRYRUN_BEFORE_T0 and CALIBRATION_CASE_ONLY excluded.",
+  "D_membership": {
+    "selected": "Frozen exact Top5 identities and order from independently verified D, only if all five mature and auditable.",
+    "benchmark": "The complete D 16:30 hard-filter U_trade_D ordinary-equity set, frozen before forward observations. Includes any selected names that belong to that set. D-2 and D-1 baskets are separately frozen for REV3 only.",
+    "benchmark_baseline_policy": "No held-out data search, alternative benchmark selection, reconstitution or survivorship pruning. D weights are equal per defined cohort for statistics only."
+  },
+  "entry": {"date":"D+1 official Hong Kong Connect trading session", "field":"ENTRY_BENCHMARK", "price":"Observed verified raw opening price", "actual_execution_claim":false},
+  "fixed_horizons": [2,3,5],
+  "target_thresholds_pct": [2,5],
+  "primary": {"name":"TOP5_H5_FIXED_CLOSE_REFERENCE_NET_RETURN", "expression":"arithmetic_mean(Top5 H5 portfolio-independent per-name reference net return)", "weight_each":0.2},
+  "relative_primary": {"name":"TOP5_H5_FIXED_CLOSE_REFERENCE_NET_INCREMENT_PP","expression":"Top5_H5_reference_net_mean_pct - U_trade_D_H5_reference_net_mean_pct","unit":"percentage_points"},
+  "benchmark_fixed_close": {"same_entry_horizons_costs_actions_as_selected":true,"weights":"1/N fixed at D, no reallocations", "reported_fields":["N_frozen","N_observed","N_valid","N_immature","N_suspended_or_missing","reference_net_mean_pct"]},
+  "missingness": {
+    "required_full_cohort": "For both Top5 and benchmark, all frozen members must have verified entry, end horizon, continuous action/coverage and verified rate schedules. If any is missing, suspended on required entry/exit, unverifiable action, or not mature, cohort statistic and increment are null. Report frozen and validated denominators and reason counts; diagnostic available-case figures are not primary.",
+    "mid_horizon_suspension": "Retain the official session and suspension marker; no fabricated price. If required endpoints remain verified, fixed-close statistic may use the real entry/exit and verified intervening action coverage. Target absolute touch uses only actual on-session high with complete known coverage or suspension markers."
+  },
+  "cash_and_costs": {
+    "cash_eligibility":"Only validated HKD cash whose rights arise after D+1 opening entry and by target endpoint, per immutable action IDs; never paid twice or added to already-total-return adjusted prices.",
+    "reference_fee":"Verified HK proportional effective-date rates by actual entry and exit date; ordinary equity only. Retain exclusions for rounding, brokerage, custody and FX. Unknown fees imply null reference net.",
+    "reference_net_expression":"[(P_exit * (1-sell_rate) + validated_cash) / (P_open * (1+buy_rate)) - 1] * 100"
+  },
+  "fixed_touch_observations": {
+    "grid":"H2/H3/H5 × 2%/5%",
+    "price":"Decimal TickCeil(P_open*(1+theta)) under entry-date verified HKEX ordinary-share spread schedule",
+    "touch":"maximum actual eligible high from D+1 through D+h inclusive greater than or equal to the target. Maintain TOUCH_ONLY, MODEL_ASSUMED and QUOTE_SUPPORTED separately.",
+    "daily_quote_supported":"UNVERIFIED; actual_fill=null"
+  },
+  "diagnostics": {
+    "giveback_pp":"H1 MFE since the D+1 open minus H1 raw close return since the same open, percentage points.",
+    "rON":"opening benchmark / immediately previous session authentic raw close - 1. For comparable returns require compatible split/dual counter plus verified close-to-open action interval. Raw diagnostic and comparable fields stored separately.",
+    "rID":"same-day raw close / same-day opening benchmark - 1. Official exchange previous-close, bid, ask and midpoint are never aliases for opening or previous session native raw close.",
+    "decomposition":"(1+rON_raw)*(1+rID_raw)-1 equals close-over-previous-raw-close - 1; raw diagnostic only when a certified action-adjusted economic basis is missing."
+  },
+  "no_fit": true,
+  "production_allowed": false,
+  "orders_sent": false
+}

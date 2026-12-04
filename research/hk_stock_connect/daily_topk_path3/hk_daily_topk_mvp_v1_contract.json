@@ -1,5 +1,8 @@
 {
   "schema": "hk_daily_topk_mvp_contract.v1",
+  "engineering_patch": "HK-012C-R1",
+  "r1_binding_script_sha256": "299bc6bd85d1789de8b04a8801d6cdd82600a8cd461c65938f24aabd7073db56",
+  "prospective_evaluation_contract_sha256": "0b62f344f79d9a290a6a0df93f82187c8644cd58f5fb39c3cdd5a56b149319b8",
   "scoring_version": "daily_topk_mvp_v1",
   "original_dual_flow_status": "UNCHANGED",
   "market": "HK_SOUTHBOUND_ORDINARY_EQUITY_OBSERVATION",
@@ -9,11 +12,14 @@
   "signal_clock": "EOD_CLOSE_1630_HKT",
   "formal_t0": {
     "rule": "First verified daily EOD_CLOSE cutoff strictly later than the recorded joint ranked-code, contract and input-manifest freeze. No January or old-window substitution.",
-    "status": "REQUIRES_DATED_FREEZE_PROOF_AND_OFFICIAL_SESSION",
+    "status": "REQUIRES_PRE_CUTOFF_INDEPENDENT_ED25519_WITNESS_AND_BOUND_OFFICIAL_SESSION",
+    "artifact_binding": "Canonical standalone manifest pins the exact rank payload, official raw sources, receipts and normalized rows. Independent witness signs actual script, contract and manifest SHA, formation and witnessing times and T0.",
+    "authority": "Witness key SHA pinned independently in the controlled runtime; no natural trust anchor established in HK-012C-R1.",
     "pre_t0_real_archive_mode": "CONTRACT_DRYRUN_BEFORE_T0",
     "dryrun_eligible_for_effect_evaluation": false
   },
   "hard_filter": {
+    "asset_class": "Positive dated ordinary equity authority row, exact instrument and verified availability by the respective session cutoff. Applies to D ranks and each D-2/D-1/D market basket. Generic stock and absent proof stay unknown; verified non-ordinary assets are excluded.",
     "official_permission": "BUY_SELL in at least one confirmed D Hong Kong Stock Connect lane, excluding sell-only",
     "minimum_unadjusted_close_HKD": 1,
     "minimum_D_turnover_HKD": 10000000,

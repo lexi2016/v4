@@ -70,6 +70,12 @@ def ranking_fixture(n=25,with_future=True):
             "universes":snapshots,"bars":bars,"diagnostics":{}}
 
 
+def evaluate_test_rank(payload, signal, mode):
+    def synthetic_class(_date, row):
+        return row["instrument_class"] if row.get("ticker") in CODES else None
+    return ranker.evaluate_rank(payload, signal, mode, synthetic_class)
+
+
 class RankingContract(unittest.TestCase):
     def test_mad_zero_and_bounded_rank(self):
         self.assertEqual(ranker.z_mad({"a":4.,"b":4.,"c":4.,"d":None}),{"a":0.,"b":0.,"c":0.})
@@ -77,7 +83,7 @@ class RankingContract(unittest.TestCase):
 
     def test_populated_future_mutation_exact_D_score_bits_and_rank(self):
         raw=ranking_fixture()
-        first=ranker.evaluate_rank(raw,D,ranker.FORMAL)
+        first=evaluate_test_rank(raw,D,ranker.FORMAL)
         mutated=copy.deepcopy(raw)
         future_dates={row["date"] for row in mutated["bars"] if row["date"]>D.isoformat()}
         for row in mutated["bars"]:
@@ -87,7 +93,7 @@ class RankingContract(unittest.TestCase):
         for date in future_dates:
             for row in mutated["universes"][date]["rows"]:
                 row.update(sh="NOT_LISTED",sfc_gate="ACTIVE_VETO",suspended=True)
-        alternate=ranker.evaluate_rank(mutated,D,ranker.FORMAL)
+        alternate=evaluate_test_rank(mutated,D,ranker.FORMAL)
         def bits(output):
             return [(r["ticker"],r["rank"],r["score_float64_hex"]) for r in output["rows"]]
         self.assertEqual(len(future_dates),5)
@@ -106,7 +112,7 @@ class RankingContract(unittest.TestCase):
 
     def test_recent_market_benchmark_uses_respective_historical_membership(self):
         raw=ranking_fixture()
-        out=ranker.evaluate_rank(raw,D,ranker.FORMAL)
+        out=evaluate_test_rank(raw,D,ranker.FORMAL)
         dates=[key for key in out["dated_market_returns"]]
         self.assertNotEqual(out["dated_market_returns"][dates[0]]["eligible_N"],out["dated_market_returns"][dates[1]]["eligible_N"])
         for d,result in out["dated_market_returns"].items():
@@ -115,7 +121,7 @@ class RankingContract(unittest.TestCase):
             self.assertAlmostEqual(result["r_ew"],sum(values)/len(values))
 
     def test_short_prior20_has_no_substitution(self):
-        out=ranker.evaluate_rank(ranking_fixture(12),D,ranker.FORMAL)
+        out=evaluate_test_rank(ranking_fixture(12),D,ranker.FORMAL)
         self.assertEqual(out["coverage_funnel"]["N_rankable"],0)
         self.assertGreater(out["hard_reason_counts"]["PRIOR20_MEDIAN_TURNOVER_UNAVAILABLE"],0)
 
@@ -126,14 +132,14 @@ class RankingContract(unittest.TestCase):
                 row["amount"]=9_000_000
             if row["ticker"]==CODES[1] and row["date"]==D.isoformat():
                 row["amount"]=9_000_000
-        rows={x["ticker"]:x for x in ranker.evaluate_rank(raw,D,ranker.FORMAL)["rows"]}
+        rows={x["ticker"]:x for x in evaluate_test_rank(raw,D,ranker.FORMAL)["rows"]}
         self.assertIn("PRIOR20_MEDIAN_TURNOVER_BELOW_FLOOR",rows[CODES[0]]["hard_filter_observed_failures"])
         self.assertIn("D_AMOUNT_BELOW_FLOOR",rows[CODES[1]]["hard_filter_observed_failures"])
 
     def test_adjustment_unknown_excludes_and_blocks_market_mean(self):
         raw=ranking_fixture()
         raw["universes"][D.isoformat()]["rows"][0]["adjustment_status"]="UNAVAILABLE"
-        out=ranker.evaluate_rank(raw,D,ranker.FORMAL)
+        out=evaluate_test_rank(raw,D,ranker.FORMAL)
         self.assertEqual(out["coverage_funnel"]["N_rankable"],0)
         self.assertGreater(out["coverage_funnel"]["N_hard_filter_pass"],0)
         self.assertIn("ADJ_UNCERTAIN",out["rows"][0]["hard_filter_unknown_fields"])
@@ -143,7 +149,7 @@ class RankingContract(unittest.TestCase):
         raw=ranking_fixture()
         prior=list(sorted(x for x in raw["universes"] if x<D.isoformat()))[-1]
         raw["universes"][prior]["rows"][0]["times"]=timing(dt.date.fromisoformat(prior),"16:31:00")
-        out=ranker.evaluate_rank(raw,D,ranker.FORMAL)
+        out=evaluate_test_rank(raw,D,ranker.FORMAL)
         self.assertGreater(out["coverage_funnel"]["N_hard_filter_pass"],0)
         self.assertEqual(out["coverage_funnel"]["N_rankable"],0)
         self.assertIsNone(out["dated_market_returns"][prior]["r_ew"])
@@ -153,9 +159,9 @@ class RankingContract(unittest.TestCase):
         for row in raw["bars"]:
             if row["date"]==D.isoformat():
                 row["times"]=timing(D,"16:31:00")
-        outcome=ranker.evaluate_rank(raw,D,ranker.FORMAL)
+        outcome=evaluate_test_rank(raw,D,ranker.FORMAL)
         self.assertEqual(outcome["coverage_funnel"]["N_hard_filter_pass"],0)
-        dry=ranker.evaluate_rank(raw,D,ranker.DRYRUN)
+        dry=evaluate_test_rank(raw,D,ranker.DRYRUN)
         self.assertGreaterEqual(dry["coverage_funnel"]["N_rankable"],5)
         self.assertTrue(all(x["data_quality"]=="RANKABLE_ARCHIVED_ENGINEERING_ONLY" for x in dry["Top5"]))
         self.assertFalse(dry["eligible_for_effect_evaluation"])
@@ -175,7 +181,7 @@ class RankingContract(unittest.TestCase):
         first,second=raw["universes"][D.isoformat()]["rows"][:2]
         first.update(sh="SELL_ONLY",sz="NOT_LISTED")
         second.update(suspended=True)
-        out=ranker.evaluate_rank(raw,D,ranker.FORMAL)
+        out=evaluate_test_rank(raw,D,ranker.FORMAL)
         self.assertFalse(out["rows"][0]["official_buyable"])
         self.assertIn("CONFIRMED_SUSPENSION",out["rows"][1]["hard_filter_observed_failures"])
 

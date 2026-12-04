@@ -1,0 +1,37 @@
+{
+  "task": "HK-012C-R1",
+  "status": "HOLD_AND_FIX",
+  "review_scope": "LOCAL_ENGINEERING_ONLY",
+  "tests": {
+    "unchanged_original": 24,
+    "writer_R1_combined": 38,
+    "reviewer_R1_independent": 37,
+    "difference": "Reviewer read-only scope excludes the collector atomic file-output test, which passed for Writer."
+  },
+  "A": {
+    "recovered_quote_count": 26,
+    "scoped_quotes": 709,
+    "shorts": 606,
+    "restored_shorts": [
+      "01836"
+    ],
+    "latest_archived_snapshot_records": 4864,
+    "nonordinary_ETF": 41,
+    "instrument_class_not_certified": 668
+  },
+  "B": {
+    "observation_sessions": 25,
+    "algorithm_minimum_sessions": 23,
+    "ticker_session_cells": 17725,
+    "formal_three_independent_baskets": 0,
+    "open_verified_formal": 0,
+    "adjustment_verified_formal": 0,
+    "fixed_cutoff": "16:30 HKT"
+  },
+  "T0": null,
+  "formal_ledger_rows": 0,
+  "FIT": 0,
+  "orders_sent": false,
+  "drive_folder_id": "1PGHZI5g3a1bEWCxNCnQU85U6RS9MUnkN",
+  "raw_market_data_in_commit": false
+}
