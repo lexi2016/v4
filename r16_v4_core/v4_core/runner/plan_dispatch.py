@@ -7,7 +7,9 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from typing import Callable, Mapping
 
-from v4_core.runner.plan import OVERNIGHT_PREREQUISITES, PlanEvent, SessionScope, beijing_time, plan_for_date
+from v4_core.runner.plan import (
+    OVERNIGHT_PREREQUISITES, USER_DEFERRED_KEYS, PlanEvent, SessionScope, beijing_time, plan_for_date,
+)
 from v4_core.runner.plan_dynamic_events import CalendarPlanEvents, SourceEvents
 from v4_core.runner.plan_ledger import CaptureEvidence, ClaimExpectation, PlanConflict, PlanDamaged, PlanLedger, RecoveryInput
 from v4_core.runner.state import WriterBusy
@@ -57,6 +59,7 @@ class TaskContext:
     session_scopes: tuple[SessionScope, ...]
     recovery_input: dict | None
     heartbeat: Callable[[], None]
+    condition_ref: str | None = None
 
 
 Owner = Callable[[TaskContext], TaskResult]
@@ -228,6 +231,7 @@ class PlanDispatcher:
             session_scopes=tuple(SessionScope(**scope) for scope in claimed["session_scopes"]),
             recovery_input=claimed["recovery_input"],
             heartbeat=lambda: self.ledger.heartbeat(day, key, attempt_id, at=self._now()),
+            condition_ref=spec.get("condition_ref"),
         )
         if decision.status == "BLOCKED":
             result = TaskResult("FAILED", reason=f"BLOCKED:{decision.reason[:492]}")
@@ -296,13 +300,19 @@ class PlanDispatcher:
         for day in self._ensure_elapsed_dates(now):
             unavailable = set()
             try:
+                deferred = ()
                 if day == now.date().isoformat():
                     previous = self.ledger.read(day)["events"]
                     gaps, unavailable = self._add_current_declarations(day, now, previous)
+                    pending_deferrals = tuple(key for key in USER_DEFERRED_KEYS
+                                              if previous.get(key, {}).get("state") in {"NOT_DUE", "WAITING_INPUT"})
+                    if pending_deferrals:
+                        deferred = self.ledger.defer_unstarted(day, pending_deferrals, at=now)
                     if gaps:
                         ledger_issues[day] = {"status": "CANNOT_CONFIRM", "reason": "PLAN_DYNAMIC_EVENTS_PARTIAL",
                                               "conditions": list(gaps)}
                 reconciled = self.ledger.reconcile(day, at=now)
+                reconciled.update(dict.fromkeys(deferred, "DEFERRED_USER"))
                 events = self.ledger.read(day)["events"]
                 restored = self._restore_committed(day, events, now)
                 if restored:

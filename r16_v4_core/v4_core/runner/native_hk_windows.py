@@ -15,7 +15,7 @@ from v4_core.runner.hk_original_owner import (
     CAPTURE_OWNER, active_cache_claim, verified_original_bars, verified_original_cache,
 )
 from v4_core.runner.native_capture import bounded_error_reason
-from v4_core.runner.plan import CLAIM_WINDOW, SessionScope
+from v4_core.runner.plan import CLAIM_WINDOW, POST_CLOSE_FALLBACKS, SessionScope
 from v4_core.runner.plan_dispatch import SourceDecision, TaskResult
 from v4_core.runner.schedule import dispatch_evidence_deadline
 from v4_core.runner.slots import _same_day_hk_rows, run_slot
@@ -80,9 +80,13 @@ class HkCloseWindows:
         self.owner_factory, self.admit = owner_factory, admit
         self.require_scope, self.find_staged = require_scope, find_staged
 
-    def _scope(self, task, day, start, now, mode):
+    def _scope(self, task, day, start, now, mode, *, early_read=False):
         role = HK_CLOSE_ROLES[task]
-        require(mode == "NATURAL" and role == f"hk/{start:%H%M}"
+        matches_role = role == f"hk/{start:%H%M}"
+        if early_read:
+            fallback = POST_CLOSE_FALLBACKS["hk_cache_read"]
+            matches_role = role == _READ and now.time() < fallback
+        require(mode == "NATURAL" and matches_role
                 and start.date().isoformat() == day and start <= now < start + CLAIM_WINDOW,
                 "HK_CLOSE_NATURAL_WINDOW_UNBOUND")
         market = "HK" if role == _INGEST else "HK_CONNECT"
@@ -92,13 +96,15 @@ class HkCloseWindows:
         self.require_scope(self.config, day, roles=frozenset({role}))
         return role, SessionScope(market, day, target), session.close_at
 
-    def _writer_record(self, owner, day, target):
+    def _writer_record(self, owner, day, target, *, asof=None):
         if self.ledger is None:
             raise ValueError("HK_CACHE_WRITER_LEDGER_UNBOUND")
         event = self.ledger.read(day)["events"].get("fixed:1730:hk_cache_write")
         if event is None or event["state"] != "DONE" or not event["attempts"]:
             raise _HkInputsPending("HK_CACHE_WRITER_NATURAL_NOT_COMPLETE")
         attempt = event["attempts"][-1]
+        if asof is not None and aware_timestamp(attempt["completed_at"]) > asof:
+            raise _HkInputsPending("HK_CACHE_WRITER_NATURAL_NOT_COMPLETE_ASOF")
         refs = attempt["refs"]
         cited = [value.rsplit(":", 1)[1] for value in refs if value.startswith("native:composite:")]
         require(len(cited) == 1 and attempt["status"] == "DONE" and attempt["execution_mode"] == "NATURAL", "HK_CACHE_WRITER_NATURAL_PIN_UNBOUND")
@@ -172,16 +178,20 @@ class HkCloseWindows:
             now = self.clock()
         raise ValueError("HK_CACHE_ORIGINAL_RECEIPT_DEADLINE")
 
-    def execute(self, context):
+    def execute(self, context, *, early_writer=None):
         cfg = self.config
         day, start, now = context.execution_date, context.scheduled_for, self.clock()
         try:
-            role, scope, close_at = self._scope(context.task, day, start, now, context.execution_mode)
+            role, scope, close_at = self._scope(context.task, day, start, now, context.execution_mode,
+                                                early_read=early_writer is not None)
             require(context.session_scopes == (scope,), "HK_CLOSE_LEDGER_SCOPE_UNBOUND")
             owner = self.owner_factory(cfg)
             target = scope.observation_date
             if role == _READ:
-                prior = self._writer_record(owner, day, target)
+                prior = self._writer_record(owner, day, target, asof=now) if early_writer else self._writer_record(
+                    owner, day, target)
+                if early_writer is not None:
+                    require(prior["publication_id"] == early_writer, "HK_EARLY_WRITER_PUBLICATION_CHANGED")
                 source, digest, staged, capture_owner = prior["payload"], prior["input_sha256"], None, None
             else:
                 if role == _WRITE:

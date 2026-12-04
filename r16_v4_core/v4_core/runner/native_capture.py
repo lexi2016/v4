@@ -1174,6 +1174,27 @@ def window_staged_pin(cfg: V4Config, start: datetime, *, roles: frozenset[str] |
     return next(iter(pins), None)
 
 
+def post_close_review_staged(cfg: V4Config, close: datetime, asof: datetime) -> tuple[str, str] | None:
+    """Inspect the existing exact review drop without invoking a collector."""
+    from v4_core.runner.workflow_owner import _INGRESS_ROLES
+
+    day = close.date().isoformat()
+    if not close <= asof or asof.date() != close.date():
+        return None
+    role = "review/close"
+    roles = frozenset({role})
+    pin = window_staged_pin(cfg, role_cutoff(day, role), roles=roles)
+    if pin is None:
+        return None
+    folder = cfg.data_dir / "native_inputs" / day / "staged"
+    members, evidence = _staged(folder, pin, day, asof, _INGRESS_ROLES,
+                                role_filter=roles, earliest=close)
+    source = _object(members[role])
+    if timestamp(source["source_timestamp"], day) < close:
+        raise ValueError("POST_CLOSE_REVIEW_SOURCE_PRECEDES_SESSION_CLOSE")
+    return pin, evidence[role]["sha256"]
+
+
 def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *, staged_pin: str | None = None,
                           requested_roles: frozenset[str] | None = None,
                           a_daily_retry_calendar: SessionCalendar | None = None,

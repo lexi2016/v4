@@ -364,11 +364,12 @@ def test_1540_primary_and_1610_only_retry_of_exact_close(capture_home, pinned_ca
         _stage(run.owner, CLOSE_DAY, WORKBENCH_ROLE, "16:09:59", _display_close_input(run.owner))
     reports = run.tick("16:10:00")
     retry = reports[f"{CLOSE_DAY}/fixed:1610:a_daily_retry"]
-    manager = reports[f"{CLOSE_DAY}/fixed:1610:manager_workbench"]
+    manager_key = "fixed:1610:manager_workbench"
     final = run.owner.publications.read(CLOSE_DAY, "workbench", "daily")
     assert retry["status"] == "DONE"
     assert "manager" not in retry["reason"]
-    assert manager["status"] == "WAITING_INPUT"  # Separate due input, independent of A-close success.
+    assert f"{CLOSE_DAY}/{manager_key}" not in reports
+    assert run.ledger.read(CLOSE_DAY)["events"][manager_key]["state"] == "DEFERRED_USER"
     if early:
         assert final["publication_id"] == initial["publication_id"]
         assert final["run_id"] == initial["run_id"]
@@ -509,7 +510,7 @@ def test_1610_preserves_a_partial_product_that_arrives_after_quarantine_admissio
     assert run.owner.publications.read(CLOSE_DAY, "workbench", "daily") == interleaved[0]
 
 
-def test_1610_manager_publishes_while_primary_lease_remains_running(capture_home, pinned_calendar):
+def test_1610_manager_stays_deferred_while_primary_lease_remains_running(capture_home, pinned_calendar):
     day, previous = "2026-12-02", "2026-12-01"
     run = Run(capture_home, pinned_calendar, _at(day, "15:40:00"))
     run.ledger.register(day, plan_for_date(day), at=run.now)
@@ -537,16 +538,12 @@ def test_1610_manager_publishes_while_primary_lease_remains_running(capture_home
     reports = run.tick("16:10:00")
     retry_key, manager_key = "fixed:1610:a_daily_retry", "fixed:1610:manager_workbench"
     assert reports[f"{day}/{retry_key}"]["status"] == "WAITING_INPUT"
-    manager = reports[f"{day}/{manager_key}"]
-    assert manager["status"] == "PARTIAL"  # The model-only source cannot prove full universe coverage.
-    record = native.read(day, "manager", "workbench-research")
-    assert record["payload"]["lanes"]["hk_core"]["count"] == 100
-    assert record["run_id"] == f"{manager['attempt_id']}-manager-workbench-research"
-    assert f"native:manager/workbench-research:{record['publication_id']}" in manager["refs"]
+    assert f"{day}/{manager_key}" not in reports
+    assert native.read(day, "manager", "workbench-research") is None
     assert run.ledger.read(day)["events"][primary_key]["state"] == "RUNNING"
     assert run.tick("16:10:01", "manager_workbench") is None
-    assert len(run.ledger.read(day)["events"][manager_key]["attempts"]) == 1
-    assert native.read(day, "manager", "workbench-research")["publication_id"] == record["publication_id"]
+    assert not run.ledger.read(day)["events"][manager_key]["attempts"]
+    assert run.ledger.read(day)["events"][manager_key]["state"] == "DEFERRED_USER"
 
 
 @pytest.mark.parametrize("context_mode", ["pinned-v2", "legacy-input", "legacy-calendar"])
@@ -628,7 +625,7 @@ def test_opening_slots_publish_exact_admitted_membership_and_partial_context(
     assert payload.get("us_issuer_observations") is None
 
 
-def test_intraday_review_never_promotes_empty_capture_and_manager_keeps_own_run(capture_home, pinned_calendar):
+def test_intraday_review_never_promotes_empty_capture_and_manager_does_not_run(capture_home, pinned_calendar):
     day = "2026-12-02"
     run = Run(capture_home, pinned_calendar, _at(day, "11:30:00"))
     _stage(run.owner, day, "review/1130", "11:29:50", {
@@ -643,17 +640,14 @@ def test_intraday_review_never_promotes_empty_capture_and_manager_keeps_own_run(
         "lanes": {"hk_core": {"status": "READY", "rows": [{"symbol": "00123.HK", "name": "资料样本"}]}},
     })
     manager = run.tick("16:30:00", "native_workflow")
-    assert manager["status"] == "PARTIAL"
-    assert any(ref.startswith("native:manager/1630:") for ref in manager["refs"])
-    manager_record = run.owner.publications.read(day, "manager", "1630")
-    assert manager_record["run_id"].endswith("-manager-1630")
-    assert manager_record["payload"]["lanes"]["hk_core"]["count"] == 1
+    assert manager is None
+    assert run.ledger.read(day)["events"]["fixed:1630:native_workflow"]["state"] == "DEFERRED_USER"
+    assert run.owner.publications.read(day, "manager", "1630") is None
     review_record = run.owner.publications.read(day, "review", "1130")
     assert review_record["run_id"].endswith("-review-1130")
-    assert review_record["run_id"] != manager_record["run_id"]
 
 
-def test_manager_recovers_only_after_exact_hk_workbench_dependencies(capture_home, pinned_calendar):
+def test_manager_remains_deferred_after_exact_hk_workbench_dependencies_land(capture_home, pinned_calendar):
     day, previous = "2026-12-02", "2026-12-01"
     run = Run(capture_home, pinned_calendar, _at(day, "16:12:01"), origin="NATURAL_ADMITTED_OWNER")
     bindings = NativePlanOwners(run.cfg, calendar=pinned_calendar, clock=lambda: run.now, ledger=run.ledger)
@@ -679,19 +673,14 @@ def test_manager_recovers_only_after_exact_hk_workbench_dependencies(capture_hom
     bad = _stage(run.owner, day, "manager/workbench-research", "17:49:59",
                  {**manager, "membership_publication_id": "f" * 64})
     run.tick("17:50:00")
-    assert run.ledger.read(day)["events"][key]["state"] == "MISSED"
+    assert run.ledger.read(day)["events"][key]["state"] == "DEFERRED_USER"
     assert owner.read(day, "manager", "workbench-research") is None
     (run.owner.inputs / day / "staged" / f"{bad}.json").unlink()
     _stage(run.owner, day, "manager/workbench-research", "17:50:01", manager)
-    attempt = run.tick("17:50:02")[f"{day}/{key}"]
-    assert attempt["status"] == "PARTIAL"
-    assert attempt["execution_mode"] == "RECOVERY"
-    record = owner.read(day, "manager", "workbench-research")
-    assert record["execution_mode"] == "RECOVERY"
+    assert f"{day}/{key}" not in run.tick("17:50:02")
+    assert owner.read(day, "manager", "workbench-research") is None
     event = run.ledger.read(day)["events"][key]
-    assert len(event["attempts"]) == 1
-    assert event["attempts"][0]["session_scopes"] == [
-        {"market": "HK_CONNECT", "source_session": day, "observation_date": day}]
-    assert "MISSED" in [item["state"] for item in event["history"]]
+    assert event["state"] == "DEFERRED_USER"
+    assert not event["attempts"]
     run.tick("17:50:03")
-    assert len(run.ledger.read(day)["events"][key]["attempts"]) == 1
+    assert not run.ledger.read(day)["events"][key]["attempts"]

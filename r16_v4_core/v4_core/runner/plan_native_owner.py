@@ -13,7 +13,8 @@ from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, HK_DAILY_ROL
 from v4_core.contracts.workflows import HK_CLOSE_ROLES, HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, timestamp
 from v4_core.runner.native_capture import (
     bounded_error_reason, collect_native_inputs, collect_window_inputs, d1_preparation_cutoff,
-    futu_stage_role, futu_stage_worker_runtime_ready, replay_asof, role_cutoff, window_staged_pin,
+    futu_stage_role, futu_stage_worker_runtime_ready, post_close_review_staged, replay_asof, role_cutoff,
+    window_staged_pin,
 )
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.native_d1 import PREPARED_MODE, available_adjacent_sessions
@@ -22,10 +23,16 @@ from v4_core.runner.native_market_context import _asia_quote, _us_benchmarks
 from v4_core.runner.native_source_capture import (
     ASIA_OPEN_ROLE, US_CLOSE_ROLE, timed_context_ref, timed_us_close_evidence,
 )
-from v4_core.runner.plan import CLAIM_WINDOW, SessionScope, beijing_time
+from v4_core.runner.plan import (
+    CLAIM_WINDOW, POST_CLOSE_FALLBACKS, USER_DEFERRED_KEYS, SessionScope, beijing_time, post_close_event,
+    post_close_last_claim,
+)
 from v4_core.runner.plan_dispatch import SourceDecision, TaskContext, TaskResult
-from v4_core.runner.plan_dynamic_events import US_CLOSE_BUFFER
+from v4_core.runner.plan_dynamic_events import SourceEvents, US_CLOSE_BUFFER
 from v4_core.runner.plan_ledger import CaptureEvidence, PlanConflict, PlanLedger, RecoveryInput
+from v4_core.runner.plan_post_close import (
+    DashboardInputs, OwnerInput, admitted_workbench, before_fallback, d1_has_a_input, exact_product,
+)
 from v4_core.runner.schedule import MAIN_STAGES
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workflow_owner import WorkflowOwner
@@ -83,8 +90,8 @@ class NativePlanOwners:
             "opening_visibility": self.verify_opening_visibility,
             "us_close_verification": self.verify_us_close,
             **dict.fromkeys(_OVERNIGHT_SLOTS, self.overnight_checkpoint),
-            "evening": self.prepare_evening,
-            "review": self.prepare_evening,
+            "evening": self.execute_close_dashboard,
+            "review": self.execute_close_dashboard,
             "d1_late_refresh": self.prepare_evening,
             "preopen_materials": self.execute,
             "preopen_asia_context": self.verify_asia_context,
@@ -99,6 +106,7 @@ class NativePlanOwners:
             "manager_workbench": self.execute_domains,
             "stage7_carry": self.carry_stage7,
             **dict.fromkeys(HK_CLOSE_ROLES, self.hk_close.execute),
+            "hk_cache_read": self.execute_close_dashboard,
         }
 
     @staticmethod
@@ -123,6 +131,18 @@ class NativePlanOwners:
         start = aware_timestamp(spec["scheduled_for"])
         day = spec["execution_date"]
         task = spec["task"]
+        if spec.get("key") in USER_DEFERRED_KEYS:
+            return SourceDecision("BLOCKED", "DEFERRED_BY_USER")
+        if spec.get("trigger") == "post_close":
+            if mode != "NATURAL":
+                return SourceDecision("BLOCKED", "POST_CLOSE_DEPENDENCY_REQUIRES_NATURAL")
+            try:
+                inputs = self._require_post_close(task, day, now, spec["condition_ref"])
+            except (LookupError, OSError, ValueError, TypeError, KeyError) as exc:
+                return SourceDecision("WAITING_INPUT", bounded_error_reason(exc))
+            return SourceDecision("READY", "POST_CLOSE_IMMUTABLE_DEPENDENCIES_BOUND", inputs.scopes)
+        if task in POST_CLOSE_FALLBACKS and self._early_result(task, day, now):
+            return SourceDecision("READY", "POST_CLOSE_DEPENDENCY_PRODUCT_ALREADY_CURRENT")
         if task in HK_CLOSE_ROLES:
             return self.hk_close.resolve_source(task, day, start, now, mode)
         if task == "us_close_verification":
@@ -195,6 +215,8 @@ class NativePlanOwners:
         spec = event["spec"]
         day, key = spec["execution_date"], spec["key"]
         task = spec["task"]
+        if key in USER_DEFERRED_KEYS or spec.get("trigger") == "post_close":
+            return None
         used = {(attempt.get("recovery_input") or {}).get("source_sha256")
                 for attempt in event["attempts"]}
         if self.formal_a_daily and task in _WORKBENCH_RECOVERY_ROLES:
@@ -262,6 +284,8 @@ class NativePlanOwners:
     def resolve_committed(self, event: dict, now: datetime) -> TaskResult | None:
         """Read exact already-committed primary products after a ledger-side interruption."""
         spec, attempt = event["spec"], event["attempts"][-1]
+        if spec["key"] in USER_DEFERRED_KEYS:
+            return None
         day, task, run_id = spec["execution_date"], spec["task"], attempt["attempt_id"]
         start, mode = timestamp(spec["scheduled_for"], day), attempt["execution_mode"]
         role = self.role(task, start)
@@ -811,9 +835,194 @@ class NativePlanOwners:
             raise ValueError("NATIVE_PLAN_PRODUCT_COMPOSITE_PIN_UNAVAILABLE")
         return f"native:{product}:{body}", f"native:composite:{composite}"
 
-    def _admit_d1_generation(self, owner, target, cutoff):
+    def _post_close_inputs(self, task, day, now):
+        if not self.formal_a_daily or now.date().isoformat() != day:
+            return None
+        market = "HK_CONNECT" if task == "hk_cache_read" else "A"
+        if not before_fallback(self.calendar, market, day, now, POST_CLOSE_FALLBACKS[task]):
+            return None
+        owner = self.owner_factory(self.config)
+        pubs = owner.publications
+        snapshot = pubs.manifests.active()
+        if snapshot is None:
+            return None
+        if task == "hk_cache_read":
+            target = self.calendar.next_session("HK_CONNECT", day).date
+            ingest = exact_product(pubs, snapshot, day, "hk", "1720", now, modes={"NATURAL"}, statuses={"READY"})
+            writer = self.hk_close._writer_record(owner, day, target, asof=now)
+            if (ingest is None or aware_timestamp(writer["observed_at"]) > now
+                    or writer["payload"].get("row_count") != 100):
+                return None
+            return DashboardInputs((SessionScope("HK_CONNECT", day, target),),
+                                   (writer["publication_id"], ingest["publication_id"]))
+        if task == "evening":
+            hk = exact_product(pubs, snapshot, day, "hk", "1800", now, modes={"NATURAL"}, statuses={"READY"})
+            if hk is None or hk["payload"].get("row_count") != 100 or hk["payload"].get("source_date") != day:
+                return None
+            sessions, _ = available_adjacent_sessions(self.calendar, day, ("A", "HK_CONNECT"))
+            if set(sessions) != {"A", "HK_CONNECT"} or hk["payload"].get("target_date") != sessions["HK_CONNECT"]:
+                return None
+            inputs = []
+            for target in sorted(set(sessions.values())):
+                staged = owner.staged_d1_source(target, asof=now, calendar=self.calendar)
+                if staged:
+                    pin, digest = staged
+                else:
+                    pin, digest = None, owner.source_digest(target, "pool/d1", asof=now)
+                if not digest:
+                    return None
+                inputs.append(OwnerInput(target, digest, pin))
+            workbench = admitted_workbench(pubs, snapshot, day, now)
+            if workbench is None:
+                return None
+            scopes = tuple(SessionScope(market, day, target) for market, target in sorted(sessions.items()))
+            return DashboardInputs(scopes, (workbench["publication_id"], hk["publication_id"]), tuple(inputs))
+        target = self.calendar.next_session("A", day).date
+        d1 = exact_product(pubs, snapshot, target, "pool", "d1", now, modes={PREPARED_MODE}, statuses=None)
+        if not d1_has_a_input(d1, day, target):
+            return None
+        close = self.calendar.session("A", day).close_at
+        staged = post_close_review_staged(self.config, close, now)
+        if staged is None:
+            return None
+        workbench = admitted_workbench(pubs, snapshot, day, now)
+        if workbench is None:
+            return None
+        pin, digest = staged
+        return DashboardInputs((SessionScope("A", day, target),),
+                               (workbench["publication_id"], d1["publication_id"]),
+                               (OwnerInput(day, digest, pin),))
+
+    def post_close_events(self, day, now):
+        if not self.formal_a_daily or day != now.date().isoformat():
+            return SourceEvents()
+        ledger = self.ledger.read(day)["events"]
+        events, issues = [], []
+        for task, fallback in POST_CLOSE_FALLBACKS.items():
+            if (now >= post_close_last_claim(task, now) or f"dynamic:post_close:{task}" in ledger
+                    or ledger.get(f"fixed:{fallback:%H%M}:{task}", {}).get("state") in {"RUNNING", "DONE"}):
+                continue
+            try:
+                inputs = self._post_close_inputs(task, day, now)
+            except LookupError:
+                continue  # An independently timed original owner has not landed.
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                issues.append(f"POST_CLOSE_{task.upper()}:{bounded_error_reason(exc)}")
+                continue
+            if inputs:
+                events.append(post_close_event(task, now, inputs.condition_ref, inputs.scopes))
+        return SourceEvents(tuple(events), tuple(issues))
+
+    def _require_post_close(self, task, day, now, condition_ref):
+        inputs = self._post_close_inputs(task, day, now)
+        if inputs is None or inputs.condition_ref != condition_ref:
+            raise ValueError("POST_CLOSE_DEPENDENCIES_CHANGED_OR_UNAVAILABLE")
+        return inputs
+
+    def _early_result(self, task, day, now):
+        """A fixed fallback may reuse its still-active, successfully committed sibling."""
+        if not self.formal_a_daily:
+            return None
+        try:
+            prior = self.ledger.read(day)["events"].get(f"dynamic:post_close:{task}")
+            if not prior or prior["state"] != "DONE":
+                return None
+            attempt = prior["attempts"][-1]
+            if attempt["execution_mode"] != "NATURAL" or aware_timestamp(attempt["completed_at"]) > now:
+                return None
+            owner = self.owner_factory(self.config)
+            active = owner.publications.manifests.active()
+            if active is None:
+                return None
+            citations = []
+            for ref in attempt["refs"]:
+                fields = ref.split(":")
+                if fields[0] != "native" or not SHA256.fullmatch(fields[-1]):
+                    continue
+                role = fields[1]
+                if role == "composite":
+                    continue
+                date = fields[2] if len(fields) == 4 else day
+                kind, slot = role.split("/")
+                if active.references.get(f"{date}/{role}") != fields[-1] or not owner.publications.read_pinned(
+                        active, date, kind, slot):
+                    return None
+                if role == "pool/d1" and owner.staged_d1_source(date, asof=now, calendar=self.calendar):
+                    return None
+                if role == "review/close":
+                    fresh = post_close_review_staged(self.config, self.calendar.session("A", day).close_at, now)
+                    record = owner.publications.read_pinned(active, day, "review", "close")
+                    if record is None or (fresh and record["input_sha256"] != fresh[1]):
+                        return None
+                citations.append(ref)
+            if citations:
+                return TaskResult("DONE", tuple(dict.fromkeys((*citations, f"native:composite:{active.publication_id}"))),
+                                  "POST_CLOSE_DEPENDENCY_PRODUCT_ALREADY_CURRENT")
+        except (AttributeError, LookupError, OSError, ValueError, TypeError, KeyError):
+            return None
+        return None
+
+    def execute_close_dashboard(self, context):
+        task, day, now = context.task, context.execution_date, beijing_time(self.clock())
+        if context.event_key != f"dynamic:post_close:{task}":
+            if outcome := self._early_result(task, day, now):
+                return outcome
+            return self.hk_close.execute(context) if task == "hk_cache_read" else self.prepare_evening(context)
+        try:
+            if context.execution_mode != "NATURAL":
+                raise ValueError("POST_CLOSE_DEPENDENCY_REQUIRES_NATURAL")
+            if not context.scheduled_for <= now < context.scheduled_for + CLAIM_WINDOW:
+                raise ValueError("POST_CLOSE_CLAIM_WINDOW_CLOSED")
+            inputs = self._require_post_close(task, day, now, context.condition_ref)
+            if inputs.scopes != context.session_scopes:
+                raise ValueError("POST_CLOSE_SESSION_SCOPE_UNBOUND")
+            if task == "hk_cache_read":
+                return self.hk_close.execute(context, early_writer=inputs.publications[0])
+            owner = self.owner_factory(self.config)
+            if task == "review":
+                return self._run_post_close_review(owner, context, inputs)
+            refs, gaps = [], []
+            for source in inputs.sources:
+                if source.staging_pin:
+                    pin, admitted = self._admit_d1_generation(owner, source.day, now,
+                                                              expected=(source.staging_pin, source.sha256))
+                    if (pin, admitted) != (source.staging_pin, source.sha256):
+                        raise ValueError("POST_CLOSE_D1_STAGED_SOURCE_PIN_CHANGED")
+                outcome = owner.prepare_d1(source.day, asof=self.clock(), calendar=self.calendar,
+                                           expected_source_sha256=source.sha256)
+                refs.extend(self._refs(outcome, f"pool/d1:{source.day}", mode=PREPARED_MODE))
+                if outcome["status"] not in {"READY", "READY_EMPTY"}:
+                    gaps.append(f"D1/{source.day}:{outcome['status']}")
+            return TaskResult("PARTIAL" if gaps else "DONE", tuple(dict.fromkeys(refs)), "|".join(gaps))
+        except (LookupError, OSError, ValueError, TypeError, KeyError) as exc:
+            return TaskResult("FAILED", reason=bounded_error_reason(exc))
+
+    def _run_post_close_review(self, owner, context, inputs):
+        day, role = context.execution_date, "review/close"
+        source, = inputs.sources
+        scopes = frozenset({role})
+        admissions = collect_native_inputs(self.config, day, staged_pin=source.staging_pin, staged_roles=scopes,
+                                            admit=True, clock=self.clock)
+        if admissions.get("sources", {}).get(role, {}).get("sha256") != source.sha256:
+            raise ValueError("POST_CLOSE_REVIEW_SOURCE_PIN_CHANGED")
+        outcome = owner.run_date(day, asof=self.clock(), mode="NATURAL", scheduled_for=context.scheduled_for,
+                                 run_id=context.attempt_id, roles=scopes, derive_missing=False, calendar=self.calendar,
+                                 post_close_review=(inputs.publications[0], inputs.scopes[0].observation_date,
+                                                    inputs.publications[1], source.sha256))
+        products = [item for item in outcome["publications"] if item["kind"] == "review"
+                    and item["slot"] == "close" and item["run_id"] == context.attempt_id]
+        if len(products) != 1:
+            raise ValueError("POST_CLOSE_REVIEW_PUBLICATION_UNBOUND")
+        product = owner.publications.read(day, "review", "close", publication_id=products[0]["publication_id"])
+        refs = self._refs({**product, "composite_publication_id": outcome["composite_publication_id"]},
+                          f"{role}:{day}", mode="NATURAL")
+        return TaskResult("DONE" if owner.product_status(product) == "READY" else "PARTIAL", refs)
+
+    def _admit_d1_generation(self, owner, target, cutoff, *, expected=None):
         role, roles = "pool/d1", frozenset({"pool/d1"})
         staged = owner.staged_d1_source(target, asof=cutoff, calendar=self.calendar)
+        if expected is not None and staged != expected:
+            raise ValueError("POST_CLOSE_D1_STAGED_SOURCE_PIN_CHANGED")
         if staged is None:
             return None, None
         pin, expected = staged
