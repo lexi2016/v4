@@ -21,6 +21,8 @@ SCHEMA='v4.a_share.daily_product.v1'
 LABEL_LINEAGE_SCHEMA='v4.a_share.daily_accepted_label_lineage.v1'
 LABEL_LINEAGE_BINDING_SCHEMA='v4.a_share.daily_accepted_label_lineage_binding.v1'
 CURRENT_UNIVERSE_EXCLUSION_REASONS=frozenset({'VERIFIED_BSE_OLD_CODE_REPLACED','VERIFIED_DELISTED_NO_CURRENT_BARS'})
+STOCK_FRAME_COLUMNS=('ts_code','trade_date','name','market_type','exchange','open','high','low','close','volume')
+STOCK_READ_SHARD_SYMBOLS=8
 
 def current_daily_universe(snapshot):
  source=sorted(snapshot.get('original_target_codes') or snapshot['symbols'])
@@ -491,6 +493,7 @@ class SourceContext:
   if (self.footer.get('snapshot_file_sha256')!=self.snapshot_ref['sha256'] or self.receipt.get('snapshot_file_sha256')!=self.snapshot_ref['sha256'] or self.receipt['candidates']['selector']!=str(self.panel)):raise ValueError('DAILY_SNAPSHOT_SHA_CONFLICT')
   self.source_scope,self.scope,self.current_universe_exclusions=current_daily_universe(self.snapshot)
   if len(self.source_scope)!=len(set(self.source_scope)) or not self.source_scope or len(self.scope)!=len(set(self.scope)) or not self.scope:raise ValueError('DAILY_PROCESSED_UNIVERSE_INVALID')
+  self._stock_scope=frozenset(self.scope)
   self.panel_stat=None if self.d30_projection else self.panel.stat();self.identity=dict(generation=self.generation,input_sha256=self.footer['input_sha256'],snapshot=self.snapshot_ref,selector_artifact_sha256=self.receipt['candidate_sha256']['selector'],asof=self.target,basis=self.footer['market_basis']['A'],historical_PIT=False)
   label_root=os.environ.get('V4_RESEARCH_EVENT_LABEL_SOURCE_ROOT')
   self.label_results,self.label_bindings,self.label_retained=label_index_bindings(Path(label_root),self.target) if label_root else ({},{},{})
@@ -591,15 +594,54 @@ class SourceContext:
     derived_accepted_evidence=proof['accepted_evidence']if validator.typed_reference_state['used']else[],
     validator=reference(Path(__file__)),snapshot_bytes_unchanged=True))
   return result
+ def read_stock_frames(self,symbols):
+  """Read one bounded same-day shard through the existing authoritative Reader."""
+  if self.d30_projection:
+   return {}
+  if (not 1<=len(symbols)<=STOCK_READ_SHARD_SYMBOLS or len(set(symbols))!=len(symbols)
+      or not self._stock_scope.issuperset(symbols)):
+   raise ValueError('DAILY_STOCK_SHARD_INPUT_SCOPE_CONFLICT')
+  target=str(self.target)
+  self.unchanged()
+  frame=self.reader.load_selector_ready(columns=STOCK_FRAME_COLUMNS,
+      filters=[('ts_code','in',list(symbols)),('trade_date','<=',target)],panel_path=self.panel,profile=None)
+  self.unchanged()
+  if not frame.ts_code.isin(symbols).all() or (frame.trade_date.astype(str)>target).any():
+   raise ValueError('DAILY_STOCK_SHARD_SCOPE_CONFLICT')
+  partitions={symbol:partition for symbol,partition in frame.groupby('ts_code',sort=False)}
+  return {symbol:(symbol,self.generation,self.target,partitions.get(symbol,frame.iloc[:0]))
+          for symbol in symbols}
+
+ def prefetch_stock_frames(self,symbols):
+  """Retain only the next adjacent tasks' frames in this owner worker."""
+  self._stock_frame_seeds={}
+  if len(symbols)<2:
+   return
+  started=time.perf_counter() if self._timing_enabled else None
+  try:
+   self._stock_frame_seeds=self.read_stock_frames(symbols)
+  except (ValueError,KeyError,TypeError,OSError) as error:
+   from ops.research_daily_capacity import propagate_capacity_error
+   propagate_capacity_error(error)
+   self.unchanged()
+  finally:
+   if started is not None:self._timing['read_seconds']+=time.perf_counter()-started
+
  def _read_frame(self,symbol):
-  from ops.research_panel_logical import parquet as panel_parquet
-  columns=['ts_code','trade_date','name','market_type','exchange','open','high','low','close','volume']
   self.unchanged()
   if self.d30_projection:
-   frame=self.d30_projection.read(symbol,columns).to_pandas()
+   frame=self.d30_projection.read(symbol,list(STOCK_FRAME_COLUMNS)).to_pandas()
   else:
+   seeds=getattr(self,'_stock_frame_seeds',None)
+   seed=seeds.pop(symbol,None) if seeds else None
+   if seed is not None and seed[:3]==(symbol,self.generation,self.target):
+    frame=seed[3]
+    if frame.ts_code.eq(symbol).all() and (frame.trade_date.astype(str)<=str(self.target)).all():
+     self.unchanged()
+     return frame
    # Preserve original profile/basis/date validation through the shared reader.
-   frame=self.reader.load_selector_ready(columns=columns,filters=[('ts_code','=',symbol),('trade_date','<=',str(self.target))],panel_path=self.panel,profile=None)
+   frame=self.reader.load_selector_ready(columns=STOCK_FRAME_COLUMNS,
+       filters=[('ts_code','=',symbol),('trade_date','<=',str(self.target))],panel_path=self.panel,profile=None)
   self.unchanged()
   return frame
 

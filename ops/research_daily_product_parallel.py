@@ -3,7 +3,10 @@
 Only missing stock checkpoints are filled. The existing parent materializer
 alone publishes the product, charts, completion event and downstream receipts.
 """
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from contextlib import ExitStack
+from itertools import batched
 import json
 import multiprocessing
 import os
@@ -117,7 +120,7 @@ def retained_same_day_formula(context,symbol,bars):
     return result,dict(source=reference,source_numeric_manifest=manifest_ref,original_identity=old['source_identity'],current_identity=context.identity,full_prefix_sha256=retained['bars_sha256'],calendar_sha256=product.digest(retained['calendar']),rules_config=context.config_ref,prior_row=old['row_refs'][symbol],prior_groups=prior_row['groups'],formula_engine_compute_calls=0)
 
 
-def checkpoint(symbol, *, persist_history=True):
+def checkpoint(symbol, *, persist_history=True, stock_read_shard=()):
     """Use the same history inputs for the row; independent close may skip the history write."""
     context = _CONTEXT
     path = _PARTS / (symbol + '.json')
@@ -128,6 +131,8 @@ def checkpoint(symbol, *, persist_history=True):
         if row.get('symbol') != symbol or row.get('data_date') != str(context.target):
             raise ValueError('DAILY_PARALLEL_EXISTING_CHECKPOINT_IDENTITY')
         return dict(symbol=symbol, ref=product.reference(path), chart_gaps={})
+    if stock_read_shard:
+        context.prefetch_stock_frames(stock_read_shard)
     gaps = {}
     def capture(code, bars, result):
         try:
@@ -172,7 +177,7 @@ def checkpoint(symbol, *, persist_history=True):
     return dict(symbol=symbol, ref=ref, chart_gaps=gaps)
 
 
-def timed_checkpoint(symbol, submitted_ns=None, *, history_root=None):
+def timed_checkpoint(symbol, submitted_ns=None, *, history_root=None, stock_read_shard=()):
     """Run the ordinary checkpoint path and return opt-in timing outside the stock row."""
     context = _CONTEXT
     before = context.timing_snapshot
@@ -180,7 +185,8 @@ def timed_checkpoint(symbol, submitted_ns=None, *, history_root=None):
     started_cpu = time.process_time()
     started_ns = time.time_ns()
     if history_root is None:
-        result = checkpoint(symbol)
+        result = (checkpoint(symbol, stock_read_shard=stock_read_shard)
+                  if stock_read_shard else checkpoint(symbol))
     else:
         result = checkpoint_independent_close(symbol, history_root=history_root)
     ended_cpu = time.process_time()
@@ -241,25 +247,39 @@ def run_pending(context, parts, selected, pending, *, original_charts, resources
     gaps = {}
     timing_samples = []
     peak = resources['observed']['cumulative_rss_bytes']
-    with ProcessPoolExecutor(max_workers=resources['workers'], mp_context=ctx, initializer=initialize,
-            initargs=(str(context.data_root), context.target, str(context.root), str(parts), context.identity,
-                      context.config_ref, selected, sources, lock, original_charts, calendar_seed, timing_enabled)) as pool:
-        iterator = iter(pending)
+    # Affinitize each read shard so adjacent stock futures share worker-local
+    # frames without serializing data through the parent. The regular one-stock
+    # executor seam still precharges and reconciles every write separately.
+    workers = resources['workers']
+    shard_size = max(1, min(product.STOCK_READ_SHARD_SYMBOLS, resources['max_pending'] // workers,
+                            len(pending) // workers))
+    iterator = iter(batched(pending, shard_size))
+    with ExitStack() as stack:
+        pools = [stack.enter_context(ProcessPoolExecutor(max_workers=1, mp_context=ctx, initializer=initialize,
+                 initargs=(str(context.data_root), context.target, str(context.root), str(parts), context.identity,
+                           context.config_ref, selected, sources, lock, original_charts, calendar_seed, timing_enabled)))
+                 for _ in range(workers)]
         inflight = {}
-        def submit_next():
+        undispatched = [deque() for _ in pools]
+        def submit_next(slot):
             if failure is not None:
                 return
-            try:
-                symbol = next(iterator)
-            except StopIteration:
+            pending_slot = undispatched[slot]
+            if not pending_slot:
+                symbols = next(iterator, ())
+                pending_slot.extend((symbol, symbols if index == 0 else ()) for index, symbol in enumerate(symbols))
+            if not pending_slot:
                 return
+            symbol, shard = pending_slot.popleft()
+            options = dict(stock_read_shard=shard) if len(shard) > 1 else {}
             if timing_enabled:
                 submitted_ns=time.time_ns()
-                future=pool.submit(timed_checkpoint,symbol,submitted_ns)
-            else:future=pool.submit(checkpoint,symbol)
-            inflight[future] = symbol
-        for _ in range(min(resources['max_pending'], len(pending))):
-            submit_next()
+                future=pools[slot].submit(timed_checkpoint,symbol,submitted_ns,**options)
+            else:future=pools[slot].submit(checkpoint,symbol,**options)
+            inflight[future] = slot, symbol
+        for slot in range(len(pools)):
+            for _ in range(shard_size):
+                submit_next(slot)
         while inflight:
             done, _ = wait(inflight, return_when=FIRST_COMPLETED)
             try:
@@ -271,8 +291,10 @@ def run_pending(context, parts, selected, pending, *, original_charts, resources
                 from ops.research_daily_capacity import propagate_capacity_error
                 propagate_capacity_error(error)
                 failure = failure or error
+            available = []
             for future in done:
-                symbol = inflight.pop(future)
+                slot, symbol = inflight.pop(future)
+                available.append(slot)
                 try:
                     result = future.result()
                     if result['symbol'] != symbol:
@@ -290,8 +312,8 @@ def run_pending(context, parts, selected, pending, *, original_charts, resources
                 product.save(record, state)
                 product.save(parts / 'progress.json', dict(completed=complete, total=len(selected), target_date=context.target,
                     generation=context.generation, workers=resources['workers'], **product.FLAGS))
-            for _ in done:
-                submit_next()
+            for slot in available:
+                submit_next(slot)
     state.update(status='FAILED_DRAINED' if failure else 'CHECKPOINTS_FILLED', wall_seconds=time.perf_counter() - started)
     if timing_enabled:state['timing_summary']=summarize_timing(timing_samples)
     if failure:
