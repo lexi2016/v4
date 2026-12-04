@@ -1,0 +1,45 @@
+{
+  "schema": "hk_daily_topk_mvp_contract.v1",
+  "scoring_version": "daily_topk_mvp_v1",
+  "original_dual_flow_status": "UNCHANGED",
+  "market": "HK_SOUTHBOUND_ORDINARY_EQUITY_OBSERVATION",
+  "research_only": true,
+  "fit_count": 0,
+  "research_selection_count": 0,
+  "signal_clock": "EOD_CLOSE_1630_HKT",
+  "formal_t0": {
+    "rule": "First verified daily EOD_CLOSE cutoff strictly later than the recorded joint ranked-code, contract and input-manifest freeze. No January or old-window substitution.",
+    "status": "REQUIRES_DATED_FREEZE_PROOF_AND_OFFICIAL_SESSION",
+    "pre_t0_real_archive_mode": "CONTRACT_DRYRUN_BEFORE_T0",
+    "dryrun_eligible_for_effect_evaluation": false
+  },
+  "hard_filter": {
+    "official_permission": "BUY_SELL in at least one confirmed D Hong Kong Stock Connect lane, excluding sell-only",
+    "minimum_unadjusted_close_HKD": 1,
+    "minimum_D_turnover_HKD": 10000000,
+    "minimum_prior20_median_turnover_HKD": 10000000,
+    "prior20": "Exactly 20 chronological official Connect observations strictly before evaluated session; do not skip missing dates",
+    "D_tradeability": "valid OHLC and positive D volume, with certified no-suspension",
+    "SFC": "Verified NO_ACTIVE_MATCH at age 1 through 364 calendar days on HKT announcements",
+    "adjustment": "D VERIFIED_NO_ADJUSTMENT or VERIFIED_TOTAL_RETURN, source verified and available at cutoff"
+  },
+  "transform": {
+    "slice": "Each raw transform uses its finite support in the verified respective U_trade; missing remains null.",
+    "winsor": [0.01,0.99],
+    "quantile": "Linear interpolation on (n-1)*p, values numerically sorted.",
+    "MAD": "Median absolute deviation from the winsorized median; multiply MAD by 1.4826 and clip z to [-4,4]. Exact zero MAD emits +0.0."
+  },
+  "features": {
+    "LIQREC": {"weight":0.40, "formula":"z_mad(0.5 * (-z_mad(log(abs(r)/(turnover/1e6)+1e-12)-median_prior20(log(abs(r)/(turnover/1e6)+1e-12)))) + 0.5 * z_mad(log((turnover+1e-6)/(median_prior20(turnover)+1e-6))))"},
+    "CLV": {"weight":0.35, "formula":"z_mad((C-L)/(H-L)), 0.5 when H=L"},
+    "REV3_MKT": {"weight":0.25, "formula":"z_mad(-sum(r_i,t-k - mean(r_j,t-k for j in verified U_trade_(t-k)), k=0..2)); unavailable if any constituent market return or membership proof is unresolved."}
+  },
+  "score": "0.40*LIQREC + 0.35*CLV + 0.25*REV3_MKT; any missing component excludes; no weight renormalization",
+  "sort": ["cross_sectional_score DESC","median_turnover_20d_HKD DESC","ticker ASC"],
+  "top_k": [3,5],
+  "quality": {"alpha_quality_status":"UNVALIDATED","low_conviction":true,"historical_quality_floor":"WARMUP_PENDING"},
+  "diagnostics_only": ["Wilder_RSI14","Cutler_RSI14","RSIGAP","M3_05_flag","B20","B60","HV20_ew","P2_B","P2_C","US1_Thin_C"],
+  "not_used": ["sector_pit","beta_neutralization","short_selling","southbound","ccass","overnight_us","regime_prob_weights","spline","RSIRES_in_score","DistributionRisk_in_score"],
+  "forward_grid": {"targets_pct":[2,5],"sessions":[2,3,5],"primary_observation":{"target_pct":5,"session":5},"primary_effect_endpoint":"Top-5 H5 fixed close reference net and increment versus frozen prospective benchmark"},
+  "effect_judgment": "NO_GO"
+}

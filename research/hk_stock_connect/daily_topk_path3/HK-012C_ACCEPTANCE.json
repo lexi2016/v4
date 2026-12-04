@@ -1,0 +1,72 @@
+{
+  "project": "HK-012C",
+  "mode": "CONTRACT_DRYRUN_BEFORE_T0",
+  "NO_GO": true,
+  "T0": null,
+  "review": "REVIEWED/PASS",
+  "formal_rows": 0,
+  "offline_tests": 24,
+  "rank_causality": "PASS_BITWISE",
+  "reviewed_fixture": {
+    "knowledge_originals": 6,
+    "application_matrix_rows": 86,
+    "first_handbook_items": 35,
+    "implementation_contract_and_test_hashes": 5,
+    "dated_raw_bound_generations": 2,
+    "partition_counts": {
+      "AFTER_EOD_LATE": 4863,
+      "EOD_CLOSE": 0,
+      "EOD_LATE": 0
+    },
+    "presence_counts": {
+      "DISCLOSED": 3435,
+      "UNAVAILABLE": 29,
+      "VERIFIED_ZERO": 1,
+      "NOT_DISCLOSED": 1398
+    },
+    "qualification_rows": 709,
+    "in_scope_D_cash_events": 2,
+    "offline_recomputed_funnel": [
+      709,
+      0,
+      0,
+      0,
+      0
+    ],
+    "T0": null,
+    "formal_new_rows": 0,
+    "offline_tests_passed": 24,
+    "independent_read_only_retests_passed": 23,
+    "future_bar_mutations": 35,
+    "future_qualification_mutations": 35,
+    "future_days": 5,
+    "float64_and_ranks_identical": true,
+    "synthetic_total_return_pct": "0.00",
+    "calibration_rows": 2,
+    "common_entry_benchmark_hkd": 7.925,
+    "all_six_cells_per_row_immature": true,
+    "quote_supported": "UNVERIFIED",
+    "original_fingerprints_match": true,
+    "observed_access_logs_reviewed": 8
+  },
+  "guards": {
+    "STRICT_PIT": true,
+    "RESEARCH_ONLY": true,
+    "FIT": 0,
+    "P5.15": "0/0/0/0",
+    "V2.1": 0,
+    "SEALED_OOT_V2_TOUCH": 0,
+    "NO_GO": true,
+    "orders": 0,
+    "production_allowed": false,
+    "buy_gate_updated": false,
+    "orders_sent": false
+  },
+  "scoring_version": "daily_topk_mvp_v1",
+  "selection_count": 0,
+  "delivery_folder_id": "1PGHZI5g3a1bEWCxNCnQU85U6RS9MUnkN",
+  "delivery_names": [
+    "HK-012C_PATH3_MVP_AND_8_EVIDENCE_SUMMARY.md",
+    "HK-012C_PATH3_MVP_AND_8_EVIDENCE_RESULTS.zip"
+  ]
+}
