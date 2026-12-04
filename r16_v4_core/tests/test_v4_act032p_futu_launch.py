@@ -1,4 +1,5 @@
 """Exercise the actual macOS worker launcher without opening an SDK socket."""
+from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
 import json
@@ -19,6 +20,7 @@ from test_v4_act032p_session_calendar import native_calendar, pinned_calendar
 ROOT = Path(__file__).resolve().parents[1]
 DAY = "2026-12-03"
 ROLE = "stage/STAGE_0930_0935"
+CLOSE_ROLE = "stage/STAGE_1445_1500"
 WORKER = "v4_core/runner/futu_stage_worker.py"
 COMMIT = "f" * 40
 
@@ -37,7 +39,18 @@ def runtime_pins():
     return runpy.run_path(str(ROOT / "launch/pin_runtime_dependencies.py"))["runtime_pins"]()
 
 
-def _stage_fixture(folder, *, delay, runtime_pins, native_calendar, day=DAY, role=ROLE, forbid_sdk=False):
+def _prior_proof(day):
+    endpoint, principal, digest = "127.0.0.1:11111", "d" * 64, "e" * 64
+    return {
+        "schema": "v4.futu_prior_symbol_entitlement.v1", "effective_date": day,
+        "endpoint": endpoint, "principal_binding_sha256": principal,
+        "sources": [{"source_sha256": digest, "observed_at": "2026-12-04T09:25:00+08:00",
+                     "endpoint": endpoint, "principal_binding_sha256": principal}],
+        "markets": {"A": [{"provider_symbol": "SH.600000", "source_sha256": digest}]},
+    }
+
+
+def _stage_fixture(folder, *, delay, runtime_pins, native_calendar, day=DAY, role=ROLE, forbid_sdk=False, proof=None):
     user = folder / "fixture-user"
     workspace = user / "Library/Application Support/com.lexi.v4.local/candidates/fixture-stage-release"
     source, home, sdk = workspace / "runtime_source", workspace / "home", workspace / "futu-stage-sdk"
@@ -46,13 +59,20 @@ def _stage_fixture(folder, *, delay, runtime_pins, native_calendar, day=DAY, rol
     launch.parent.mkdir()
     shutil.copyfile(ROOT / "launch" / "plan_tick.py", launch)
     # Freeze both launcher clocks and replace the SDK with a socket-free fixture.
-    scheduled = role_cutoff(day, role).isoformat()
+    cutoff = role_cutoff(day, role)
+    scheduled = cutoff.isoformat()
+    quote_time = (cutoff - timedelta(seconds=1)).isoformat(sep=" ")[:19]
     worker = source / WORKER
     worker.write_text(worker.read_text().replace(
         "return datetime.now(ZONE)", f'return datetime.fromisoformat("{scheduled}")'))
     scope = source / "v4_core/runner/native_capture_scope.py"
     scope.write_text(scope.read_text().replace(
         "now = datetime.now(ZONE)", f'now = datetime.fromisoformat("{scheduled}")'))
+    capture = source / "v4_core/runner/native_capture.py"
+    profile = '(allow network-outbound (remote ip "localhost:11111"))'
+    capture_text = capture.read_text()
+    assert capture_text.count(profile) == 1
+    capture.write_text(capture_text.replace(profile, ""))
     sdk_code = sdk / "futu/__init__.py"
     sdk_code.parent.mkdir(parents=True)
     sdk_code.write_text(f"""
@@ -67,14 +87,21 @@ class Frame:
         assert orient == "records"
         return [{{"code": "SH.600000", "last_price": 11., "prev_close_price": 10.,
                   "open_price": 10.5, "high_price": 11.5, "low_price": 10.,
-                  "turnover": 20000000., "update_time": "{day} 09:34:59"}}]
+                  "turnover": 20000000., "update_time": "{quote_time}"}}]
 
 class OpenQuoteContext:
-    def __init__(self, *, host, port):
+    def __init__(self, *, host, port, is_async_connect=False):
         assert (host, port) == ("127.0.0.1", 11111)
+        assert is_async_connect is {role == CLOSE_ROLE}
+        self.is_async = is_async_connect
         self.calls = 0
+        self.connect_timeout = None
+    def set_sync_query_connect_timeout(self, value):
+        assert self.is_async and value == 3.0
+        self.connect_timeout = value
     def get_market_snapshot(self, codes):
         assert codes == ["SH.600000"]
+        assert self.connect_timeout == (3.0 if self.is_async else None)
         self.calls += 1
         return 0, Frame()
     def close(self):
@@ -105,6 +132,8 @@ class OpenQuoteContext:
             "stage_roles_by_date": {day: [role]},
         }),
     }
+    if proof is not None:
+        specs["futu_stage_worker"][1]["prior_symbol_entitlement"] = proof
     pointers = {}
     for role, (name, value) in specs.items():
         pointers[role] = f"pins/{name}.json"
@@ -125,17 +154,25 @@ class OpenQuoteContext:
                     "purpose": PURPOSE, "production_allowed": False})
     marker.chmod(0o600)
     native = NativePublications(home / "data", home / "logs")
-    pool = native.publish(day, "pool", "d1", {"pools": {
-        "a_share_main_pool": {"market": "A", "rows": [{"symbol": "600000.SH", "name": "Fixture"}]},
-    }}, input_sha256="a" * 64, observed_at=f"{day}T08:50:00+08:00", mode="NATURAL", run_id="fixture-pool")
+    rows = [{"symbol": "600000.SH", "name": "Fixture"}]
+    if proof is not None:
+        rows.append({"symbol": "600001.SH", "name": "Outside proof"})
+    pool = native.publish(day, "pool", "d1", {"pools": {"a_share_main_pool": {"market": "A", "rows": rows}}},
+                          input_sha256="a" * 64, observed_at=f"{day}T08:50:00+08:00", mode="NATURAL",
+                          run_id="fixture-pool")
     return user, source, _digest(release), pool["publication_id"]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt")
-@pytest.mark.parametrize(("delay", "budget"), [(0, 10), (8, 4)])
-def test_default_stage_worker_under_live_shaped_audit_fence(tmp_path, delay, budget, runtime_pins, native_calendar):
+@pytest.mark.parametrize(("delay", "budget", "role", "day"), [
+    (0, 10, ROLE, DAY), (8, 4, ROLE, DAY), (0, 10, CLOSE_ROLE, DAY), (0, 10, ROLE, "2026-12-07"),
+])
+def test_default_stage_worker_under_live_shaped_audit_fence(
+    tmp_path, delay, budget, role, day, runtime_pins, native_calendar,
+):
+    proof = _prior_proof(day) if day == "2026-12-07" else None
     user, source, seal, pool_id = _stage_fixture(tmp_path.resolve(), delay=delay, runtime_pins=runtime_pins,
-                                                  native_calendar=native_calendar)
+                                                  native_calendar=native_calendar, role=role, day=day, proof=proof)
     program = """
 from datetime import datetime, timedelta
 import json, os, runpy, socket, subprocess, sys
@@ -148,7 +185,7 @@ home = launch["_admitted_home"](root, release, natural=True)
 runtime = launch["_runtime_pins"](root, release)
 audit = launch["install_fence"](root, release, writable_state=home, runtime=runtime, allow_futu_stage_worker=True)
 from v4_core.config import V4Config
-from v4_core.runner.native_capture import collect_window_inputs, prepare_futu_stage_snapshot
+from v4_core.runner.native_capture import collect_window_inputs, prepare_futu_stage_snapshot, role_cutoff
 from v4_core.runner.plan import SessionScope
 from v4_core.runner.plan_dispatch import TaskContext
 from v4_core.runner.plan_native_owner import NativePlanOwners
@@ -162,7 +199,7 @@ for operation in (lambda: subprocess.Popen(["/bin/true"]), lambda: os.kill(os.ge
         pass
     else:
         raise AssertionError("a generic process or network syscall escaped")
-now = datetime.fromisoformat(day + "T09:35:00+08:00")
+now = role_cutoff(day, role)
 if budget < 10:
     result = prepare_futu_stage_snapshot(cfg, now, role, clock=lambda: now, budget_seconds=budget)
     owner_result = None
@@ -174,10 +211,11 @@ else:
     session = SimpleNamespace(open_at=now - timedelta(minutes=5), close_at=now + timedelta(hours=5))
     calendar = SimpleNamespace(session=lambda market, date: session if market == "A" and date == day else None)
     bindings = NativePlanOwners(cfg, calendar=calendar, clock=lambda: now, admit=admit)
-    decision = bindings.resolve_source({"task": "main_stage", "execution_date": day,
+    task_name = "main_stage7" if now.hour == 15 else "main_stage"
+    decision = bindings.resolve_source({"task": task_name, "execution_date": day,
                                         "scheduled_for": now.isoformat()}, now, "NATURAL")
     assert decision.session_scopes == (SessionScope("A", day, day),)
-    task = bindings.execute(TaskContext(day, "fixed:0935:main_stage", "main_stage", now,
+    task = bindings.execute(TaskContext(day, f"fixed:{now:%H%M}:{task_name}", task_name, now,
                                         now - timedelta(minutes=2), now, "b" * 32, "NATURAL",
                                         os.environ["V4_RELEASE_MANIFEST_SHA256"], decision.session_scopes,
                                         None, lambda: None))
@@ -186,7 +224,7 @@ else:
     owner_result = {"status": task.status, "refs": task.refs, "reason": task.reason}
 print(json.dumps({"result": result, "audit": audit(), "owner": owner_result}))
 """
-    completed = subprocess.run([sys.executable, "-IBS", "-c", program, str(source), DAY, ROLE, str(budget)],
+    completed = subprocess.run([sys.executable, "-IBS", "-c", program, str(source), day, role, str(budget)],
         env={"HOME": str(user), "V4_RELEASE_MANIFEST_SHA256": seal, "V4_CANDIDATE_COMMIT_SHA": COMMIT,
              "PATH": "/usr/bin:/bin", "TZ": "Asia/Shanghai"}, capture_output=True, text=True, timeout=20)
     assert completed.returncode == 0, completed.stderr
@@ -207,27 +245,35 @@ print(json.dumps({"result": result, "audit": audit(), "owner": owner_result}))
         assert result["status"] == "STAGED" and result["sdk_process"]["reaped"] is True, result.get("reason")
         assert result["snapshot_requests"] == 1
         assert outcome["owner"]["status"] in {"DONE", "PARTIAL"}, outcome["owner"]
-        assert any(ref.startswith(f"native:{ROLE}:") for ref in outcome["owner"]["refs"])
-        staged = source.parent / "home/data/native_inputs" / DAY / "staged"
+        assert any(ref.startswith(f"native:{role}:") for ref in outcome["owner"]["refs"])
+        staged = source.parent / "home/data/native_inputs" / day / "staged"
         stage_index = json.loads((staged / f"{result['stage_manifest_sha256']}.json").read_bytes())
-        member = json.loads((staged / stage_index["sources"][ROLE]["path"]).read_bytes())
+        member = json.loads((staged / stage_index["sources"][role]["path"]).read_bytes())
         assert member["upstream_evidence"]["d1_publication_id"] == pool_id
         assert len(member["upstream_evidence"]["d1_composite_id"]) == 64
+        if proof is not None:
+            assert result["market_counts"]["A"]["eligible_d1_rows"] == 2
+            assert result["market_counts"]["A"]["requested"] == 1
 
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt")
-@pytest.mark.parametrize(("role", "reason"), [
-    (ROLE, "FUTU_STAGE_PREEXISTING_ENTITLEMENT_UNBOUND"),
-    ("stage/STAGE_1445_1500", "NATIVE_STAGE7_PRIMARY_PLAN_REFERENCE_UNBOUND"),
+@pytest.mark.parametrize(("role", "proof_kind", "code", "reason"), [
+    (ROLE, None, "600000", "FUTU_STAGE_PREEXISTING_ENTITLEMENT_UNBOUND"),
+    (CLOSE_ROLE, "valid", "600000", "NATIVE_STAGE7_PRIMARY_PLAN_REFERENCE_UNBOUND"),
+    (ROLE, "valid", "600001", "FUTU_STAGE_WORKER_SYMBOL_ENTITLEMENT_UNBOUND"),
+    (ROLE, "different_principal", "600000", "FUTU_STAGE_PREEXISTING_ENTITLEMENT_INVALID"),
 ])
 def test_032w_sealed_child_rejects_unproven_data_before_sdk_import(
-    tmp_path, runtime_pins, native_calendar, role, reason,
+    tmp_path, runtime_pins, native_calendar, role, proof_kind, code, reason,
 ):
     day = "2026-12-07"
+    proof = _prior_proof(day) if proof_kind else None
+    if proof_kind == "different_principal":
+        proof["sources"][0]["principal_binding_sha256"] = "c" * 64
     _, source, seal, pool_id = _stage_fixture(
         tmp_path.resolve(), delay=0, runtime_pins=runtime_pins, native_calendar=native_calendar,
-        day=day, role=role, forbid_sdk=True,
+        day=day, role=role, forbid_sdk=True, proof=proof,
     )
     sdk = source.parent / "futu-stage-sdk"
     home = source.parent / "home"
@@ -246,7 +292,7 @@ def test_032w_sealed_child_rejects_unproven_data_before_sdk_import(
         "d1_publication_id": pool_id,
         "d1_composite_id": "c" * 64,
         "totals": {"A": 1, "HK": 0},
-        "candidates": {"A": [["SH.600000", {"symbol": "600000.SH", "name": "Fixture"}]]},
+        "candidates": {"A": [[f"SH.{code}", {"symbol": f"{code}.SH", "name": "Fixture"}]]},
     })
     command = [
         "/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)",

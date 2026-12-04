@@ -45,6 +45,10 @@ MIN_HK_UNIVERSE = 600
 STAGE_SNAPSHOT_A_LIMIT = 2500
 STAGE_SNAPSHOT_BATCH_SIZE = 200
 STAGE_SNAPSHOT_BUDGET_SECONDS = 12.0
+# The provider permits 400 per snapshot request, with a separate HK BMP
+# limit. Increase only the A-share close batch and preserve the HK path.
+STAGE7_A_SNAPSHOT_BATCH_SIZE = 400
+STAGE7_SNAPSHOT_CONNECT_TIMEOUT_SECONDS = 3.0
 HK_CODE = re.compile(r"HK\.[0-9]{5}\Z")
 OWNER = re.compile(r"[A-Za-z0-9._-]{1,80}\Z")
 _FUTU_STAGE_ACTIVE = Event()
@@ -374,14 +378,22 @@ def futu_stage_socket_allowed() -> bool:
     return _FUTU_STAGE_ACTIVE.is_set()
 
 
-def _open_futu_stage_snapshot():
+def _open_futu_stage_snapshot(*, connect_timeout: float | None = None):
     """The only OpenD SDK entrypoint: intraday stage snapshots, with no K-line access."""
     if not futu_stage_socket_allowed():
         raise ValueError("FUTU_OPEND_STAGE_SNAPSHOT_ONLY")
     from futu import OpenQuoteContext, ft_logger
 
     ft_logger.logger.consoleHandler.setLevel(logging.CRITICAL + 1)
-    return OpenQuoteContext(host="127.0.0.1", port=11111)
+    if connect_timeout is None:
+        return OpenQuoteContext(host="127.0.0.1", port=11111)
+    context = OpenQuoteContext(host="127.0.0.1", port=11111, is_async_connect=True)
+    try:
+        context.set_sync_query_connect_timeout(connect_timeout)
+    except Exception:
+        context.close()
+        raise
+    return context
 
 
 @contextmanager
@@ -527,14 +539,78 @@ def _worker_tree(root: Path, pins: dict) -> None:
         raise ValueError("FUTU_STAGE_WORKER_DEPENDENCY_CLOSURE_MISMATCH")
 
 
-def _require_futu_stage_data_provenance(day: str, stage: str) -> None:
-    # The 032W split installs date/role grants for December 7 independently of
-    # data admission. There is no sealed prior-entitlement roster for either
-    # market, and the 15:00 primary plan reference also remains unbound.
-    if day == "2026-12-07":
-        if stage == "stage/STAGE_1445_1500":
-            raise ValueError("NATIVE_STAGE7_PRIMARY_PLAN_REFERENCE_UNBOUND")
+def _require_futu_stage_data_provenance(day: str, stage: str, policy: dict) -> dict[str, frozenset[str]] | None:
+    if day != "2026-12-07":
+        return None
+    # A prior quote grant is independent of the closing stage's primary original.
+    if stage == "stage/STAGE_1445_1500":
+        raise ValueError("NATIVE_STAGE7_PRIMARY_PLAN_REFERENCE_UNBOUND")
+    proof = policy.get("prior_symbol_entitlement")
+    if proof is None:
         raise ValueError("FUTU_STAGE_PREEXISTING_ENTITLEMENT_UNBOUND")
+    return _prior_entitled_symbols(day, proof)
+
+
+def _prior_entitled_symbols(day: str, proof: dict) -> dict[str, frozenset[str]]:
+    """Verify scoped source metadata in the sealed policy, never the raw account logs."""
+    invalid = "FUTU_STAGE_PREEXISTING_ENTITLEMENT_INVALID"
+    endpoint = "127.0.0.1:11111"
+    proof_fields = {"schema", "effective_date", "endpoint", "principal_binding_sha256", "sources", "markets"}
+    if (not isinstance(proof, dict) or proof.keys() != proof_fields
+            or proof["schema"] != "v4.futu_prior_symbol_entitlement.v1" or proof["effective_date"] != day
+            or proof["endpoint"] != endpoint):
+        raise ValueError(invalid)
+    principal = proof["principal_binding_sha256"]
+    sources, markets = proof["sources"], proof["markets"]
+    patterns = {"A": r"(SH|SZ)\.[0-9]{6}", "HK": r"HK\.[0-9]{5}"}
+    if (not isinstance(principal, str) or not SHA256.fullmatch(principal)
+            or not isinstance(sources, list) or not 1 <= len(sources) <= 128
+            or not isinstance(markets, dict) or not markets or not markets.keys() <= patterns.keys()):
+        raise ValueError(invalid)
+    target_date = datetime.fromisoformat(day).date()
+    source_fields = {"source_sha256", "observed_at", "principal_binding_sha256", "endpoint"}
+    source_digests = set()
+    for source in sources:
+        if (not isinstance(source, dict) or source.keys() != source_fields
+                or source["principal_binding_sha256"] != principal or source["endpoint"] != endpoint):
+            raise ValueError(invalid)
+        digest = source["source_sha256"]
+        if not isinstance(digest, str) or not SHA256.fullmatch(digest) or digest in source_digests:
+            raise ValueError(invalid)
+        try:
+            observed = aware_timestamp(source["observed_at"])
+        except ValueError as exc:
+            raise ValueError(invalid) from exc
+        if observed.date() >= target_date:
+            raise ValueError(invalid)
+        source_digests.add(digest)
+    entitled = {}
+    for market, items in markets.items():
+        if not isinstance(items, list) or not 1 <= len(items) <= 10000:
+            raise ValueError(invalid)
+        codes = set()
+        for item in items:
+            if not isinstance(item, dict) or item.keys() != {"provider_symbol", "source_sha256"}:
+                raise ValueError(invalid)
+            code, digest = item["provider_symbol"], item["source_sha256"]
+            if (not isinstance(code, str) or not re.fullmatch(patterns[market], code) or code in codes
+                    or not isinstance(digest, str) or digest not in source_digests):
+                raise ValueError(invalid)
+            codes.add(code)
+        entitled[market] = frozenset(codes)
+    return entitled
+
+
+def _entitled_stage_request(request: dict, entitled: dict[str, frozenset[str]]) -> dict:
+    eligible = {}
+    for market, items in request["candidates"].items():
+        allowed = entitled.get(market, frozenset())
+        selected = [item for item in items if item[0] in allowed]
+        if selected:
+            eligible[market] = selected
+    if not eligible:
+        raise ValueError("FUTU_STAGE_D1_ENTITLEMENT_INTERSECTION_EMPTY")
+    return {**request, "candidates": eligible}
 
 
 def _stage_worker_binding(cfg, request):
@@ -551,7 +627,7 @@ def _stage_worker_binding(cfg, request):
             or stage not in pinned_capture_roles(root, release, cfg.base_dir).get(day, [])
             or timestamp(request.get("scheduled_for"), day) != role_cutoff(day, stage)):
         raise ValueError("FUTU_STAGE_WORKER_ROLE_UNBOUND")
-    _require_futu_stage_data_provenance(day, stage)
+    entitled = _require_futu_stage_data_provenance(day, stage, policy)
     files = release["files"]
     executable = Path(sys.executable).resolve()
     sandbox = Path("/usr/bin/sandbox-exec")
@@ -572,12 +648,14 @@ def _stage_worker_binding(cfg, request):
     _worker_tree(root / "v4_core", {name.removeprefix("v4_core/"): value
                                    for name, value in files.items() if name.startswith("v4_core/")})
     _worker_tree(sdk, policy["sdk_files"])
-    return root, worker, executable, sandbox, sdk, protected, legacy, seal
+    return root, worker, executable, sandbox, sdk, protected, legacy, seal, entitled
 
 
 def _sealed_stage_pull(cfg, request, budget):
     deadline = monotonic() + budget
-    root, worker, executable, sandbox, sdk, protected, legacy, seal = _stage_worker_binding(cfg, request)
+    root, worker, executable, sandbox, sdk, protected, legacy, seal, entitled = _stage_worker_binding(cfg, request)
+    if entitled is not None:
+        request = _entitled_stage_request(request, entitled)
     gate = cfg.data_dir / "futu_stage_acquisition"
     lock, marker = gate / ".r16-writer.lock", gate / "unreaped.json"
     if (any(path.resolve() != path for path in (gate, lock, marker))
@@ -651,6 +729,18 @@ def _sealed_stage_pull(cfg, request, budget):
                     or body.get("pid") != pid or body.get("sdk_close_returned") is not True
                     or "result" not in body or not safe_record(body)):
                 raise _SnapshotWorkerFailed("FUTU_STAGE_WORKER_RESULT_UNBOUND", pid=pid, status=status)
+            if entitled is not None:
+                result = body["result"]
+                if not isinstance(result, list) or len(result) != 3 or not isinstance(result[0], dict):
+                    raise _SnapshotWorkerFailed("FUTU_STAGE_WORKER_RESULT_UNBOUND", pid=pid, status=status)
+                markets = result[0]
+                sent = {market: {item[1]["symbol"] for item in items} for market, items in request["candidates"].items()}
+                for market, group in markets.items():
+                    rows = group.get("candidate_rows") if isinstance(group, dict) else None
+                    if (market not in sent or not isinstance(rows, list)
+                            or any(not isinstance(row, dict) or not isinstance(row.get("symbol"), str)
+                                   or row["symbol"] not in sent[market] for row in rows)):
+                        raise _SnapshotWorkerFailed("FUTU_STAGE_WORKER_RESULT_ENTITLEMENT_UNBOUND", pid=pid, status=status)
             return body["result"], {"mode": "SEALED_SUBPROCESS", "pid": pid, "reaped": True,
                                     "request_sha256": request_sha, "sdk_close_returned": True}
         finally:
@@ -714,8 +804,10 @@ def _pull_futu_stage_rows(candidates, totals, day, cutoff, lower, *, clock, open
         for market, wanted in candidates.items():
             rows, seen, rejected = [], set(), 0
             codes = list(wanted)
-            for offset in range(0, len(codes), STAGE_SNAPSHOT_BATCH_SIZE):
-                batch = codes[offset:offset + STAGE_SNAPSHOT_BATCH_SIZE]
+            batch_size = (STAGE7_A_SNAPSHOT_BATCH_SIZE if market == "A" and cutoff.time() == time(15)
+                          else STAGE_SNAPSHOT_BATCH_SIZE)
+            for offset in range(0, len(codes), batch_size):
+                batch = codes[offset:offset + batch_size]
                 ensure_window()
                 status, frame = get_market_snapshot(batch)
                 ensure_window()
@@ -846,8 +938,10 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
         base["sdk_process"] = process
         base["capture_performed"] = True
         if not markets:
-            return {**base, "status": "CANNOT_CONFIRM", "reason": "FUTU_STAGE_NO_QUALIFIED_WINDOW_QUOTES",
-                    "market_counts": counts, "batches": batches}
+            reason = ("FUTU_STAGE_PROVIDER_SNAPSHOT_FAILED" if any(batch["provider_status"] != 0 for batch in batches)
+                      else "FUTU_STAGE_NO_QUALIFIED_WINDOW_QUOTES")
+            return {**base, "status": "CANNOT_CONFIRM", "reason": reason,
+                    "market_counts": counts, "batches": batches, "snapshot_requests": len(batches)}
         observed = timestamp(clock().isoformat(), day)
         source_at = max((row["available_at"] for group in markets.values() for row in group["candidate_rows"]),
                         key=aware_timestamp)

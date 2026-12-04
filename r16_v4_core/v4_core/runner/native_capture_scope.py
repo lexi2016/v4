@@ -110,7 +110,7 @@ def pinned_futu_stage_policy(root: Path, release: dict, home: Path, commit: str)
     policy = json.loads(_pinned_live_file(root / FUTU_WORKER_POLICY_PIN, files.get(FUTU_WORKER_POLICY_PIN)))
     fields = {"schema", "worker", "home", "production_switch", "python", "python_sha256",
               "sandbox_sha256", "sdk_root", "sdk_files", "stage_roles_by_date"}
-    if (not isinstance(policy, dict) or policy.keys() != fields
+    if (not isinstance(policy, dict) or not fields <= policy.keys() <= fields | {"prior_symbol_entitlement"}
             or policy["schema"] != FUTU_WORKER_POLICY_SCHEMA or policy["worker"] != FUTU_WORKER_MEMBER
             or policy["home"] != str(home) or home.resolve() != home or policy["production_switch"] != "NO_GO"):
         raise ValueError("FUTU_STAGE_WORKER_POLICY_UNBOUND")

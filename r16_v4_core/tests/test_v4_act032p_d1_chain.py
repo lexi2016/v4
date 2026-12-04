@@ -363,6 +363,76 @@ def test_stage7_carry_is_independent_uses_original_and_preserves_main(capture_ho
                             asof=at(CARRY_TARGET, "09:25"), calendar=pinned_calendar)
 
 
+def test_stage7_native_scope_denial_reaches_ledger_and_never_executes(capture_home, pinned_calendar):
+    day = "2026-12-04"
+    now = at(day, "15:00")
+    cfg = config(capture_home)
+    ledger = PlanLedger(cfg.data_dir / "missing-stage7-role")
+    ledger.register(day, plan_for_date(day), at=now)
+
+    def require_scope(cfg_arg, day_arg, *, roles):
+        assert cfg_arg is cfg and day_arg == day and roles == {ROLE}
+        raise ValueError("CAPTURE_LIVE_ROLE_SCOPE_UNAUTHORIZED")
+
+    def fail_owner(*args, **kwargs):
+        pytest.fail("the ungranted close stage must never execute")
+
+    bindings = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: now,
+                               require_scope=require_scope, ledger=ledger)
+    dispatch = PlanDispatcher(ledger, clock=lambda: now, release_sha256=RELEASE,
+                              resolve_source=bindings.resolve_source, owners={"main_stage7": fail_owner})
+    dispatch.tick()
+    entry = ledger.read(day)["events"]["fixed:1500:main_stage7"]
+    assert entry["state"] == "FAILED"
+    assert entry["attempts"][-1]["reason"] == "BLOCKED:CAPTURE_LIVE_ROLE_SCOPE_UNAUTHORIZED"
+    assert entry["attempts"][-1]["session_scopes"] == []
+    assert entry["attempts"][-1]["refs"] == []
+
+
+@pytest.mark.parametrize("source_kind", ["complete", "snapshot"])
+def test_stage7_dispatch_binds_primary_and_exact_independent_carry(capture_home, pinned_calendar, source_kind):
+    cfg = config(capture_home)
+    owner = WorkflowOwner(cfg)
+    source_sha = _admit_stage(owner, source_kind)
+    start = at(STAGE_DAY, "15:00")
+    now = [start + timedelta(seconds=56)]
+    ledger = PlanLedger(cfg.data_dir / "stage7-replay")
+    ledger.register(STAGE_DAY, plan_for_date(STAGE_DAY), at=start)
+
+    def admitted_stage(config, scheduled, asof, *, requested_roles, **options):
+        assert scheduled == start and asof == now[0] and requested_roles == {ROLE}
+        return {"new_capture_verified": True, "sources": {
+            ROLE: {"sha256": source_sha, "source_timestamp": at(STAGE_DAY, "14:59").isoformat()},
+        }}
+
+    bindings = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: now[0],
+                               admit=admitted_stage, ledger=ledger)
+    dispatch = PlanDispatcher(ledger, clock=lambda: now[0], release_sha256=RELEASE,
+                              resolve_source=bindings.resolve_source, owners={
+                                  "main_stage7": bindings.execute, "stage7_carry": bindings.carry_stage7,
+                              })
+    dispatch.tick()
+    primary = ledger.read(STAGE_DAY)["events"]["fixed:1500:main_stage7"]
+    assert primary["state"] in {"DONE", "PARTIAL"}
+    record = owner.publications.read(STAGE_DAY, "stage", "STAGE_1445_1500")
+    assert record["input_sha256"] == source_sha
+    assert bindings._stage7_primary_pin(STAGE_DAY) == record["publication_id"]
+    assert owner.publications.read(CARRY_TARGET, "pool", "d1_stage7") is None
+
+    now[0] = at(STAGE_DAY, "15:02")
+    dispatch.tick()
+    carry = ledger.read(STAGE_DAY)["events"]["dynamic:stage7_carry:close-stage"]
+    if source_kind == "complete":
+        assert carry["state"] == "DONE"
+        product = owner.publications.read(CARRY_TARGET, "pool", "d1_stage7")
+        assert product["execution_mode"] == PREPARED_MODE
+        assert product["payload"]["stage_publication_id"] == record["publication_id"]
+    else:
+        assert carry["state"] == "FAILED"
+        assert carry["attempts"][-1]["reason"] == "D1_STAGE7_EXACT_A_MINUTE_SOURCE_UNAVAILABLE"
+        assert owner.publications.read(CARRY_TARGET, "pool", "d1_stage7") is None
+
+
 def test_scheduler_recovers_stage7_automatically_when_exact_raw_arrives(capture_home, pinned_calendar):
     cfg = config(capture_home)
     owner = WorkflowOwner(cfg)

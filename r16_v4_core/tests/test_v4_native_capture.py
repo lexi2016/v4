@@ -175,7 +175,7 @@ Path('reply.json').write_text(json.dumps(reply))
 """)
     monkeypatch.setattr(native_capture, "_stage_worker_binding", lambda _cfg, _request: (
         release, worker, Path(sys.executable).resolve(), Path("/usr/bin/sandbox-exec"),
-        sdk, (tmp_path.resolve() / "protected",), (), "a" * 64,
+        sdk, (tmp_path.resolve() / "protected",), (), "a" * 64, None,
     ))
     request = {"schema": native_capture._FUTU_WORKER_WIRE, "matches": request_matches, "safety": SAFE}
     if request_matches:
@@ -514,6 +514,106 @@ def test_futu_stage_prepares_snapshot_without_history_and_preserves_partial_scop
     assert markets["A"]["rows"][0]["stage_window_complete"] is False
     assert markets["HK"]["source_rows"] == 100
     assert markets["HK"]["rows"][0]["current_change_pct"] == pytest.approx(10)
+
+
+def test_close_stage_batching_fits_budget_without_crossing_markets(monkeypatch):
+    start = datetime.fromisoformat(f"{DAY}T15:00:00+08:00")
+    candidates = {
+        "A": {f"SH.{code:06d}": {"symbol": f"{code:06d}.SH"} for code in range(600000, 600240)},
+        "HK": {f"HK.{code:05d}": {"symbol": f"{code:05d}.HK"} for code in range(1, 101)},
+    }
+    total = {market: len(rows) for market, rows in candidates.items()}
+    elapsed, calls = [0.0], []
+
+    class Provider:
+        def __init__(self):
+            elapsed[0] += 2.5
+
+        def get_market_snapshot(self, codes):
+            elapsed[0] += 3.5
+            calls.append(codes)
+            return 0, Frame([
+                {"code": code, "last_price": 11.0, "prev_close_price": 10.0, "open_price": 10.5,
+                 "high_price": 11.5, "low_price": 10.0, "turnover": 2e7, "update_time": f"{DAY} 14:59:30"}
+                for code in codes
+            ])
+
+        def close(self):
+            elapsed[0] += 0.4
+
+    def pull(ensure_budget):
+        return native_capture._pull_futu_stage_rows(
+            candidates, total, DAY, start, start.replace(minute=0, hour=14),
+            clock=lambda: start, open_quote=Provider, ensure_budget=ensure_budget,
+        )
+
+    monkeypatch.setattr(native_capture, "monotonic", lambda: elapsed[0])
+    with monkeypatch.context() as legacy:
+        legacy.setattr(native_capture, "STAGE7_A_SNAPSHOT_BATCH_SIZE", 200)
+        with pytest.raises(TimeoutError, match="FUTU_STAGE_TOTAL_BUDGET_EXHAUSTED"):
+            native_capture._bounded_snapshot_pull(12.0, pull)
+    assert [len(batch) for batch in calls] == [200, 40, 100]
+    assert elapsed[0] == pytest.approx(13.4)
+    elapsed[0] = 0.0
+    calls.clear()
+    markets, counts, batches = native_capture._bounded_snapshot_pull(12.0, pull)
+    assert calls == [list(candidates["A"]), list(candidates["HK"])]
+    assert elapsed[0] == pytest.approx(9.9)
+    assert [entry["market"] for entry in batches] == ["A", "HK"]
+    assert {m: len(g["candidate_rows"]) for m, g in markets.items()} == total
+    assert {m: g["same_window_verified"] for m, g in counts.items()} == total
+
+
+@pytest.mark.parametrize("connect_timeout", [None, 3.0])
+def test_close_stage_bounds_connect_wait_and_distinguishes_provider_failure(cfg, monkeypatch, connect_timeout):
+    start = datetime.fromisoformat(f"{DAY}T15:00:00+08:00")
+    symbols = [f"{code:06d}.SH" for code in range(600000, 600187)]
+    NativePublications(cfg.data_dir, cfg.logs_dir).publish(
+        DAY, "pool", "d1", {"pools": {"a_share_main_pool": {
+            "market": "A", "rows": [{"symbol": symbol} for symbol in symbols],
+        }}}, input_sha256="d" * 64, observed_at=f"{DAY}T09:20:00+08:00", mode="NATURAL", run_id="pool-fixture",
+    )
+    activity, elapsed = [], [0.0]
+
+    class SocketFreeSdk:
+        def __init__(self, *, host, port, is_async_connect=False):
+            assert (host, port) == ("127.0.0.1", 11111)
+            activity.append("async_open" if is_async_connect else "sync_open")
+            elapsed[0] += 0.2 if is_async_connect else 12.15
+
+        def set_sync_query_connect_timeout(self, timeout):
+            assert timeout == 3.0
+            activity.append("bound_connect")
+
+        def get_market_snapshot(self, codes):
+            assert codes == [f"SH.{symbol.split('.')[0]}" for symbol in symbols]
+            activity.append("snapshot")
+            elapsed[0] += 3.0
+            return -1, "unreachable"
+
+        def close(self):
+            activity.append("close")
+
+    monkeypatch.setitem(sys.modules, "futu", SimpleNamespace(
+        OpenQuoteContext=SocketFreeSdk,
+        ft_logger=SimpleNamespace(logger=SimpleNamespace(consoleHandler=SimpleNamespace(setLevel=lambda _: None))),
+    ))
+    monkeypatch.setattr(native_capture, "monotonic", lambda: elapsed[0])
+    result = native_capture.prepare_futu_stage_snapshot(
+        cfg, start, "stage/STAGE_1445_1500", clock=lambda: start,
+        open_quote=lambda: native_capture._open_futu_stage_snapshot(connect_timeout=connect_timeout),
+    )
+    assert result["status"] == "CANNOT_CONFIRM" and result["history_requests"] == 0
+    if connect_timeout is None:
+        assert activity == ["sync_open", "close"]
+        assert result["reason"] == "FUTU_STAGE_TOTAL_BUDGET_EXHAUSTED"
+    else:
+        assert activity == ["async_open", "bound_connect", "snapshot", "close"]
+        assert elapsed[0] == pytest.approx(3.2)
+        assert result["reason"] == "FUTU_STAGE_PROVIDER_SNAPSHOT_FAILED"
+        assert result["snapshot_requests"] == 1
+    assert not (cfg.data_dir / "native_inputs" / DAY / "staged").exists()
+    assert not native_capture.futu_stage_socket_allowed()
 
 
 def test_futu_stage_snapshot_is_limited_to_continuous_trading(cfg):

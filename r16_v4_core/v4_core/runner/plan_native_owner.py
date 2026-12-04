@@ -194,7 +194,13 @@ class NativePlanOwners:
             return SourceDecision("BLOCKED", "NATIVE_PLAN_ROLE_UNBOUND")
         if role.startswith("stage/") and mode != "NATURAL":
             return SourceDecision("BLOCKED", "NATIVE_PLAN_STAGE_RECOVERY_DENIED")
-        self.require_scope(self.config, day, roles=frozenset({role}))
+        try:
+            self.require_scope(self.config, day, roles=frozenset({role}))
+        except ValueError as exc:
+            if not role.startswith("stage/"):
+                raise
+            reason = bounded_error_reason(exc)
+            return SourceDecision("BLOCKED", reason if reason.startswith("CAPTURE_") else "NATIVE_STAGE_SCOPE_INVALID")
         if role == "preopen/0700":
             sessions, gaps = available_adjacent_sessions(self.calendar, day, previous=True)
             scopes = tuple(SessionScope(market, source, day) for market, source in sessions.items())
