@@ -34,6 +34,25 @@ class _Transaction:
 _TRANSACTION = ContextVar("native_publication_transaction", default=None)
 
 
+def _canonical_record_hashes(record: dict) -> tuple[str, str]:
+    """Hash the canonical owner payload and file while encoding each nested field once."""
+    field = "publication_id"
+    prefix = memoryview(json_bytes({key: value for key, value in record.items() if key < field}))[1:-2]
+    suffix = memoryview(json_bytes({key: value for key, value in record.items() if key > field}))[1:-2]
+    identity = memoryview(json_bytes({field: record[field]}))[1:-2]
+
+    def digest(parts):
+        result = sha256(b"{")
+        for position, part in enumerate(filter(bool, parts)):
+            if position:
+                result.update(b", ")
+            result.update(part)
+        result.update(b"}\n")
+        return result.hexdigest()
+
+    return digest((prefix, suffix)), digest((prefix, identity, suffix))
+
+
 def _a_backfill_reference(payload):
     refs = payload.get("source_refs")
     return refs.get(BACKFILL_ROLE) if isinstance(refs, dict) else None
@@ -266,10 +285,8 @@ class NativePublications:
             if not isinstance(publication_id, str) or not SHA256.fullmatch(publication_id):
                 return None
             record, file_sha = read_json_file(self.root, scope / f"{publication_id}.json")
-            fields = {key: value for key, value in record.items() if key != "publication_id"}
             if (record.get("publication_id") != publication_id
-                    or sha256(json_bytes(fields)).hexdigest() != publication_id
-                    or sha256(json_bytes(record)).hexdigest() != file_sha
+                    or _canonical_record_hashes(record) != (publication_id, file_sha)
                     or record.get("schema") != "v4.native_publication.v1"
                     or record.get("producer") != NATIVE_OWNER
                     or record.get("trade_date") != trade_date(day)

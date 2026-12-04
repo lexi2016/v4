@@ -22,7 +22,7 @@ from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.contracts.http_v1 import us_mapping_row_id_v1
 from v4_core.contracts.research_day import (
     COUNTS as DAILY_COUNTS, EXCLUSIONS as DAILY_EXCLUSIONS, PASS_SIGNAL as DAILY_PASS, SCHEMA as DAILY_SCHEMA,
-    SLOTS as DAILY_SLOTS, WORKFLOW as DAILY_WORKFLOW, valid_daily_archive,
+    SLOTS as DAILY_SLOTS, WORKFLOW as DAILY_WORKFLOW,
 )
 from v4_core.contracts.session_calendar import US_CALENDAR_URL, US_ZONE
 from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, shanghai_request_date, timestamp
@@ -1006,15 +1006,22 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
             "source_observed_at": record["observed_at"] if record else None,
             "source_executed_at": record.get("executed_at") if record else None,
         }
-        if record and valid_daily_archive(payload := record["payload"], compact):
+        # Resolving the publication already validates the daily DTO. Use its
+        # admitted binding only when it names the same product in this snapshot.
+        projected = reads.publication.research if record else None
+        archive_binding = projected[0].get("daily_archive_binding") if projected else None
+        if archive_binding and archive_binding["payload_sha256"] == record["publication_id"]:
+            payload = record["payload"]
             origin = payload.get("execution_origin")
             if origin not in ("AUTO_RETRY", "MANUAL_RECOVERY") and not (
                 origin == "NATURAL" and record["execution_mode"] == "NATURAL"
             ):
                 origin = "CANNOT_CONFIRM"
-            return {**payload, **metadata, **source, "execution_origin": origin, "endpoint_mode": mode,
-                    "requested_date": compact if mode == "EXACT" else None, "resolved_date": compact,
-                    "archive_date": compact, "is_full_day": True, "loading_complete": True}
+            return JSONResponse({
+                **payload, **metadata, **source, "execution_origin": origin, "endpoint_mode": mode,
+                "requested_date": compact if mode == "EXACT" else None, "resolved_date": compact,
+                "archive_date": compact, "is_full_day": True, "loading_complete": True,
+            })
         gap = "BOUND_RESEARCH_DAY_ARCHIVE_INVALID" if record else "BOUND_RESEARCH_DAY_ARCHIVE_UNAVAILABLE"
         slots = list(DAILY_SLOTS)
         return {**metadata, **source, "schema_version": DAILY_SCHEMA, "contract_id": DAILY_SCHEMA,
