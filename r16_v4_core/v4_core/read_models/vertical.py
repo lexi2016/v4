@@ -5,7 +5,7 @@ from typing import Any
 from v4_core.publication_index import SLICE_STAGE, Publication
 from v4_core.contracts.workflows import STAGE_CLOCKS
 from v4_core.contracts.http_v1 import stage_a_count_v1
-from v4_core.read_models.report_roles import canonical_title_code, project_report_roles
+from v4_core.read_models.report_roles import canonical_title_code, project_report_roles, report_subject_count
 from v4_core.runner.live_research_owner import SAFETY, STOCK, ZONE, canonical
 
 _PUBLIC_READ = {"RESEARCH_ONLY": True, "write_performed": False, **SAFETY}
@@ -150,6 +150,9 @@ class VerticalReads:
         }
 
     def research(self, mode="EXACT") -> dict:
+        return project_report_roles(self._research_lane(mode))
+
+    def _research_lane(self, mode="EXACT") -> dict:
         publication = self.publication
         known = publication.research is not None
         payload, binding, slots, _ = publication.research if known else ({}, {}, [], [])
@@ -175,7 +178,7 @@ class VerticalReads:
         gaps = [*publication.gaps, *payload.get("cannot_confirm", [])]
         if native_archive and not messages and payload["high_priority_status"]["status"] == "CANNOT_CONFIRM":
             gaps.append("LANE_PERIPHERAL_NOT_MATERIALIZED:key_investment_messages")
-        return project_report_roles({
+        return {
             **self.metadata, "schema_version": "v3_5.research_lane.v1", "research_date": self.compact,
             "status": status, "lane_status": "PARTIAL" if partial_archive else status, "daily_archive_status": daily_status,
             "daily_archive_binding": daily, "source_verified": known,
@@ -208,7 +211,7 @@ class VerticalReads:
                                               "archive_counts": daily["counts"]} if native_archive else {})},
             "cannot_confirm": list(dict.fromkeys(gaps)),
             "write_policy": "read_only", "recommendation_status": "RESEARCH_ONLY",
-        })
+        }
 
     def stock(self, symbol: str) -> dict[str, Any] | None:
         market = "HK" if symbol.endswith(".HK") else "A"
@@ -229,7 +232,7 @@ class VerticalReads:
             **row, "stock_code": row["symbol"], "stock_name": row["name"],
             "pct_change": row.get("current_change_pct"),
         } for row in stage["rows"]]
-        lane = self.research()
+        lane = self._research_lane()
         status = "PARTIAL_STAGE_EVIDENCE" if evidence else "READY_EMPTY" if stage["status"] == "READY_EMPTY" else "CANNOT_CONFIRM"
         review = {
             **self.metadata, "trade_date": self.compact, "status": status, "headline": "阶段候选仅作 WATCH_ONLY 验证锚",
@@ -257,7 +260,7 @@ class VerticalReads:
                                   **self.metadata, "trade_date": self.compact, "status": status,
                                   "stage_evidence": evidence, "hourly_research": lane["hourly_research"],
                                   "zsxq_topic_count": lane["zsxq_hourly"]["topic_count"],
-                                  "report_subject_count": sum(r.get("report_subject_eligible") is True for r in lane["stock_research_daily"])
+                                  "report_subject_count": report_subject_count(lane)
                                   if self.publication.research is not None else None,
                                   "research_event_count": len(lane["stock_research_timeline"]) if self.publication.research is not None else None},
         }
