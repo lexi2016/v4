@@ -1,0 +1,133 @@
+{
+  "task": "ACT-126",
+  "signal": "ACT126_INDEPENDENT_SCREEN_PASS",
+  "source": {
+    "bytes": 67397,
+    "sha256": "9e2d7fb29616069615f34a07ca143384f8b2f30106c57cb6beaad39d442b9ae2"
+  },
+  "source_bundle_sha256": "6c8882c925b035dc9719b127db308f495273e143ba98e6935fcc3ffb1f1c35b4",
+  "preregistration_sha256": "28f1400991d53e96d16a71686642a6e68eae076185ed0cfe0bad9a9bd6056ddc",
+  "evidence_sha256": "737ca62bd4fb6ae9aae2725bb5bfb617ebc7e444fe8b646c71589d4003ca0a94",
+  "developed_and_evaluated_dates": "仅解码 2018-06-01 至 2023-12-29 的获准日线和同期复权因子。估计用单股 [d-271,d-20] 信息，评估由 2020-01-02 至 2023-12-29 共 970 会话、3,875 个获准证券构成。",
+  "decisions": {
+    "GAP-RM-EB": {
+      "gates": {
+        "LOO": "FAIL",
+        "Persistence": "FAIL",
+        "Identity": "FAIL",
+        "Placebo": "FAIL",
+        "BH/e-BH": "FAIL",
+        "SPA": "FAIL",
+        "DSR": "FAIL"
+      },
+      "decision": "淘汰",
+      "strikes": 7,
+      "primary_p_ID": 0.905,
+      "BH_q": 0.905,
+      "DSR": 0.5899642995350644,
+      "SPA_adjusted_p": 0.455,
+      "movable_fraction": 0.2610059969318023
+    },
+    "GAP×OC-COUPLING": {
+      "gates": {
+        "LOO": "FAIL",
+        "Persistence": "PASS",
+        "Identity": "PASS",
+        "Placebo": "FAIL",
+        "BH/e-BH": "FAIL",
+        "SPA": "FAIL",
+        "DSR": "FAIL"
+      },
+      "decision": "淘汰",
+      "strikes": 5,
+      "primary_p_ID": 0.05,
+      "BH_q": 0.1875,
+      "DSR": 0.1584493474172301,
+      "SPA_adjusted_p": 1.0,
+      "movable_fraction": 0.2610059969318023
+    },
+    "WICK-LOCATION": {
+      "gates": {
+        "LOO": "FAIL",
+        "Persistence": "PASS",
+        "Identity": "FAIL",
+        "Placebo": "PASS",
+        "BH/e-BH": "FAIL",
+        "SPA": "FAIL",
+        "DSR": "FAIL"
+      },
+      "decision": "淘汰",
+      "strikes": 5,
+      "primary_p_ID": 0.075,
+      "BH_q": 0.1875,
+      "DSR": 0.4575088726466784,
+      "SPA_adjusted_p": 0.6975,
+      "movable_fraction": 0.2610059969318023
+    },
+    "AOI-OC": {
+      "gates": {
+        "LOO": "FAIL",
+        "Persistence": "PASS",
+        "Identity": "FAIL",
+        "Placebo": "FAIL",
+        "BH/e-BH": "FAIL",
+        "SPA": "FAIL",
+        "DSR": "FAIL"
+      },
+      "decision": "淘汰",
+      "strikes": 6,
+      "primary_p_ID": 0.155,
+      "BH_q": 0.25833333333333336,
+      "DSR": 0.10785520654895468,
+      "SPA_adjusted_p": 1.0,
+      "movable_fraction": 0.2610059969318023
+    },
+    "DORMANCY-PULSE": {
+      "gates": {
+        "LOO": "FAIL",
+        "Persistence": "PASS",
+        "Identity": "FAIL",
+        "Placebo": "FAIL",
+        "BH/e-BH": "FAIL",
+        "SPA": "FAIL",
+        "DSR": "FAIL"
+      },
+      "decision": "淘汰",
+      "strikes": 6,
+      "primary_p_ID": 0.895,
+      "BH_q": 0.905,
+      "DSR": 0.5193241965329357,
+      "SPA_adjusted_p": 0.5105,
+      "movable_fraction": 0.2610059969318023
+    }
+  },
+  "BH": {
+    "hypotheses": 5,
+    "q": 0.05,
+    "rejected": 0
+  },
+  "eBH": {
+    "hypotheses": 5,
+    "q": 0.05,
+    "rejected": 0
+  },
+  "SPA": {
+    "p": 0.455,
+    "q": 0.05,
+    "decision": "未拒绝",
+    "paired_date_count": 896,
+    "bootstrap_draws": 1999
+  },
+  "governance": {
+    "PFT_V4_ZERO_CONTACT": true,
+    "RESEARCH_ONLY": true,
+    "V1_2_FIT_CUMULATIVE": 291,
+    "V2_hyperparameter_trials": 0,
+    "V2_locked_trials": 5,
+    "buy_gate_updated": false,
+    "minute_read": 0,
+    "orders_sent": false,
+    "production_allowed": false,
+    "real_2024_plus_decoded_bytes": 0
+  }
+}
