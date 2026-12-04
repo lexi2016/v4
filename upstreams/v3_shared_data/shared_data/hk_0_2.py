@@ -865,10 +865,16 @@ def _add_proxy_labels(features):
 
     out = features.copy()
     out["pullback"] = (out["intraday_high_pct"] - out["pct_chg"]) / np.maximum(out["intraday_high_pct"].abs(), 1.0)
-    out["is_intraday_top20"] = out["is_close_top20"] = out["is_daily_tradable_proxy"] = 0
+    ranking_columns = ["code_norm", "intraday_high_pct", "pct_chg", "pre_close", "amount", "pullback"]
+    cross_section = out[ranking_columns]
+    intraday_top = np.zeros(len(out), dtype=np.int64)
+    close_top = np.zeros(len(out), dtype=np.int64)
+    daily_proxy = np.zeros(len(out), dtype=np.int64)
     proxy_map: dict[str, list[str]] = {}
-    for date_value, day in out.groupby("trade_date_compact", sort=True):
-        day = day.dropna(subset=["intraday_high_pct", "pct_chg", "pre_close"])
+    # Group positions preserve input order and keep every label update local to one day.
+    for date_value, positions in out.groupby("trade_date_compact", sort=True).indices.items():
+        date_rows = cross_section.iloc[positions]
+        day = date_rows.dropna(subset=["intraday_high_pct", "pct_chg", "pre_close"])
         if day["code_norm"].nunique() < 80:
             continue
         intr = day.sort_values(["intraday_high_pct", "amount"], ascending=[False, False]).head(20)
@@ -879,10 +885,12 @@ def _add_proxy_labels(features):
         proxy = proxy.sort_values(["intraday_high_pct", "pct_chg", "amount"], ascending=[False, False, False])
         d = str(date_value)
         proxy_map[d] = list(proxy["code_norm"].map(_normalize_code))
-        index = out["trade_date_compact"].eq(date_value)
-        out.loc[index & out["code_norm"].isin(intr_codes), "is_intraday_top20"] = 1
-        out.loc[index & out["code_norm"].isin(close_codes), "is_close_top20"] = 1
-        out.loc[index & out["code_norm"].isin(proxy_map[d]), "is_daily_tradable_proxy"] = 1
+        intraday_top[positions] = date_rows["code_norm"].isin(intr_codes).to_numpy()
+        close_top[positions] = date_rows["code_norm"].isin(close_codes).to_numpy()
+        daily_proxy[positions] = date_rows["code_norm"].isin(proxy_map[d]).to_numpy()
+    out["is_intraday_top20"] = intraday_top
+    out["is_close_top20"] = close_top
+    out["is_daily_tradable_proxy"] = daily_proxy
     return out, proxy_map
 
 
@@ -949,11 +957,16 @@ def _zscore(series):
 
 
 def _score_with_strategies(frame, models, feature_columns):
+    from joblib import parallel_config
+
     out = _heuristic_scores(frame.copy())
     x = out[feature_columns]
-    for name, model in models.items():
-        out[f"prob_{name}"] = _probability(model, x)
-        out[f"score_{name}"] = out[f"prob_{name}"]
+    # Frozen forests add each tree's probability in completion order under
+    # the threaded backend. Sum in model order to make the result repeatable.
+    with parallel_config(backend="sequential"):
+        for name, model in models.items():
+            out[f"prob_{name}"] = _probability(model, x)
+            out[f"score_{name}"] = out[f"prob_{name}"]
     out["score_fixed_4model_old_weight"] = 0.34 * out["prob_hgb_depth6"] + 0.28 * out["prob_extra_trees"] + 0.24 * out["prob_random_forest"] + 0.14 * out["prob_logit"]
     out["score_equal_4model"] = out[["prob_hgb_depth6", "prob_extra_trees", "prob_random_forest", "prob_logit"]].mean(axis=1)
     for column in ("memory_score", "active_score", "crash_reflow_score", "oversold_score", "hybrid_score"):
