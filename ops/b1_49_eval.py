@@ -782,3 +782,33 @@ def frozen_sample_overlap(data, prediction, baseline_history, baseline_live=None
                 raise RuntimeError(f"B149_FROZEN_B148_MATURE_DRIFT:{key}")
     return {"rows": len(lookup), "latest_compared": latest, "matured_outcomes_compared": mature,
             "matched_rate": 1., "exact_scores": True}
+
+# B1-49 R1 strict bridge additive entry. Original code above is byte-preserved.
+def replay_execution_bridge(data, prediction, extra, days, arm, horizon, fee, *, execution_bundle):
+    """Run one source-pinned strategy through the common causal order contract.
+
+    A4_ARCHIVE calls the unchanged legacy replay for reference only.
+    A4_EXEC_BRIDGE shares execution with the five other arms; it is not a new
+    strategy hypothesis. Missing PIT/auction evidence raises an explicit UNKNOWN
+    and no performance or NAV output may be published for that incomplete run.
+    This function performs no data reads, model training, or broker calls.
+    """
+    from b1_49_exec_bridge import replay as strict_replay
+    days = np.asarray(days, dtype=int)
+    if arm == "A4_ARCHIVE":
+        ranks = frozen.rank_days(data, prediction, days, True)
+        return frozen.replay(data, ranks, frozen.stress_mask(data, days), days, 4, horizon, fee)
+    if arm not in ("A4_EXEC_BRIDGE", *ARMS[1:]):
+        raise ValueError("B149_R1_ARM_SCOPE")
+    policy = market_policy(data, extra)
+    if arm == "A4_EXEC_BRIDGE":
+        original = frozen.rank_days(data, prediction, days, True)
+        ranks = [(one, one) for one in original]
+        stress = frozen.stress_mask(data, days)
+    else:
+        grids, _ = ranking_grid(data, prediction, extra, days)
+        ranks = grids[_variant(arm)]
+        stress = None
+    return strict_replay(data=data, ranks=ranks, policy=policy, days=days, arm=arm,
+                         horizon=horizon, fee=fee, bundle=execution_bundle, frozen=frozen,
+                         a4_stress=stress)
