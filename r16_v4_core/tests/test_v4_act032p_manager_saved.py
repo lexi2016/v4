@@ -99,7 +99,13 @@ def test_saved_manager_bootstrap_and_original_diagnostic_filters(archive_fixture
         assert mapping["state"] == "INPUT_MISSING" and mapping["data"]["stocks"] == []
         assert mapping["data"]["legacy"] is True and mapping["data"]["selection_identity"] is None
     history = fixture.client.get(f"{base}/history", params={"date": day, "publication_id": fixture.raw_sha}).json()
-    assert history["data"]["versions"] == day_response["data"]["versions"]
+    assert history["publication_id"] == fixture.raw_sha
+    assert history["data"]["versions"] == [{
+        "origin": "LEGACY", "target_date": day, "phase": "NEXT_DAY",
+        "recorded_at": day_response["data"]["snapshot"]["recorded_at"], "original_run_id": run,
+        "original_schema": "v4.manager_workbench.v1", "original_sha256": fixture.raw_sha,
+        "verification": "VERIFIED",
+    }]
 
 
 def test_saved_manager_rejects_scope_tampering_and_respects_native_default(archive_fixture, monkeypatch):

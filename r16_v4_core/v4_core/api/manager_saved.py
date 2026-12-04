@@ -111,7 +111,11 @@ def archived_manager_response(saved: dict, *, lane: str | None = None, recommend
     version = _version(saved)
     item = {**version, "publication_id": SAVED_SHA, "date": SAVED_DATE, "status": "PARTIAL"}
     if history:
-        return manager_envelope(item, {"date": SAVED_DATE, "versions": [version]}, status="READY")
+        entry = {"origin": "LEGACY", "target_date": SAVED_DATE, "phase": SAVED_PHASE,
+                 "recorded_at": version["recorded_at"], "original_run_id": SAVED_RUN,
+                 "original_schema": saved["schema_version"], "original_sha256": SAVED_SHA,
+                 "verification": "VERIFIED"}
+        return manager_envelope(item, {"date": SAVED_DATE, "versions": [entry]}, status="READY")
     lanes = {group["lane"]: group for group in saved["lanes"]}
     group = lanes.get(lane)
     counts_by_lane = {key: _counts(value["rows"]) for key, value in lanes.items()}
