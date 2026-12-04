@@ -44,6 +44,12 @@ def factor_state(item):
     return [(int(e['ex_date']),float(e['a']),float(e['b']),float(e['volume_a'])) for e in item['events']]
 
 
+def classification_source_semantics(q, identity):
+    """The same immutable rule tuple for preclassification and checkpoints."""
+    return {**{key:identity[key] for key in ('driver_sha256','formula_sha256','user_formula_sha256','field_contract_sha256')},
+            'kernel_sha256':q['computation_kernel_sha'](Path(q['__file__']))}
+
+
 def changed_rows(old, fresh):
     """Exact original output comparison; NULL and NaN remain distinct in Arrow."""
     previous = {(code,int(day)): i for i, (code,day) in enumerate(zip(old['ts_code'].to_pylist(),old['trade_date'].to_pylist()))}
@@ -77,7 +83,7 @@ class _RawDriver:
     def __getattr__(self, name):
         return getattr(self.driver, name)
     def read_day_tail(self, code, path, tail_records):
-        key = getattr(path, '_raw32_cache_key', str(path)), tail_records
+        key = str(path), tail_records
         if key not in self.cache:
             self.cache[key] = self.driver.read_day_tail(code, path, tail_records=tail_records)
         return self.cache[key].copy()
@@ -192,6 +198,8 @@ class _PackedWrites:
         memory = pa.BufferOutputStream()
         logical.physical.write_table(table, memory, compression='zstd')
         payload = memory.getvalue()
+        from ops.research_daily_capacity import check_serialized_write
+        check_serialized_write(len(payload))
         expected_sha = hashlib.sha256(payload).hexdigest()
         if path.exists():
             if q['sha'](path) != expected_sha:
@@ -360,9 +368,31 @@ def run_delta(q, c):
             failed_stocks=stock_failures, **c['meta']))
         raise
     finally:
+        bucket_future = c.pop('_delta_bucket_future', None)
+        if bucket_future is not None:
+            bucket_future.cancel()
+        bucket_loader = c.pop('_delta_bucket_loader', None)
+        if bucket_loader is not None:
+            bucket_loader.shutdown(wait=True, cancel_futures=True)
         pool = c.pop('_delta_pool', None)
         if pool is not None:
             pool.shutdown(wait=True)
+
+
+def _read_delta_bucket(q, currents, old_views, bucket, codes, schemas):
+    import time
+    started = time.perf_counter()
+    frames = {}
+    for role, path in currents.items():
+        table = (old_views[role][bucket].read() if role in old_views and bucket in old_views[role]
+                 else q['pq'].read_table(path, filters=[('ts_code', 'in', codes)]) if role not in old_views
+                 else pa.Table.from_batches([], schema=schemas[role]))
+        table = table.combine_chunks()
+        series = table['ts_code'].to_pandas()
+        positions = series.groupby(series, sort=False).indices
+        frames[role] = {code: table.take(pa.array(rows, type=pa.int64()))
+                        for code, rows in positions.items()}
+    return frames, time.perf_counter() - started
 
 
 def _run_delta(q, c, stock_failures):
@@ -412,9 +442,8 @@ def _run_delta(q, c, stock_failures):
                 _add_scoped_block(deltas[role], code, value['block'])
                 for key in ('appended_rows', 'revised_rows'): counts[role][key] += value[key]
         classifications[code] = kind
-    source_semantics = {key: meta[key] for key in ('driver_sha256','formula_sha256','user_formula_sha256','field_contract_sha256')}
-    source_semantics['kernel_sha256'] = q['computation_kernel_sha'](Path(q['__file__']))
-    from concurrent.futures import wait,FIRST_COMPLETED
+    source_semantics = classification_source_semantics(q, meta)
+    from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED
     import multiprocessing,os,time
     backend=c.get('compute_backend','thread')
     if backend=='process':
@@ -426,6 +455,7 @@ def _run_delta(q, c, stock_failures):
     c['_delta_pool']=pool
     limit=(c.get('resource_plan')or{}).get('max_pending',2*c['workers'])
     maximum_inflight=0;worker_pids=set();cpu_seconds=0.;started=time.perf_counter();failure=None
+    bucket_read_seconds=0.;bucket_wait_seconds=0.
     stop=run/'STOP_REQUESTED'
     def progress(stage='ORIGINAL_DELTA_STORAGE'):
         q['_json'](run/'progress.json',dict(stage=stage,completed=len(classifications),total=len(expected),
@@ -433,15 +463,34 @@ def _run_delta(q, c, stock_failures):
             reused_checkpoints=resumed,new_delta_file_bytes=packer.written_bytes,compute_backend=backend,
             buffered_computations=len(packer.pending),buffered_patch_bytes=packer.bytes,packing_limits=packer.limits,
             workers=c['workers'],max_pending=limit,maximum_inflight=maximum_inflight,
-            worker_pids=sorted(worker_pids),worker_cpu_seconds=cpu_seconds,elapsed_seconds=time.perf_counter()-started))
-    for bucket,codes in buckets.items():
-        frames={}
-        for role,path in currents.items():
-            table=(old_views[role][bucket].read() if role in old_views and bucket in old_views[role]
-                else q['pq'].read_table(path,filters=[('ts_code','in',codes)]) if role not in old_views
-                else pa.Table.from_batches([],schema=schemas[role]))
-            series=table['ts_code'].to_pandas();positions=series.groupby(series,sort=False).indices
-            frames[role]={code:table.take(pa.array(rows,type=pa.int64()))for code,rows in positions.items()}
+            worker_pids=sorted(worker_pids),worker_cpu_seconds=cpu_seconds,
+            bucket_read_seconds=bucket_read_seconds,bucket_wait_seconds=bucket_wait_seconds,
+            elapsed_seconds=time.perf_counter()-started))
+    bucket_loader = ThreadPoolExecutor(max_workers=1, thread_name_prefix='delta-bucket-read')
+    c['_delta_bucket_loader'] = bucket_loader
+    bucket_items = iter(buckets.items())
+    current_bucket = next(bucket_items, None)
+    if current_bucket is not None:
+        bucket, codes = current_bucket
+        bucket_future = bucket_loader.submit(_read_delta_bucket, q, currents, old_views,
+                                             bucket, codes, schemas)
+        c['_delta_bucket_future'] = bucket_future
+    else:
+        bucket_future = None
+    while current_bucket is not None:
+        bucket,codes=current_bucket
+        wait_started=time.perf_counter()
+        frames,read_seconds=bucket_future.result()
+        bucket_wait_seconds += time.perf_counter()-wait_started
+        bucket_read_seconds += read_seconds
+        current_bucket = next(bucket_items, None)
+        bucket_future = None
+        c.pop('_delta_bucket_future', None)
+        if current_bucket is not None:
+            next_bucket, next_codes = current_bucket
+            bucket_future = bucket_loader.submit(_read_delta_bucket, q, currents, old_views,
+                                                 next_bucket, next_codes, schemas)
+            c['_delta_bucket_future'] = bucket_future
         for code in codes:
             if code not in expected and code not in quarantine:
                 for role in currents:counts[role]['panel_rows']+=len(frames[role].get(code,[]))
@@ -530,7 +579,7 @@ def _run_delta(q, c, stock_failures):
         for role in prior:
             prior[role][0]={**prior[role][0],'metadata_refs':prior[role][0].get('metadata_refs',[])+references}
     projection = dict(asof_date=target, skip_symbols=sorted(c['retained_history_codes']), raw_lineage={code:{
-        r.get('source_role'):q['raw32_source_sha'](r) for r in item['raw_files'] if r.get('source_role')}
+        r.get('source_role'):r['sha256'] for r in item['raw_files'] if r.get('source_role')}
         for code,item in snapshot['symbols'].items()})
     for role, candidate in c['candidates'].items():
         counts[role]['target_date_symbols'] = len(current_symbols[role])
@@ -603,7 +652,8 @@ def _run_delta(q, c, stock_failures):
     return receipt
 
 
-def _prepare(q, c, code, frames, old_snapshot, schemas, source_semantics):
+def classify_delta_stock(q, c, code, frames, old_snapshot, schemas, source_semantics):
+    """Read the real source and baseline once, without computing or writing."""
     snapshot,target,driver,run=c['snapshot'],c['target'],c['driver'],c['run_dir']
     currents = c['currents']
     item = snapshot['symbols'][code]
@@ -614,11 +664,7 @@ def _prepare(q, c, code, frames, old_snapshot, schemas, source_semantics):
                    if t is not None and len(t)), default=0)
     before = None;baseline_proof=[]
     if old_item is not None:
-        reused = _decoded_baseline(q, code, old_item, item, old_snapshot['asof_date'], raw)
-        if reused is not None:
-            before, baseline_proof = reused
-        else:
-            before,baseline_proof = baseline_raw_history(q,code,old_item,item,old_snapshot['asof_date'],target,raw_driver)
+        before,baseline_proof = baseline_raw_history(q,code,old_item,item,old_snapshot['asof_date'],target,raw_driver)
     events_same = old_item is not None and factor_state(old_item) == factor_state(item)
     rules_same=all(all(contract.get(key)==source_semantics[key] for key in
         ('driver_sha256','formula_sha256','user_formula_sha256','field_contract_sha256')) for contract in c['contracts'].values())
@@ -637,6 +683,39 @@ def _prepare(q, c, code, frames, old_snapshot, schemas, source_semantics):
             prefix_same = before[source_fields].equals(historical[source_fields].reset_index(drop=True))
     kind = ('NEW_OR_MISSING_HISTORY' if before is None else 'RULE_REVISION' if not rules_same else 'FACTOR_REVISION' if not events_same
             else 'RAW_REVISION' if not prefix_same or not shape_same else 'APPEND' if int(raw.trade_date.max()) > old_end else 'UNCHANGED')
+    changed_rows = 0 if kind == "UNCHANGED" else len(raw) if kind != "APPEND" else int(raw.trade_date.gt(old_end).sum())
+    classification_sha256 = q['canonical_sha'](dict(raw=raw_identity(raw), events=factor_state(item),
+        baseline_proof=baseline_proof, baseline=c['baseline_hashes'],
+        schemas={role:hashlib.sha256(schema.remove_metadata().serialize()).hexdigest()
+                 for role,schema in schemas.items()}, rules=source_semantics))
+    return dict(kind=kind, changed_rows=changed_rows, raw=raw, baseline_proof=baseline_proof,
+                classification_sha256=classification_sha256)
+
+
+def classify_delta_scope(q, c, frames, old_snapshot, schemas, source_semantics, codes):
+    """Build the all-stock classification before a QFQ output claim is created."""
+    results = {}
+    for code in sorted(codes):
+        item = classify_delta_stock(q, c, code, frames, old_snapshot, schemas, source_semantics)
+        results[code] = {key: item[key] for key in ("kind", "changed_rows", "classification_sha256")}
+    return results
+
+
+def _prepare(q, c, code, frames, old_snapshot, schemas, source_semantics):
+    snapshot,target,driver,run=c["snapshot"],c["target"],c["driver"],c["run_dir"]
+    item = snapshot["symbols"][code]
+    raw_driver = _RawDriver(driver)
+    classified = classify_delta_stock(q, c, code, frames, old_snapshot, schemas, source_semantics)
+    raw,kind,baseline_proof = (classified[key] for key in ("raw", "kind", "baseline_proof"))
+    from ops.research_daily_capacity import current_plan
+    plan = c.get('capacity_plan') or current_plan()
+    if plan is not None:
+        expected = plan["classifications"].get(code)
+        if (expected != kind or classified["changed_rows"] !=
+                plan["source_identity"]["changed_rows_by_symbol"].get(code)
+                or classified["classification_sha256"] !=
+                plan["source_identity"]["classification_dependencies"].get(code)):
+            raise ValueError("INCREMENTAL_CLASSIFICATION_CHANGED_BEFORE_WRITE:" + code)
     dependency = q['canonical_sha'](dict(code=code, raw=raw_identity(raw), events=factor_state(item),history_extension=item.get('history_extension'),
         compute_start=item.get('compute_start_date'), rules=source_semantics,
         baseline=c['baseline_hashes'],turnover_input=c['identity'].get('turnover_input_sha256'),
@@ -755,37 +834,6 @@ def _matching_prefix_rows(raw, size, limit, expected):
         if digest.hexdigest() == expected:
             return rows
     return None
-
-
-def _decoded_baseline(q, code, old_item, item, old_asof, raw):
-    """Reuse already decoded exact immutable sources, never invert QFQ floats."""
-    if any(old_item.get(k) != item.get(k) for k in ('raw_resolution', 'history_start_date', 'compute_start_date')):
-        return None
-    old_refs, refs = old_item.get('raw_files'), item.get('raw_files')
-    if old_refs is None or refs is None:
-        return None
-    proof = []
-    if old_refs != refs:
-        tail = item.get('native_tail_proof', {})
-        if (tail.get('previous_asof') != old_asof or tail.get('added_dates') != [item.get('history_end_date')]
-                or item.get('history_end_date', 0) <= old_asof):
-            return None
-        original = q['native_proof_json'](tail['previous_snapshot'])
-        if original.get('asof_date') != old_asof or original.get('symbols', {}).get(code) != old_item:
-            return None
-        before_native = [r for r in old_refs if r.get('source_role') == 'native']
-        after_native = [r for r in refs if r.get('source_role') == 'native']
-        if (len(before_native) != 1 or len(after_native) != 1
-                or [r for r in old_refs if r.get('source_role') != 'native'] != [r for r in refs if r.get('source_role') != 'native']
-                or q['raw32_segments'](after_native[0])[:-1] != q['raw32_segments'](before_native[0])):
-            return None
-        proof = [dict(kind='IMMUTABLE_COMPONENT_PREFIX', original_sha256=q['raw32_source_sha'](before_native[0]),
-                      current_sha256=q['raw32_source_sha'](after_native[0]), added_dates=tail['added_dates'])]
-    before = raw.loc[raw.trade_date.le(old_asof)].copy().reset_index(drop=True)
-    if 'raw_source_ref_sha256' in before:
-        lineage = {r.get('source_role'):q['raw32_source_sha'](r) for r in old_refs}
-        before['raw_source_ref_sha256'] = before.raw_source_role.map(lineage)
-    return before, proof
 
 
 def baseline_raw_history(q, code, old_item, item, old_asof, target, driver):
@@ -973,6 +1021,8 @@ def _process_state(c,source_semantics):
     fields=['target','run_dir','currents','schemas','contracts','baseline_hashes','identity','turnover','role_start','driver_path','formula_path','sealed_records']
     result={key:c[key]for key in fields}
     result.update(retained_history=(True if c['retained_history']is not None else None),source_semantics=source_semantics)
+    from ops.research_daily_capacity import current_plan
+    result['capacity_plan'] = current_plan()
     return result
 
 
