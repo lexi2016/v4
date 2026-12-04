@@ -1,11 +1,19 @@
 from datetime import date, timedelta
 from hashlib import sha256
+import os
+import sys
 from types import SimpleNamespace
+
+import pytest
 
 from v4_core.contracts.workbench import SAFETY_FLAGS
 from v4_core.runner import native_workbench as wb
 from v4_core.runner.state import json_bytes, writer_lease
-from v4_core.runner.workbench_authority import PREFIX_SCHEMA
+from v4_core.runner.workbench_authority import ASSETS, FORMULA_ASSET, PREFIX_SCHEMA, formula_engine
+from v4_core.runner.workbench_original_chart import ORIGINAL_ENGINE_SHA256, ORIGINAL_FORMULA_SHA256
+from v4_core.workbench_chart_parallel import (
+    InterpreterPoolExecutor, checked_formula_tail, exact_formula_tail, formula_workers,
+)
 
 DAY = "2026-12-04"
 SYMBOLS = ("600020.SH", "600021.SH")
@@ -101,3 +109,21 @@ def test_cache_corruption_rebuilds_but_corrupt_source_still_fails_closed(tmp_pat
     paths[symbol].write_bytes(source_data)
     retried = _materialize(cfg, authority, source_sha)
     assert retried[1][symbol] == ("REUSED", before[1][symbol][1])
+
+
+@pytest.mark.skipif(InterpreterPoolExecutor is None, reason="isolated interpreters need CPython 3.14")
+def test_formula_workers_only_run_pinned_math_without_io(tmp_path):
+    rows = [{"trade_date": 20261204, "open": "10", "high": "11", "low": "9", "close": "10", "vol": "100"}]
+    expected = checked_formula_tail(formula_engine(), rows, ORIGINAL_FORMULA_SHA256)
+    attempted = tmp_path / "forbidden.txt"
+    with formula_workers(2, (ASSETS / "formula_engine.py").read_bytes(), ORIGINAL_ENGINE_SHA256,
+                         (ASSETS / FORMULA_ASSET).read_bytes(), ORIGINAL_FORMULA_SHA256) as pool:
+        assert pool.submit(exact_formula_tail, rows).result() == expected
+        assert pool.submit(os.getpid).result() == os.getpid()
+        with pytest.raises(PermissionError, match="WORKBENCH_CHART_COMPUTE_IO_DENIED"):
+            pool.submit(open, str(attempted), "w").result()
+        with pytest.raises(PermissionError, match="WORKBENCH_CHART_COMPUTE_IO_DENIED"):
+            pool.submit(sys.audit, "socket.connect", None, ("127.0.0.1", 1)).result()
+        with pytest.raises(PermissionError, match="WORKBENCH_CHART_COMPUTE_IO_DENIED"):
+            pool.submit(sys.audit, "os.fork").result()
+    assert not attempted.exists()

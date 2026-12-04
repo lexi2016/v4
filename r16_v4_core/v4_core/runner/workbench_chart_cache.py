@@ -1,9 +1,10 @@
 """Lease-protected metadata for exact reuse of existing managed chart checkpoints."""
 
 from hashlib import sha256
-from importlib.metadata import version
 from pathlib import Path
 from sys import version as python_version
+
+import pandas
 
 from v4_core.contracts.workflows import SHA256
 from v4_core.publications import read_json_file
@@ -24,7 +25,7 @@ def chart_recipe_sha():
     root = Path(__file__).resolve().parents[1]
     paths = [
         "runner/native_workbench.py", "runner/workbench_authority.py", "runner/workbench_original_chart.py",
-        "runner/workbench_chart_cache.py",
+        "runner/workbench_chart_cache.py", "workbench_chart_parallel.py",
     ]
     paths.extend(f"strategies/{name}.py" for name in _SCORE_MODULES)
     paths.extend(f"contracts/a_share_kb_{name}_v1.json" for name in ("fields", "hold_score", "n_structure", "action"))
@@ -33,7 +34,7 @@ def chart_recipe_sha():
         "engine": ORIGINAL_ENGINE_SHA256,
         "formula": ORIGINAL_FORMULA_SHA256,
         "python": python_version,
-        "pandas": version("pandas"),
+        "pandas": pandas.__version__,
     })
 
 
