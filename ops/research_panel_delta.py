@@ -83,9 +83,13 @@ class _RawDriver:
     def __getattr__(self, name):
         return getattr(self.driver, name)
     def read_day_tail(self, code, path, tail_records):
-        key = str(path), tail_records
+        stamp = logical.stamp(path)
+        key = code, str(path), tail_records, tuple(stamp.items())
         if key not in self.cache:
-            self.cache[key] = self.driver.read_day_tail(code, path, tail_records=tail_records)
+            frame = self.driver.read_day_tail(code, path, tail_records=tail_records)
+            if logical.stamp(path) != stamp:
+                raise _ProtectedDeltaReadError('DELTA_RAW_SOURCE_CHANGED:' + code)
+            self.cache[key] = frame
         return self.cache[key].copy()
 
 
@@ -652,25 +656,95 @@ def _run_delta(q, c, stock_failures):
     return receipt
 
 
-def classify_delta_stock(q, c, code, frames, old_snapshot, schemas, source_semantics):
+def _sealed_native_append(q, code, previous, current, old_asof, target, record_size):
+    """Bind an old whole-row prefix using the existing native tail receipt.
+
+    The immutable archive ref must be identical, and the current native file
+    minus its one new record must have the exact old native SHA. No assumptions
+    about factor, formula, or data revisions are made from timestamps or size.
+    """
+    if (record_size != 32 or old_asof >= target or previous.get('history_end_date') != old_asof
+            or current.get('history_end_date') != target or not previous.get('history_extension')
+            or not current.get('history_extension') or previous.get('raw_resolution') != q.get('HISTORY_RESOLUTION')
+            or previous.get('raw_resolution') != current.get('raw_resolution')
+            or previous.get('source_config') != current.get('source_config')
+            or previous.get('source_policy') != current.get('source_policy')):
+        return False
+    prior_files, new_files = previous['raw_files'], current['raw_files']
+    prior = {ref.get('source_role'): ref for ref in prior_files}
+    new = {ref.get('source_role'): ref for ref in new_files}
+    if (len(prior_files) != 2 or len(new_files) != 2 or set(prior) != {'archive', 'native'}
+            or set(new) != {'archive', 'native'} or prior['archive'] != new['archive']):
+        return False
+
+    old_native, new_native = prior['native'], new['native']
+    old_path, new_path = Path(old_native['path']), Path(new_native['path'])
+    if (old_path.parent != new_path.parent or old_path.parent.name != 'native_daily_history'
+            or old_path.name != f"{code}.{old_native['sha256']}.day"
+            or new_path.name != f"{code}.{new_native['sha256']}.day"
+            or old_path == new_path or old_native.get('from_date_exclusive') is not None or not old_path.is_file()):
+        return False
+    receipts = []
+    for native in (old_native, new_native):
+        ref = native.get('native_update_receipt')
+        if not ref or ref.get('path') != str(Path(native['path']).with_suffix('.receipt.json')):
+            return False
+        try:
+            receipt = json.loads(q['_source'](ref, owner='daily native append receipt ' + code).read_bytes())
+        except (OSError, ValueError, QfqGateError):
+            return False
+        if (not isinstance(receipt, dict) or receipt != native.get('original_ref')
+                or receipt.get('policy') != 'FROZEN_NATIVE_WHOLE_ROW_THEN_DAILY_MISSING_KEYS_V1'):
+            return False
+        receipts.append(receipt)
+    old_receipt, new_receipt = receipts
+    old_dates, new_dates = old_receipt.get('added_dates'), new_receipt.get('added_dates')
+    if (not isinstance(old_dates, list) or any(type(day) is not int or day > old_asof for day in old_dates)
+            or old_dates != sorted(set(old_dates)) or new_dates != [*old_dates, target]
+            or not old_receipt.get('frozen_native') or old_receipt['frozen_native'] != new_receipt.get('frozen_native')
+            or old_receipt.get('current_native', {}).get('path') != new_receipt.get('current_native', {}).get('path')):
+        return False
+
+    try:
+        old_stamp, new_stamp = logical.stamp(old_path), logical.stamp(new_path)
+        if not old_stamp['size'] or old_stamp['size'] % record_size or new_stamp['size'] != old_stamp['size'] + record_size:
+            return False
+        q['_source']({'path': str(old_path), 'sha256': old_native['sha256']}, owner='prior native append source ' + code)
+        raw = new_path.read_bytes()
+        if logical.stamp(old_path) != old_stamp or logical.stamp(new_path) != new_stamp:
+            return False
+    except (OSError, ValueError, QfqGateError):
+        return False
+    if len(raw) != new_stamp['size'] or hashlib.sha256(raw).hexdigest() != new_native['sha256']:
+        return False
+    prefix = memoryview(raw)[:-record_size]
+    return (struct.unpack_from('<I', raw, len(prefix))[0] == target
+            and hashlib.sha256(prefix).hexdigest() == old_native['sha256'])
+
+
+def classify_delta_stock(q, c, code, frames, old_snapshot, schemas, source_semantics, *, raw_driver=None):
     """Read the real source and baseline once, without computing or writing."""
     snapshot,target,driver,run=c['snapshot'],c['target'],c['driver'],c['run_dir']
     currents = c['currents']
     item = snapshot['symbols'][code]
-    raw_driver = _RawDriver(driver)
+    raw_driver = _RawDriver(driver) if raw_driver is None else raw_driver
     raw = _protected_read(q, 'resolved_raw_history', code, item, target, raw_driver)
     old_item = old_snapshot.get('symbols', {}).get(code)
     old_end = max((max(int(x) for x in t['trade_date'].to_pylist()) for t in [frames[r].get(code) for r in currents]
                    if t is not None and len(t)), default=0)
-    before = None;baseline_proof=[]
-    if old_item is not None:
-        before,baseline_proof = baseline_raw_history(q,code,old_item,item,old_snapshot['asof_date'],target,raw_driver)
     events_same = old_item is not None and factor_state(old_item) == factor_state(item)
     rules_same=all(all(contract.get(key)==source_semantics[key] for key in
         ('driver_sha256','formula_sha256','user_formula_sha256','field_contract_sha256')) for contract in c['contracts'].values())
     shape_same=old_item is not None and all(old_item.get(key)==item.get(key) for key in
         ('history_extension','history_start_date','compute_start_date'))
-    prefix_same = False
+    before = None;baseline_proof=[]
+    record_size = getattr(getattr(raw_driver, 'DAY_STRUCT', None), 'size', None)
+    sealed_append = (events_same and rules_same and shape_same and old_end == old_snapshot['asof_date']
+                     and int(raw.trade_date.max()) == target
+                     and _sealed_native_append(q, code, old_item, item, old_end, target, record_size))
+    if old_item is not None and not sealed_append:
+        before,baseline_proof = baseline_raw_history(q,code,old_item,item,old_snapshot['asof_date'],target,raw_driver)
+    prefix_same = sealed_append
     if before is not None:
         cutoff = int(before.trade_date.max())
         if baseline_proof:
@@ -681,7 +755,7 @@ def classify_delta_stock(q, c, code, frames, old_snapshot, schemas, source_seman
         source_fields = ['raw_source_role', 'raw_source_record_index']
         if prefix_same and baseline_proof and 'raw_source_role' in before:
             prefix_same = before[source_fields].equals(historical[source_fields].reset_index(drop=True))
-    kind = ('NEW_OR_MISSING_HISTORY' if before is None else 'RULE_REVISION' if not rules_same else 'FACTOR_REVISION' if not events_same
+    kind = ('NEW_OR_MISSING_HISTORY' if before is None and not sealed_append else 'RULE_REVISION' if not rules_same else 'FACTOR_REVISION' if not events_same
             else 'RAW_REVISION' if not prefix_same or not shape_same else 'APPEND' if int(raw.trade_date.max()) > old_end else 'UNCHANGED')
     changed_rows = 0 if kind == "UNCHANGED" else len(raw) if kind != "APPEND" else int(raw.trade_date.gt(old_end).sum())
     classification_sha256 = q['canonical_sha'](dict(raw=raw_identity(raw), events=factor_state(item),
@@ -705,7 +779,7 @@ def _prepare(q, c, code, frames, old_snapshot, schemas, source_semantics):
     snapshot,target,driver,run=c["snapshot"],c["target"],c["driver"],c["run_dir"]
     item = snapshot["symbols"][code]
     raw_driver = _RawDriver(driver)
-    classified = classify_delta_stock(q, c, code, frames, old_snapshot, schemas, source_semantics)
+    classified = classify_delta_stock(q, c, code, frames, old_snapshot, schemas, source_semantics, raw_driver=raw_driver)
     raw,kind,baseline_proof = (classified[key] for key in ("raw", "kind", "baseline_proof"))
     from ops.research_daily_capacity import current_plan
     plan = c.get('capacity_plan') or current_plan()
