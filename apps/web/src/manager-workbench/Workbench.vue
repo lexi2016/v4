@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from "vue";
+import { computed, reactive, ref, watch } from "vue";
 import { useWorkbench } from "./useWorkbench";
 import { isValidDate } from "./route";
 import AnnouncementCandidates from "./AnnouncementCandidates.vue";
@@ -13,6 +13,72 @@ import { conditionLabel, decisionLabel, evidenceLink, firstReason, humanTime, la
 import "./workbench.css";
 
 const vm = reactive(useWorkbench());
+
+type ScratchAnnotationStatus = "UNREVIEWED" | "REVIEWED" | "FLAGGED";
+type ScratchAnnotations = Record<string, { status: ScratchAnnotationStatus }>;
+const annotationScope = computed(() => {
+  if (vm.stale || !vm.day?.data?.scratch_annotations_available || !vm.snapshot || !vm.day.publication_id) return "";
+  return new URLSearchParams({
+    date: vm.snapshot.context.target_date, phase: vm.snapshot.context.phase,
+    run_id: vm.snapshot.run_id, publication_id: vm.day.publication_id,
+  }).toString();
+});
+const annotationRoot = "/api/v4/manager/saved/annotations";
+const annotationRows = ref<ScratchAnnotations>({});
+const annotationError = ref("");
+const annotationReady = ref(false);
+const annotationSaving = ref(false);
+
+async function readAnnotationResponse(response: Response, scope: string): Promise<ScratchAnnotations> {
+  if (!response.ok) throw new Error("研究标注未保存或无法读取。");
+  const payload = await response.json();
+  if (payload.scope !== "SCRATCH_RESEARCH_ANNOTATION" || payload.archive_sha256 !== new URLSearchParams(scope).get("publication_id")
+      || payload.RESEARCH_ONLY !== true
+      || payload.production_allowed !== false || payload.orders_sent !== false || payload.buy_gate_updated !== false
+      || !payload.annotations || typeof payload.annotations !== "object" || Array.isArray(payload.annotations)) {
+    throw new Error("研究标注响应未绑定隔离范围。");
+  }
+  return payload.annotations;
+}
+
+watch(annotationScope, async (scope, _previous, onCleanup) => {
+  annotationRows.value = {};
+  annotationError.value = "";
+  annotationReady.value = false;
+  if (!scope) return;
+  const controller = new AbortController();
+  onCleanup(() => controller.abort());
+  try {
+    const rows = await readAnnotationResponse(await fetch(annotationRoot + "?" + scope, {
+      signal: controller.signal, credentials: "same-origin", cache: "no-store",
+    }), scope);
+    if (!controller.signal.aborted) {
+      annotationRows.value = rows;
+      annotationReady.value = true;
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) annotationError.value = error instanceof Error ? error.message : "研究标注不可读取。";
+  }
+});
+
+async function saveScratchAnnotation(symbol: string, status: ScratchAnnotationStatus) {
+  const scope = annotationScope.value;
+  if (!scope || !annotationReady.value || annotationSaving.value) return;
+  annotationSaving.value = true;
+  annotationError.value = "";
+  try {
+    const rows = await readAnnotationResponse(await fetch(annotationRoot + "/" + encodeURIComponent(symbol) + "?" + scope, {
+      method: "PUT", credentials: "same-origin", cache: "no-store",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status }),
+    }), scope);
+    if (annotationScope.value === scope) annotationRows.value = rows;
+  } catch (error) {
+    if (annotationScope.value === scope) annotationError.value = error instanceof Error ? error.message : "研究标注保存失败。";
+  } finally {
+    annotationSaving.value = false;
+  }
+}
+
 function dateInputValue(value: string): string {
   return /^\d{8}$/.test(value) ? `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}` : "";
 }
@@ -893,6 +959,10 @@ function revisionAssessments(value: unknown): [string, unknown][] {
       <div v-else-if="!usMappingSelection && vm.stocks.length === 0 && !vm.dayLoading" class="mwb-empty">
         {{ vm.day?.state === 'READY_EMPTY' ? "研究已完成且有效空集" : "此筛选或版本暂无名单行" }}
       </div>
+      <p v-if="annotationScope" class="mwb-muted" data-testid="manager-scratch-annotation-info">
+        隔离研究标注独立保存，原版名单和推荐判定保持不变。
+      </p>
+      <p v-if="annotationError" role="alert">{{ annotationError }}</p>
       <div v-if="!usMappingSelection && vm.stocks.length" class="mwb-table-wrap">
         <table class="mwb-table mwb-stock-table">
           <thead><tr>
@@ -920,7 +990,20 @@ function revisionAssessments(value: unknown): [string, unknown][] {
               </td>
               <td><button type="button" class="mwb-detail-link"
                 :aria-label="'查看 ' + stockTitle(stock) + ' 详情'"
-                @click="vm.openStock(stock)">查看详情</button></td>
+                @click="vm.openStock(stock)">查看详情</button>
+                <template v-if="annotationScope">
+                  <small role="status">
+                    {{ annotationRows[stock.symbol]?.status === "REVIEWED" ? "已复核" :
+                       annotationRows[stock.symbol]?.status === "FLAGGED" ? "待复核" : "未标注" }}
+                  </small>
+                  <button type="button" :disabled="annotationSaving || !annotationReady"
+                    :aria-label="'标记 ' + stock.symbol + ' 已复核'"
+                    @click="saveScratchAnnotation(stock.symbol, 'REVIEWED')">已复核</button>
+                  <button type="button" :disabled="annotationSaving || !annotationReady"
+                    :aria-label="'标记 ' + stock.symbol + ' 待复核'"
+                    @click="saveScratchAnnotation(stock.symbol, 'FLAGGED')">待复核</button>
+                </template>
+              </td>
             </tr>
           </tbody>
         </table>

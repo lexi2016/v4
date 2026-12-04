@@ -540,6 +540,7 @@ export interface HKDirectionalProxyLists {
   };
 }
 export interface DayData {
+  scratch_annotations_available?: boolean;
   recommendation_counts?: Partial<Record<RecommendationLane, DecisionCounts | null>>;
   recommendation_projection?: {
     display_only: true; lane: RecommendationLane;

@@ -107,10 +107,13 @@ def create_app(
     default_ui_compat: bool = False,
     runtime_identity: dict | None = None,
     scheduler_registration: dict | None = None,
+    allow_isolated_manager_annotations: bool = False,
 ) -> FastAPI:
     cfg = config or V4Config.from_env()
     if default_ui_compat and (not cfg.native_workflows or (publication_index and publication_index.reference)):
         raise ValueError("DEFAULT_UI_COMPAT_REQUIRES_ISOLATED_NATIVE_BACKEND")
+    if allow_isolated_manager_annotations and (cfg.api_port != 18875 or not cfg.native_workflows):
+        raise ValueError("MANAGER_ANNOTATIONS_REQUIRE_ISOLATED_NATIVE_18875")
     cfg.ensure_dirs()
     store = V4Store(cfg.db_path)
     event_bus = bus or EventBus(store=store)
@@ -134,6 +137,11 @@ def create_app(
     app.state.runtime_identity = runtime_identity if default_ui_compat else None
     app.state.frontend_build_identity = lambda: _frontend_build(dist_dir, app.state.runtime_identity)
     app.state.scheduler_registration = scheduler_registration if default_ui_compat else None
+    app.state.isolated_manager_annotations = allow_isolated_manager_annotations
+    if allow_isolated_manager_annotations:
+        from v4_core.api.manager_annotations import build_manager_annotations_router
+
+        app.include_router(build_manager_annotations_router(cfg.data_dir, enabled=True))
 
     @app.get("/healthz")
     def healthz():

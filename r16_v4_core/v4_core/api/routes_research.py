@@ -10,7 +10,7 @@ import uuid
 from typing import Any
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Body, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query, Request
 from starlette.responses import JSONResponse, Response
 
 from v4_core.api.manager_saved import archived_manager_response, select_archived_manager
@@ -451,9 +451,16 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
 
     # --- Manager workbench command views (6) ---
 
+    def archived_manager_with_scratch_capability(request: Request, saved: dict, **options):
+        response = archived_manager_response(saved, **options)
+        if getattr(request.app.state, "isolated_manager_annotations", False):
+            response["data"]["scratch_annotations_available"] = True
+        return response
+
     @router.get("/manager-workbench/days/{date}")
     def get_manager_workbench_day(
         date: str,
+        request: Request,
         phase: str | None = Query(default=None),
         run_id: str | None = Query(default=None),
         offset: int = Query(default=0, ge=0),
@@ -467,8 +474,9 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
             saved = select_archived_manager(publication_index, request_day(date).replace("-", ""),
                                             phase, run_id, publication_id)
             if saved is not None:
-                return archived_manager_response(saved, lane=lane.upper() if lane else None,
-                                                 offset=offset, limit=limit, decision=decision, q=q)
+                return archived_manager_with_scratch_capability(
+                    request, saved, lane=lane.upper() if lane else None, offset=offset, limit=limit, decision=decision, q=q,
+                )
             reads = workflow_reads(publication_index, date, publication_id).manager_snapshot(run_id)
             item = reads.manager(run_id=run_id, phase=phase, lane=lane)
             term = q.strip().casefold() if q else ""
@@ -494,6 +502,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
     def get_manager_workbench_recommendations(
         date: str,
         lane: str,
+        request: Request,
         phase: str | None = Query(default=None),
         run_id: str | None = Query(default=None),
         offset: int = Query(default=0, ge=0),
@@ -515,8 +524,10 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
             if saved is not None:
                 if view not in (None, "compact") or symbol is not None:
                     raise HTTPException(409, "HISTORICAL_MANAGER_SELECTION_IDENTITY_UNAVAILABLE")
-                return archived_manager_response(saved, lane=lane.upper(), recommendations=True,
-                                                 offset=offset, limit=limit, decision=decision, q=q)
+                return archived_manager_with_scratch_capability(
+                    request, saved, lane=lane.upper(), recommendations=True,
+                    offset=offset, limit=limit, decision=decision, q=q,
+                )
             reads = workflow_reads(publication_index, date, publication_id).manager_snapshot(run_id)
             item = reads.manager(run_id=run_id, phase=phase)
             group = item["lanes"].get(lane.lower(), {})

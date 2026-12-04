@@ -73,3 +73,14 @@ def test_preselection_export_pins_market_and_ignores_display_page(tmp_path, monk
         assert [row["symbol"] for row in csv.DictReader(io.StringIO(hk_csv))] == ["00001.HK"]
         assert client.get(url, params={**query, "input_fingerprint": "e" * 64}).status_code == 404
         assert client.get(url, params={**query, "market": "ALL"}).status_code == 422
+
+
+def test_annotation_actions_are_absent_from_the_18874_app(tmp_path):
+    live_cfg = V4Config.from_env(tmp_path / "role-test", api_port=18874, enable_native_workflows=True)
+    with pytest.raises(ValueError, match="MANAGER_ANNOTATIONS_REQUIRE_ISOLATED_NATIVE_18875"):
+        create_app(config=live_cfg, allow_isolated_manager_annotations=True)
+    assert not live_cfg.data_dir.exists()
+
+    with TestClient(create_app(config=live_cfg, default_ui_compat=True)) as client:
+        assert client.get("/api/v4/manager/saved/annotations").status_code == 404
+        assert client.put("/api/v4/manager/saved/annotations/HK.00001", json={"status": "FLAGGED"}).status_code == 404
