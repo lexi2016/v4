@@ -44,7 +44,7 @@ function auxiliaryTitle(value: ResearchAuxCountPresentation, reason?: string) {
     <div class="hourly-status-cell"><span class="hourly-label">外部财经</span><strong>{{ presentation.externalFinanceCount }}</strong></div>
     <div class="hourly-status-cell"><span class="hourly-label">AI新闻</span><strong>{{ presentation.aiNewsCount }}</strong></div>
     <button type="button" class="hourly-status-cell hourly-status-button" data-wechat-entry="view" @click="onWechat">
-      <span class="hourly-label">公众号归档/查看</span><strong>查看</strong><small>小时情报 {{ presentation.wechatArticleCount }} 条</small>
+      <span class="hourly-label">公众号归档/查看</span><strong>查看</strong><small>所选日早盘新闻文章 {{ presentation.wechatArticleCount }} 条</small>
     </button>
     <div class="hourly-status-cell">
       <span class="hourly-label">机器研报</span>

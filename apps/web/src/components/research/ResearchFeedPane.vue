@@ -39,7 +39,7 @@ const reviewLabel = (status: string): string => (
   <section class="hourly-feed-pane" aria-label="情报阅读">
     <div class="hourly-feed-toolbar">
       <div><span class="hourly-eyebrow">情报阅读</span><h3>feed · 情报流</h3></div>
-      <div v-if="feedFilter === 'latest'" class="hourly-feed-order-note" role="status">全部 · 按获取时间降序；缺失时间显示 CANNOT_CONFIRM</div>
+      <div v-if="feedFilter === 'latest'" class="hourly-feed-order-note" role="status">全部 · 可用获取时间降序；时间状态以各条记录为准</div>
       <div class="hourly-tabs">
         <button
           v-for="tab in TABS"

@@ -31,19 +31,20 @@ function renderObservationMini(snapshot) {
  const mini=document.getElementById('observationMini');
  if(!mini)return;
  const coverage=observationCoverageLabel(observationCoverage);
- mini.style.whiteSpace='normal';
+ mini.style.whiteSpace='pre-line';
  mini.style.overflowWrap='anywhere';
  mini.style.textOverflow='clip';
  mini.style.maxHeight='none';
  mini.style.lineHeight='1.4';
  if(snapshot?.capture_kind==='OFFICIAL_DAILY_ARCHIVE'){
   const valid=snapshot.rows.filter(row=>row.status==='DATED_DAILY_ARCHIVE').length;
-  mini.textContent=`官方日包收盘行情 · ${candidateSourceNote(snapshot)} · ${valid}/${snapshot.rows.length} 行${coverage?' · '+coverage:''}`;
+  mini.textContent=`来源日 ${day?.source_date??'未知'} · 观察日 ${snapshot.observation_date??day?.observation_date??'未知'}\n官方日包收盘行情 · ${valid}/${snapshot.rows.length} 行${coverage?'\n'+coverage:''}`;
  }else if(coverage){
-  const base=!snapshot?`候选源 ${day?.source_date??'待核'} · 观察日 ${day?.observation_date??'待核'} 盘中快照未绑定`:mini.textContent;
-  mini.textContent=`${base} · ${coverage}`;
+  const dates=`来源日 ${day?.source_date??'未知'} · 观察日 ${day?.observation_date??'未知'}`;
+  const base=!snapshot?'盘中快照未绑定':mini.textContent;
+  mini.textContent=`${dates}\n${base}\n${coverage}`;
  }else if(!snapshot&&day){
-  mini.textContent=`已发布 ${day.source_date} 候选资料 · 观察日 ${day.observation_date} 盘中快照覆盖待核`;
+  mini.textContent=`来源日 ${day.source_date} · 观察日 ${day.observation_date}\n已发布候选资料 · 盘中快照覆盖待核`;
  }
 }
 const renderPhase=(...args)=>{originalRenderPhase(...args);renderObservationMini(args[1])};
@@ -598,10 +599,10 @@ const dailyPlanLabels={
 };
 const dailyPlanStates={
  DONE:'已绑定完成',PARTIAL:'部分已绑定',SCHEDULED:'按计划等待',
- WAITING_INPUT:'等待同日输入',FAILED:'执行失败',CANNOT_CONFIRM:'同日回执缺失',
+ WAITING_INPUT:'等待同日输入',FAILED:'执行失败',CANNOT_CONFIRM:'回执待核',
  DEFERRED_USER:'用户已暂缓',RECOVERY:'恢复处理中',RUNNING:'进行中',NOT_DUE:'未到时',
 };
-async function renderDailyPlan(date,pin,token){
+async function renderDailyPlan(date,pin,token,observationDate){
  const panel=$('schedulePanel');
  if(!panel||!/^\d{4}-\d{2}-\d{2}$/.test(date??''))return;
  const existing=$('boundDailyPlan');
@@ -609,14 +610,17 @@ async function renderDailyPlan(date,pin,token){
  const section=document.createElement('section');
  section.id='boundDailyPlan';
  const heading=document.createElement('h3');
- heading.textContent=`源日 ${date} 全天任务回执`;
+ heading.textContent=`源日 ${date} 全天计划与回执`;
+ const context=document.createElement('p');
+ context.textContent=`计划来源日 ${date} · 当前观察日 ${observationDate??'未知'}；回执按源日及已绑定发布件读取`;
+ context.style.cssText='margin:.25rem 0;color:#65758b;font-size:.9em;';
  const list=document.createElement('ol');
  list.setAttribute('aria-label',heading.textContent);
  list.style.cssText='display:grid;gap:.45rem;padding-left:1.5rem;margin:1rem 0;';
  const status=document.createElement('li');
  status.textContent=`${date} 正在读取任务回执`;
  list.append(status);
- section.append(heading,list);
+ section.append(heading,context,list);
  panel.insertBefore(section,$('fullTimetable'));
  try{
   const query=new URLSearchParams({date});
@@ -637,7 +641,7 @@ async function renderDailyPlan(date,pin,token){
    const item=document.createElement('li');
    const state=dailyPlanStates[row.status]??'回执状态待核';
    const count=Number.isSafeInteger(row.publication_bound_window_count)&&Number.isSafeInteger(row.planned_window_count)
-    ?` · 已绑定 ${row.publication_bound_window_count}/${row.planned_window_count} 窗`:'';
+    ?` · 当前发布绑定 ${row.publication_bound_window_count}/${row.planned_window_count} 窗`:'';
    item.textContent=`${dailyPlanLabels[row.slot_id]} · ${state}${count}`;
    return item;
   }));
@@ -687,7 +691,7 @@ async function loadDay(onListBound,retainedView){
   try{contract=await readWorkflow(next)}catch{/* No workflow for this date. */}
   if(token!==loadToken)return;
   day=next;timeContract=contract;renderContext(timeContract,null);
-  if(!preview)void renderDailyPlan(day.source_date,day.composite_publication_id,token);
+  if(!preview)void renderDailyPlan(day.source_date,day.composite_publication_id,token,day.observation_date);
   if(retainedView&&sameResearchDay(retainedView,day)){
    group=retainedView.group;page=retainedView.page;
    $('query').value=retainedView.query;$('scope').value=retainedView.scope;

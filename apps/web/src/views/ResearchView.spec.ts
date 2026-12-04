@@ -85,6 +85,7 @@ describe("ResearchView (research lane)", () => {
       .toBe("NOT_MATERIALIZED · EXACT_CARD_PRODUCT_MISSING");
     expect(screen.getByText("待核").getAttribute("title"))
       .toBe("CANNOT_CONFIRM · STOCK_MASTER_UNBOUND");
+    expect(screen.getByText("所选日早盘新闻文章 0 条")).toBeTruthy();
   });
 
   it("ends the exact-day loading state when the primary lane stalls", async () => {
