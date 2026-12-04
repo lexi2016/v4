@@ -7,9 +7,13 @@ import re
 import socket
 import struct
 import subprocess
-from time import monotonic, time
+from time import monotonic, sleep, time
 
 from research.qgqm_act124 import qgqm_v1_2_runtime_sop_runner as sop
+
+
+_MAX_QUORUM_ROUNDS = 3
+_QUORUM_RETRY_DELAY_SECONDS = 0.2
 
 
 def system_proxy():
@@ -148,11 +152,28 @@ class RoutedTrustedClock:
         prior = self._sample
         if prior is not None and abs((real - prior[0]) - (steady - prior[1])) > 0.05:
             self._sample = None
+            self.last_readings = ()
             raise sop.GateError("LOCAL_WALL_CLOCK_STEP")
         if prior is None or steady - prior[1] >= 30:
-            self.last_readings = sop.clock_health(query=lambda host: query_via_proxy(host, self._proxy))
-            if abs((time() - real) - (monotonic() - steady)) > 0.05:
-                self._sample = None
-                raise sop.GateError("LOCAL_WALL_CLOCK_STEP")
+            self._sample = None
+            self.last_readings = ()
+            for attempt in range(_MAX_QUORUM_ROUNDS):
+                _require_stable_wall(real, steady)
+                try:
+                    readings = sop.clock_health(query=lambda host: query_via_proxy(host, self._proxy))
+                except sop.GateError as exc:
+                    if exc.args != ("NTP_QUORUM_UNAVAILABLE",) or attempt == _MAX_QUORUM_ROUNDS - 1:
+                        raise
+                else:
+                    break
+                finally:
+                    _require_stable_wall(real, steady)
+                sleep(_QUORUM_RETRY_DELAY_SECONDS)
+            self.last_readings = readings
             self._sample = time(), monotonic()
         return datetime.now(sop.SHANGHAI)
+
+
+def _require_stable_wall(real, steady):
+    if abs((time() - real) - (monotonic() - steady)) > 0.05:
+        raise sop.GateError("LOCAL_WALL_CLOCK_STEP")

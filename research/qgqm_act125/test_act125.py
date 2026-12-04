@@ -109,6 +109,71 @@ class InputContractTests(TestCase):
             times._parse_ntp(recv, tx, "time.apple.com", 1234, 1234.75, 0.5)
 
 
+class QuorumRetryTests(TestCase):
+    def test_two_missing_quorums_then_fresh_full_success(self):
+        fresh = (
+            live.sop.NtpReading("time.apple.com", 0.07, 0.12, 0.0001),
+            live.sop.NtpReading("time.cloudflare.com", 0.08, 0.13, 0.0001),
+        )
+        rounds = [live.GateError("NTP_QUORUM_UNAVAILABLE"), live.GateError("NTP_QUORUM_UNAVAILABLE"), fresh]
+        with (patch.object(times, "system_proxy", return_value=("localhost", 1080)),
+              patch.object(times.sop, "clock_health", side_effect=rounds) as quorum,
+              patch.object(times, "sleep") as delay):
+            clock = times.RoutedTrustedClock()
+            clock()
+            self.assertEqual(clock.last_readings, fresh)
+            self.assertIsNotNone(clock._sample)
+            self.assertEqual(quorum.call_count, 3)
+            self.assertEqual(delay.call_count, 2)
+
+    def test_anomalous_reply_or_drift_fails_without_retry(self):
+        for error in ("NTP_RECEIVED_ANOMALOUS_REPLY:time.apple.com", "NTP_DRIFT_OR_UNCERTAINTY:time.apple.com"):
+            with (self.subTest(error=error),
+                  patch.object(times, "system_proxy", return_value=("localhost", 1080)),
+                  patch.object(times.sop, "clock_health", side_effect=live.GateError(error)) as quorum,
+                  patch.object(times, "sleep") as delay):
+                clock = times.RoutedTrustedClock()
+                with self.assertRaisesRegex(live.GateError, error):
+                    clock()
+                quorum.assert_called_once()
+                delay.assert_not_called()
+                self.assertEqual(clock.last_readings, ())
+                self.assertIsNone(clock._sample)
+
+    def test_wall_step_between_attempts_prevents_the_next_quorum_round(self):
+        stepped = False
+        time_source = times.time
+
+        def step(_):
+            nonlocal stepped
+            stepped = True
+
+        with (patch.object(times, "system_proxy", return_value=("localhost", 1080)),
+              patch.object(times.sop, "clock_health", side_effect=live.GateError("NTP_QUORUM_UNAVAILABLE")) as quorum,
+              patch.object(times, "time", side_effect=lambda: time_source() + (10 if stepped else 0)),
+              patch.object(times, "sleep", side_effect=step)):
+            clock = times.RoutedTrustedClock()
+            with self.assertRaisesRegex(live.GateError, "LOCAL_WALL_CLOCK_STEP"):
+                clock()
+            quorum.assert_called_once()
+            self.assertIsNone(clock._sample)
+
+    def test_quorum_exhaustion_invalidates_expired_sample(self):
+        failure = live.GateError("NTP_QUORUM_UNAVAILABLE")
+        with (patch.object(times, "system_proxy", return_value=("localhost", 1080)),
+              patch.object(times.sop, "clock_health", side_effect=failure) as quorum,
+              patch.object(times, "sleep") as delay):
+            clock = times.RoutedTrustedClock()
+            clock._sample = (times.time() - 60, times.monotonic() - 60)
+            clock.last_readings = (live.sop.NtpReading("time.apple.com", 0.01, 0.1, 0.0001),)
+            with self.assertRaisesRegex(live.GateError, "NTP_QUORUM_UNAVAILABLE"):
+                clock()
+            self.assertIsNone(clock._sample)
+            self.assertEqual(clock.last_readings, ())
+            self.assertEqual(quorum.call_count, 3)
+            self.assertEqual(delay.call_count, 2)
+
+
 class TransactionTests(TestCase):
     def _transaction_args(self, fixture):
         trust = live.Trust(fixture.signer_id, fixture.trusted, None, fixture.source_key,
