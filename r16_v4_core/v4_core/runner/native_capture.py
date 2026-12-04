@@ -278,16 +278,15 @@ def submit_a_workbench_completion(
 ) -> dict:
     """Hand off an original owner's completed close export without admitting or scheduling it."""
     from v4_core.runner.native_workbench import read_workbench_publication_inputs
-    from v4_core.runner.plan import CLAIM_WINDOW
     from v4_core.runner.workbench_authority import MANAGED_SCHEMA, HistoricalNonpositivePrices, read_authority_prefix
 
     day = trade_date(day)
     roles = frozenset({WORKBENCH_ROLE})
     require_capture_config(cfg, day, roles=roles)
-    retry_end = timestamp(f"{day}T16:10:00+08:00", day) + CLAIM_WINDOW
+    retry_start = timestamp(f"{day}T16:10:00+08:00", day)
     completed = timestamp(completed_at.isoformat(), day)
     now = timestamp(clock().isoformat(), day)
-    if not retry_end <= completed <= now:
+    if not retry_start <= completed <= now:
         raise ValueError("A_WORKBENCH_COMPLETION_OUTSIDE_RECOVERY_WINDOW")
     if (not isinstance(managed_export, dict) or managed_export.get("schema") != MANAGED_SCHEMA
             or not isinstance(calendar, SessionCalendar)):

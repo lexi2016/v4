@@ -611,7 +611,7 @@ def test_owner_completion_declines_unbound_exports(capture_home, pinned_calendar
         ref = next(iter(authority["members"].values()))
         (folder / (ref["sha256"] + ".json")).unlink()
     if fault == "previous_window":
-        completed = _at(DAY, "16:11:59")
+        completed = _at(DAY, "16:09:59")
     if fault == "next_date":
         run.now = _at(TARGET, "00:01:00")
     if fault == "future_completion":
