@@ -34,6 +34,7 @@ STAGING_SCHEMA = "v4.native_capture_staging.v1"
 REAL_CAPTURE = "REAL_OBSERVATION"
 ZSXQ_CAPTURE_OWNER = "v4_core.native_zsxq_capture"
 FUTU_STAGE_CAPTURE_OWNER = "v4_core.native_futu_stage_snapshot"
+A_WORKBENCH_COMPLETION_OWNER = "v4_core.a_workbench_owner_completion"
 PLATES = ("HK.GangGuTong", "HK.LIST1922")
 CLOSE_CUTOFF = time(16, 10)
 CLOSING_SESSION_START = time(16, 0)
@@ -240,6 +241,8 @@ def _staged(folder: Path, pin: str, day: str, before: datetime, allowed: frozens
             or not safe_record(index) or not isinstance(owner, str) or not OWNER.fullmatch(owner)
             or not isinstance(refs, dict) or not refs or not set(refs) <= allowed):
         raise ValueError("CAPTURE_STAGING_CONTRACT_INVALID")
+    if owner == A_WORKBENCH_COMPLETION_OWNER and set(refs) != {WORKBENCH_ROLE}:
+        raise ValueError("A_WORKBENCH_COMPLETION_INDEX_ROLE_UNBOUND")
     members, evidence, size = {}, {}, 0
     for role, ref in refs.items():
         if role_filter is not None and role not in role_filter:
@@ -251,6 +254,14 @@ def _staged(folder: Path, pin: str, day: str, before: datetime, allowed: frozens
         if size > PACKAGE_LIMIT:
             raise ValueError("CAPTURE_PACKAGE_TOO_LARGE")
         evidence[role] = {**_member(raw, day, role, before), "sha256": ref["sha256"], "capture_owner": owner}
+        if owner == A_WORKBENCH_COMPLETION_OWNER:
+            value = _object(raw)
+            authority = value.get("authority_panel") or {}
+            top200 = (value.get("source_refs") or {}).get("top200_owner") or {}
+            expected = {"completed_at": value["observed_at"], "generation": authority.get("generation"),
+                        "authority_sha256": authority.get("sha256"), "owner_top200_sha256": top200.get("sha256")}
+            if index.get("owner_completion") != expected:
+                raise ValueError("A_WORKBENCH_COMPLETION_INDEX_IDENTITY_UNBOUND")
         age_floor = earliest
         # The provider completes after the current window cutoff and prepares the next slot.
         if age_floor is not None and owner == ZSXQ_CAPTURE_OWNER and role.startswith("research/"):
@@ -259,6 +270,105 @@ def _staged(folder: Path, pin: str, day: str, before: datetime, allowed: frozens
             raise ValueError("CAPTURE_MEMBER_PRECEDES_WINDOW")
         members[role] = raw
     return members, evidence
+
+
+def submit_a_workbench_completion(
+    cfg: V4Config, day: str, managed_export: dict, *, top200_raw: bytes,
+    completed_at: datetime, calendar: SessionCalendar, clock=_now,
+) -> dict:
+    """Hand off an original owner's completed close export without admitting or scheduling it."""
+    from v4_core.runner.native_workbench import read_workbench_publication_inputs
+    from v4_core.runner.plan import CLAIM_WINDOW
+    from v4_core.runner.workbench_authority import MANAGED_SCHEMA, HistoricalNonpositivePrices, read_authority_prefix
+
+    day = trade_date(day)
+    roles = frozenset({WORKBENCH_ROLE})
+    require_capture_config(cfg, day, roles=roles)
+    retry_end = timestamp(f"{day}T16:10:00+08:00", day) + CLAIM_WINDOW
+    completed = timestamp(completed_at.isoformat(), day)
+    now = timestamp(clock().isoformat(), day)
+    if not retry_end <= completed <= now:
+        raise ValueError("A_WORKBENCH_COMPLETION_OUTSIDE_RECOVERY_WINDOW")
+    if (not isinstance(managed_export, dict) or managed_export.get("schema") != MANAGED_SCHEMA
+            or not isinstance(calendar, SessionCalendar)):
+        raise ValueError("A_WORKBENCH_COMPLETION_MANAGED_EXPORT_REQUIRED")
+    if (not isinstance(top200_raw, bytes) or not 0 < len(top200_raw) <= 16 * 1024 * 1024
+            or not safe_record(managed_export) or managed_export.get("fixture", False) is not False):
+        raise ValueError("A_WORKBENCH_COMPLETION_SOURCE_INVALID")
+
+    member = {**managed_export, "trade_date": day, "role": WORKBENCH_ROLE, "capture_mode": REAL_CAPTURE,
+              "observed_at": completed.isoformat(), **SAFE}
+    validate_capture_member(member, day, WORKBENCH_ROLE, now)
+    validated, coverage, _, authority, _ = read_workbench_publication_inputs(
+        cfg.data_dir, day, member, calendar=calendar,
+    )
+    _, refs, _, _, _, ranked, *_ = validated
+    top_ref = refs.get("top200_owner") or {}
+    top_digest = sha256(top200_raw).hexdigest()
+    top = _object(top200_raw)
+    if (top_ref.get("sha256") != top_digest or not safe_record(top) or top.get("RESEARCH_ONLY") is not True
+            or top.get("schema") != "V4_A_SHARE_TOP200_V1" or top.get("status") != "PARTIAL_DESCRIPTIVE"
+            or top.get("data_date") != day.replace("-", "") or top.get("source_generation") != authority["generation"]
+            or top.get("input_sha256") != authority["input_sha256"]
+            or not isinstance(top.get("numeric_manifest"), dict)
+            or top["numeric_manifest"].get("sha256") != authority["numeric_manifest_sha256"]
+            or top.get("top200_count") != 200 or not isinstance(top.get("top200"), list)
+            or len(top["top200"]) != 200 or len(ranked) != 200
+            or any(not isinstance(row, dict) or type(row.get("rank")) is not int or row["rank"] != position
+                   or row.get("symbol") != ranked[position - 1]["symbol"]
+                   for position, row in enumerate(top["top200"], 1))):
+        raise ValueError("A_WORKBENCH_COMPLETION_TOP200_UNBOUND")
+    if not set(authority["members"]) <= coverage["symbols"].keys():
+        raise ValueError("A_WORKBENCH_COMPLETION_PREFIX_SCOPE_UNBOUND")
+    for symbol in authority["members"]:
+        try:
+            read_authority_prefix(cfg.data_dir, day, authority, symbol)
+        except HistoricalNonpositivePrices:
+            # The verified same-day close survives as a quote. The renderer withholds indicators.
+            continue
+
+    raw = json_bytes(member)
+    if len(raw) > MEMBER_LIMIT:
+        raise ValueError("A_WORKBENCH_COMPLETION_MEMBER_TOO_LARGE")
+    source_sha = sha256(raw).hexdigest()
+    completion = {"completed_at": completed.isoformat(), "generation": authority["generation"],
+                  "authority_sha256": member["authority_panel"]["sha256"], "owner_top200_sha256": top_digest}
+    index_raw = json_bytes({"schema": STAGING_SCHEMA, "trade_date": day, "capture_mode": REAL_CAPTURE,
+                            "capture_owner": A_WORKBENCH_COMPLETION_OWNER, "owner_completion": completion,
+                            "sources": {WORKBENCH_ROLE: {"path": f"{source_sha}.json", "sha256": source_sha}}, **SAFE})
+    pin = sha256(index_raw).hexdigest()
+    staged = cfg.data_dir / "native_inputs" / day / "staged"
+    if staged.resolve() != staged:
+        raise ValueError("A_WORKBENCH_COMPLETION_STAGING_ESCAPES_HOME")
+    assert_disk_space(cfg.base_dir, cfg.min_free_gib)
+    with writer_lease(staged, cfg.logs_dir, f"native-a-workbench-completion-{day}") as lease:
+        for checked, path in enumerate(staged.iterdir(), 1):
+            if checked > 512:
+                raise ValueError("WORKBENCH_RECOVERY_STAGING_SEARCH_LIMIT")
+            digest = path.stem
+            if path.suffix != ".json" or not SHA256.fullmatch(digest):
+                continue
+            entry = path.lstat()
+            if not stat.S_ISREG(entry.st_mode) or entry.st_size > 64 * 1024:
+                continue
+            try:
+                current = _object(_read_local(staged, path.name, digest))
+            except (OSError, ValueError):
+                continue
+            if current.get("capture_owner") == A_WORKBENCH_COMPLETION_OWNER and digest != pin:
+                raise ValueError("A_WORKBENCH_COMPLETION_ALREADY_SUBMITTED")
+        result = {"status": "STAGED", "stage_manifest_sha256": pin, "source_sha256": source_sha,
+                  "owner_completion": completion, **SAFE}
+        if (staged / f"{pin}.json").exists():
+            _staged(staged, pin, day, now, roles)
+            return {**result, "status": "ALREADY_STAGED"}
+        target = staged / f"{source_sha}.json"
+        if target.exists():
+            _read_local(staged, target.name, source_sha)
+        else:
+            publish_bytes(target, raw, lease=lease, expected=None)
+        publish_bytes(staged / f"{pin}.json", index_raw, lease=lease, expected=None)
+    return result
 
 
 def futu_stage_socket_allowed() -> bool:

@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 
+from v4_core.api.manager_saved import SAVED_SHA, select_archived_manager
 from v4_core.api.workflows import manager_envelope, stock_symbol, workflow_reads
 from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.contracts.http_v1 import review_v1
@@ -181,6 +182,12 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             raise HTTPException(422, "date must be a real calendar date in YYYYMMDD format")
         if manager_run_id is not None and date is None:
             raise HTTPException(422, "MANAGER_BOOTSTRAP_EXACT_DATE_REQUIRED")
+        if native and manager_run_id is not None:
+            saved = select_archived_manager(publication_index, date, None, manager_run_id or None,
+                                            publication_id)
+            if saved is not None:
+                return {"ok": True, "dates": [date], "default_date": date, "selected_date": date,
+                        "publication_id": SAVED_SHA, "source_scope": "VERIFIED_HISTORICAL_MANAGER"}
         timezone = "Asia/Shanghai"
         today = shanghai_request_date().strftime("%Y%m%d")
         days: dict[str, set[str]] = {key: set() for key in ("run", "market", "stage", "pool", "review", "research")}
@@ -191,7 +198,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
                 snapshot = manifests.resolve(publication_id) if publication_id is not None else manifests.active()
                 if snapshot is None:
                     raise PublicationUnavailable("NATIVE_COMPOSITE_HEAD_UNAVAILABLE")
-                if manager_run_id is not None:
+                if manager_run_id:
                     chosen = snapshot_for_manager_run(publication_index.native, snapshot, request_day(date),
                                                       manager_run_id, exact=publication_id is not None)
                     if chosen is None:

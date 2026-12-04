@@ -399,9 +399,7 @@ describe("V4 legacy-compatible stage workbench", () => {
 
     const entry = await screen.findByRole("button", { name: "研究复盘" });
     expect(entry.classList.contains("entry-nav-link")).toBe(true);
-    const original = screen.getByRole("link", { name: "原版 Vibe · 8910" });
-    expect(original.getAttribute("href")).toBe("http://127.0.0.1:8910/a-share/review");
-    expect(original.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(screen.queryByRole("link", { name: /8910/ })).toBeNull();
   });
 
   it("opens the research desk on the selected exact date without an implicit latest request", async () => {
@@ -1935,8 +1933,7 @@ describe("V4 legacy-compatible stage workbench", () => {
   });
 });
 
-// 0915 policy: original 8910 stays independent; V4 navigation is not a replacement.
-describe("r3 preserved Vibe and explicit review focus", () => {
+describe("exact navigation day and review focus", () => {
   afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
   function install(date = "20260915", explicit = false) {
     window.history.replaceState({}, "", explicit ? `/?date=${date}` : "/");
@@ -1954,9 +1951,7 @@ describe("r3 preserved Vibe and explicit review focus", () => {
     await waitFor(() => expect((screen.getByLabelText("交易日（日历选择）") as HTMLInputElement).value).toBe("2026-09-15"));
     expect(screen.getByRole("heading", {level: 1}).textContent).toBe("V4 阶段选股");
     expect(document.body.textContent).not.toContain("8872");
-    const link = screen.getByRole("link", {name: "原版 Vibe · 8910"});
-    expect(link.getAttribute("href")).toBe("http://127.0.0.1:8910/a-share/review");
-    expect(link.getAttribute("target")).toBe("_blank");
+    expect(screen.queryByRole("link", { name: /8910/ })).toBeNull();
     expect(vi.mocked(fetch).mock.calls.every(([url]) => !String(url).includes(":8910"))).toBe(true);
   });
 

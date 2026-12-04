@@ -114,7 +114,6 @@ const {
   aTop200Active,
   reviewFocus,
   reviewTitle,
-  runtimeLabel,
   frontendIdentity,
   refreshFrontend,
   closeReviewLoading,
@@ -260,8 +259,10 @@ const aEmptyStateDetails = computed(() => {
         <h1>V4 阶段选股</h1>
         <p>阶段选股只读取同一 date + stage 的 A股与港股通阶段工作台；只读观察，不打开 BUY gate，不接交易接口，不生成 live order。</p>
       </div>
-      <span class="runtime-badge">{{ runtimeLabel }}</span>
-      <span class="runtime-badge" role="status">{{ frontendIdentity.message }} <button v-if="frontendIdentity.status === 'MISMATCH'" type="button" @click="refreshFrontend">刷新前端</button></span>
+      <span class="runtime-badge" role="status" :title="frontendIdentity.manifestSha || undefined" data-testid="frontend-release">
+        {{ frontendIdentity.message }}
+        <button v-if="frontendIdentity.status === 'MISMATCH'" type="button" @click="refreshFrontend">刷新前端</button>
+      </span>
     </header>
 
     <section class="control-panel" aria-label="页面控制">
@@ -312,7 +313,6 @@ const aEmptyStateDetails = computed(() => {
       <button :class="{ active: taskStatusActive }" type="button" @click="openTaskStatus()">任务状态</button>
       <button :class="{ active: closeReviewActive && reviewFocus === 'A' }" :aria-pressed="closeReviewActive && reviewFocus === 'A'" type="button" @click="loadCloseReview('A')">A股复盘</button>
       <button class="entry-nav-link" :class="{ active: closeReviewActive && reviewFocus === 'research' }" :aria-pressed="closeReviewActive && reviewFocus === 'research'" type="button" @click="loadCloseReview('research')">研究复盘</button>
-      <a class="entry-nav-link" href="http://127.0.0.1:8910/a-share/review" target="_blank" rel="noopener noreferrer">原版 Vibe · 8910</a>
     </nav>
     <p v-if="navigationStatus" class="navigation-status" role="status">{{ navigationStatus }}</p>
 

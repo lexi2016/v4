@@ -75,13 +75,7 @@ const closeReviewActive = ref(false);
 const aTop200Active = ref(false);
 const reviewFocus = ref<"A" | "HK" | "research">("HK");
 const reviewTitle = computed(() => ({ A: "A股复盘", HK: "16:10 港股通模型选股收盘复盘", research: "研究复盘" })[reviewFocus.value]);
-const runtimeLabel = computed(() => {
-  const identity = dateData.value.runtime_identity;
-  return identity?.status === "MANIFEST_EXECUTION_FILES_VERIFIED"
-    ? `V4 · ${identity.release_id} · manifest/执行文件已核验`
-    : "V4 · 运行版本 CANNOT_CONFIRM";
-});
-const frontendIdentity = ref({status:'CANNOT_CONFIRM',message:'前端构建身份待确认'});
+const frontendIdentity = ref(frontendBuildIdentity(loadedFrontendScript, null));
 async function loadFrontendIdentity() {
   try {
     const response=await fetch('/api/v4/runtime-graph/frontend-build',{cache:'no-store'});
@@ -1070,7 +1064,6 @@ onBeforeUnmount(() => {
     aTop200Active,
     reviewFocus,
     reviewTitle,
-    runtimeLabel,
     frontendIdentity,
     refreshFrontend,
     closeReviewLoading,

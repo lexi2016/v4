@@ -21,7 +21,9 @@ from v4_core.contracts.workflows import SAFE
 from v4_core.read_models import perfect_pattern
 from v4_core.runner import a_daily_verified_backfill, native_workbench
 from v4_core.runner.a_daily_verified_backfill import BACKFILL_ROLE, backfill_source_reference
-from v4_core.runner.native_capture import collect_native_inputs, collect_window_inputs, window_staged_pin
+from v4_core.runner.native_capture import (
+    collect_native_inputs, collect_window_inputs, submit_a_workbench_completion, window_staged_pin,
+)
 from v4_core.runner.native_workbench import materialize_workbench
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workbench_authority import (
@@ -541,6 +543,83 @@ def test_late_managed_workbench_runs_once_as_recovery(capture_home, pinned_calen
     assert committed is not None and committed.refs == tuple(attempt["refs"])
     run.tick("17:36:24")
     assert len(run.ledger.read(DAY)["events"][task]["attempts"]) == 1
+
+
+def _owner_completion_source(run, calendar, monkeypatch, *, wrong_top_generation=False):
+    source, authority, _ = _managed_source(run, monkeypatch, time="17:36:20", official_source=True)
+    source["source_timestamp"] = authority["source_timestamp"]
+    validated = native_workbench.validate_workbench_input(source, DAY, calendar=calendar)
+    ranking = [{"rank": index, "symbol": row["symbol"]} for index, row in enumerate(validated[5], 1)]
+    raw = json_bytes({"schema": "V4_A_SHARE_TOP200_V1", "status": "PARTIAL_DESCRIPTIVE",
+                      "data_date": DAY.replace("-", ""),
+                      "source_generation": "c" * 64 if wrong_top_generation else authority["generation"],
+                      "input_sha256": authority["input_sha256"],
+                      "numeric_manifest": {"sha256": authority["numeric_manifest_sha256"]},
+                      "top200_count": len(ranking), "top200": ranking, "RESEARCH_ONLY": True, **SAFE})
+    digest = sha256(raw).hexdigest()
+    source["source_refs"]["top200_owner"]["sha256"] = digest
+    authority["group_rosters"]["top200"]["source_sha256"] = digest
+    ref, _ = _protected_member(run, authority)
+    source["authority_panel"]["sha256"] = ref["sha256"]
+    return source, authority, raw
+
+
+def test_completed_owner_export_runs_recovery_once(capture_home, pinned_calendar, monkeypatch):
+    from v4_core.runner.plan_native_owner import NativePlanOwners
+
+    run = Run(capture_home, pinned_calendar, _at(DAY, "16:12:01"), origin="NATURAL_ADMITTED_OWNER")
+    bindings = NativePlanOwners(run.cfg, calendar=pinned_calendar, clock=lambda: run.now, ledger=run.ledger)
+    run.dispatch.recovery_resolver = bindings.resolve_recovery
+    run.tick("16:12:01")
+    source, authority, top = _owner_completion_source(run, pinned_calendar, monkeypatch)
+    run.now = _at(DAY, "17:36:21")
+    kwargs = dict(top200_raw=top, completed_at=run.now, calendar=pinned_calendar, clock=lambda: run.now)
+    staged = submit_a_workbench_completion(run.cfg, DAY, source, **kwargs)
+    assert staged["status"] == "STAGED"
+    assert staged["owner_completion"]["generation"] == authority["generation"]
+    assert run.owner.publications.read(DAY, "workbench", "daily") is None
+    renewed = submit_a_workbench_completion(run.cfg, DAY, source, **kwargs)
+    assert renewed == {**staged, "status": "ALREADY_STAGED"}
+
+    task = "fixed:1610:a_daily_retry"
+    outcome = run.tick("17:36:22")[f"{DAY}/{task}"]
+    assert outcome["execution_mode"] == "RECOVERY"
+    published = run.owner.publications.read(DAY, "workbench", "daily")
+    assert published["input_sha256"] == staged["source_sha256"]
+    assert published["payload"]["authority_panel"]["generation"] == authority["generation"]
+    run.tick("17:36:23")
+    record = run.ledger.read(DAY)["events"][task]
+    assert len(record["attempts"]) == 1
+    assert record["attempts"][0]["recovery_input"]["staging_pin"] == staged["stage_manifest_sha256"]
+    assert "MISSED" in [item["state"] for item in record["history"]]
+    assert run.ledger.read(DAY)["events"]["fixed:1540:a_daily_primary"]["state"] == "MISSED"
+
+
+@pytest.mark.parametrize("fault", ["wrong_top_generation", "missing_formula", "missing_prefix",
+                                  "previous_window", "next_date", "future_completion"])
+def test_owner_completion_declines_unbound_exports(capture_home, pinned_calendar, monkeypatch, fault):
+    run = Run(capture_home, pinned_calendar, _at(DAY, "17:36:21"), origin="NATURAL_ADMITTED_OWNER")
+    source, authority, top = _owner_completion_source(
+        run, pinned_calendar, monkeypatch, wrong_top_generation=fault == "wrong_top_generation",
+    )
+    completed = run.now
+    if fault == "missing_formula":
+        folder = run.owner.inputs / DAY / "authority" / authority["generation"]
+        (folder / (authority["formula_evaluation_sha256"] + ".json")).unlink()
+    if fault == "missing_prefix":
+        folder = run.owner.inputs / DAY / "authority" / authority["generation"]
+        ref = next(iter(authority["members"].values()))
+        (folder / (ref["sha256"] + ".json")).unlink()
+    if fault == "previous_window":
+        completed = _at(DAY, "16:11:59")
+    if fault == "next_date":
+        run.now = _at(TARGET, "00:01:00")
+    if fault == "future_completion":
+        completed += timedelta(seconds=1)
+    with pytest.raises((OSError, ValueError)):
+        submit_a_workbench_completion(run.cfg, DAY, source, top200_raw=top, completed_at=completed,
+                                      calendar=pinned_calendar, clock=lambda: run.now)
+    assert not list((run.owner.inputs / DAY / "staged").glob("*.json"))
 
 
 @pytest.mark.parametrize("defect", ["legacy_partial", "wrong_market", "future_evidence", "changed_manifest", "wrong_observation",

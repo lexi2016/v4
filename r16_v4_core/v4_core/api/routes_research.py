@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Body, HTTPException, Query
 from starlette.responses import JSONResponse, Response
 
+from v4_core.api.manager_saved import archived_manager_response, select_archived_manager
 from v4_core.api.mapping_catalog import native_mapping_catalog
 from v4_core.api.wechat_stage_a import STAGE_A_SLOT, open_stage_a_archive
 from v4_core.api.workflows import manager_envelope, stock_symbol, workflow_reads
@@ -463,6 +464,11 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         publication_id: str | None = None,
     ):
         if native:
+            saved = select_archived_manager(publication_index, request_day(date).replace("-", ""),
+                                            phase, run_id, publication_id)
+            if saved is not None:
+                return archived_manager_response(saved, lane=lane.upper() if lane else None,
+                                                 offset=offset, limit=limit, decision=decision, q=q)
             reads = workflow_reads(publication_index, date, publication_id).manager_snapshot(run_id)
             item = reads.manager(run_id=run_id, phase=phase, lane=lane)
             term = q.strip().casefold() if q else ""
@@ -504,6 +510,13 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         if native:
             if lane.upper() not in {"US_MAPPING", "OVERSOLD"}:
                 raise HTTPException(422, "INVALID_MANAGER_RECOMMENDATION_LANE")
+            saved = select_archived_manager(publication_index, request_day(date).replace("-", ""),
+                                            phase, run_id, publication_id)
+            if saved is not None:
+                if view not in (None, "compact") or symbol is not None:
+                    raise HTTPException(409, "HISTORICAL_MANAGER_SELECTION_IDENTITY_UNAVAILABLE")
+                return archived_manager_response(saved, lane=lane.upper(), recommendations=True,
+                                                 offset=offset, limit=limit, decision=decision, q=q)
             reads = workflow_reads(publication_index, date, publication_id).manager_snapshot(run_id)
             item = reads.manager(run_id=run_id, phase=phase)
             group = item["lanes"].get(lane.lower(), {})
@@ -551,6 +564,11 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         if publication_id is not None and date is None:
             raise HTTPException(422, "MANAGER_EXACT_DATE_REQUIRED")
         if native:
+            if date is not None:
+                saved = select_archived_manager(publication_index, request_day(date).replace("-", ""),
+                                                None, None, publication_id)
+                if saved is not None:
+                    return archived_manager_response(saved, history=True)
             item = workflow_reads(publication_index, date, publication_id).manager()
             versions = [
                 {**version, "origin": "NEW", "target_date": item["date"], "recorded_at": version["observed_at"]}

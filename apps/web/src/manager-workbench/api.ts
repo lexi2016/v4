@@ -294,7 +294,7 @@ export function createWorkbenchApi(transport: FetchLike = fetch) {
     async getPublicationPin(date: string, runId: string, signal?: AbortSignal) {
       exactDate(date);
       if (runId) assertRunId(runId);
-      return publicationPin(await loadPublicationCatalog(transport, signal, runId ? { date, runId } : undefined));
+      return publicationPin(await loadPublicationCatalog(transport, signal, { date, runId }));
     },
     async getRecommendations(query: DayQuery, signal?: AbortSignal, pin?: PublicationPin) {
       exactDate(query.date);
