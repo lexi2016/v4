@@ -1,0 +1,22 @@
+{
+  "task": "DIAG_HLC_C2C_V1_STEP0",
+  "state": "SMOKE_PASS_16_30_HOLD_AND_FIX",
+  "base": "f7badf34a179740bec11cbd74bd0e72ccddffc1a",
+  "tested_commit_unchanged_path3": true,
+  "counts": {
+    "official_union": 709,
+    "ETF_excluded": 41,
+    "unverified_class": 668,
+    "hard_pool": 537,
+    "Q5": 5,
+    "Coverage_K": 1.0,
+    "short_disclosed_hard_pool": 484,
+    "short_missing_hard_pool": 53
+  },
+  "offline_tests": 11,
+  "independent_review": "PASS",
+  "formal_T0": null,
+  "FIT": 0,
+  "orders": 0,
+  "step1": "NOT_RUN"
+}

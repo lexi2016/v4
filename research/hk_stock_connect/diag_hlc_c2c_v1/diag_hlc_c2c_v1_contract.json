@@ -1,0 +1,41 @@
+{
+  "rule_id": "DIAG_HLC_C2C_V1",
+  "scope": "STEP0_ARCHIVE_ONLY",
+  "base_commit": "f7badf34a179740bec11cbd74bd0e72ccddffc1a",
+  "source_date": "2026-12-04",
+  "bounds": {"window": "SINGLE_FROZEN_DATE", "real_forward_labels": 0, "historical_backtests": 0, "sealed_reads": 0},
+  "clock": {
+    "formal": "16:30 Asia/Hong_Kong",
+    "archive_observation_cutoff": "Maximum first_seen over exact quote, full-day shorts and independently bound SSE/SZSE member rows",
+    "evaluation_asof": "Explicit later time at least as late as all relevant evidence timestamps, including completed validation",
+    "unknown_source_clock": "Formal eligibility fails closed"
+  },
+  "pool": {
+    "D_qualification": "SSE or SZSE same-date verified BUY_SELL",
+    "formal_asset_class": "Verified ordinary equity only",
+    "smoke_asset_class": "Exact archived generic-stock rows admitted under SMOKE_UNVERIFIED_CLASS, explicit ETF excluded",
+    "trading": "TRADED, HKD, finite positive 0 < L <= C <= H; Open not used",
+    "floors_inclusive": {"close_HKD": 1, "turnover_HKD": 10000000}
+  },
+  "factors": {
+    "CLV": "(C-L)/(H-L+1e-9)",
+    "LOG_AMOUNT": "natural log of D HKD turnover",
+    "NEG_SHORT_AMOUNT_SHARE": "negative D hard-pool snapshot short turnover divided by the same-date quote turnover",
+    "short_missing": "Disclosed zero is observed; missing is imputed after applying the sign with the observed cross-sectional median and separately flagged; all missing uses neutral 0 and a flat flagged component",
+    "scaling": "Clip raw factors to their cross-sectional median +/- 3 times raw MAD, then z-score using clipped mean and population standard deviation; flat z=0",
+    "score": "Equal-weight average of all three z scores",
+    "tie": "ascending 5-digit ticker"
+  },
+  "top5": "max five by frozen rank; Q5 is actual count; Coverage_K=Q5/5",
+  "synthetic_forward": {
+    "horizons": [2, 3, 5],
+    "entry": "D+1 official Connect raw close",
+    "exit": "D+1+H official Connect raw close",
+    "net": "raw close-to-close return minus fixed 36.54 bp total research assumption; not a current fee claim",
+    "market_benchmark": "equal-weight full frozen D hard pool, null if any member is unresolved; no reweighting",
+    "selection": "five mature Top5 names for selected mean",
+    "invalidations": "Isolate suspension, unavailable close path and unverified or affected corporate action interval; never jump over sessions or use future maturity",
+    "partial_identification": "Lee/Manski are CANNOT_CONFIRM without documented inference support"
+  },
+  "decisions": {"HOLD_AND_FIX": true, "formal_rows": 0, "T0": null, "FIT": 0, "NO_GO": true, "orders": 0}
+}
