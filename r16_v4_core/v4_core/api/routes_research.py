@@ -1017,11 +1017,11 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
             "source_observed_at": record["observed_at"] if record else None,
             "source_executed_at": record.get("executed_at") if record else None,
         }
-        # Resolving the publication already validates the daily DTO. Use its
-        # admitted binding only when it names the same product in this snapshot.
+        # The reader-owned binding selects "day" only after validating the
+        # daily DTO. The projected payload may include hourly-source fields.
         projected = reads.publication.research if record else None
-        archive_binding = projected[0].get("daily_archive_binding") if projected else None
-        if archive_binding and archive_binding["payload_sha256"] == record["publication_id"]:
+        binding = projected[1] if projected else None
+        if binding and binding["slot"] == "day" and binding["payload_sha256"] == record["publication_id"]:
             payload = record["payload"]
             origin = payload.get("execution_origin")
             if origin not in ("AUTO_RETRY", "MANUAL_RECOVERY") and not (
