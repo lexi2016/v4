@@ -55,8 +55,17 @@ def _owner_completion(home, monkeypatch, *, wrong_formula=False, finished="17:36
                     + [{"symbol": "600777.SH", "close": 0, "amount_cny": 0, "price_status": "INVALID"}],
         "official_package": {"sha256": "3" * 64}, "official_input": {"sha256": "4" * 64}, **SAFETY_FLAGS,
     })
-    event_ref = _write_json(products / "events/latest.json", {"data_date": compact, "source_generation": generation,
-                                                              "input_sha256": input_sha, "manifest": numeric, "top200": top_ref})
+    latest_event = products / "events/latest.json"
+    latest_index = products / "index.json"
+    continuation = products / "continuations" / compact / generation / "top200"
+    event = {"data_date": compact, "source_generation": generation, "input_sha256": input_sha, "manifest": numeric}
+    event_ref = _write_json(latest_event, event)
+    index = {"top200": {compact: top_ref}}
+    index_ref = _write_json(latest_index, index)
+    _write_json(continuation / "event.json", event)
+    _write_json(continuation / "index.json", index)
+    _write_json(latest_event, {**event, "score_action": "published after Top200"})
+    _write_json(latest_index, {**index, "score_action": "published after Top200"})
     dated = _write_json(home / owner.OWNER_STATE / "research_panel_daily/receipts" / f"a-{compact}.json", {
         "selector": str(selector), "selector_sha256": selector_ref["sha256"],
         "formula": {"generation_id": generation, "input_sha256": input_sha,
@@ -66,7 +75,8 @@ def _owner_completion(home, monkeypatch, *, wrong_formula=False, finished="17:36
     })
     receipt_fields = ({"source_receipt": dated["path"], "source_receipt_sha256": dated["sha256"],
                        "migration_reuse": True} if reused else {"dated_source_receipt": dated})
-    top_result = {"status": "REUSED", "artifact": top_ref} if reused else {"status": "PUBLISHED_TOP200", "event": event_ref}
+    top_result = ({"status": "REUSED", "artifact": top_ref} if reused else
+                  {"status": "PUBLISHED_TOP200", "event": event_ref, "index": index_ref})
     completion = home / owner.OWNER_STATE / "dispatcher/receipts/live" / compact / "1610" / "a.dispatch-receipt.json"
     _write_json(completion, {"mode": "LIVE", "target_date": compact, "slot": "1610",
                               "finished_at": _at(DAY, finished).isoformat(), "status": "SUCCEEDED",

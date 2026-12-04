@@ -152,13 +152,24 @@ def _original_products(home, day, observation, result):
     if top_result["status"] == "REUSED":
         top_ref = top_result["artifact"]
     else:
-        event = json.loads(_ref(top_result["event"], root / "events/latest.json"))
+        continuation = root / "continuations" / compact / generation / "top200"
+
+        def published_snapshot(ref, pointer, name):
+            _require(ref["path"] == str(pointer), "A_WORKBENCH_OWNER_TOP200_POINTER_UNBOUND")
+            original = continuation / name
+            # Later owner products can advance the shared pointer after Top200.
+            # The owner retained the exact bytes cited by the completion receipt.
+            if original.exists():
+                return json.loads(_raw(original, root=continuation, digest=ref["sha256"]))
+            return json.loads(_ref(ref, pointer))
+
+        event = published_snapshot(top_result["event"], root / "events/latest.json", "event.json")
         _require(event["data_date"] == compact and event["source_generation"] == generation
                  and event["input_sha256"] == input_sha and event["manifest"] == numeric,
                  "A_WORKBENCH_OWNER_NUMERIC_GENERATION_UNBOUND")
         top_ref = event.get("top200")
         if top_ref is None:
-            index = json.loads(_ref(top_result["index"], root / "index.json"))
+            index = published_snapshot(top_result["index"], root / "index.json", "index.json")
             top_ref = index["top200"][compact]
     top_raw = _ref(top_ref, root / "top200" / compact)
     top = json.loads(top_raw)
