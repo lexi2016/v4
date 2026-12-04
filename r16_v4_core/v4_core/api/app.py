@@ -212,13 +212,19 @@ def create_app(
         )
         return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
 
+    # Register the two fixed dashboard paths before the grouped routes.
+    # Their first request then avoids materializing unrelated route contexts.
+    research_router = build_research_router(store, index, native=native, dashboard_router=(
+        app.router if default_ui_compat else None
+    ))
+
     # Four consolidated pure-V4 domain routers (92 kept URLs; pure V4 namespace only; 6 pruned routes excluded)
     app.include_router(build_workbench_router(store, index, native=native, default_ui_compat=default_ui_compat))
     app.include_router(build_top200_router(store, index if default_ui_compat else None))
     app.include_router(build_sse_router(event_bus, store=store, publication_index=index if native else None))
     docs = sop_root or Path(os.environ.get("V4_SOP_ROOT", Path(__file__).resolve().parents[3] / "docs"))
     app.include_router(build_stage_router(store, index, native=native, default_ui_compat=default_ui_compat))
-    app.include_router(build_research_router(store, index, native=native))
+    app.include_router(research_router)
     app.include_router(build_review_router(store, index, native=native, sop_root=docs.resolve(), default_ui_compat=default_ui_compat))
     app.include_router(build_workflow_router(index, store))
 

@@ -134,6 +134,28 @@ def test_hot_research_reads_stay_bound_during_composite_promotion(tmp_path):
             assert client.get(f"{API}/research/{reader}", params={date_key: COMPACT}).json()["publication_id"] == promoted_head
 
 
+def test_direct_research_dashboard_keeps_grouped_http_contract(tmp_path):
+    direct = native_app(tmp_path)
+    direct.state.publication_index.native.publish(
+        DAY, "research", "day", _daily_archive(), input_sha256="b" * 64,
+        observed_at=f"{DAY}T21:40:01+08:00", mode="BACKFILL", run_id="fixture-archive",
+    )
+    grouped = create_app(config=direct.state.config)
+    with TestClient(direct) as direct_client, TestClient(grouped) as grouped_client:
+        for path, name, date_key in (
+            (f"{API}/research/lane", "get_research_lane", "research_date"),
+            (f"{API}/research/day", "get_instruction_day", "archive_date"),
+        ):
+            for date in (COMPACT, "invalid"):
+                actual = direct_client.get(path, params={date_key: date})
+                reference = grouped_client.get(path, params={date_key: date})
+                assert actual.status_code == reference.status_code == (200 if date == COMPACT else 422)
+                assert actual.content == reference.content
+            assert direct_client.post(path).status_code == grouped_client.post(path).status_code == 405
+            assert direct.url_path_for(name) == grouped.url_path_for(name) == path
+            assert direct.openapi()["paths"][path] == grouped.openapi()["paths"][path]
+
+
 def test_research_lane_combines_exact_archive_and_bound_zsxq_without_claiming_authority(tmp_path):
     app = native_app(tmp_path)
     native = app.state.publication_index.native

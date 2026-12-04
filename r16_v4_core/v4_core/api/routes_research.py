@@ -281,8 +281,14 @@ def _clue_observation(row: dict, date: str) -> tuple[str, bool] | None:
     return code, True
 
 
-def build_research_router(store: V4Store, publication_index=None, *, native=False) -> APIRouter:
-    router = APIRouter(prefix="/api/v4", tags=["research-command"])
+def build_research_router(
+    store: V4Store, publication_index=None, *, native=False, dashboard_router: APIRouter | None = None,
+) -> APIRouter:
+    prefix, tags = "/api/v4", ["research-command"]
+    router = APIRouter(prefix=prefix, tags=tags)
+    dashboard = dashboard_router if dashboard_router is not None else router
+    dashboard_prefix = prefix if dashboard_router is not None else ""
+    dashboard_tags = tags if dashboard_router is not None else None
 
     def available_research_dates(snapshot, *, through, hourly=False):
         return sorted({d for key in snapshot.references for d, kind, slot in (key.split("/"),)
@@ -997,7 +1003,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
             "status": "READY",
         }
 
-    @router.get("/research/day")
+    @dashboard.get(f"{dashboard_prefix}/research/day", tags=dashboard_tags)
     def get_instruction_day(archive_date: str | None = Query(default=None), publication_id: str | None = None):
         mode = "EXACT" if archive_date is not None else "LATEST"
         reads = exact_research(archive_date, publication_id)
@@ -1134,7 +1140,7 @@ def build_research_router(store: V4Store, publication_index=None, *, native=Fals
         items = store.query_research_materials(source_type="hourly", limit=20)
         return {"status": "READY" if items else "EMPTY", "items": items}
 
-    @router.get("/research/lane")
+    @dashboard.get(f"{dashboard_prefix}/research/lane", tags=dashboard_tags)
     def get_research_lane(
         research_date: str | None = Query(default=None),
         date: str | None = Query(default=None),
