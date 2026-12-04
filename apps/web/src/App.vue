@@ -167,6 +167,16 @@ const {
   ensureStage,
   onDateInputChange,
 } = useAppShell();
+
+const poolExports = computed(() => {
+  if (!pool.value) return [];
+  const { trade_date: date, publication_id, input_fingerprint, export_markets } = pool.value;
+  if (date !== selectedDate.value || !publication_id || !input_fingerprint || !Array.isArray(export_markets)) return [];
+  return export_markets.filter((market) => market === "A" || market === "HK").map((market) => {
+    const params = new URLSearchParams({ date, market, publication_id, input_fingerprint });
+    return { market, href: "/api/v4/preselection-pools/export?" + params.toString() };
+  });
+});
 type SnapshotReselectionDeclaration = SnapshotReselection & {
   status?: string;
   markets?: { A_SHARE?: SnapshotReselection };
@@ -641,6 +651,11 @@ const aEmptyStateDetails = computed(() => {
 
     <section id="unifiedPreselectPanel" class="panel pool-panel" aria-label="统一预选池">
       <div class="section-heading"><div><span class="eyebrow">D-1 数据</span><h2>D-1 预选池</h2></div><p>{{ pool?.data_status || "等待读取" }}</p></div>
+      <div v-if="!loading && !loadError && poolExports.length" aria-label="D-1 预选池导出">
+        <a v-for="item in poolExports" :key="item.market" :href="item.href">
+          {{ item.market === "A" ? "导出 A 股 CSV" : "导出港股 CSV" }}
+        </a>
+      </div>
       <p v-if="loading" role="status">正在读取 {{ selectedDate }} 的 D-1 预选池。</p>
       <p v-else-if="loadError" role="alert">{{ loadError }}</p>
       <div v-else id="preselectGroups" class="independent-pool-grid">

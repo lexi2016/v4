@@ -139,6 +139,16 @@ def create_app(
     def healthz():
         return {"status": "ok", "mode": "v4_core_single_root", "version": "4.0.0", "port": cfg.api_port}
 
+    if default_ui_compat:
+        @app.api_route("/research-panel", methods=["GET", "HEAD"], include_in_schema=False)
+        @app.api_route("/research-panel/", methods=["GET", "HEAD"], include_in_schema=False)
+        @app.api_route("/research-panel/index.html", methods=["GET", "HEAD"], include_in_schema=False)
+        def research_panel_entry(request: Request):
+            target = "/research-panel/workbench.html"
+            if query := request.url.query:
+                target = f"{target}?{query}"
+            return RedirectResponse(target, status_code=307, headers={"Cache-Control": "no-store"})
+
     @app.get("/research-panel/workbench.html", response_class=HTMLResponse)
     def research_panel_workbench_page(source_date: str | None = None, observation_date: str | None = None):
         panel_page = panel_dir / "workbench.html" if panel_dir else None
