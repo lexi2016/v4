@@ -1,0 +1,28 @@
+{
+  "task": "HK-012B",
+  "date_hkt": "2026-12-04",
+  "work_order_document_id": "1KSEELiy_uOnHny2tADt23isVm4120KVcRVuyCH868zM",
+  "drive_summary_id": "1yl7TB19YfmtAy-9Hl8Escx4PB5tYE41g",
+  "drive_package_id": "19pr3BOqXiIduW_gbqidI_2_7XNrXhKGk",
+  "review": "REVIEWED/PASS",
+  "paper_scan": {
+    "exit_code": 0,
+    "formal_ledger_eligible": true,
+    "p2_coverage": "685/709",
+    "thin_c_coverage": "685/709",
+    "hits": 0,
+    "formal_ledger_rows": 0,
+    "independently_ranked_near_observations": 9,
+    "near_observations_in_ledger": 0
+  },
+  "offline_tests_passed": 19,
+  "independent_read_only_retests_passed": 18,
+  "sample_observation_rows": 2,
+  "sample_formal_rows": 0,
+  "scheduled_natural_acceptance": "NOT_RUN",
+  "source_sha256": "7e105c4e6f4b5ee191b806d40a1ffb4bd053df04c62a38537bd0b248a7e5246e",
+  "test_sha256": "1e694c8043770efd99349e799206737bbf9cc765848e768f08faa77d03f55add",
+  "research_only": true,
+  "production_allowed": false,
+  "orders_sent": false
+}
