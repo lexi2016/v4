@@ -64,3 +64,40 @@ def test_review_subject_count_matches_full_projection_with_duplicate_rows():
     assert expected == 3
     assert report_subject_count(lane) == expected
     assert all("report_subject_eligible" not in row for row in lane["stock_research_daily"])
+
+
+@pytest.mark.parametrize("supplied_binding", ["matching_object", "non_object"])
+def test_research_day_refuses_untrusted_hourly_archive_binding(tmp_path, supplied_binding):
+    from fastapi.testclient import TestClient
+
+    from v4_core.api.app import create_app
+    from v4_core.config import V4Config
+
+    day = "2026-12-03"
+    cfg = V4Config.from_env(tmp_path, api_port=18875, enable_native_workflows=True)
+    store = NativePublications(cfg.data_dir, cfg.logs_dir)
+    invalid = store.publish(
+        day, "research", "day", {"status": "READY", "unvalidated_field": "should remain hidden"},
+        input_sha256="a" * 64, observed_at=f"{day}T18:00:00+08:00", mode="NATURAL", run_id="invalid-day-dto",
+    )
+    binding = (
+        {"slot": "day", "payload_sha256": invalid["publication_id"]}
+        if supplied_binding == "matching_object" else "not a reader-generated binding"
+    )
+    store.publish(
+        day, "research", "1800", {"daily_archive_binding": binding},
+        input_sha256="b" * 64, observed_at=f"{day}T18:00:00+08:00", mode="NATURAL", run_id="hourly",
+    )
+    pin = store.manifests.active().publication_id
+
+    with TestClient(create_app(config=cfg), raise_server_exceptions=False) as client:
+        response = client.get("/api/v4/research/day", params={
+            "archive_date": "20261203", "publication_id": pin,
+        })
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "NOT_MATERIALIZED"
+    assert payload["cannot_confirm"] == ["BOUND_RESEARCH_DAY_ARCHIVE_INVALID"]
+    assert payload["source_publication_id"] == invalid["publication_id"]
+    assert payload["resolved_date"] is None
+    assert "unvalidated_field" not in payload
