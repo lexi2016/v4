@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import file_digest, sha256
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,9 @@ import stat
 
 from v4_core.config import V4Config, assert_disk_space
 from v4_core.contracts.publication import trade_date
-from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SAFE, ZONE, aware_timestamp, timestamp
+from v4_core.contracts.workbench import KIND as WORKBENCH_KIND, SLOT as WORKBENCH_SLOT
+from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SAFE, SHA256, ZONE, aware_timestamp, timestamp
+from v4_core.publications import NativePublications
 from v4_core.runner.native_capture import (
     MEMBER_LIMIT, REAL_CAPTURE, STAGING_SCHEMA, ZSXQ_CAPTURE_OWNER, _object, _read_local,
     role_cutoff, validate_capture_member, window_staged_pin,
@@ -30,6 +33,17 @@ OWNER_MODE = "official_oauth_cli_paginated"
 TOPIC_ID = re.compile(r"[0-9]{5,30}\Z")
 MAX_PAGES_PER_GROUP = 20
 MAX_ROWS = len(GROUPS) * MAX_PAGES_PER_GROUP * 30
+A_SYMBOL = re.compile(r"[0-9]{6}\.(?:SH|SZ|BJ)")
+A_MASTER_SUFFIX = f"/{WORKBENCH_KIND}/{WORKBENCH_SLOT}"
+MAX_MASTER_HISTORY_COMMITS = 512
+_QUALIFIED_CODE = r"[0-9]{6}\.(?:SH|SZ|BJ)"
+_PAIRED_CODE = r"[0-9]{6}(?:\.(?:SH|SZ|BJ))?"
+_CODE_END = r"(?![0-9A-Za-z]|\.[0-9A-Za-z])"
+_BODY_STOCK_CLAIM = re.compile(
+    rf"[（(][ \t]*(?P<parenthesized>{_PAIRED_CODE})[ \t]*[）)]"
+    rf"|[:：][ \t]*(?P<colon>{_PAIRED_CODE}){_CODE_END}"
+    rf"|(?<![0-9A-Za-z])(?P<qualified>{_QUALIFIED_CODE}){_CODE_END}", re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -270,6 +284,102 @@ def _native_rows(rows_list, groups, day, cutoff, observed):
     return output
 
 
+def _publication_file_time(path: Path) -> datetime:
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("ZSXQ_MASTER_PUBLICATION_PATH_UNTRUSTED")
+    return datetime.fromtimestamp(max(info.st_mtime, getattr(info, "st_birthtime", info.st_ctime)), ZONE)
+
+
+def _stock_master_at(publications: NativePublications, day: str, asof: datetime) -> tuple[dict, dict]:
+    """Read names from the committed V4 A-share product available by this window."""
+    manifests = publications.manifests
+    head = manifests.active()
+    if head is None:
+        return {}, {}
+    for snapshot in islice(manifests.history(head), MAX_MASTER_HISTORY_COMMITS):
+        committed = _publication_file_time(manifests.directory / f"{snapshot.publication_id}.json")
+        if committed <= asof:
+            break
+    else:
+        return {}, {}
+    previous = max((key.split("/", 1)[0] for key in snapshot.references
+                    if key.endswith(A_MASTER_SUFFIX) and key.split("/", 1)[0] < day), default=None)
+    for source_date in filter(None, (day, previous)):
+        record = publications.read_pinned(snapshot, source_date, WORKBENCH_KIND, WORKBENCH_SLOT)
+        if record is None:
+            continue
+        payload = record["payload"]
+        refs = payload.get("source_refs", {})
+        master_sha = refs.get("security_master", {}).get("sha256")
+        names = payload.get("security_names")
+        if (payload.get("schema") != "v4.native_workbench_day.v1"
+                or (source_date != day and payload.get("observation_date") != day)
+                or not isinstance(master_sha, str) or not SHA256.fullmatch(master_sha)
+                or not isinstance(names, dict) or not names
+                or any(not A_SYMBOL.fullmatch(code) or not isinstance(name, str) or not name.strip()
+                       for code, name in names.items())):
+            continue
+        publication_id = record["publication_id"]
+        path = publications.root / "publications" / source_date / WORKBENCH_KIND / WORKBENCH_SLOT / f"{publication_id}.json"
+        available = max(committed, _publication_file_time(path),
+                        aware_timestamp(record.get("executed_at") or record["observed_at"]))
+        if available > asof:
+            continue
+        return names, {
+            "market": "A", "source_date": source_date, "publication_id": publication_id,
+            "composite_publication_id": snapshot.publication_id, "security_master_sha256": master_sha,
+            "available_at": available.isoformat(), "security_name_count": len(names),
+            "scope": "V4_COMMITTED_WORKBENCH_A_SHARE_SECURITY_NAMES",
+        }
+    return {}, {}
+
+
+def _stock_evidence(rows: list[dict], names: dict[str, str], master: dict, topics_sha: str) -> tuple[list[dict], dict]:
+    if not names:
+        return rows, {}
+    counts = Counter(names.values())
+    by_name = {name: code if counts[name] == 1 else None for code, name in names.items()}
+    name_lengths = sorted({len(name) for name in by_name}, reverse=True)
+    used_names = {}
+    enriched = []
+    for row in rows:
+        text = row["raw_text"].strip()
+        first_line, newline, remainder = text.partition("\n")
+        title_normalized = re.sub(r"[^\w]+", "", row["title"]).casefold()
+        heading = title_normalized and re.sub(r"[^\w]+", "", first_line).casefold().startswith(title_normalized)
+        body = remainder if newline or heading else text
+        receipts = {}
+        for match in _BODY_STOCK_CLAIM.finditer(body):
+            raw_code = match[match.lastgroup].upper()
+            code = raw_code if "." in raw_code else None
+            start = match.start()
+            matched_name = None
+            if match.lastgroup != "qualified":
+                prefix = body[:start].rstrip(" \t")
+                matched_name = next((prefix[-width:] for width in name_lengths
+                                     if prefix[-width:] in by_name), None)
+                if matched_name is not None:
+                    identity = by_name[matched_name]
+                    if identity is None or raw_code not in (identity, identity.split(".", 1)[0]):
+                        continue
+                    code = identity
+                    start = len(prefix) - len(matched_name)
+            if code in receipts or code not in names:
+                continue
+            excerpt = body[max(0, start - 45): match.end() + 75].strip()
+            proof = {"raw_id": row["raw_id"], "topics_sha256": topics_sha,
+                     "stock_master_publication_id": master["publication_id"], "stock_code": code,
+                     "match": body[start:match.end()], "body_offset": start, "evidence_sentence": excerpt}
+            receipts[code] = {**proof, "status": "VERIFIED", "receipt_sha256": sha256(json_bytes(proof)).hexdigest()}
+            used_names[code] = names[code]
+        enriched.append({
+            **row, "require_verified_body_entity": True, "source_evidence_level": "L2_MEDIUM",
+            "source_confidence": "MEDIUM", "source_entity_receipt": list(receipts.values()),
+        })
+    return enriched, used_names
+
+
 def _next_role(slot: str) -> str | None:
     following = next((item for item in sorted(HOURLY_RESEARCH_SLOTS) if item > slot), None)
     return f"research/{following}" if following is not None else None
@@ -307,13 +417,22 @@ def export_owner(root: Path, day: str, slot: str, now: datetime, *, cfg: V4Confi
     if not converted:
         return {**record, "status": "CANNOT_CONFIRM", "reason": "ZSXQ_OWNER_NO_EXACT_DAY_TOPICS"}
     require_capture_config(cfg, day, roles=frozenset({role}))
+    names, master = _stock_master_at(NativePublications(cfg.data_dir, cfg.logs_dir), day, now)
+    converted, stocks = _stock_evidence(converted, names, master, evidence["owner_topics_sha256"])
+    bound = max(observed, aware_timestamp(master["available_at"])) if master else observed
+    gaps = []
+    if not master:
+        gaps.append("NATIVE_ZSXQ_STOCK_MASTER_NOT_BOUND")
+    elif not stocks:
+        gaps.append("NATIVE_ZSXQ_BODY_STOCK_EVIDENCE_UNAVAILABLE")
     source = {
         "role": role, "trade_date": day, "capture_mode": REAL_CAPTURE, "status": "PARTIAL_WITH_ROWS",
-        "observed_at": observed.isoformat(), "source_timestamp": observed.isoformat(), "source_rows": converted,
-        "stock_master": {}, "pool_rows": [], "upstream_evidence": {
+        "observed_at": bound.isoformat(), "source_timestamp": bound.isoformat(), "source_rows": converted,
+        "stock_master": stocks, "pool_rows": [], "upstream_evidence": {
             **evidence, "export_mode": "OWNER_OUTPUT_REUSE", "exact_day_bounded_rows": len(converted),
+            "stock_master_binding": master or None, "stock_master_projected_count": len(stocks),
         },
-        "cannot_confirm": ["NATIVE_ZSXQ_STOCK_MASTER_NOT_BOUND"], "RESEARCH_ONLY": True, **SAFE,
+        "cannot_confirm": gaps, "RESEARCH_ONLY": True, **SAFE,
     }
     validate_capture_member(source, day, role, now)
     assert_disk_space(cfg.base_dir, cfg.min_free_gib)
@@ -336,7 +455,9 @@ def export_owner(root: Path, day: str, slot: str, now: datetime, *, cfg: V4Confi
                 _read_local(staged, target.name, digest)
             else:
                 publish_bytes(target, content)
-    return {**record, "status": "STAGED_EXISTING_OWNER_CAPTURE", "stage_manifest_sha256": pin, "source_sha256": data_sha}
+    return {**record, "status": "STAGED_EXISTING_OWNER_CAPTURE", "stage_manifest_sha256": pin, "source_sha256": data_sha,
+            "stock_master_binding": master or None, "stock_master_projected_count": len(stocks),
+            "cannot_confirm": gaps}
 
 
 def main():

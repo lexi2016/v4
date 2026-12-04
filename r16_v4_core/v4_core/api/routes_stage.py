@@ -1,9 +1,14 @@
 """Pure V4 Stage Selection & Preselection Pools router (Domain 2: 阶段选股域, 11 routes, strict UI validator parity)."""
 from __future__ import annotations
 
-from typing import Any
+import csv
+import io
+import json
+import sys
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Response
+from pydantic import StringConstraints
 
 from v4_core.api.default_ui import default_ui_pool_payload
 from v4_core.api.workflows import stock_symbol, workflow_reads
@@ -278,7 +283,14 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
             reads = workflow_reads(publication_index, req_date, publication_id)
             result = reads.pools(limit=limit, offset=offset, page=page)
             if result is not None:
-                return default_ui_pool_payload(result) if default_ui_compat else result
+                if default_ui_compat:
+                    payload = default_ui_pool_payload(result)
+                    if result.get("publication_id") and result.get("input_fingerprint"):
+                        payload["export_markets"] = [
+                            market for market in ("A", "HK") if result["market_totals"][market]
+                        ]
+                    return payload
+                return result
         if publication_id is not None or composite:
             raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
         raw_rows = store.get_preselection_pools(req_date)
@@ -415,6 +427,52 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
             "orders_sent": False,
             "write_performed": False,
         }
+
+    if native:
+        @router.get("/preselection-pools/export")
+        def export_preselection_pool(
+            date: str,
+            market: Literal["A", "HK"],
+            publication_id: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")],
+            input_fingerprint: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")],
+            include_coverage: bool = False,
+        ):
+            reads = workflow_reads(publication_index, date, publication_id)
+            payload = reads.pools(limit=sys.maxsize, offset=0, page=1)
+            if not payload or payload.get("input_fingerprint") != input_fingerprint:
+                raise HTTPException(404, "D1_EXPORT_EXACT_SCOPE_UNAVAILABLE")
+            rows = {}
+            for row in payload["unified_rows"]:
+                if row["market"] == market:
+                    rows.setdefault(row["canonical_symbol"], row)
+            if not rows or len(rows) != payload["market_totals"][market]:
+                raise HTTPException(404, "D1_EXPORT_EXACT_MARKET_UNAVAILABLE")
+
+            output = io.StringIO(newline="")
+            writer = csv.writer(output)
+            columns = ("market", "symbol", "display_name", "signal_date", "target_date", "source_pools",
+                       "source_pool_launches", "input_fingerprint", "composite_publication_id", "data_status")
+            coverage = ()
+            if include_coverage:
+                columns += ("unavailable_pools",)
+                coverage = (json.dumps(payload.get("unavailable_pools", {}), ensure_ascii=False, sort_keys=True),)
+            writer.writerow(columns)
+            for symbol, row in rows.items():
+                name = str(row.get("display_name") or "")
+                # A name is data in both the browser and spreadsheet export.
+                if name.lstrip().startswith(("=", "+", "-", "@")) or name.startswith(("\t", "\r", "\n")):
+                    name = "'" + name
+                writer.writerow((
+                    market, symbol, name, row.get("signal_date"), payload["trade_date"],
+                    json.dumps(row["source_pools"], ensure_ascii=False),
+                    json.dumps(row["source_pool_launches"], ensure_ascii=False, sort_keys=True),
+                    input_fingerprint, publication_id, payload["data_status"], *coverage,
+                ))
+            return Response(
+                output.getvalue(), media_type="text/csv",
+                headers={"Content-Disposition": f'attachment; filename="d1-{payload["trade_date"]}-{market}.csv"',
+                         "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            )
 
     @router.get("/workbench/stage")
     def get_workbench_stage(

@@ -527,6 +527,16 @@ def _worker_tree(root: Path, pins: dict) -> None:
         raise ValueError("FUTU_STAGE_WORKER_DEPENDENCY_CLOSURE_MISMATCH")
 
 
+def _require_futu_stage_data_provenance(day: str, stage: str) -> None:
+    # The 032W split installs date/role grants for December 7 independently of
+    # data admission. There is no sealed prior-entitlement roster for either
+    # market, and the 15:00 primary plan reference also remains unbound.
+    if day == "2026-12-07":
+        if stage == "stage/STAGE_1445_1500":
+            raise ValueError("NATIVE_STAGE7_PRIMARY_PLAN_REFERENCE_UNBOUND")
+        raise ValueError("FUTU_STAGE_PREEXISTING_ENTITLEMENT_UNBOUND")
+
+
 def _stage_worker_binding(cfg, request):
     root = Path(__file__).resolve().parents[2]
     seal = os.environ.get("V4_RELEASE_MANIFEST_SHA256", "")
@@ -541,6 +551,7 @@ def _stage_worker_binding(cfg, request):
             or stage not in pinned_capture_roles(root, release, cfg.base_dir).get(day, [])
             or timestamp(request.get("scheduled_for"), day) != role_cutoff(day, stage)):
         raise ValueError("FUTU_STAGE_WORKER_ROLE_UNBOUND")
+    _require_futu_stage_data_provenance(day, stage)
     files = release["files"]
     executable = Path(sys.executable).resolve()
     sandbox = Path("/usr/bin/sandbox-exec")
@@ -1172,6 +1183,27 @@ def window_staged_pin(cfg: V4Config, start: datetime, *, roles: frozenset[str] |
     if len(pins) > 1:
         raise ValueError("CAPTURE_WINDOW_STAGED_SOURCE_AMBIGUOUS")
     return next(iter(pins), None)
+
+
+def post_close_review_staged(cfg: V4Config, close: datetime, asof: datetime) -> tuple[str, str] | None:
+    """Inspect the existing exact review drop without invoking a collector."""
+    from v4_core.runner.workflow_owner import _INGRESS_ROLES
+
+    day = close.date().isoformat()
+    if not close <= asof or asof.date() != close.date():
+        return None
+    role = "review/close"
+    roles = frozenset({role})
+    pin = window_staged_pin(cfg, role_cutoff(day, role), roles=roles)
+    if pin is None:
+        return None
+    folder = cfg.data_dir / "native_inputs" / day / "staged"
+    members, evidence = _staged(folder, pin, day, asof, _INGRESS_ROLES,
+                                role_filter=roles, earliest=close)
+    source = _object(members[role])
+    if timestamp(source["source_timestamp"], day) < close:
+        raise ValueError("POST_CLOSE_REVIEW_SOURCE_PRECEDES_SESSION_CLOSE")
+    return pin, evidence[role]["sha256"]
 
 
 def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *, staged_pin: str | None = None,

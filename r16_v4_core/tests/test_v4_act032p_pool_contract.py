@@ -78,6 +78,25 @@ def test_authoritative_wechat_merges_without_duplicate_and_missing_pools_do_not_
         assert wechat["total_rows"] == 2 and wechat["returned_rows"] == 0
 
 
+def test_declared_d1_source_gaps_keep_unknown_counts_and_verified_video_reason(tmp_path):
+    unavailable = ("a_share_bridge_pool", "a_share_quant_pool", "a_share_trend_pool", "a_share_video_pool")
+    fupan = "a_share_fupan_observation_pool"
+    video_reason = "D1_VIDEO_SECOND_REVIEW_UNAVAILABLE"
+    groups = {
+        fupan: {"market": "A", "rows": [{"symbol": "600000.SH", "name": "样本"}],
+                "status": "PARTIAL_WITH_ROWS", "cannot_confirm": [video_reason]},
+    }
+    connection, _ = _client(tmp_path, groups, unavailable)
+    with connection as client:
+        data = _read(client)
+    assert data["data_status"] == "PARTIAL_WITH_ROWS" and data["market_totals"]["A"] == 1
+    assert set(data["unavailable_pools"]) == set(unavailable)
+    for lane, evidence in data["unavailable_pools"].items():
+        expected = video_reason if lane == MISSING else "D1_LANE_RULE_AUTHORITY_UNAVAILABLE"
+        assert evidence == {"status": "CANNOT_CONFIRM", "row_count": None, "rows": [],
+                            "cannot_confirm": [expected]}
+
+
 def test_authoritative_zero_lane_does_not_demote_ready_result(tmp_path):
     groups = {
         MAIN: {"market": "A", "rows": [{"symbol": "600000.SH", "name": "样本"}], "status": "READY"},

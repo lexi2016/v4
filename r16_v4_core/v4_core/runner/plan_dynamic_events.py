@@ -56,9 +56,11 @@ class CalendarPlanEvents:
     not prove the host slept or supply an OS wake identity.
     """
 
-    def __init__(self, calendar: SessionCalendar, *, wake_receipts: WakeReceipts | None = None):
+    def __init__(self, calendar: SessionCalendar, *, wake_receipts: WakeReceipts | None = None,
+                 dashboard_events: Callable[[str, datetime], SourceEvents] | None = None):
         self.calendar = SessionCalendar.from_bytes(calendar.raw, calendar.sha256)
         self.wake_receipts = wake_receipts
+        self.dashboard_events = dashboard_events
 
     def __call__(self, execution_date: str, now: datetime) -> SourceEvents:
         day, latest = date.fromisoformat(execution_date), beijing_time(now)
@@ -92,5 +94,9 @@ class CalendarPlanEvents:
                         events[event.key] = event
             except (OSError, TypeError, ValueError):
                 gaps.append("HOST_WAKE_SOURCE_UNAVAILABLE")
+        if self.dashboard_events is not None and day == latest.date():
+            dashboard = self.dashboard_events(execution_date, latest)
+            events.update((event.key, event) for event in dashboard.events)
+            gaps.extend(dashboard.cannot_confirm)
         return SourceEvents(tuple(sorted(events.values(), key=lambda row: (row.scheduled_for, row.key))),
                             tuple(sorted(set(gaps))))

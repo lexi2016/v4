@@ -14,6 +14,7 @@ from test_v4_act032p_composite import DAY, NEXT, exact_app, workbench
 from test_v4_act032p_research_review_contract import _publish_manager
 from test_v4_r9_consolidation import KEPT_92_ROUTES
 from v4_core.api.app import create_app
+from v4_core.read_models.review_evidence import hk_close_cache_evidence
 
 
 AS = "/api/v4/research/a-share"
@@ -900,3 +901,33 @@ def test_shell_latest_research_and_wechat_mentions_share_exact_bootstrap_pin(exa
         assert client.get(lane, params={"publication_id": "0" * 64}).status_code == 404
         assert client.get(mentions, params={"publication_id": "0" * 64}).status_code == 404
         assert client.get(mentions, params={"date": COMPACT, "publication_id": pin_a, "cursor": "bad"}).status_code == 422
+
+
+
+def test_hk100_close_evidence_keeps_signal_and_target_separate():
+    day, target = "2026-12-04", "2026-12-07"
+    published = {
+        "market": "HK_CONNECT", "role": "HK_CONNECT_D1_TOP100_0_2", "status": "READY",
+        "source_date": day, "signal_date": day, "target_date": target, "row_count": 100,
+        "available_at": f"{day}T17:33:36+08:00", "cache_sha256": "c" * 64,
+        "source_manifest_sha256": "d" * 64, "source_receipt_sha256": "e" * 64,
+        "research_only": True, "production_allowed": False, "buy_gate_updated": False, "orders_sent": False,
+    }
+    writer = {"publication_id": "a" * 64, "payload": dict(published)}
+    reader = {"publication_id": "b" * 64,
+              "payload": {**published, "writer_publication_id": writer["publication_id"]}}
+
+    def read(requested, kind, slot):
+        if requested == day and kind == "hk":
+            return {"1730": writer, "1800": reader}[slot]
+        return None
+
+    result = hk_close_cache_evidence(day, read)
+    assert (result["row_count"], result["signal_date"], result["target_date"]) == (100, day, target)
+    assert result["writer_publication_id"] == writer["publication_id"]
+    assert hk_close_cache_evidence(target, read) is None
+    reader["payload"]["writer_publication_id"] = "f" * 64
+    assert hk_close_cache_evidence(day, read) is None
+    reader["payload"]["writer_publication_id"] = writer["publication_id"]
+    writer["payload"]["target_date"] = day
+    assert hk_close_cache_evidence(day, read) is None

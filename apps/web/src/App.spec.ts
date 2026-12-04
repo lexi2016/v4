@@ -272,10 +272,11 @@ describe("V4 legacy-compatible stage workbench", () => {
     expect(await screen.findByRole("heading", { level: 1, name: "V4 阶段选股" })).toBeTruthy();
     const dateInput = screen.getByLabelText("交易日（日历选择）");
     expect(dateInput.getAttribute("type")).toBe("date");
+    expect(screen.queryByRole("button", { name: "经理选股工作台" })).toBeNull();
     expect(dateInput.hasAttribute("list")).toBe(false);
     expect(document.querySelector("datalist")).toBeNull();
     expect(screen.getByRole("combobox", { name: "阶段" })).toBeTruthy();
-    for (const name of ["刷新快照", "阶段选股", "D-1 预选池", "研报决策台", "经理选股工作台", "任务状态", "A股复盘"]) {
+    for (const name of ["刷新快照", "阶段选股", "D-1 预选池", "研报决策台", "任务状态", "A股复盘"]) {
       expect(screen.getByRole("button", { name })).toBeTruthy();
     }
     expect(within(screen.getByRole("region", { name: "阶段上下文" })).getAllByRole("button")).toHaveLength(20);
@@ -402,13 +403,68 @@ describe("V4 legacy-compatible stage workbench", () => {
     expect(screen.queryByRole("link", { name: /8910/ })).toBeNull();
   });
 
+  it("binds the HK100 card to the selected publication even across same-day refreshes", async () => {
+    const oldPin = "a".repeat(64);
+    const newPin = "b".repeat(64);
+    let currentPin = oldPin;
+    let oldSignal: AbortSignal | null | undefined;
+    const oldStatus = deferred<ReturnType<typeof jsonResponse>>();
+    function cache(targetDate: string) {
+      return {
+        status: "READY", source_date: "2026-07-30", signal_date: "2026-07-30",
+        target_date: targetDate, row_count: 100, role: "HK_CONNECT_D1_TOP100_0_2",
+        available_at: "2026-07-30T17:33:36+08:00", cache_sha256: "c".repeat(64),
+      };
+    }
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const search = new URL(url, window.location.origin).searchParams;
+      if (url === "/api/v1/runs/date-list") {
+        return jsonResponse({
+          system_date: "20260730", default_date: "20260730", stage_dates: ["20260730"],
+          future_target_dates: [], publication_id: currentPin,
+        });
+      }
+      if (url.startsWith("/api/v4/tasks/status")) {
+        if (search.get("publication_id") === oldPin) {
+          oldSignal = init?.signal;
+          return oldStatus.promise;
+        }
+        return jsonResponse({
+          ...taskStatus, business_date: "2026-07-30", publication_id: newPin,
+          close_products: { hk100: cache("2026-07-31") },
+        });
+      }
+      if (url.startsWith("/api/v4/workbench/stage")) {
+        return jsonResponse({ ...referenceStage, publication_id: search.get("publication_id") });
+      }
+      return jsonResponse({ ...blockedPool, publication_id: currentPin });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(App);
+    await screen.findByText("美图公司");
+
+    currentPin = newPin;
+    await fireEvent.click(screen.getByTestId("go-today"));
+    const close = await screen.findByRole("button", { name: /港股通收盘后缓存/ });
+    expect(close.textContent).toContain("目标 2026-07-31");
+    expect(oldSignal?.aborted).toBe(true);
+
+    oldStatus.resolve(jsonResponse({
+      ...taskStatus, business_date: "2026-07-30", publication_id: oldPin,
+      close_products: { hk100: cache("2026-08-03") },
+    }));
+    await oldStatus.promise;
+    expect(close.textContent).toContain("目标 2026-07-31");
+    expect(fetchMock.mock.calls.some(([url]) => url.includes("tasks/status") && url.includes(newPin))).toBe(true);
+  });
+
   it("opens the research desk on the selected exact date without an implicit latest request", async () => {
     const fetchMock = vi.fn(async (url: string) => {
       if (url === "/api/v1/runs/date-list") {
         return jsonResponse({
           default_date: "20260730",
           stage_dates: ["20260730"],
-          research_dates: ["20260730"],
+          research_dates: ["20260729"],
           future_target_dates: [],
         });
       }
@@ -436,9 +492,10 @@ describe("V4 legacy-compatible stage workbench", () => {
     await fireEvent.click(screen.getByRole("button", { name: "研报决策台" }));
 
     expect(await screen.findByRole("region", { name: "研报决策台" })).toBeTruthy();
-    expect(await screen.findByText("NOT_MATERIALIZED")).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 1, name: "V4 研报决策台" })).toBeTruthy();
+    expect(await screen.findByText("20260730 研报归档未发布")).toBeTruthy();
     expect(screen.getByRole("button", { name: "公众号" }).getAttribute("aria-pressed")).toBe("false");
-    expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane?research_date=20260730");
+    expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane?research_date=20260730", expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(fetchMock.mock.calls.some(([url]) => url === "/api/v4/research/lane")).toBe(false);
   }, 15_000);
 
@@ -1103,7 +1160,7 @@ describe("V4 legacy-compatible stage workbench", () => {
     expect(await screen.findByText("泰格医药")).toBeTruthy();
     const selector = screen.getByRole("region", { name: "A股 D-1 主预选池" });
     expect(within(selector).getByText("A.300347")).toBeTruthy();
-    expect(within(selector).getByText("134")).toBeTruthy();
+    expect(within(selector).getByText("134.0000")).toBeTruthy();
     expect(within(selector).getByText("20260729")).toBeTruthy();
     expect(screen.getByText("完整 19 条")).toBeTruthy();
     expect(screen.getByText("完整 64 条")).toBeTruthy();
@@ -1258,7 +1315,7 @@ describe("V4 legacy-compatible stage workbench", () => {
 
     await screen.findByRole("region", { name: "研报决策台" });
     await waitFor(() => expect((screen.getByLabelText("交易日（日历选择）") as HTMLInputElement).value).toBe("2026-09-17"));
-    expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane?research_date=20260917");
+    expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane?research_date=20260917", expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(new URL(window.location.href).searchParams.get("date")).toBe("20260917");
     const archiveTab = await screen.findByRole("button", { name: "公众号" });
     await fireEvent.click(archiveTab);
@@ -2088,7 +2145,7 @@ describe("weekend research natural-day navigation", () => {
     expect(new URLSearchParams(window.location.search).get("date")).toBe("20260920");
     expect(new URLSearchParams(window.location.search).get("view")).toBe("research");
     expect(new URLSearchParams(window.location.search).get("stage")).toBe(null);
-    expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane?research_date=20260920");
+    expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane?research_date=20260920", expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(fetchMock.mock.calls.some(([url]) => String(url) === poolRequestUrl("20260920"))).toBe(false);
 
     cleanup();
@@ -2098,7 +2155,7 @@ describe("weekend research natural-day navigation", () => {
     await waitFor(() => expect(reloadedInput.value).toBe("2026-09-20"));
     expect(new URLSearchParams(window.location.search).get("date")).toBe("20260920");
     expect(new URLSearchParams(window.location.search).get("view")).toBe("research");
-    expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane?research_date=20260920");
+    expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane?research_date=20260920", expect.objectContaining({ signal: expect.any(AbortSignal) }));
 
     await fireEvent.click(screen.getByRole("button", { name: "阶段选股" }));
     await waitFor(() => expect(reloadedInput.value).toBe("2026-09-18"));
@@ -2220,7 +2277,7 @@ describe("empty research catalogs preserve an explicit URL date", () => {
     const input = await screen.findByLabelText("交易日（日历选择）");
     await waitFor(() => expect((input as HTMLInputElement).value).toBe("2026-09-17"));
     expect(await screen.findByRole("region", { name: "研报决策台" })).toBeTruthy();
-    expect(await screen.findByText("NOT_MATERIALIZED")).toBeTruthy();
+    expect(await screen.findByText("20260917 研报归档未发布")).toBeTruthy();
     expect(new URLSearchParams(window.location.search).get("date")).toBe("20260917");
 
     await fireEvent.click(screen.getByRole("button", { name: "公众号" }));

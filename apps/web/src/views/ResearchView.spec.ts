@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import ResearchView from "./ResearchView.vue";
+import ResearchStatusStrip from "../components/research/ResearchStatusStrip.vue";
 
 const frozenPosition = {
   schema_version: "v4.research.zero_to_history_high_position.v1",
@@ -66,6 +67,50 @@ describe("ResearchView (research lane)", () => {
     vi.unstubAllGlobals();
   });
 
+  it("shows short auxiliary KPI states and preserves their evidence diagnostics", () => {
+    render(ResearchStatusStrip, {
+      props: {
+        payload: lane(),
+        stockMainlineLength: 0,
+        stockTimelineLength: 0,
+        wechatArticleCount: 0,
+        machineCardCount: "NOT_MATERIALIZED",
+        machineCardReason: "EXACT_CARD_PRODUCT_MISSING",
+        confirmedStockClueCount: "CANNOT_CONFIRM",
+        stockClueReason: "STOCK_MASTER_UNBOUND",
+        onWechat: () => {},
+      },
+    });
+    expect(screen.getByText("当日未物化").getAttribute("title"))
+      .toBe("NOT_MATERIALIZED · EXACT_CARD_PRODUCT_MISSING");
+    expect(screen.getByText("待核").getAttribute("title"))
+      .toBe("CANNOT_CONFIRM · STOCK_MASTER_UNBOUND");
+  });
+
+  it("ends the exact-day loading state when the primary lane stalls", async () => {
+    vi.useFakeTimers();
+    let primarySignal: AbortSignal | null | undefined;
+    const fetchMock = vi.fn((url: string, options?: RequestInit) => {
+      if (url === "/api/v4/research/lane?research_date=20261204") {
+        primarySignal = options?.signal;
+        return new Promise<Response>(() => {});
+      }
+      return Promise.resolve(new Response("{}", { status: 404 }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      render(ResearchView, { props: { archiveDate: "20261204" } });
+      expect(screen.getByText("正在读取研报决策台。")).toBeTruthy();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(primarySignal?.aborted).toBe(true);
+      expect(screen.getByText("20261204 研报归档读取超时，暂不可用。")).toBeTruthy();
+      expect(screen.queryByText("正在读取研报决策台。")).toBeNull();
+      expect(fetchMock.mock.calls.some(([url]) => url === "/api/v4/research/lane")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("loads only the selected exact research date", async () => {
     const fetchMock = vi.fn(async () => response(lane()));
     vi.stubGlobal("fetch", fetchMock);
@@ -73,7 +118,7 @@ describe("ResearchView (research lane)", () => {
     render(ResearchView, { props: { archiveDate: "20260804" } });
 
     expect((await screen.findAllByText("中材国际")).length).toBeGreaterThan(0);
-    expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane?research_date=20260804");
+    expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane?research_date=20260804", expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(screen.getByText(/股票研报/)).toBeTruthy();
     expect(screen.getByText("LEGACY_NAIVE_TIMESTAMP_ASSUMED_ASIA_SHANGHAI")).toBeTruthy();
   });
@@ -97,7 +142,7 @@ describe("ResearchView (research lane)", () => {
 
     expect(fetchMock.mock.calls.filter(([url]) => url.startsWith("/api/v4/research/lane"))).toHaveLength(1);
     await fireEvent.click(screen.getByRole("button", { name: "查看 latest" }));
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane"));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane", expect.objectContaining({ signal: expect.any(AbortSignal) })));
   });
 
   it("filters feed cards via the tabs", async () => {
@@ -227,7 +272,7 @@ describe("ResearchView (research lane)", () => {
 
     render(ResearchView, { props: { archiveDate: "20260217" } });
 
-    expect(await screen.findByText("NOT_MATERIALIZED")).toBeTruthy();
+    expect(await screen.findByText("20260217 研报归档未发布")).toBeTruthy();
     expect(screen.getByText("RESEARCH_LANE_SNAPSHOT_NOT_FOUND")).toBeTruthy();
   });
 
@@ -323,7 +368,7 @@ describe("ResearchView (research lane)", () => {
     expect(lanePayload.stock_research_daily).toEqual(rows);
     expect(lanePayload.stock_research_daily.every((row) => !("zero_to_history_high_position_pct" in row))).toBe(true);
     expect(container.textContent).toContain("源日期：2026-10-23");
-    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/v4/research/lane?research_date=20261027");
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/v4/research/lane?research_date=20261027", expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/v4/research/zero-to-history-high-position?ts_code=000156.SZ&asof=20261023",
     );
@@ -402,7 +447,7 @@ describe("ResearchView (research lane)", () => {
     expect(sopText?.querySelector("script")).toBeNull();
     expect(container.textContent).toContain(sop.source.path);
     expect(container.textContent).toContain(sop.source.sha256);
-    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/v4/research/lane?research_date=20260804");
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/v4/research/lane?research_date=20260804", expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/v4/research/single-stock-repair-sop",
       { cache: "no-store" },

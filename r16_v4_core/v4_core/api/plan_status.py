@@ -9,7 +9,9 @@ from v4_core.contracts.workbench import CONTEXT_SLOT
 from v4_core.contracts.workflows import SHA256, ZONE, aware_timestamp, timestamp
 from v4_core.runner.native_capture import role_cutoff
 from v4_core.runner.native_d1 import PREPARED_MODE
-from v4_core.runner.plan import CLAIM_WINDOW, plan_for_date
+from v4_core.runner.plan import (
+    CLAIM_WINDOW, POST_CLOSE_FALLBACKS, USER_DEFERRED_KEYS, plan_for_date, post_close_last_claim, post_close_peer,
+)
 from v4_core.runner.plan_dynamic_events import US_CLOSE_BUFFER
 from v4_core.runner.plan_native_owner import NativePlanOwners, _DOMAIN_PRODUCTS, _OVERNIGHT_SLOTS, _product_run
 from v4_core.runner.plan_ledger import PlanLedger
@@ -175,6 +177,15 @@ def _bound_products(native, head, day, spec, attempt, scheduled, completed, snap
             cited.append(snapshots[pin])
     task = spec["task"]
     producer_roles = _producer_roles(task, scheduled)
+    if spec.get("trigger") == "post_close":
+        if (spec["key"] != f"dynamic:post_close:{task}" or task not in POST_CLOSE_FALLBACKS
+                or not re.fullmatch(r"post-close:[0-9a-f]{64}", str(spec.get("condition_ref")))
+                or scheduled >= post_close_last_claim(task, scheduled)
+                or timestamp(spec["claim_before"], day) > post_close_last_claim(task, scheduled)
+                or attempt["execution_mode"] != "NATURAL"):
+            return refs, len(expected)
+        if task == "hk_cache_read":
+            producer_roles = {"hk/1800"}
     allow_uncited = not declared_composite and (task == "opening_visibility" or attempt["status"] == "PARTIAL")
     for ref in expected:
         if not (match := _NATIVE_REF.fullmatch(ref)):
@@ -219,7 +230,36 @@ def _bound_products(native, head, day, spec, attempt, scheduled, completed, snap
     return sorted(refs, key=lambda ref: ref["ref"]), len(expected)
 
 
-def _attempt_row(native, head, event, day, release, snapshots, now):
+def _early_reuse(native, head, event, day, release, snapshots, started, events):
+    spec = event["spec"]
+    peer = post_close_peer(spec)
+    if spec.get("trigger") != "fixed" or peer is None:
+        return []
+    early = events.get(peer)
+    if not early or early["state"] != "DONE" or not early.get("attempts"):
+        return []
+    proof = early["attempts"][-1]
+    if (proof["status"] != "DONE" or proof["execution_mode"] != "NATURAL"
+            or proof["release_sha256"] != release or early["spec"]["execution_date"] != day
+            or not _ATTEMPT_ID.fullmatch(str(proof.get("attempt_id")))):
+        return []
+    scheduled = timestamp(early["spec"]["scheduled_for"], day)
+    claimed, finished = aware_timestamp(proof["started_at"]), aware_timestamp(proof["completed_at"])
+    if not scheduled <= claimed <= finished <= started or claimed >= timestamp(early["spec"]["claim_before"], day):
+        return []
+    evidence, expected = _bound_products(native, head, day, early["spec"], proof, scheduled, finished, snapshots)
+    if not evidence or len(evidence) != expected:
+        return []
+    fallback_refs = set()
+    for ref in event["attempts"][-1]["refs"]:
+        if match := _NATIVE_REF.fullmatch(ref):
+            kind, slot, target, digest = match.groups()
+            version = f"{target}:{digest}" if target and target != day else digest
+            fallback_refs.add(f"native:{kind}/{slot}:{version}")
+    return [{**item, "role": "POST_CLOSE_VERIFIED_REUSE"} for item in evidence if item["ref"] in fallback_refs]
+
+
+def _attempt_row(native, head, event, day, release, snapshots, now, events):
     key = event["spec"]["key"]
     attempt = event["attempts"][-1]
     if (not isinstance(attempt, dict) or not isinstance(attempt.get("attempt_id"), str)
@@ -245,6 +285,8 @@ def _attempt_row(native, head, event, day, release, snapshots, now):
         state = "NOT_DUE"
     else:
         evidence, expected = _bound_products(native, head, day, event["spec"], attempt, scheduled, completed, snapshots)
+        if state == "DONE" and attempt.get("reason") == "POST_CLOSE_DEPENDENCY_PRODUCT_ALREADY_CURRENT":
+            evidence = _early_reuse(native, head, event, day, release, snapshots, started, events)
     bound = sorted({item["ref"] for item in evidence})
     if state in {"DONE", "PARTIAL"} and not bound:
         state = "CANNOT_CONFIRM"
@@ -300,6 +342,12 @@ def read_plan_status(logs: Path, day: str, native, head, release: str | None) ->
             "next_due": scheduled.strftime("%H:%M"), "status": "SCHEDULED", "result_code": "SCHEDULED",
             "receipt_path": "plan_ledger" if event else None,
         }
+        if (key in USER_DEFERRED_KEYS and (day >= now.date().isoformat()
+                                          or (isinstance(event, dict) and event.get("state") == "DEFERRED_USER"))):
+            row.update(enabled=False, status="DEFERRED_USER", result_code="DEFERRED_BY_USER",
+                       reason="DEFERRED_BY_USER", declared_plan_state="DEFERRED_USER")
+            registrations.append(row)
+            continue
         if isinstance(event, dict):
             idle = event.get("state")
             if not event.get("attempts") and idle in _IDLE_STATES:
@@ -307,7 +355,7 @@ def read_plan_status(logs: Path, day: str, native, head, release: str | None) ->
                 row.update(status=latest_state, result_code=latest_state, declared_plan_state=idle)
             else:
                 try:
-                    row.update(_attempt_row(native, head, event, day, release, snapshots, now))
+                    row.update(_attempt_row(native, head, event, day, release, snapshots, now, events))
                 except (ValueError, KeyError, TypeError, IndexError):
                     row.update(status="CANNOT_CONFIRM", result_code="CANNOT_CONFIRM",
                                reason="PLAN_ATTEMPT_NOT_ATTESTED")

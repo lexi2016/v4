@@ -16,6 +16,13 @@ import type { TaskStatusResponse } from "../contracts/runtime";
 export function useAppShell() {
   const { stageDefinitions, closingTimeline: closingDefinitions } = createTimeline();
   const closingStatus = ref<TaskStatusResponse | null>(null);
+  const closeHk100 = computed(() => {
+    const cache = closingStatus.value?.close_products?.hk100;
+    const date = selectedDate.value;
+    return cache?.signal_date.replaceAll("-", "") === date && cache.source_date.replaceAll("-", "") === date
+      ? cache
+      : undefined;
+  });
   const closingTimeline = computed(() => projectClosingTimeline(closingDefinitions, closingStatus.value, selectedDate.value));
   let closingRequestVersion = 0;
   let closingController: AbortController | null = null;
@@ -28,10 +35,12 @@ export function useAppShell() {
     closingStatus.value = null;
     if (!/^\d{8}$/.test(selectedDate.value)) return;
     const date = selectedDate.value;
+    const pin = viewPublicationId.value;
     closingController = new AbortController();
     try {
-      const result = await loadTaskStatus(date, closingController.signal);
-      if (version === closingRequestVersion && selectedDate.value === date && result.business_date === date) {
+      const result = await loadTaskStatus(date, closingController.signal, pin);
+      if (version === closingRequestVersion && selectedDate.value === date && viewPublicationId.value === pin
+          && result.business_date?.replaceAll("-", "") === date) {
         closingStatus.value = result;
         const delay = nextClosingStatusDelay(result, date);
         if (delay !== null) closingRefreshTimer = setTimeout(() => { void loadClosingStatus(); }, delay);
@@ -56,7 +65,7 @@ let loadedPoolDate = "";
 let loadedPoolPin: PublicationPin;
 const poolPageOffset = ref(0);
 let firstPoolPage: PoolResponse | null = null;
-watch(selectedDate, (date, previousDate) => {
+watch([selectedDate, viewPublicationId], ([date], [previousDate]) => {
   if (previousDate && date !== previousDate) poolPageOffset.value = 0;
   void loadClosingStatus();
 }, { flush: "sync" });
@@ -121,7 +130,10 @@ const tradingDateOptions = computed(() =>
   ].filter((date): date is string => Boolean(date)))].sort(),
 );
 const researchDateOptions = computed(() =>
-  [...new Set((dateData.value.research_dates ?? []).filter((date): date is string => Boolean(date)))].sort(),
+  [...new Set([
+    ...(dateData.value.research_dates ?? []),
+    todayDate.value,
+  ].filter((date): date is string => typeof date === "string" && /^\d{8}$/.test(date)))].sort(),
 );
 const activeDateOptions = computed(() => {
   const options = researchActive.value ? researchDateOptions.value : tradingDateOptions.value;
@@ -510,14 +522,27 @@ function timelineStageStatus(stageId: string) {
   const snapshot = timelineStageSnapshot(stageId);
   if (!snapshot || snapshot.loading) return "读取中";
   if (snapshot.error || !snapshot.payload) return "读取失败/点击重试";
-  return snapshot.payload.stage.status || snapshot.payload.stage.display_status || "CANNOT_CONFIRM";
+  const status = snapshot.payload.stage.status || snapshot.payload.stage.display_status;
+  if (status && status !== "CANNOT_CONFIRM") return status;
+  const evidence = snapshot.payload.execution_evidence;
+  if (evidence?.due_status === "NOT_DUE" || evidence?.due_status === "PENDING_NOT_DUE") return "尚未到时";
+  if (evidence?.status === "SOURCE_BOUND") return "来源已绑定，候选待核";
+  return "本时段产物未绑定";
 }
 
 function timelineStageCounts(stageId: string) {
   const snapshot = timelineStageSnapshot(stageId);
   if (!snapshot || snapshot.loading) return "读取中";
   if (snapshot.error || !snapshot.payload) return "读取失败/点击重试";
-  return `A ${stageMarketStateText(snapshot.payload, "A")} / HK ${stageMarketStateText(snapshot.payload, "HK")}`;
+  const reasons: Record<string, string> = {
+    "待确认/缺少正式产物": "无同日阶段回执",
+    "等待执行/待确认": "执行回执缺证",
+  };
+  const display = (market: "A" | "HK") => {
+    const state = stageMarketStateText(snapshot.payload, market);
+    return reasons[state] ?? state;
+  };
+  return `A ${display("A")} / HK ${display("HK")}`;
 }
 
 function hasStageTimelineForDate(date: string) {
@@ -1003,6 +1028,7 @@ onBeforeUnmount(() => {
   return {
     stageDefinitions,
     closingTimeline,
+    closeHk100,
     loadClosingStatus,
     poolRows,
     poolEvidenceReason,

@@ -15,6 +15,7 @@ from v4_core.api.workflows import manager_envelope, stock_symbol, workflow_reads
 from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.contracts.http_v1 import review_v1
 from v4_core.contracts.workflows import aware_timestamp, safe_record, shanghai_request_date
+from v4_core.read_models.review_evidence import hk_close_cache_evidence
 from v4_core.read_models.workflows import read_sop, schedule_registrations, snapshot_for_manager_run
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.api.routes_workbench import SIX_SLOT_CONTRACT
@@ -549,8 +550,18 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         if registrations is not None:
             labels = "、".join(job["label"] for job in registrations["jobs"])
             message += f" · {len(registrations['jobs'])} 项 launchd 注册，每项 {registrations['window_count']} 个窗口 · {labels}"
+        def read_close_product(day, kind, slot):
+            try:
+                return publications.read_pinned(bound, day, kind, slot)
+            except PublicationUnavailable:
+                return None
+
+        close_products = {}
+        if bound and (cache := hk_close_cache_evidence(iso_date, read_close_product)):
+            close_products["hk100"] = cache
         return {
             "business_date": target_date,
+            "close_products": close_products,
             **({"publication_id": bound.publication_id,
                 "runtime_observation_scope": "CURRENT_RUNTIME_NOT_PUBLICATION_BOUND",
                 "publication_diagnostics": {"status": plan["status"],

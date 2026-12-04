@@ -111,6 +111,42 @@ Path('reply.json').write_text('must-never-exist')
     assert not (tmp_path / "reply.json").exists()
 
 
+@pytest.mark.parametrize(
+    ("role", "clock", "reason"),
+    [
+        ("STAGE_0930_0935", "09:35", "FUTU_STAGE_PREEXISTING_ENTITLEMENT_UNBOUND"),
+        ("STAGE_0935_0940", "09:40", "FUTU_STAGE_PREEXISTING_ENTITLEMENT_UNBOUND"),
+        ("STAGE_0940_0945", "09:45", "FUTU_STAGE_PREEXISTING_ENTITLEMENT_UNBOUND"),
+        ("STAGE_0945_1030", "10:30", "FUTU_STAGE_PREEXISTING_ENTITLEMENT_UNBOUND"),
+        ("STAGE_1300_1315", "13:15", "FUTU_STAGE_PREEXISTING_ENTITLEMENT_UNBOUND"),
+        ("STAGE_1445_1500", "15:00", "NATIVE_STAGE7_PRIMARY_PLAN_REFERENCE_UNBOUND"),
+        ("STAGE_0925", "09:25", "FUTU_STAGE_WORKER_ROLE_UNBOUND"),
+        ("STAGE_1545_1555", "15:55", "FUTU_STAGE_WORKER_ROLE_UNBOUND"),
+    ],
+)
+def test_032w_dated_worker_grants_do_not_override_missing_provenance(tmp_path, monkeypatch, role, clock, reason):
+    day = "2026-12-07"
+    granted_roles = [f"stage/{key}" for key in (
+        "STAGE_0930_0935", "STAGE_0935_0940", "STAGE_0940_0945",
+        "STAGE_0945_1030", "STAGE_1300_1315", "STAGE_1445_1500",
+    )]
+    monkeypatch.setattr(native_capture.sys, "platform", "darwin")
+    monkeypatch.setenv("V4_RELEASE_MANIFEST_SHA256", "a" * 64)
+    monkeypatch.setenv("V4_CANDIDATE_COMMIT_SHA", "b" * 40)
+    monkeypatch.setattr(native_capture, "futu_stage_worker_runtime_ready", lambda: True)
+    monkeypatch.setattr(native_capture, "_read_local", lambda *_: b"{}")
+    monkeypatch.setattr(native_capture, "pinned_capture_roles", lambda *_: {day: granted_roles})
+    monkeypatch.setattr(native_capture, "pinned_futu_stage_policy", lambda *_: {
+        "stage_roles_by_date": {day: granted_roles},
+    })
+    monkeypatch.setattr(native_capture, "_file_sha", lambda *_: pytest.fail("Worker boundary reached"))
+    monkeypatch.setattr(native_capture.subprocess, "Popen", lambda *_a, **_k: pytest.fail("Provider worker launched"))
+
+    request = {"day": day, "role": f"stage/{role}", "scheduled_for": f"{day}T{clock}:00+08:00"}
+    with pytest.raises(ValueError, match=f"^{reason}$"):
+        native_capture._sealed_stage_pull(SimpleNamespace(base_dir=tmp_path), request, budget=1)
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt")
 @pytest.mark.parametrize("request_matches", [True, False])
 def test_sealed_stage_accepts_only_reaped_request_bound_reply(cfg, monkeypatch, tmp_path, request_matches):

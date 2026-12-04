@@ -12,6 +12,7 @@ from v4_core.runner.schedule import MAIN_STAGES, NATIVE_WORKFLOW_WINDOWS, slot_c
 
 
 CLAIM_WINDOW = timedelta(seconds=120)
+ATTEMPT_LEASE_SECONDS = 600
 _PREOPEN = "slot_1_preopen_research"
 _REVIEW = "slot_6_review_and_maint"
 _EXTRA_WINDOWS = {
@@ -38,6 +39,8 @@ _PREOPEN_OWNER_TASKS = {
     (8, 30): "preopen_market_context",
 }
 _PLANNED_PHASES = {(15, 30): "a_daily_preflight", (15, 40): "a_daily_primary", (16, 10): "a_daily_retry"}
+POST_CLOSE_FALLBACKS = {"hk_cache_read": time(18), "evening": time(19), "review": time(21, 15)}
+USER_DEFERRED_KEYS = ("fixed:1610:manager_workbench", "fixed:1630:native_workflow")
 
 # A dynamic family is an independent trigger, even when it shares a display slot.
 DYNAMIC_EVENT_TYPES = {
@@ -155,8 +158,11 @@ def plan_for_date(execution_date: str) -> tuple[PlanEvent, ...]:
             tasks.append("preopen_materials")
         for task in tasks:
             recovery = "IN_WINDOW_ONLY" if point in MAIN_STAGES and task == phase else "DURABLE_INPUT"
+            key = f"fixed:{suffix}:{task}"
+            if key in USER_DEFERRED_KEYS:
+                recovery = "DEFERRED_USER"
             capture = _capture_interval(scheduled, point) if recovery == "IN_WINDOW_ONLY" else {}
-            events.append(PlanEvent(f"fixed:{suffix}:{task}", day, task, slot, "fixed",
+            events.append(PlanEvent(key, day, task, slot, "fixed",
                                     scheduled, scheduled + CLAIM_WINDOW, recovery, **capture))
     deferred = datetime.combine(date.fromisoformat(day), time(3), ZONE)
     events.append(PlanEvent("dynamic:chart_review_deferred:user", day, "chart_review_deferred",
@@ -169,6 +175,38 @@ def plan_for_date(execution_date: str) -> tuple[PlanEvent, ...]:
     events.append(dynamic_event("stage_followup", "stage7_carry", carry, occurrence="close-stage",
                                 condition_ref="fixed:1500:main_stage7"))
     return tuple(sorted(events, key=lambda event: (event.scheduled_for, event.key)))
+
+
+def post_close_event(task: str, detected_at: datetime, condition_ref: str,
+                     scopes: tuple[SessionScope, ...]) -> PlanEvent:
+    """An immutable, immediate declaration distinct from its fixed fallback."""
+    local = beijing_time(detected_at)
+    last_claim = post_close_last_claim(task, local)
+    if local >= last_claim or not re.fullmatch(r"post-close:[0-9a-f]{64}", condition_ref):
+        raise ValueError("PLAN_POST_CLOSE_EVENT_UNBOUND")
+    slot = _REVIEW if task == "review" else "slot_5_hk_and_evening"
+    return PlanEvent(f"dynamic:post_close:{task}", local.date().isoformat(), task, slot, "post_close",
+                     local, min(last_claim, local + CLAIM_WINDOW), condition_ref=condition_ref,
+                     session_scopes=scopes)
+
+
+def post_close_last_claim(task: str, local: datetime) -> datetime:
+    """Preserve the fixed claim window even if a dependency worker never returns."""
+    fallback = datetime.combine(local.date(), POST_CLOSE_FALLBACKS[task], ZONE)
+    return fallback - timedelta(seconds=ATTEMPT_LEASE_SECONDS)
+
+
+def post_close_peer(event: dict) -> str | None:
+    task = event["task"]
+    if task not in POST_CLOSE_FALLBACKS:
+        return None
+    fixed = f"fixed:{POST_CLOSE_FALLBACKS[task]:%H%M}:{task}"
+    early = f"dynamic:post_close:{task}"
+    if event["key"] == fixed:
+        return early
+    if event["key"] == early:
+        return fixed
+    return None
 
 
 def dynamic_event(family: str, task: str, scheduled_for: datetime, *,

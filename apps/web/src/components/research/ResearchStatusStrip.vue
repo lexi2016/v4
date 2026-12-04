@@ -10,7 +10,9 @@ const props = defineProps<{
   stockTimelineLength: number;
   wechatArticleCount: number;
   machineCardCount: ResearchAuxCountPresentation;
+  machineCardReason?: string;
   confirmedStockClueCount: ResearchAuxCountPresentation;
+  stockClueReason?: string;
   onWechat: () => void;
 }>();
 
@@ -21,6 +23,17 @@ const presentation = computed(() => researchStatusPresentation(props.payload, {
   stockMainlineLength: props.stockMainlineLength,
   stockTimelineLength: props.stockTimelineLength,
 }));
+
+function auxiliaryLabel(value: ResearchAuxCountPresentation) {
+  if (value === "NOT_MATERIALIZED") return "当日未物化";
+  if (value === "CANNOT_CONFIRM") return "待核";
+  return value;
+}
+
+function auxiliaryTitle(value: ResearchAuxCountPresentation, reason?: string) {
+  return [typeof value === "string" && auxiliaryLabel(value) !== value ? value : "", reason]
+    .filter(Boolean).join(" · ") || undefined;
+}
 </script>
 
 <template>
@@ -33,8 +46,14 @@ const presentation = computed(() => researchStatusPresentation(props.payload, {
     <button type="button" class="hourly-status-cell hourly-status-button" data-wechat-entry="view" @click="onWechat">
       <span class="hourly-label">公众号归档/查看</span><strong>查看</strong><small>小时情报 {{ presentation.wechatArticleCount }} 条</small>
     </button>
-    <div class="hourly-status-cell"><span class="hourly-label">机器研报</span><strong>{{ presentation.machineCardCount }}</strong></div>
-    <div class="hourly-status-cell"><span class="hourly-label">研报线索</span><strong>{{ presentation.confirmedStockClueCount }}</strong></div>
+    <div class="hourly-status-cell">
+      <span class="hourly-label">机器研报</span>
+      <strong :title="auxiliaryTitle(presentation.machineCardCount, machineCardReason)">{{ auxiliaryLabel(presentation.machineCardCount) }}</strong>
+    </div>
+    <div class="hourly-status-cell">
+      <span class="hourly-label">研报线索</span>
+      <strong :title="auxiliaryTitle(presentation.confirmedStockClueCount, stockClueReason)">{{ auxiliaryLabel(presentation.confirmedStockClueCount) }}</strong>
+    </div>
     <div class="hourly-status-cell"><span class="hourly-label">股票主线</span><strong>{{ presentation.stockMainlineLength }}</strong></div>
     <div class="hourly-status-cell"><span class="hourly-label">直接事件</span><strong>{{ presentation.stockTimelineLength }}</strong></div>
     <div class="hourly-status-cell"><span class="hourly-label">重点消息</span><strong>{{ presentation.keyMessagesCount }}</strong></div>

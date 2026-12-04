@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, provide, ref, watch } from "vue";
+import { computed, onBeforeUnmount, provide, ref, watch } from "vue";
 
-import { loadResearchLane, loadResearchLaneLatest, type ResearchLane } from "../api/research_lane";
+import { loadResearchLaneForView, type ResearchLane } from "../api/research_lane";
 import {
   loadPosition25Exact,
   POSITION25_ASOF,
@@ -29,6 +29,7 @@ const payload = ref<ResearchLane | null>(null);
 const loading = ref(false);
 const error = ref("");
 let requestVersion = 0;
+let laneRequest: AbortController | null = null;
 const feedFilter = ref("latest");
 const morningFilter = ref("all");
 const position25Symbol = ref<string>(POSITION25_CODES[0]);
@@ -41,9 +42,12 @@ const repairSopLoading = ref(false);
 const repairSopError = ref("");
 const repairSopResult = ref<SingleStockRepairSopResult | null>(null);
 
-const actualResearchDate = computed(() =>
-  pin.value === undefined || payload.value?.publication_id === pin.value ? payload.value?.research_date || "" : "",
-);
+watch([() => props.archiveDate, pin], loadExact, { immediate: true });
+
+const actualResearchDate = computed(() => {
+  const bound = pin.value === undefined || payload.value?.publication_id === pin.value ? payload.value : null;
+  return bound?.research_date || (loading.value ? "" : props.archiveDate);
+});
 
 const {
   machineCards,
@@ -111,35 +115,49 @@ function validateResearchDate(result: ResearchLane, expectedDate?: string) {
   }
 }
 
-async function run(loader: () => Promise<ResearchLane>, expectedDate?: string) {
+async function loadLane(expectedDate?: string) {
   const version = ++requestVersion;
+  laneRequest?.abort();
+  const request = new AbortController();
+  laneRequest = request;
+  const deadlineMessage = expectedDate
+    ? `${expectedDate} 研报归档读取超时，暂不可用。`
+    : "最新研报归档读取超时，暂不可用。";
+  const deadline = new Promise<never>((_, reject) => {
+    request.signal.addEventListener("abort", () => reject(new Error(deadlineMessage)), { once: true });
+  });
+  const timeout = setTimeout(() => request.abort(), 10_000);
   loading.value = true;
   error.value = "";
   payload.value = null;
   try {
-    const result = await loader();
+    const result = await Promise.race([loadResearchLaneForView(expectedDate, pin.value, request.signal), deadline]);
     validateResearchDate(result, expectedDate);
     if (version === requestVersion) payload.value = result;
   } catch (reason) {
     if (version === requestVersion) {
-      error.value = reason instanceof Error ? reason.message : "研报决策台读取失败；未用其他日期替代。";
+      error.value = request.signal.aborted ? deadlineMessage :
+        reason instanceof Error ? reason.message : "研报决策台读取失败。";
     }
   } finally {
+    clearTimeout(timeout);
+    if (laneRequest === request) laneRequest = null;
     if (version === requestVersion) loading.value = false;
   }
 }
 
 function loadExact() {
-  if (!props.archiveDate) return;
-  const date = props.archiveDate;
-  const options = pin.value === undefined ? undefined : { publicationId: pin.value };
-  void run(() => loadResearchLane(date, options), date);
+  if (props.archiveDate) void loadLane(props.archiveDate);
 }
 
 function loadLatest() {
-  const options = pin.value === undefined ? undefined : { publicationId: pin.value };
-  void run(() => loadResearchLaneLatest(options));
+  void loadLane();
 }
+
+onBeforeUnmount(() => {
+  requestVersion++;
+  laneRequest?.abort();
+});
 
 function scrollToWechat() {
   document.querySelector("#researchWechatSource")?.scrollIntoView({ behavior: "smooth" });
@@ -191,7 +209,6 @@ async function toggleRepairSop() {
   }
 }
 
-watch([() => props.archiveDate, pin], loadExact, { immediate: true });
 watch([pin, position25Symbol], clearPosition25, { flush: "sync" });
 </script>
 
@@ -243,7 +260,7 @@ watch([pin, position25Symbol], clearPosition25, { flush: "sync" });
     <p v-if="loading" class="research-message" role="status">正在读取研报决策台。</p>
     <p v-else-if="error" class="research-message research-error" role="alert">{{ error }}</p>
     <div v-else-if="payload?.status === 'NOT_MATERIALIZED'" class="research-message research-missing" role="status">
-      <strong>NOT_MATERIALIZED</strong>
+      <strong>{{ archiveDate }} 研报归档未发布</strong>
       <span>{{ payload.reason }}</span>
     </div>
 
@@ -278,7 +295,9 @@ watch([pin, position25Symbol], clearPosition25, { flush: "sync" });
           :stock-timeline-length="stockTimeline.length"
           :wechat-article-count="wechatArticleCount"
           :machine-card-count="machineCardCountLabel"
+          :machine-card-reason="machineCardsError || machineCards?.cannot_confirm.join(' · ')"
           :confirmed-stock-clue-count="stockClueCountLabel"
+          :stock-clue-reason="stockCluesError || stockClues?.cannot_confirm.join(' · ')"
           :on-wechat="scrollToWechat"
         />
 

@@ -7,7 +7,9 @@ import pytest
 
 from v4_core.config import V4Config
 from v4_core.contracts.workflows import SAFE, ZONE
+from v4_core.publications import NativePublications
 from v4_core.runner import zsxq_owner_export as export
+from v4_core.runner.hourly_transform import build_research_lane_snapshot
 from v4_core.runner.native_capture import _staged
 
 
@@ -96,6 +98,75 @@ def test_owner_handoff_uses_existing_digest_bound_intake(artifacts, monkeypatch)
     assert not any("private" in str(row) for row in source["source_rows"])
     assert evidence["research/1530"]["capture_owner"] == export.ZSXQ_CAPTURE_OWNER
     assert export.export_owner(root, DAY, "1500", NOW, cfg=cfg)["stage_manifest_sha256"] == receipt["stage_manifest_sha256"]
+
+
+def test_owner_handoff_uses_cutoff_bound_workbench_names_and_requires_body_evidence(artifacts, monkeypatch):
+    root, objects, _, _, topics = artifacts
+    cfg = V4Config.from_env(root / "fixture_home", api_port=18874, enable_native_workflows=True)
+    publications = NativePublications(cfg.data_dir, cfg.logs_dir)
+    monkeypatch.setattr(export, "require_capture_config", lambda *_a, **_k: None)
+    monkeypatch.setattr(export, "assert_disk_space", lambda *_: None)
+    monkeypatch.setattr(export, "window_staged_pin", lambda *_a, **_k: None)
+    monkeypatch.setattr(export, "_publication_file_time", lambda _path: NOW - timedelta(minutes=1))
+    source_date = "2026-12-01"
+    names = {"600519.SH": "贵州茅台", "000001.SZ": "平安银行"}
+    product = {"schema": "v4.native_workbench_day.v1", "observation_date": DAY,
+               "security_names": names, "source_refs": {"security_master": {"sha256": "a" * 64}}, **SAFE}
+    prior = publications.publish(source_date, "workbench", "daily", product, input_sha256="b" * 64,
+                                 observed_at=f"{source_date}T17:00:00+08:00", mode="RECOVERY", run_id="master-prior")
+    publications.publish(DAY, "workbench", "daily", {**product, "security_names": {}}, input_sha256="c" * 64,
+                         observed_at=f"{DAY}T16:00:00+08:00", mode="RECOVERY", run_id="master-late")
+    objects[topics]["topics_brief"][0].update(
+        title="平安银行", content="【平安银行(000001.SZ)】\n贵州茅台（600519）在报告中有正文评级与渠道数据。"
+    )
+    receipt = export.export_owner(root, DAY, "1500", NOW, cfg=cfg)
+    assert receipt["stock_master_binding"]["publication_id"] == prior["publication_id"]
+    assert receipt["stock_master_binding"]["source_date"] == source_date
+    assert receipt["stock_master_binding"]["security_master_sha256"] == "a" * 64
+    staged = cfg.data_dir / "native_inputs" / DAY / "staged"
+    members, _ = _staged(staged, receipt["stage_manifest_sha256"], DAY, NOW, frozenset({"research/1530"}))
+    source = json.loads(members["research/1530"])
+    assert source["stock_master"] == {"600519.SH": "贵州茅台"}
+    assert source["source_rows"][0]["title"] == "平安银行"
+    enriched = source["source_rows"][0]
+    assert enriched["require_verified_body_entity"] is True
+    assert enriched["source_entity_receipt"][0]["topics_sha256"] == receipt["owner_topics_sha256"]
+    results = build_research_lane_snapshot(DAY, [enriched], names)
+    timeline = results["stock_research_timeline"]
+    assert [(row["stock_code"], row["evidence_level"]) for row in timeline] == [("600519.SH", "L2_MEDIUM")]
+    assert "评级与渠道" in timeline[0]["evidence_sentence"]
+
+
+def test_body_does_not_promote_sector_words_publisher_names_title_or_mismatched_codes():
+    names = {"300024.SZ": "机器人", "600030.SH": "中信证券", "600519.SH": "贵州茅台",
+             "000001.SZ": "平安银行", "600000.SH": "浦发银行"}
+    content = (
+        ("板块与出版方", "【板块与出版方】\n中信证券发布了机器人行业报告，代码 600519 不是主体证据。"),
+        ("贵州茅台（600519）", "【贵州茅台（600519）】\n本文只有宏观文字。"),
+        ("平安银行 000001.SZ", "【平安银行 000001.SZ】"),
+        ("名称代码冲突", "名称代码冲突\n平安银行：600519.SH. 贵州茅台（000001）和 600000.SH.1 都不能作为证据。"),
+        ("合格正文", "合格正文\n浦发银行：600000，另见贵州茅台（600519）和 000001.sz 的年报。"),
+    )
+    rows = [{"raw_id": str(number), "title": title, "raw_text": text}
+            for number, (title, text) in enumerate(content)]
+    enriched, projected = export._stock_evidence(rows, names, {"publication_id": "a" * 64}, "b" * 64)
+    assert [len(row["source_entity_receipt"]) for row in enriched] == [0, 0, 0, 0, 3]
+    assert projected == {code: names[code] for code in ("600000.SH", "600519.SH", "000001.SZ")}
+
+
+def test_stock_master_rejects_future_snapshot_and_unbound_previous_day(tmp_path, monkeypatch):
+    publications = NativePublications(tmp_path / "data", tmp_path / "logs")
+    payload = {"schema": "v4.native_workbench_day.v1", "observation_date": "2026-12-03",
+               "security_names": {"600519.SH": "贵州茅台"},
+               "source_refs": {"security_master": {"sha256": "a" * 64}}, **SAFE}
+    publications.publish("2026-12-01", "workbench", "daily", payload, input_sha256="b" * 64,
+                         observed_at="2026-12-01T17:00:00+08:00", mode="RECOVERY", run_id="wrong-observation-day")
+    before = publications.manifests.active()
+    publications.publish(DAY, "workbench", "daily", payload, input_sha256="c" * 64,
+                         observed_at=f"{DAY}T14:59:00+08:00", mode="RECOVERY", run_id="python-clock-not-enough")
+    monkeypatch.setattr(export, "_publication_file_time", lambda path:
+                        NOW - timedelta(minutes=1) if path.stem == before.publication_id else NOW + timedelta(minutes=1))
+    assert export._stock_master_at(publications, DAY, NOW) == ({}, {})
 
 
 def test_competing_native_owner_index_is_not_replaced(artifacts, monkeypatch):

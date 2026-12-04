@@ -254,7 +254,23 @@ export type HkModelSelectionReview = {
   missing_stages?: readonly string[];
 };
 
-export type HkReview = { market?: string; status?: string; model_selection_review?: HkModelSelectionReview };
+export type HkCloseCacheEvidence = {
+  status: "READY";
+  source_date: string;
+  signal_date: string;
+  target_date: string;
+  row_count: number;
+  role: "HK_CONNECT_D1_TOP100_0_2";
+  available_at: string;
+  cache_sha256: string;
+};
+export type HkReview = {
+  market?: string;
+  status?: string;
+  trade_date?: string;
+  model_selection_review?: HkModelSelectionReview;
+  post_close_hk100?: HkCloseCacheEvidence;
+};
 
 export type HkPrefixResearch = {
   status?: string;

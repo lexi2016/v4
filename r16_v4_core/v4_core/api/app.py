@@ -139,6 +139,16 @@ def create_app(
     def healthz():
         return {"status": "ok", "mode": "v4_core_single_root", "version": "4.0.0", "port": cfg.api_port}
 
+    if default_ui_compat:
+        @app.api_route("/research-panel", methods=["GET", "HEAD"], include_in_schema=False)
+        @app.api_route("/research-panel/", methods=["GET", "HEAD"], include_in_schema=False)
+        @app.api_route("/research-panel/index.html", methods=["GET", "HEAD"], include_in_schema=False)
+        def research_panel_entry(request: Request):
+            target = "/research-panel/workbench.html"
+            if query := request.url.query:
+                target = f"{target}?{query}"
+            return RedirectResponse(target, status_code=307, headers={"Cache-Control": "no-store"})
+
     @app.get("/research-panel/workbench.html", response_class=HTMLResponse)
     def research_panel_workbench_page(source_date: str | None = None, observation_date: str | None = None):
         panel_page = panel_dir / "workbench.html" if panel_dir else None
@@ -161,7 +171,8 @@ def create_app(
         raw_date = request.query_params.get("date", "")
         if len(raw_date) == 8 and raw_date.isascii() and raw_date.isdigit() and "source_date" not in params:
             params["source_date"] = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:]}"
-        return RedirectResponse(f"/research-panel/workbench.html?{urlencode({'mode': 'current', **params})}")
+        query = params if {"source_date", "observation_date"} & params.keys() else {"mode": "current", **params}
+        return RedirectResponse(f"/research-panel/workbench.html?{urlencode(query)}")
 
     def review_entry(request: Request):
         params = {"view": "review"}

@@ -36,7 +36,7 @@ export function projectClosingTimeline(
   definitions: ClosingTimelineNode[], payload: TaskStatusResponse | null, date: string,
 ) {
   return definitions.map((definition) => {
-    const matches = payload?.business_date === date
+    const matches = payload?.business_date?.replaceAll("-", "") === date
       ? (payload.timeline_nodes ?? []).filter((node) => node.node_id === definition.node_id && node.owner_id === definition.owner_id && node.business_date === date)
       : [];
     const node = matches.length === 1 ? matches[0] : undefined;
@@ -56,7 +56,7 @@ export function projectClosingTimeline(
 
 // Refresh once at the next plan boundary. No minute polling or producer call.
 export function nextClosingStatusDelay(payload: TaskStatusResponse, date: string, now = Date.now()): number | null {
-  if (payload.business_date !== date || !/^\d{8}$/.test(date)) return null;
+  if (payload.business_date?.replaceAll("-", "") !== date || !/^\d{8}$/.test(date)) return null;
   const currentDate = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(now)).replaceAll("-", "");
   if (date !== currentDate) return null;
   const due = (payload.timeline_nodes ?? [])

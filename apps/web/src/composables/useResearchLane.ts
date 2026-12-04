@@ -428,8 +428,10 @@ export function useMachineCards(
   const machineCardsError = ref("");
   let requestVersion = 0;
 
-  watch([researchDate, publicationId], async ([selected, pin]) => {
+  watch([researchDate, publicationId], async ([selected, pin], _, onCleanup) => {
     const version = ++requestVersion;
+    const request = new AbortController();
+    onCleanup(() => request.abort());
     machineCards.value = null;
     machineCardsError.value = "";
     if (!selected) {
@@ -437,16 +439,17 @@ export function useMachineCards(
       return;
     }
     machineCardsLoading.value = true;
+    const timeout = setTimeout(() => request.abort(), 10_000);
     try {
-      const result = await fetchMachineCards(selected, pin);
+      const result = await fetchMachineCards(selected, pin, request.signal);
       if (version === requestVersion) machineCards.value = result;
     } catch (reason) {
       if (version === requestVersion) {
-        machineCardsError.value = reason instanceof Error
-          ? reason.message
-          : "机器研报卡片读取失败；未用其他日期替代。";
+        machineCardsError.value = request.signal.aborted ? "机器研报卡片读取超时。" :
+          reason instanceof Error ? reason.message : "机器研报卡片读取失败。";
       }
     } finally {
+      clearTimeout(timeout);
       if (version === requestVersion) machineCardsLoading.value = false;
     }
   }, { immediate: true });
@@ -470,8 +473,10 @@ export function useStockClues(
   const stockCluesError = ref("");
   let requestVersion = 0;
 
-  watch([researchDate, publicationId], async ([selected, pin]) => {
+  watch([researchDate, publicationId], async ([selected, pin], _, onCleanup) => {
     const version = ++requestVersion;
+    const request = new AbortController();
+    onCleanup(() => request.abort());
     stockClues.value = null;
     stockCluesError.value = "";
     if (!selected) {
@@ -479,16 +484,17 @@ export function useStockClues(
       return;
     }
     stockCluesLoading.value = true;
+    const timeout = setTimeout(() => request.abort(), 10_000);
     try {
-      const result = await fetchStockClues(selected, 50, pin);
+      const result = await fetchStockClues(selected, 50, pin, request.signal);
       if (version === requestVersion) stockClues.value = result;
     } catch (reason) {
       if (version === requestVersion) {
-        stockCluesError.value = reason instanceof Error
-          ? reason.message
-          : "研报股票线索读取失败；未用其他日期替代。";
+        stockCluesError.value = request.signal.aborted ? "研报股票线索读取超时。" :
+          reason instanceof Error ? reason.message : "研报股票线索读取失败。";
       }
     } finally {
+      clearTimeout(timeout);
       if (version === requestVersion) stockCluesLoading.value = false;
     }
   }, { immediate: true });

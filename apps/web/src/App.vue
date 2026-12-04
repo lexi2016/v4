@@ -56,6 +56,7 @@ function snapshotReselection(workbench: unknown): SnapshotReselection | null {
 const {
   stageDefinitions,
   closingTimeline,
+  closeHk100,
   loadClosingStatus,
   poolRows,
   poolEvidenceReason,
@@ -154,7 +155,6 @@ const {
   closeAShareTop200,
   openTaskStatus,
   openResearch,
-  openManagerSelection,
   scrollToPool,
   loadPoolPage,
   openNextFutureTargetPool,
@@ -167,6 +167,36 @@ const {
   ensureStage,
   onDateInputChange,
 } = useAppShell();
+
+function formatFixed(value: unknown, digits: number): string {
+  if ((typeof value !== "number" && typeof value !== "string") || String(value).trim() === "") return "—";
+  const number = Number(value);
+  return Number.isFinite(number) ? number.toFixed(digits) : "—";
+}
+
+const poolExports = computed(() => {
+  if (!pool.value) return [];
+  const { trade_date: date, publication_id, input_fingerprint, export_markets } = pool.value;
+  if (date !== selectedDate.value || !publication_id || !input_fingerprint || !Array.isArray(export_markets)) return [];
+  return export_markets.filter((market) => market === "A" || market === "HK").map((market) => {
+    const params = new URLSearchParams({ date, market, publication_id, input_fingerprint, include_coverage: "true" });
+    return { market, href: "/api/v4/preselection-pools/export?" + params.toString() };
+  });
+});
+const d1SourceLabels = {
+  a_share_bridge_pool: "桥接池",
+  a_share_quant_pool: "量化池",
+  a_share_trend_pool: "趋势池",
+  a_share_video_pool: "视频复盘池",
+};
+const d1SourceGaps = computed(() =>
+  Object.entries(d1SourceLabels).flatMap(([id, label]) => {
+    const gap = pool.value?.unavailable_pools?.[id];
+    return gap?.status === "CANNOT_CONFIRM" && Array.isArray(gap.cannot_confirm)
+      ? [{ id, label, reasons: gap.cannot_confirm }]
+      : [];
+  }),
+);
 type SnapshotReselectionDeclaration = SnapshotReselection & {
   status?: string;
   markets?: { A_SHARE?: SnapshotReselection };
@@ -256,10 +286,12 @@ const aEmptyStateDetails = computed(() => {
   <main class="dashboard-shell" :class="{ 'a-top200-view': aTop200Active }">
     <header class="page-header">
       <div>
-        <h1>V4 阶段选股</h1>
-        <p>阶段选股只读取同一 date + stage 的 A股与港股通阶段工作台；只读观察，不打开 BUY gate，不接交易接口，不生成 live order。</p>
+        <h1>{{ researchActive ? "V4 研报决策台" : closeReviewActive ? reviewTitle : taskStatusActive ? "V4 任务状态" : sopActive ? "V4 运行规程" : aTop200Active ? "A股收盘 Top200" : "V4 阶段选股" }}</h1>
+        <p v-if="researchActive">按所选自然日读取已核验的研报、线索与情报。</p>
+        <p v-else-if="closeReviewActive">按所选交易日读取复盘证据。</p>
+        <p v-else-if="!taskStatusActive && !sopActive && !aTop200Active">按所选交易日与阶段读取 A 股和港股通结果。只读观察，不打开 BUY gate。</p>
       </div>
-      <span class="runtime-badge" role="status" :title="frontendIdentity.manifestSha || undefined" data-testid="frontend-release">
+      <span v-if="frontendIdentity.status !== 'CANNOT_CONFIRM'" class="runtime-badge" role="status" :title="frontendIdentity.manifestSha || undefined" data-testid="frontend-release">
         {{ frontendIdentity.message }}
         <button v-if="frontendIdentity.status === 'MISMATCH'" type="button" @click="refreshFrontend">刷新前端</button>
       </span>
@@ -308,7 +340,6 @@ const aEmptyStateDetails = computed(() => {
       <button type="button" @click="scrollToPool()">D-1 预选池</button>
       <button :class="{ active: researchActive }" type="button" @click="openResearch()">研报决策台</button>
       <a class="entry-nav-link research-panel-entry" href="/research-panel/workbench.html?mode=current">研究看板</a>
-      <button type="button" @click="openManagerSelection()">经理选股工作台</button>
       <button :class="{ active: sopActive }" type="button" @click="openSop()">SOP</button>
       <button :class="{ active: taskStatusActive }" type="button" @click="openTaskStatus()">任务状态</button>
       <button :class="{ active: closeReviewActive && reviewFocus === 'A' }" :aria-pressed="closeReviewActive && reviewFocus === 'A'" type="button" @click="loadCloseReview('A')">A股复盘</button>
@@ -356,6 +387,12 @@ const aEmptyStateDetails = computed(() => {
           <span>{{ timelineStageStatus(stage.id) }}</span>
           <small>{{ timelineStageCounts(stage.id) }}</small>
         </button>
+        <button v-if="closeHk100" type="button" class="timeline-bound" @click="loadCloseReview('HK')">
+          <b>港股通收盘后缓存</b>
+          <span>已核验 · {{ closeHk100.row_count }} 行</span>
+          <small>信号 {{ closeHk100.signal_date }} · 目标 {{ closeHk100.target_date }}</small>
+          <small>源可用 {{ closeHk100.available_at.slice(11, 19) }}</small>
+        </button>
         <button
           v-for="node in closingTimeline" :key="node.node_id"
           :data-testid="`closing-${node.node_id}`" type="button"
@@ -363,7 +400,7 @@ const aEmptyStateDetails = computed(() => {
           @click="node.node_id === 'hkconnect_model_selection_review' ? loadCloseReview('HK') : node.node_id === 'a_share_seven_stage_top200' ? loadAShareTop200() : showNavigationStatus(`${node.label} · ${node.state} · ${node.reason}`)"
         >
           <b>{{ node.label }}</b>
-          <span>{{ node.node_id === 'a_share_seven_stage_top200' ? 'READ_ONLY' : node.state }}</span>
+          <span>{{ node.node_id === 'a_share_seven_stage_top200' ? 'READ_ONLY' : node.state === 'CANNOT_CONFIRM' ? "同日回执未绑定" : node.state }}</span>
           <small v-if="node.node_id === 'a_share_seven_stage_top200'">{{ selectedDate }} · 点击加载只读统计</small>
           <small v-else>{{ selectedDate }} · {{ node.reason }}</small>
           <small v-if="node.node_id === 'a_share_seven_stage_top200'">UI_ONLY · 无调度回执</small>
@@ -488,7 +525,7 @@ const aEmptyStateDetails = computed(() => {
         <table>
           <thead><tr><th>代码</th><th>名称</th><th>快照价格</th><th>源更新时间</th><th>实际采集</th><th>评分/研究</th><th>用途</th></tr></thead>
           <tbody><tr v-for="row in snapshotObservation(stageWorkbench)?.rows" :key="String(row.code)">
-            <td>{{ row.code }}</td><td>{{ row.name || "—" }}</td><td>{{ row.last_price }}</td><td>{{ row.source_update_time }}</td><td>{{ row.captured_at }}</td><td>缺失（null）</td><td>WATCH_ONLY</td>
+            <td>{{ row.code }}</td><td>{{ row.name || "—" }}</td><td>{{ formatFixed(row.last_price, 2) }}</td><td>{{ row.source_update_time }}</td><td>{{ row.captured_at }}</td><td>缺失（null）</td><td>WATCH_ONLY</td>
           </tr></tbody>
         </table>
         </details>
@@ -640,7 +677,27 @@ const aEmptyStateDetails = computed(() => {
     </section>
 
     <section id="unifiedPreselectPanel" class="panel pool-panel" aria-label="统一预选池">
-      <div class="section-heading"><div><span class="eyebrow">D-1 数据</span><h2>D-1 预选池</h2></div><p>{{ pool?.data_status || "等待读取" }}</p></div>
+      <div class="section-heading">
+        <div><span class="eyebrow">目标交易日 {{ selectedDate }}</span><h2>D-1 预选池</h2></div>
+        <p>{{ pool?.data_status || (loading ? "读取目标日预选池" : "目标日回执待核") }}</p>
+      </div>
+      <p class="pool-date-context">各行信号日按原始入池记录展示。</p>
+      <p v-if="closeHk100" class="pool-date-context">
+        港股通新信号 {{ closeHk100.signal_date }} 已核验 {{ closeHk100.row_count }} 行，目标交易日 {{ closeHk100.target_date }}。
+      </p>
+      <div v-if="!loading && !loadError && poolExports.length" class="pool-exports" aria-label="D-1 预选池导出">
+        <a v-for="item in poolExports" :key="item.market" :href="item.href">
+          {{ item.market === "A" ? "导出 A 股 CSV" : "导出港股 CSV" }}
+        </a>
+      </div>
+      <details v-if="!loading && !loadError && d1SourceGaps.length" class="preview-note">
+        <summary>未就绪的 A 股来源（{{ d1SourceGaps.map((gap) => gap.label).join("、") }}）</summary>
+        <ul>
+          <li v-for="gap in d1SourceGaps" :key="gap.id">
+            {{ gap.label }} · 待确认 · {{ gap.reasons.join("、") }}
+          </li>
+        </ul>
+      </details>
       <p v-if="loading" role="status">正在读取 {{ selectedDate }} 的 D-1 预选池。</p>
       <p v-else-if="loadError" role="alert">{{ loadError }}</p>
       <div v-else id="preselectGroups" class="independent-pool-grid">
@@ -707,7 +764,7 @@ const aEmptyStateDetails = computed(() => {
           </p>
           <div
             v-if="!collapsedPools[group.pool_id] && !isCompactResearchPool(group)"
-            class="review-table-wrap"
+            class="review-table-wrap preselection-table-wrap"
             tabindex="0"
             role="region"
             :aria-label="`${group.display_name || group.pool_id} 表格，可键盘聚焦并横向滚动查看池评分列`"
@@ -717,7 +774,7 @@ const aEmptyStateDetails = computed(() => {
               <tbody>
                 <tr v-for="row in poolRows(group)" :key="`${group.pool_id}-${poolRowCode(row)}-${row.pool_rank ?? 0}`">
                   <td>{{ row.pool_rank ?? "-" }}</td><td>{{ poolRowCode(row) }}</td><td>{{ poolRowName(row) }}</td>
-                  <td :title="poolRowSourceLane(row)">{{ poolRowSource(row, group) }}</td><td>{{ poolRowSignalDate(row) }}</td><td>{{ row.pool_score ?? "-" }}</td>
+                  <td :title="poolRowSourceLane(row)">{{ poolRowSource(row, group) }}</td><td>{{ poolRowSignalDate(row) }}</td><td>{{ formatFixed(row.pool_score, 4) }}</td>
                 </tr>
                 <tr v-if="!poolRows(group).length"><td colspan="6">该池当前无可确认行；保留原池边界，不与其他池合并。</td></tr>
               </tbody>

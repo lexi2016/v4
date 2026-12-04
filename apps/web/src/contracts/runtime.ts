@@ -1,3 +1,5 @@
+import type { HkCloseCacheEvidence } from "./review";
+
 export type ClosingTimelineNode = { node_id: string; label: string; owner_id: string };
 export type TaskTimelineNode = ClosingTimelineNode & {
   position: number;
@@ -60,6 +62,8 @@ export type TaskStatusResponse = {
   scheduler_observation?: { status: string; receipt_count: number; process_status: string; logical_row_evidence: string;
     message: string; last_receipt_status?: string; last_finished_at?: string; receipt_namespace?: string };
   business_date?: string;
+  publication_id?: string;
+  close_products?: { hk100?: HkCloseCacheEvidence };
   timeline_nodes?: TaskTimelineNode[];
   logical_workload_count: number;
   active_owner_count: number;

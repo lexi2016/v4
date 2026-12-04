@@ -190,11 +190,19 @@ function shortHash(value?: string) {
 <template>
   <section class="review-hk-panel" aria-label="HK close review">
     <h2>HK 收盘复盘</h2>
-    <p>{{ review.model_selection_review?.status ?? "CANNOT_CONFIRM" }} · {{ review.model_selection_review?.primary_kpi ?? "全港股通收盘涨幅Top20覆盖率" }}</p>
+    <div v-if="review.post_close_hk100" class="review-metric-grid">
+      <article data-testid="hk-close-post-session-cache">
+        <span>盘后港股通 0.2 缓存 · 已核验</span>
+        <strong>{{ review.post_close_hk100.row_count }} 行</strong>
+        <small>信号日 {{ review.post_close_hk100.signal_date }} · 目标日 {{ review.post_close_hk100.target_date }}</small>
+        <small>源可用 {{ review.post_close_hk100.available_at.slice(11, 19) }} · SHA-256 {{ shortHash(review.post_close_hk100.cache_sha256) }}</small>
+      </article>
+    </div>
+    <p v-if="review.model_selection_review">{{ review.model_selection_review.status }} · {{ review.model_selection_review.primary_kpi ?? "全港股通收盘涨幅Top20覆盖率" }}</p>
     <p v-if="review.model_selection_review?.status === 'NON_TRADING_DAY'" class="review-pending" data-testid="hk-close-calendar-skip">
       港股市场当日休市，没有正式收盘 Top20；收盘命中统计不适用。
     </p>
-    <p v-else-if="!hasReviewEvidence" class="review-pending">HK 收盘证据未物化；不把缺失显示为 0 命中。</p>
+    <p v-else-if="!hasReviewEvidence" class="review-pending">所选日期的收盘 Top20 归因及七阶段证据未发布，命中统计待核。</p>
     <div v-if="hasReviewEvidence" class="review-metric-grid">
       <article v-if="observedModel" data-testid="hk-observed-model">
         <span>研究观察 0.2（非正式）</span><strong>{{ hitTop20(observedModel.hitCount) }}</strong>

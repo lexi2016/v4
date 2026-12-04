@@ -4,6 +4,7 @@ An explicit title code is textual evidence, not Stock Connect eligibility or a
 security-master attestation. No lookup, I/O, network, price or score mutation.
 """
 from __future__ import annotations
+from collections import Counter
 from copy import deepcopy
 import re
 from typing import Any, Mapping
@@ -102,6 +103,27 @@ def classify_report_entity(title: str, code: Any, name: Any, source_type: str = 
             "entity_classification_scope": info["scope"], "classification_is_report": info["is_report"]}
 
 
+def _timeline_role(row: dict[str, Any], title: str) -> dict[str, Any]:
+    return classify_report_entity(title, row.get("stock_code") or row.get("code"),
+                                  row.get("stock_name") or row.get("name"), str(row.get("source_type") or ""))
+
+
+def report_subject_count(lane: dict[str, Any]) -> int:
+    """Count daily rows eligible under the same timeline classification as the full projection."""
+    pending = Counter(str(row.get("stock_code") or row.get("code") or "")
+                      for row in lane["stock_research_daily"])
+    count = 0
+    for row in lane["stock_research_timeline"]:
+        if not pending:
+            break
+        code = str(row.get("stock_code") or row.get("code") or "")
+        if code in pending:
+            title = str(row.get("source_title") or row.get("title") or "")
+            if _timeline_role(row, title)["research_subject_eligible"] is True:
+                count += pending.pop(code)
+    return count
+
+
 def project_report_roles(lane: dict[str, Any]) -> dict[str, Any]:
     """Annotate verified reader outputs; retain all original entities and scores.
 
@@ -117,7 +139,7 @@ def project_report_roles(lane: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(row, dict):
             continue
         title = str(row.get("source_title") or row.get("title") or "")
-        classification = classify_report_entity(title, row.get("stock_code") or row.get("code"), row.get("stock_name") or row.get("name"), str(row.get("source_type") or ""))
+        classification = _timeline_role(row, title)
         row.update(classification)
         grouped.setdefault(str(row.get("stock_code") or row.get("code") or ""), []).append(row)
         for subject in classification["title_subjects"]:

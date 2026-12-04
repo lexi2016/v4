@@ -1,5 +1,6 @@
 """Materialize a research-only daily workbench from pinned same-session inputs."""
 
+from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
 from hashlib import sha256
@@ -25,12 +26,19 @@ from v4_core.runner.native_capture import _read_local, bounded_error_reason
 from v4_core.runner.native_capture_scope import require_capture_config
 from v4_core.runner.state import ConcurrentHistoryChange, file_identity, json_bytes, publish_json, writer_lease
 from v4_core.runner.workbench_authority import (
-    HistoricalNonpositivePrices, MANAGED_SCHEMA, OFFICIAL_CLOSE_RANK_BASIS,
-    compute_original_marks, formula_engine, read_authority_manifest,
+    ASSETS, FORMULA_ASSET, HistoricalNonpositivePrices, MANAGED_SCHEMA, OFFICIAL_CLOSE_RANK_BASIS,
+    _path as authority_prefix_path,
+    compute_original_marks, formula_engine, project_original_marks, read_authority_manifest,
     read_authority_prefix, validate_authority_rosters,
 )
+from v4_core.runner.workbench_chart_cache import chart_recipe_sha, read_chart_cache, save_chart_cache, value_sha
+from v4_core.workbench_chart_parallel import (
+    FORMULA_WORKER_FAILURES, exact_formula_tail, formula_worker_capacity, formula_workers,
+)
 from v4_core.runner.workbench_original_chart import (
+    ORIGINAL_ENGINE_SHA256, ORIGINAL_FORMULA_SHA256,
     admit_original_d35c, chart_checkpoint_path, chart_coverage, chart_universe, drawable_chart_lines, read_chart_checkpoint,
+    valid_original_item,
 )
 from v4_core.strategies.workbench_score import score_symbol_from_bars
 
@@ -357,41 +365,135 @@ def _matches_close(last, quote):
     return bool(quote and (last["close"], last["amount_cny"]) == (quote["price"], quote["amount_source"]))
 
 
+def _read_cached_chart(cfg, day, symbol, cache, quote):
+    if cache is None:
+        return None
+    try:
+        stored = read_chart_checkpoint(cfg.data_dir, day, symbol, cache["checkpoint_source_sha256"],
+                                      cache["checkpoint_sha256"], display=True)
+        marks = stored["original_d35c"]
+        if (stored.get("authority_prefix") == cache["receipt"]
+                and all(stored.get(key) is expected for key, expected in SAFETY_FLAGS.items())
+                and _matches_close(stored["rows"][-1], quote)
+                and marks["source_sha256"] == cache["receipt"]["prefix_sha256"]
+                and valid_original_item(marks, stored["rows"])
+                and drawable_chart_lines(marks["lines"])):
+            return stored
+    except (OSError, ValueError, IndexError, TypeError, KeyError):
+        pass
+    return None
+
+
+def _managed_chart_inputs(cfg, day, symbol, authority, quote, cache, stored):
+    generation, input_sha = authority["generation"], authority["input_sha256"]
+    member = authority["members"].get(symbol)
+    if stored is not None and member is not None and (
+            cache["generation"], cache["input_sha256"], cache["receipt"]) == (generation, input_sha, member):
+        # Confirm the signed bytes are still present and intact before bypassing
+        # parsing, even when a release reruns the same input generation.
+        digest = member["sha256"]
+        _read_local(cfg.data_dir, authority_prefix_path(day, generation, digest), digest)
+        return None, stored["rows"], member, cache["view_sha256"], True
+    try:
+        inputs, full, receipt = read_authority_prefix(cfg.data_dir, day, authority, symbol)
+    except HistoricalNonpositivePrices as problem:
+        if not _matches_close(problem.closing_bar, quote):
+            raise ValueError("WORKBENCH_CURRENT_AUTHORITY_CLOSE_MISMATCH") from problem
+        raise
+    if not _matches_close(full[-1], quote):
+        raise ValueError("WORKBENCH_CURRENT_AUTHORITY_CLOSE_MISMATCH")
+    view_sha = value_sha(full)
+    reuse = (stored is not None and cache["receipt"]["prefix_sha256"] == receipt["prefix_sha256"]
+             and cache["view_sha256"] == view_sha)
+    return inputs, full, receipt, view_sha, reuse
+
+
 def _materialize_authority_symbols(cfg, day, source_sha, authority, symbols, quotes, checkpoint_root, lease):
-    """Consume one authorized stock prefix at a time, retaining only its bounded UI materialization."""
+    """Validate bounded inputs in the owner and dispatch only pure formula math."""
     engine = formula_engine()
+    recipe = chart_recipe_sha()
+    checkpoint_data = checkpoint_root.parent
     histories, outcomes, scores, accepted, states, gaps = {}, {}, {}, {}, {}, {}
-    for symbol in sorted(symbols):
-        try:
-            try:
-                inputs, full, receipt = read_authority_prefix(cfg.data_dir, day, authority, symbol)
-            except HistoricalNonpositivePrices as problem:
-                if not _matches_close(problem.closing_bar, quotes.get(symbol)):
-                    raise ValueError("WORKBENCH_CURRENT_AUTHORITY_CLOSE_MISMATCH") from problem
-                raise
-            if not _matches_close(full[-1], quotes.get(symbol)):
-                raise ValueError("WORKBENCH_CURRENT_AUTHORITY_CLOSE_MISMATCH")
-            marks = compute_original_marks(engine, inputs, full, receipt)
-            if not drawable_chart_lines(marks["lines"]):
-                raise ValueError("WORKBENCH_D35C_LINES_UNAVAILABLE")
-            state, digest = _materialize_stock_checkpoint(
-                checkpoint_root, day, symbol, full[-120:], source_sha, lease, display=True, original=marks,
-                authority_prefix=receipt,
-            )
-            stored = read_chart_checkpoint(cfg.data_dir, day, symbol, source_sha, digest, display=True)
-            if stored.get("authority_prefix") != receipt:
-                raise ValueError("WORKBENCH_CURRENT_AUTHORITY_PREFIX_READBACK_INVALID")
-            score = _score_history(day, symbol, full, digest)
-        except (OSError, ValueError, TypeError, KeyError, OverflowError, HistoryDependencyMoved) as problem:
-            reason = str(problem) if isinstance(problem, HistoricalNonpositivePrices) else bounded_error_reason(problem)
-            gaps[symbol] = reason
-            continue
-        histories[symbol], outcomes[symbol] = stored["rows"], (state, digest)
-        accepted[symbol], states[symbol] = marks["chart_rows_sha256"], marks["status"]
-        if score is not None:
-            scores[symbol] = score
-        if len(full) < 120:
-            gaps[symbol] = "WORKBENCH_QFQ_EXACT_120_WINDOW_TOO_SHORT"
+    roster = sorted(symbols)
+    capacity = formula_worker_capacity(len(roster))
+    renderer = None
+    parallel = capacity > 1
+    stock_errors = (OSError, ValueError, TypeError, KeyError, OverflowError, HistoryDependencyMoved)
+
+    with ExitStack() as worker_scope:
+        for start in range(0, len(roster), capacity):
+            pending = []
+            for symbol in roster[start:start + capacity]:
+                try:
+                    quote = quotes.get(symbol)
+                    cache = read_chart_cache(checkpoint_data, day, symbol, recipe)
+                    stored = _read_cached_chart(cfg, day, symbol, cache, quote)
+                    inputs, full, receipt, view_sha, reuse = _managed_chart_inputs(
+                        cfg, day, symbol, authority, quote, cache, stored,
+                    )
+                    result = None
+                    if parallel and not reuse:
+                        if renderer is None:
+                            renderer = worker_scope.enter_context(formula_workers(
+                                capacity, _read_local(ASSETS, "formula_engine.py", ORIGINAL_ENGINE_SHA256,
+                                                      suffixes=(".py",)), ORIGINAL_ENGINE_SHA256,
+                                _read_local(ASSETS, FORMULA_ASSET, ORIGINAL_FORMULA_SHA256, suffixes=(".txt",)),
+                                ORIGINAL_FORMULA_SHA256,
+                            ))
+                        try:
+                            result = renderer.submit(exact_formula_tail, inputs)
+                        except FORMULA_WORKER_FAILURES:
+                            parallel = False
+                    pending.append((symbol, cache, stored, inputs, full, receipt, view_sha, reuse, result))
+                except stock_errors as problem:
+                    gaps[symbol] = (str(problem) if isinstance(problem, HistoricalNonpositivePrices)
+                                    else bounded_error_reason(problem))
+
+            for symbol, cache, stored, inputs, full, receipt, view_sha, reuse, result in pending:
+                try:
+                    if reuse:
+                        marks = stored["original_d35c"]
+                    elif result is None:
+                        marks = compute_original_marks(engine, inputs, full, receipt)
+                    else:
+                        try:
+                            marks = project_original_marks(result.result(), full, receipt)
+                        except FORMULA_WORKER_FAILURES:
+                            parallel = False
+                            marks = compute_original_marks(engine, inputs, full, receipt)
+                    if not drawable_chart_lines(marks["lines"]):
+                        raise ValueError("WORKBENCH_D35C_LINES_UNAVAILABLE")
+                    current_checkpoint = (reuse and cache["checkpoint_source_sha256"] == source_sha
+                                          and stored["authority_prefix"] == receipt)
+                    if current_checkpoint:
+                        state, digest = "REUSED", cache["checkpoint_sha256"]
+                    else:
+                        state, digest = _materialize_stock_checkpoint(
+                            checkpoint_root, day, symbol, full[-120:], source_sha, lease, display=True, original=marks,
+                            authority_prefix=receipt,
+                        )
+                        stored = read_chart_checkpoint(cfg.data_dir, day, symbol, source_sha, digest, display=True)
+                        if stored.get("authority_prefix") != receipt:
+                            raise ValueError("WORKBENCH_CURRENT_AUTHORITY_PREFIX_READBACK_INVALID")
+                    score = cache["score"] if reuse else _score_history(day, symbol, full, digest)
+                    if score is not None and score["cache_identity"]["history_sha256"] != digest:
+                        score = {**score, "cache_identity": {**score["cache_identity"], "history_sha256": digest}}
+                    if not current_checkpoint or (cache["generation"], cache["input_sha256"]) != (
+                            authority["generation"], authority["input_sha256"]):
+                        save_chart_cache(checkpoint_data, day, symbol, recipe, {
+                            "generation": authority["generation"], "input_sha256": authority["input_sha256"],
+                            "receipt": receipt, "view_sha256": view_sha, "score": score,
+                            "checkpoint_source_sha256": source_sha, "checkpoint_sha256": digest,
+                        }, lease)
+                except stock_errors as problem:
+                    gaps[symbol] = bounded_error_reason(problem)
+                    continue
+                histories[symbol], outcomes[symbol] = stored["rows"], (state, digest)
+                accepted[symbol], states[symbol] = marks["chart_rows_sha256"], marks["status"]
+                if score is not None:
+                    scores[symbol] = score
+                if receipt["rows"] < 120:
+                    gaps[symbol] = "WORKBENCH_QFQ_EXACT_120_WINDOW_TOO_SHORT"
     return histories, outcomes, scores, {"charts": accepted, "chart_states": states}, gaps
 
 

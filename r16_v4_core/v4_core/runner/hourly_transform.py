@@ -87,6 +87,7 @@ class ResearchItem:
     source_confidence: str
     cannot_confirm: tuple[str, ...]
     source_entity_receipts: tuple[dict[str, Any], ...] = ()
+    require_verified_body_entity: bool = False
 
 
 @dataclass(frozen=True)
@@ -330,6 +331,8 @@ def normalize_research_items(raw_items: Iterable[RawResearchItem]) -> list[Resea
             source_confidence=compact_text(raw.raw_payload.get("source_confidence"), 40),
             cannot_confirm=tuple(dict.fromkeys(cannot)),
             source_entity_receipts=normalize_entity_receipts(raw.raw_payload),
+            require_verified_body_entity=(raw.source_type == "zsxq"
+                                          and raw.raw_payload.get("require_verified_body_entity") is True),
         )
         dedup.setdefault(dedup_key, item)
     return list(dedup.values())
@@ -487,11 +490,12 @@ def extract_stock_evidence(items: Iterable[ResearchItem], stock_master: dict[str
         aliases_by_code[code] = (*aliases_by_code[code], alias)
     evidence: dict[str, StockResearchEvidence] = {}
     for item in items:
-        haystack = " ".join([item.title, item.summary])
         matched: list[tuple[str, str, bool, dict[str, Any] | None]] = []
-        for alias, (code, name) in aliases.items():
-            if alias and alias in haystack:
-                matched.append((code, name, True, None))
+        if not item.require_verified_body_entity:
+            haystack = " ".join([item.title, item.summary])
+            for alias, (code, name) in aliases.items():
+                if alias and alias in haystack:
+                    matched.append((code, name, True, None))
         for receipt in item.source_entity_receipts:
             entity = _receipt_entity(receipt, aliases)
             if entity:

@@ -41,6 +41,8 @@ export type PoolPagination = {
 export type PoolResponse = {
   publication_id?: string;
   input_fingerprint?: string;
+  export_markets?: Array<"A" | "HK">;
+  unavailable_pools?: Record<string, { status: string; row_count: null; cannot_confirm: string[] }>;
   trade_date?: string; requested_date?: string; selected_date?: string;
   data_status: string; rows: PoolRow[]; a_all_pool_rows?: PoolRow[];
   a_all_pool_row_count?: number; a_source_only_row_count?: number; unified_row_count?: number;

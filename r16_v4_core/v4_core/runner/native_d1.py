@@ -41,7 +41,15 @@ _HOURLY_RESEARCH_SEALS = {
         "hourly_source_sha256": "d33bc3aebcf7a3a9885c2930a11837ea6ce13131ce2d70dc9b5d0ea6382f13f2",
         "available_at": "2026-12-03T23:40:44.340732+08:00",
         "calendar_sha256": "601cd78e386a3695b1b2eed33fc1f0033d6c6461fc7ad9a58bdc9bdbe06fbf6e",
-    }
+    },
+    ("2026-12-04", "2026-12-07"): {
+        "source_sha256": "a2e474643c29d7aebe517fde01bf441a23ba341c1ec370c35b97026f05a0f35e",
+        "receipt_sha256": "b15c787f25fdf80288390d9ec2c32b776f6dba4f0177efcf55592641700da892",
+        "manifest_sha256": "8baef17a536587acf6f9f7e7c3362fbb384dbfc911811887e731ce819db57a9e",
+        "hourly_source_sha256": "b8182a6db9795abcefc3cf6d0aa6a733d2ee9981e330c067f68a0b68751f441d",
+        "available_at": "2026-12-04T18:01:32.195460+08:00",
+        "calendar_sha256": "601cd78e386a3695b1b2eed33fc1f0033d6c6461fc7ad9a58bdc9bdbe06fbf6e",
+    },
 }
 POOL_MARKETS = {
     "a_share_main_pool": "A", HOURLY_RESEARCH_POOL: "A",

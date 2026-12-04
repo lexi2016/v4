@@ -202,8 +202,14 @@
   grid-template-columns: repeat(auto-fit, minmax(108px, 1fr));
 }
 .hourly-status-cell {
+  min-width: 0;
   padding: 9px 10px;
       background: #fff;
+}
+.hourly-status-cell strong {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
 }
 .hourly-status-cell strong,
     .hourly-summary-cell strong,
@@ -463,3 +469,15 @@
     position: static;
   }
 }
+
+
+.hourly-feed-toolbar {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 8px 14px;
+}
+.hourly-feed-toolbar > div:first-child { flex: 0 0 auto; }
+.hourly-feed-toolbar h3 { white-space: nowrap; }
+.hourly-feed-toolbar .hourly-feed-order-note { flex: 1 1 12rem; }
+.hourly-feed-toolbar .hourly-tabs { flex: 1 1 100%; }

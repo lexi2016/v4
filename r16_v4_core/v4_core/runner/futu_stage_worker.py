@@ -23,8 +23,11 @@ def main() -> None:
         raise ValueError("FUTU_STAGE_WORKER_RELEASE_SHA_MISMATCH")
     release = json.loads(manifest)
     worker = "v4_core/runner/futu_stage_worker.py"
+    capture = root / "v4_core/runner/native_capture.py"
     if (Path(__file__) != root / worker
-            or sha256(Path(__file__).read_bytes()).hexdigest() != release["files"][worker]):
+            or sha256(Path(__file__).read_bytes()).hexdigest() != release["files"][worker]
+            or capture.resolve() != capture
+            or sha256(capture.read_bytes()).hexdigest() != release["files"][capture.relative_to(root).as_posix()]):
         raise ValueError("FUTU_STAGE_WORKER_EXECUTION_SHA_MISMATCH")
     reset_tzpath([str(scratch / "zoneinfo")])
     sys.path[:0] = [str(root), str(sdk)]
@@ -32,7 +35,8 @@ def main() -> None:
     from v4_core.contracts.workflows import SAFE, SHA256, ZONE, timestamp
     from v4_core.runner.native_capture import (
         MEMBER_LIMIT, STAGE_SNAPSHOT_A_LIMIT, _FUTU_WORKER_WIRE,
-        _object, _open_futu_stage_snapshot, _pull_futu_stage_rows, futu_stage_role, role_cutoff,
+        _object, _open_futu_stage_snapshot, _pull_futu_stage_rows,
+        _require_futu_stage_data_provenance, futu_stage_role, role_cutoff,
     )
     from v4_core.runner.native_capture_scope import pinned_futu_stage_policy
     from v4_core.runner.state import json_bytes
@@ -57,6 +61,7 @@ def main() -> None:
     if (role not in policy["stage_roles_by_date"].get(day, []) or futu_stage_role(start) != role
             or start != role_cutoff(day, role)):
         raise ValueError("FUTU_STAGE_WORKER_SCOPE_UNBOUND")
+    _require_futu_stage_data_provenance(day, role)
     candidates, totals = request["candidates"], request["totals"]
     expected = {"HK"} if role == "stage/STAGE_1545_1555" else {"A", "HK"}
     if (not isinstance(candidates, dict) or not candidates or not candidates.keys() <= expected

@@ -13,7 +13,7 @@ import uuid
 
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workflows import SAFE, SHA256
-from v4_core.runner.plan import PlanEvent, SessionScope, beijing_time
+from v4_core.runner.plan import ATTEMPT_LEASE_SECONDS, PlanEvent, SessionScope, beijing_time, post_close_peer
 from v4_core.runner.state import WriterBusy, file_identity, json_bytes, publish_json, writer_lease
 
 
@@ -206,7 +206,7 @@ class PlanLedger:
                 records[event.key] = record
 
     def claim(self, execution_date: str, event_key: str, *, at: datetime,
-              release_sha256: str, inputs_ready: bool = True, lease_seconds: int = 600,
+              release_sha256: str, inputs_ready: bool = True, lease_seconds: int = ATTEMPT_LEASE_SECONDS,
               input_reason: str = "SOURCE_INPUT_NOT_READY",
               session_scopes: tuple[SessionScope, ...] = (),
               expected: ClaimExpectation | None = None) -> dict | None:
@@ -227,6 +227,9 @@ class PlanLedger:
                 raise PlanConflict("PLAN_CLAIM_EXPECTATION_CHANGED")
             state, spec = event["state"], event["spec"]
             recovery = event["pending_recovery"]
+            peer = records.get(post_close_peer(spec))
+            if peer is not None and peer["state"] == "RUNNING":
+                return None
             if state in _UNCLAIMED:
                 if now < datetime.fromisoformat(spec["scheduled_for"]):
                     return None
@@ -256,6 +259,20 @@ class PlanLedger:
             event["pending_recovery"] = None
             _change(event, "RUNNING", now, attempt["attempt_id"])
             return attempt
+
+    def defer_unstarted(self, execution_date: str, keys: Iterable[str], *, at: datetime) -> tuple[str, ...]:
+        """Apply current user suspension without changing older specs or attempts."""
+        now = beijing_time(at)
+        if execution_date != now.date().isoformat():
+            return ()
+        changed = []
+        with self._edit(execution_date) as records:
+            for key in keys:
+                event = records.get(key)
+                if event and event["state"] in _UNCLAIMED and not event["attempts"]:
+                    _change(event, "DEFERRED_USER", now, "DEFERRED_BY_USER")
+                    changed.append(key)
+        return tuple(changed)
 
     def complete(self, execution_date: str, event_key: str, attempt_id: str, *,
                  at: datetime, status: str, refs: Iterable[str] = (), reason: str = "",

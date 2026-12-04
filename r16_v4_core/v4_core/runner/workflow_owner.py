@@ -48,8 +48,9 @@ from v4_core.runner.workbench_authority import MANAGED_SCHEMA, read_authority_ma
 from v4_core.runner.native_research import build_hk_close, build_hourly_archive
 from v4_core.runner.hourly_transform import build_research_lane_snapshot
 from v4_core.runner.replay_transform import FORMAL_POOL_PROXY_SCOPE, build_daily_replay_payload
-from v4_core.runner.plan import CLAIM_WINDOW
+from v4_core.runner.plan import CLAIM_WINDOW, POST_CLOSE_FALLBACKS
 from v4_core.runner.plan_ledger import PlanLedger
+from v4_core.runner.plan_post_close import admitted_workbench, d1_has_a_input, exact_product, review_board_materialized
 from v4_core.runner.state import ConcurrentHistoryChange, WriterBusy, json_bytes, publish_json, writer_lease
 from v4_core.strategies.manager_oversold import run_oversold
 from v4_core.strategies.manager_us.common import validate_context
@@ -1796,12 +1797,31 @@ class WorkflowOwner:
         status = payload.get("status")
         return status if status in {"READY", "READY_EMPTY", "PARTIAL", "CANNOT_CONFIRM"} else "PARTIAL"
 
+    def _verify_post_close_review(self, day, asof, calendar, sources, proof):
+        role = "review/close"
+        a_publication, d1_date, d1_publication, source_sha = proof
+        session = calendar.session("A", day)
+        active = self.publications.manifests.active()
+        if (session is None or asof < session.close_at or d1_date != calendar.next_session("A", day).date
+                or active is None or sources.get(role, {}).get("sha256") != source_sha):
+            raise ValueError("POST_CLOSE_REVIEW_DEPENDENCY_PIN_UNBOUND")
+        a_board = admitted_workbench(self.publications, active, day, asof)
+        d1_board = exact_product(self.publications, active, d1_date, "pool", "d1", asof,
+                                 modes={PREPARED_MODE}, statuses=None)
+        if (a_board is None or a_board["publication_id"] != a_publication or not d1_has_a_input(d1_board, day, d1_date)
+                or d1_board["publication_id"] != d1_publication):
+            raise ValueError("POST_CLOSE_REVIEW_DEPENDENCY_PIN_UNBOUND")
+        member, digest = self._source(day, role, sources[role], asof)
+        if digest != source_sha or timestamp(member["source_timestamp"], day) < session.close_at:
+            raise ValueError("POST_CLOSE_REVIEW_ORIGINAL_SOURCE_UNBOUND")
+
     def run_date(self, day: str, *, asof: datetime, mode: str = "BACKFILL", run_id: str | None = None,
                  scheduled_for: datetime | None = None, roles: frozenset[str] | None = None,
                  executed_at: datetime | None = None, derive_missing: bool = False,
                  defer_stage7_carry: bool = False, a_daily_primary: bool = False,
                  calendar: SessionCalendar | None = None, a_daily_require_managed: bool = False,
-                 report_hourly_partial: bool = False, expected_source_sha256: str | None = None) -> dict:
+                 report_hourly_partial: bool = False, expected_source_sha256: str | None = None,
+                 post_close_review: tuple[str, str, str, str] | None = None) -> dict:
         """Publish every result of one producer invocation through a single commit."""
         day = trade_date(day)
         try:
@@ -1811,7 +1831,7 @@ class WorkflowOwner:
                                         defer_stage7_carry=defer_stage7_carry, a_daily_primary=a_daily_primary,
                                         calendar=calendar, a_daily_require_managed=a_daily_require_managed,
                                         report_hourly_partial=report_hourly_partial,
-                                        expected_source_sha256=expected_source_sha256)
+                                        expected_source_sha256=expected_source_sha256, post_close_review=post_close_review)
         except DisplayReadbackFailure as exc:
             return {"trade_date": day, "status": "CANNOT_CONFIRM", "publications": [],
                     "cannot_confirm": {WORKBENCH_ROLE: bounded_error_reason(exc)}, **SAFE}
@@ -1825,7 +1845,8 @@ class WorkflowOwner:
                   executed_at: datetime | None, derive_missing: bool, defer_stage7_carry: bool,
                   a_daily_primary: bool = False, calendar: SessionCalendar | None = None,
                   a_daily_require_managed: bool = False, report_hourly_partial: bool = False,
-                  expected_source_sha256: str | None = None) -> dict:
+                  expected_source_sha256: str | None = None,
+                  post_close_review: tuple[str, str, str, str] | None = None) -> dict:
         day = trade_date(day)
         asof = timestamp(asof.isoformat(), day)
         if mode not in EXECUTION_MODES or (mode == "NATURAL" and (not run_id or scheduled_for is None)):
@@ -1840,6 +1861,12 @@ class WorkflowOwner:
         bounded_clock = asof.strftime("%H%M")
         scheduled = timestamp(scheduled_for.isoformat(), day) if scheduled_for else None
         scheduled_clock = scheduled.strftime("%H%M") if scheduled else None
+        if post_close_review is not None:
+            if (roles != {"review/close"} or mode != "NATURAL" or derive_missing or calendar is None
+                    or scheduled is None or not scheduled <= asof < scheduled + CLAIM_WINDOW
+                    or asof.time() >= POST_CLOSE_FALLBACKS["review"]):
+                raise ValueError("POST_CLOSE_REVIEW_CLOCK_OR_SCOPE_UNBOUND")
+            self._verify_post_close_review(day, asof, calendar, sources, post_close_review)
         if a_daily_primary and (roles != {WORKBENCH_ROLE} or scheduled_clock != "1540"
                                 or mode not in {"NATURAL", "RECOVERY"} or derive_missing):
             raise ValueError("NATIVE_A_DAILY_PRIMARY_SCOPE_INVALID")
@@ -1861,11 +1888,11 @@ class WorkflowOwner:
                 continue
             kind, slot = role.split("/")
             clock = "1540" if a_daily_primary else role_window(role)
-            if scheduled_clock and clock != scheduled_clock:
+            if scheduled_clock and clock != scheduled_clock and post_close_review is None:
                 continue
             standalone_disclosure = (kind == "announcements" and mode == "BACKFILL"
                                      and roles == {role} and not scheduled)
-            if clock.isdecimal() and clock > bounded_clock and not standalone_disclosure:
+            if clock.isdecimal() and clock > bounded_clock and not standalone_disclosure and post_close_review is None:
                 continue
             if expected_source_sha256 is not None and (
                     sources.get(role, {}).get("sha256") != expected_source_sha256):
@@ -1891,6 +1918,11 @@ class WorkflowOwner:
                 )
                 if expected_source_sha256 is not None and digest != expected_source_sha256:
                     raise ValueError("WORKBENCH_RECOVERY_SOURCE_PIN_MISMATCH")
+                if post_close_review is not None and not review_board_materialized(payload, day):
+                    declared = payload.get("cannot_confirm")
+                    gaps_set = declared if isinstance(declared, list) else []
+                    payload = {**payload, "status": "PARTIAL",
+                               "cannot_confirm": [*gaps_set, "POST_CLOSE_A_REVIEW_CARD_COMPONENTS_UNBOUND"]}
                 if kind == "observation" and mode == "NATURAL":
                     gaps[role] = "AFTERFACT_OBSERVATION_REQUIRES_EXPLICIT_BACKFILL"
                     continue

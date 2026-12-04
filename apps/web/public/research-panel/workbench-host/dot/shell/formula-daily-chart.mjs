@@ -56,15 +56,16 @@ export function verifiedOriginalMarks(chart) {
 
 const markLabel = mark => mark.kind==='DRAWICON' ? (mark.payload==='1'?'▲':'▼') : mark.payload;
 
-function drawOriginalMarks(ctx, markers, left, right, top, bottom) {
+function drawOriginalMarks(ctx, markers, currentCandleLabelsOnly, left, right, top, bottom) {
   const occupied = [];
-  const priority = entry => entry.selected ? 0 : ['守线','破线'].includes(entry.mark.payload) ? 2 : 1;
+  const selectedLabels = [];
+  const otherLabels = [];
   ctx.save();
   ctx.beginPath(); ctx.rect(left,top,right-left,bottom-top); ctx.clip();
   ctx.font = '600 12px system-ui';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  for (const entry of [...markers].sort((a,b)=>priority(a)-priority(b))) {
+  for (const entry of markers) {
     const {mark,x,y} = entry;
     const color = markColors[mark.styles[0]] ?? markColors.COLORRED;
     ctx.fillStyle = color;
@@ -76,22 +77,30 @@ function drawOriginalMarks(ctx, markers, left, right, top, bottom) {
       occupied.push({x0:x-4,x1:x+4,y0:y-5,y1:y+5});
       continue;
     }
+    ctx.beginPath(); ctx.arc(x,y,2,0,Math.PI*2); ctx.fill();
+    occupied.push({x0:x-2,x1:x+2,y0:y-2,y1:y+2});
+    if (entry.selected) selectedLabels.push(entry);
+    else if (!currentCandleLabelsOnly) otherLabels.push(entry);
+  }
+  // Recent examples label the window; repeated marks stay visible as anchors.
+  const labeledTypes = new Set();
+  for (const {mark,x,y,selected} of [...selectedLabels, ...otherLabels.reverse()]) {
+    if (!selected && labeledTypes.has(mark.payload)) continue;
+    ctx.fillStyle = markColors[mark.styles[0]] ?? markColors.COLORRED;
     const width = ctx.measureText(mark.payload).width+6;
+    if (width > right-left) continue;
     const center = Math.max(left+width/2,Math.min(right-width/2,x));
-    const label = [0,14,-14,28,-28].map(offset=>y+offset).find(yy=>{
+    const label = [-12,12,-25,25,-38,38].map(offset=>y+offset).find(yy=>{
       if (yy-7<top||yy+7>bottom)return false;
       const box={x0:center-width/2,x1:center+width/2,y0:yy-7,y1:yy+7};
       if (occupied.some(other=>box.x0<other.x1&&box.x1>other.x0&&box.y0<other.y1&&box.y1>other.y0))return false;
       occupied.push(box);
       return true;
     });
-    // Crowded candles keep their exact anchor. Selecting the date lists every original mark.
-    if (label === undefined || Math.abs(label-y)>3 || Math.abs(center-x)>3) {
-      ctx.beginPath();ctx.arc(x,y,2,0,Math.PI*2);ctx.fill();
-    }
     if (label !== undefined) {
       ctx.strokeStyle='#031726';ctx.lineWidth=3;ctx.lineJoin='round';
       ctx.strokeText(mark.payload,center,label);ctx.fillText(mark.payload,center,label);
+      labeledTypes.add(mark.payload);
     }
   }
   ctx.restore();
@@ -179,7 +188,15 @@ export function renderDailyChart(host, chart, onWindowChange = () => {}) {
   }
   const dateSelect = make('select', '');
   dateSelect.setAttribute('aria-label', '定位日K交易日');
-  toolbar.append(dateSelect, markLegend, lineLegend, supplementLegend);
+  const markerMode = make('button', '标注：全窗');
+  markerMode.type = 'button';
+  markerMode.hidden = !original?.marks.length;
+  markerMode.setAttribute('aria-pressed', 'false');
+  toolbar.append(dateSelect, markerMode, markLegend, lineLegend, supplementLegend);
+  const markSummary = make('p', '');
+  markSummary.className = 'readout';
+  markSummary.hidden = !original?.marks.length;
+  markSummary.setAttribute('aria-label', '当前窗口原主图标记图例');
   for (const row of chart.rows) dateSelect.add(new Option(isoDate(row.trade_date), row.trade_date));
   const canvas = make('canvas', '前复权日K和成交量');
   canvas.style.cssText = 'display:block;width:100%;height:340px';
@@ -192,7 +209,7 @@ export function renderDailyChart(host, chart, onWindowChange = () => {}) {
   readout.className = 'readout';
   const marksReadout = make('p', '');
   marksReadout.className = 'readout';
-  host.replaceChildren(toolbar, canvas, windowStatus, readout, marksReadout);
+  host.replaceChildren(toolbar, markSummary, canvas, windowStatus, readout, marksReadout);
   host.dataset.originalMarkCount = String(original?.marks.length ?? 0);
   Object.assign(host.dataset, {symbol: chart.symbol, sourceDate: chart.source_date, rowCount: String(chart.rows.length)});
   let windowSize = 120;
@@ -201,6 +218,7 @@ export function renderDailyChart(host, chart, onWindowChange = () => {}) {
   let xOffset = 4;
   let step = 0;
   let lastWindow = '';
+  let currentCandleLabelsOnly = false;
 
   function draw() {
     const width = canvas.clientWidth;
@@ -216,7 +234,7 @@ export function renderDailyChart(host, chart, onWindowChange = () => {}) {
     const start = Math.max(0, end-windowSize);
     const visible = chart.rows.slice(start, end);
     const anchors = visible.flatMap((row,index) => (markDates.get(row.trade_date) ?? []).map(mark => ({mark,index,selected:row===chart.rows[selected]})));
-    const prices = anchors.map(entry=>Number(entry.mark.y));
+    const prices = anchors.map(entry => Number(entry.mark.y));
     const linePrices = original?.lines ? Object.values(original.lines).flatMap(points => points.slice(start,end)
       .filter(point=>point.y!==null).map(point=>Number(point.y))) : [];
     const low = Math.min(...visible.map(row => row.low),...prices,...linePrices);
@@ -257,20 +275,31 @@ export function renderDailyChart(host, chart, onWindowChange = () => {}) {
     drawOriginalLines(ctx, original?.lines, start, visible.length, xOffset, plotWidth+xOffset,
       3, volumeTop-9, step, y);
     drawOriginalMarks(ctx, anchors.map(entry=>({...entry,x:xOffset+(entry.index+0.5)*step,y:y(Number(entry.mark.y))})),
-      xOffset, plotWidth+xOffset, 3, volumeTop-9);
+      currentCandleLabelsOnly, xOffset, plotWidth+xOffset, 3, volumeTop-9);
     const bar = chart.rows[selected];
     const marked = markDates.get(bar.trade_date) ?? [];
     const unknown = original?.unresolved_conditions > 0 ? '；窗口有待核条件' : '';
     const markerText = original ? '本根原主图标记 · '+
-      (marked.length ? marked.map(mark=>`${markLabel(mark)} @${mark.y}`).join(' / ') : '无已确认标记')+unknown : '';
+      (marked.length ? marked.map(mark=>`${markLabel(mark)} @${Number(mark.y).toFixed(2)}`).join(' / ') : '无已确认标记')+unknown : '';
     const lineText = original?.lines ? '原主图线 · '+Object.keys(originalLineColors).map(name=>
-      `${name} ${original.lines[name][selected].y ?? '缺值'}`).join(' / ') : '';
+      `${name} ${original.lines[name][selected].y === null ? '缺值' : Number(original.lines[name][selected].y).toFixed(2)}`).join(' / ') : '';
     marksReadout.textContent = [markerText,lineText].filter(Boolean).join('；');
     dateSelect.value = bar.trade_date;
     const viewport = visible.length ? `${visible.length}根 · ${isoDate(visible[0].trade_date)} 至 ${isoDate(visible.at(-1).trade_date)}` : '';
     if (viewport !== lastWindow || host.dataset.windowSize !== String(windowSize)) {
       windowStatus.textContent = viewport;
-      Object.assign(host.dataset, {windowSize: String(windowSize), visibleRows: String(visible.length)});
+      const labels = new Map();
+      for (const {mark} of anchors) {
+        const label = markLabel(mark);
+        labels.set(label, (labels.get(label) ?? 0) + 1);
+      }
+      markSummary.textContent = [
+        `原主图标记 ${anchors.length} 个`,
+        ...Array.from(labels, ([label, count]) => `${label} ${count}`),
+        '密集处保留锚点，指向K线或选择交易日可查看该日全部标记',
+      ].join(' · ');
+      Object.assign(host.dataset, {windowSize: String(windowSize), visibleRows: String(visible.length),
+        visibleOriginalMarkCount: String(anchors.length)});
       buttons.forEach((button,index) => button.setAttribute('aria-pressed', String(windowSize === (index === 0 ? 60 : 120))));
       onWindowChange(visible.length);
       lastWindow = viewport;
@@ -285,6 +314,12 @@ export function renderDailyChart(host, chart, onWindowChange = () => {}) {
       draw();
     };
   });
+  markerMode.onclick = () => {
+    currentCandleLabelsOnly = !currentCandleLabelsOnly;
+    markerMode.textContent = currentCandleLabelsOnly ? '标注：当前K线' : '标注：全窗';
+    markerMode.setAttribute('aria-pressed', String(currentCandleLabelsOnly));
+    draw();
+  };
   dateSelect.onchange = () => {
     selected = chart.rows.findIndex(row => row.trade_date === dateSelect.value);
     end = selected+1;
@@ -302,6 +337,6 @@ export function renderDailyChart(host, chart, onWindowChange = () => {}) {
   return () => {
     watch.disconnect();
     host.replaceChildren();
-    for (const key of ['symbol', 'sourceDate', 'rowCount', 'originalMarkCount', 'windowSize', 'visibleRows']) delete host.dataset[key];
+    for (const key of ['symbol', 'sourceDate', 'rowCount', 'originalMarkCount', 'windowSize', 'visibleRows', 'visibleOriginalMarkCount']) delete host.dataset[key];
   };
 }

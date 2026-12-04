@@ -1071,8 +1071,8 @@ async function load(
 // view path: it owns the Chinese date-evidence error and may render the
 // producer's older READY payload shape.  The manager passes request options
 // and therefore opts into the strict, date-bound contract above.
-async function loadLegacy(url: string): Promise<ResearchLane> {
-  return await requestJson(url, "research lane", undefined, true) as ResearchLane;
+async function loadLegacy(url: string, signal?: AbortSignal): Promise<ResearchLane> {
+  return await requestJson(url, "research lane", signal ? { signal } : undefined, true) as ResearchLane;
 }
 
 export function loadResearchLane(
@@ -1088,6 +1088,19 @@ export function loadResearchLane(
 export function loadResearchLaneLatest(options?: ResearchLaneRequestOptions): Promise<ResearchLane> {
   const url = "/api/v4/research/lane";
   return options ? load(url, "LATEST", undefined, options) : loadLegacy(url);
+}
+
+export function loadResearchLaneForView(
+  researchDate: string | undefined,
+  publicationId: string | null | undefined,
+  signal: AbortSignal,
+): Promise<ResearchLane> {
+  if (publicationId === undefined) {
+    const query = researchDate ? `?research_date=${encodeURIComponent(researchDate)}` : "";
+    return loadLegacy(`/api/v4/research/lane${query}`, signal);
+  }
+  const options = { publicationId, signal };
+  return researchDate ? loadResearchLane(researchDate, options) : loadResearchLaneLatest(options);
 }
 
 export async function loadResearchPdfDocumentDetail(
@@ -1111,9 +1124,9 @@ export async function loadResearchPdfDocumentDetail(
   return payload as ResearchPdfDocumentDetail;
 }
 
-export async function fetchMachineCards(researchDate: string, publicationId?: string | null): Promise<MachineCardsPayload> {
+export async function fetchMachineCards(researchDate: string, publicationId?: string | null, signal?: AbortSignal): Promise<MachineCardsPayload> {
   const url = `/api/v4/research/machine-cards?research_date=${encodeURIComponent(researchDate)}`;
-  const payload = await requestJson(url, "research machine cards", { publicationId });
+  const payload = await requestJson(url, "research machine cards", { publicationId, signal });
   try {
     return validateMachineCardsResponse(payload, researchDate);
   } catch (reason) {
@@ -1127,9 +1140,9 @@ export async function fetchMachineCards(researchDate: string, publicationId?: st
 }
 
 /** Read-only stock clue aggregation; independent of the machine-card renderer. */
-export async function fetchStockClues(researchDate: string, limit = 50, publicationId?: string | null): Promise<StockCluesPayload> {
+export async function fetchStockClues(researchDate: string, limit = 50, publicationId?: string | null, signal?: AbortSignal): Promise<StockCluesPayload> {
   const url = `/api/v4/research/stock-clues?research_date=${encodeURIComponent(researchDate)}&limit=${encodeURIComponent(String(limit))}`;
-  const payload = await requestJson(url, "research stock clues", { publicationId });
+  const payload = await requestJson(url, "research stock clues", { publicationId, signal });
   try {
     return validateStockCluesResponse(payload, researchDate);
   } catch (reason) {

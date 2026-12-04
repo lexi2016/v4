@@ -5,12 +5,17 @@ import {renderDailyChart} from '../public/research-panel/workbench-host/dot/shel
 
 afterEach(() => vi.unstubAllGlobals());
 
-test('D35C original lines and candle count are repainted and announced for 60 and 120 bars', () => {
+test('retains D35C anchors and per-date readings across label modes and candle windows', () => {
   const strokes = [];
-  let rectangles = 0, disconnected = false;
+  const labels = [];
+  let rectangles = 0, dots = 0, triangles = 0, disconnected = false;
   const context = {
-    beginPath() {}, moveTo() {}, lineTo() {}, scale() {}, fillText() {},
-    save() {}, restore() {}, rect() {}, clip() {},
+    beginPath() {}, moveTo() {}, lineTo() {}, scale() {}, fill() {},
+    save() {}, restore() {}, rect() {}, clip() {}, strokeText() {},
+    arc() { dots++; },
+    closePath() { triangles++; },
+    fillText(text) { labels.push(text); },
+    measureText(text) { return {width:Array.from(text).length*11}; },
     fillRect() { rectangles++; },
     stroke() { strokes.push(this.strokeStyle); },
   };
@@ -39,22 +44,32 @@ test('D35C original lines and candle count are repainted and announced for 60 an
     open:10, high:12, low:9, close:11, volume:1000,
   }));
   const points = price => rows.map(({trade_date}) => ({trade_date, y:price}));
+  const text = (index, payload, y, id=1) => ({
+    trade_date:rows[index].trade_date, id, kind:'DRAWTEXT', payload, y, styles:['COLORGREEN'],
+  });
+  const icon = (index, payload) => ({
+    trade_date:rows[index].trade_date, id:1, kind:'DRAWICON', payload, y:'10.25', styles:[],
+  });
   const chart = {
     symbol:'603345.SH', source_date:'2026-04-30', rows, original_marks:{
       status:'READY', schema:'V4_WORKBENCH_ORIGINAL_D35C_MARKS_V1', symbol:'603345.SH', source_date:'2026-04-30',
       formula_sha256:'d35c9a30d7133420272ee5a2014f67ce64c0c7cd5a5ef9c16b846c025e2a05ac',
       engine_sha256:'ae4243ec9582055fb6f2ee796978ad20e17f9dee7a56388063cbdbcb56ef0d1c',
-      sidecar:{sha256:'a'.repeat(64)}, unresolved_conditions:0, marks:[],
+      sidecar:{sha256:'a'.repeat(64)}, unresolved_conditions:0, marks:[
+        text(42,'卖点','11.95'), text(50,'B1','9.08'), text(70,'买点','11.32'),
+        text(80,'B2','9.20'), text(84,'破前低','9.31'), text(90,'B3','10.71'),
+        icon(96,'1'), icon(97,'2'), text(119,'守线','10.57123'), text(119,'买点','10.57123',2),
+      ],
       lines:{白线:points('11.2'), 黄线:points('10.1')},
     },
   };
   const host = element('section');
   const viewports = [];
   const clear = renderDailyChart(host, chart, count => viewports.push(count));
-  const [toolbar, canvas, status] = host.children;
-  const [short, long] = toolbar.children;
+  const [toolbar, markSummary, canvas, status, , marksReadout] = host.children;
+  const [short, long, dateSelect, mode] = toolbar.children;
 
-  const assertViewport = count => {
+  const assertViewport = (count, markerCount) => {
     assert.equal(canvas.width, 850);
     assert.equal(canvas.height, 340);
     assert.equal(host.dataset.visibleRows, String(count));
@@ -64,16 +79,38 @@ test('D35C original lines and candle count are repainted and announced for 60 an
     assert.equal(rectangles, 2*count);
     assert.ok(strokes.includes('#FFFFFF'));
     assert.ok(strokes.includes('#FBCD2D'));
+    assert.equal(dots+triangles, markerCount, 'every original mark in the window is drawn');
+    assert.equal(host.dataset.visibleOriginalMarkCount, String(markerCount));
+    assert.match(markSummary.textContent, new RegExp(`^原主图标记 ${markerCount} 个`));
     rectangles = 0;
+    dots = 0;
+    triangles = 0;
     strokes.length = 0;
   };
 
-  assertViewport(120);
+  assertViewport(120, 10);
+  assert.equal(mode.textContent, '标注：全窗');
+  assert.ok(labels.includes('卖点'), 'a visible earlier candle gets its label by default');
+  assert.match(markSummary.textContent, /卖点 1.*B1 1.*买点 2.*破前低 1.*▲ 1.*▼ 1/);
+  assert.match(marksReadout.textContent, /守线 @10\.57 \/ 买点 @10\.57.*白线 11\.20 \/ 黄线 10\.10/);
+  labels.length = 0;
+  mode.onclick();
+  assertViewport(120, 10);
+  assert.equal(mode.textContent, '标注：当前K线');
+  assert.ok(!labels.includes('卖点'), 'current candle mode limits labels but keeps earlier anchors');
+  assert.ok(labels.includes('守线'));
   short.onclick();
-  assertViewport(60);
+  assertViewport(60, 8);
+  assert.doesNotMatch(markSummary.textContent, /卖点|B1/);
+  mode.onclick();
+  assertViewport(60, 8);
+  assert.equal(mode.textContent, '标注：全窗');
   long.onclick();
-  assertViewport(120);
+  assertViewport(120, 10);
   assert.deepEqual(viewports, [120, 60, 120]);
+  dateSelect.value = rows[42].trade_date;
+  dateSelect.onchange();
+  assert.match(marksReadout.textContent, /卖点 @11\.95/);
   clear();
   assert.ok(disconnected);
   assert.deepEqual(host.dataset, {});

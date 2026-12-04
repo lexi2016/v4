@@ -10,6 +10,7 @@ import sys
 import pytest
 
 from v4_core.publications import NativePublications
+from v4_core.runner.native_capture import role_cutoff
 from v4_core.runner.native_capture_scope import MARKER_NAME, MARKER_SCHEMA, PURPOSE
 from v4_core.runner.state import json_bytes
 from test_v4_act032p_session_calendar import native_calendar, pinned_calendar
@@ -36,7 +37,7 @@ def runtime_pins():
     return runpy.run_path(str(ROOT / "launch/pin_runtime_dependencies.py"))["runtime_pins"]()
 
 
-def _stage_fixture(folder, *, delay, runtime_pins, native_calendar):
+def _stage_fixture(folder, *, delay, runtime_pins, native_calendar, day=DAY, role=ROLE, forbid_sdk=False):
     user = folder / "fixture-user"
     workspace = user / "Library/Application Support/com.lexi.v4.local/candidates/fixture-stage-release"
     source, home, sdk = workspace / "runtime_source", workspace / "home", workspace / "futu-stage-sdk"
@@ -45,12 +46,13 @@ def _stage_fixture(folder, *, delay, runtime_pins, native_calendar):
     launch.parent.mkdir()
     shutil.copyfile(ROOT / "launch" / "plan_tick.py", launch)
     # Freeze both launcher clocks and replace the SDK with a socket-free fixture.
+    scheduled = role_cutoff(day, role).isoformat()
     worker = source / WORKER
     worker.write_text(worker.read_text().replace(
-        "return datetime.now(ZONE)", f'return datetime.fromisoformat("{DAY}T09:35:00+08:00")'))
+        "return datetime.now(ZONE)", f'return datetime.fromisoformat("{scheduled}")'))
     scope = source / "v4_core/runner/native_capture_scope.py"
     scope.write_text(scope.read_text().replace(
-        "now = datetime.now(ZONE)", f'now = datetime.fromisoformat("{DAY}T09:35:00+08:00")'))
+        "now = datetime.now(ZONE)", f'now = datetime.fromisoformat("{scheduled}")'))
     sdk_code = sdk / "futu/__init__.py"
     sdk_code.parent.mkdir(parents=True)
     sdk_code.write_text(f"""
@@ -65,7 +67,7 @@ class Frame:
         assert orient == "records"
         return [{{"code": "SH.600000", "last_price": 11., "prev_close_price": 10.,
                   "open_price": 10.5, "high_price": 11.5, "low_price": 10.,
-                  "turnover": 20000000., "update_time": "{DAY} 09:34:59"}}]
+                  "turnover": 20000000., "update_time": "{day} 09:34:59"}}]
 
 class OpenQuoteContext:
     def __init__(self, *, host, port):
@@ -79,6 +81,11 @@ class OpenQuoteContext:
         assert self.calls == 1
         sleep({delay})
 """)
+    if forbid_sdk:
+        sdk_code.write_text(
+            'from pathlib import Path\nPath("sdk-imported").touch()\n'
+            'raise AssertionError("Futu fixture must not be imported")\n'
+        )
     pandas_stub = sdk / "pandas/__init__.py"
     pandas_stub.parent.mkdir()
     pandas_stub.write_text("# controlled stub for the eager owner import, unused by snapshot\n")
@@ -86,7 +93,7 @@ class OpenQuoteContext:
         "live_api": ("live-api", {"schema": "v4.plan_live_web_api.v1", "home": str(home), "port": 18874}),
         "native_capture_roles": ("native-capture-roles", {
             "schema": "v4.native_capture_roles.v1", "home": str(home), "production_switch": "NO_GO",
-            "roles_by_date": {DAY: [ROLE, "pool/d1", "preopen/0850"]},
+            "roles_by_date": {day: [role, "pool/d1", "preopen/0850"]},
         }),
         "futu_stage_worker": ("futu-stage-worker", {
             "schema": "v4.futu_stage_worker_policy.v1", "home": str(home), "production_switch": "NO_GO",
@@ -95,7 +102,7 @@ class OpenQuoteContext:
             "sandbox_sha256": _digest(Path("/usr/bin/sandbox-exec")),
             "sdk_root": str(sdk), "sdk_files": {"futu/__init__.py": _digest(sdk_code),
                                                 "pandas/__init__.py": _digest(pandas_stub)},
-            "stage_roles_by_date": {DAY: [ROLE]},
+            "stage_roles_by_date": {day: [role]},
         }),
     }
     pointers = {}
@@ -118,9 +125,9 @@ class OpenQuoteContext:
                     "purpose": PURPOSE, "production_allowed": False})
     marker.chmod(0o600)
     native = NativePublications(home / "data", home / "logs")
-    pool = native.publish(DAY, "pool", "d1", {"pools": {
+    pool = native.publish(day, "pool", "d1", {"pools": {
         "a_share_main_pool": {"market": "A", "rows": [{"symbol": "600000.SH", "name": "Fixture"}]},
-    }}, input_sha256="a" * 64, observed_at=f"{DAY}T08:50:00+08:00", mode="NATURAL", run_id="fixture-pool")
+    }}, input_sha256="a" * 64, observed_at=f"{day}T08:50:00+08:00", mode="NATURAL", run_id="fixture-pool")
     return user, source, _digest(release), pool["publication_id"]
 
 
@@ -206,3 +213,49 @@ print(json.dumps({"result": result, "audit": audit(), "owner": owner_result}))
         member = json.loads((staged / stage_index["sources"][ROLE]["path"]).read_bytes())
         assert member["upstream_evidence"]["d1_publication_id"] == pool_id
         assert len(member["upstream_evidence"]["d1_composite_id"]) == 64
+
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt")
+@pytest.mark.parametrize(("role", "reason"), [
+    (ROLE, "FUTU_STAGE_PREEXISTING_ENTITLEMENT_UNBOUND"),
+    ("stage/STAGE_1445_1500", "NATIVE_STAGE7_PRIMARY_PLAN_REFERENCE_UNBOUND"),
+])
+def test_032w_sealed_child_rejects_unproven_data_before_sdk_import(
+    tmp_path, runtime_pins, native_calendar, role, reason,
+):
+    day = "2026-12-07"
+    _, source, seal, pool_id = _stage_fixture(
+        tmp_path.resolve(), delay=0, runtime_pins=runtime_pins, native_calendar=native_calendar,
+        day=day, role=role, forbid_sdk=True,
+    )
+    sdk = source.parent / "futu-stage-sdk"
+    home = source.parent / "home"
+    scratch = home / "data/futu_stage_acquisition/stage-direct-regression"
+    zones = scratch / "zoneinfo"
+    for name in ("Asia/Shanghai", "Asia/Hong_Kong", "America/New_York", "UTC", "Etc/UTC"):
+        target = zones / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(Path("/usr/share/zoneinfo") / name, target)
+    request = json_bytes({
+        "schema": "v4.futu_stage_worker_wire.v1",
+        "production_switch": "NO_GO",
+        "day": day,
+        "role": role,
+        "scheduled_for": role_cutoff(day, role).isoformat(),
+        "d1_publication_id": pool_id,
+        "d1_composite_id": "c" * 64,
+        "totals": {"A": 1, "HK": 0},
+        "candidates": {"A": [["SH.600000", {"symbol": "600000.SH", "name": "Fixture"}]]},
+    })
+    command = [
+        "/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)",
+        sys.executable, "-IBS", str(source / WORKER), str(source), str(sdk), str(scratch),
+        sha256(request).hexdigest(), seal,
+    ]
+    child = subprocess.run(command, input=request, cwd=scratch,
+                           env={"HOME": str(scratch), "PATH": "/usr/bin:/bin"}, capture_output=True, timeout=10)
+    assert child.returncode != 0
+    assert child.stderr.splitlines()[-1] == f"ValueError: {reason}".encode()
+    assert not (scratch / "sdk-imported").exists()
+    assert not (scratch / "reply.json").exists()

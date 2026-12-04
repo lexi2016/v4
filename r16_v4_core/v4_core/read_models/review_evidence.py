@@ -1,7 +1,7 @@
 """Preserve verified HK diagnostics while exposing human-readable labels."""
 import re
 
-from v4_core.contracts.workflows import STAGE_CLOCKS, timestamp
+from v4_core.contracts.workflows import SAFE, SHA256, STAGE_CLOCKS, timestamp, trade_date
 
 FUTU_MINUTE_GAP = re.compile(
     r"futu 只返回 (?P<available>[0-9]+)/(?P<requested>[0-9]+) 只标的分钟线，缺少："
@@ -49,6 +49,39 @@ def summarize_hk_review(report: dict) -> dict:
     gaps = report.get("cannot_confirm")
     return {**report, "stage_input_evidence": displayed,
             "cannot_confirm": [*(gaps if isinstance(gaps, list) else []), *details]}
+
+
+def hk_close_cache_evidence(day, read):
+    """Project the verified HK100 cache as a close product for its next target date."""
+    writer = read(day, "hk", "1730")
+    reader = read(day, "hk", "1800")
+    if not writer or not reader:
+        return None
+    first, last = writer["payload"], reader["payload"]
+    if last.get("writer_publication_id") != writer["publication_id"]:
+        return None
+    role = "HK_CONNECT_D1_TOP100_0_2"
+    keys = ("target_date", "available_at", "cache_sha256", "source_manifest_sha256", "source_receipt_sha256")
+    if any(first.get(key) != last.get(key) for key in keys):
+        return None
+    if any(item.get("market") != "HK_CONNECT" or item.get("status") != "READY"
+           or item.get("role") != role or item.get("signal_date") != day or item.get("source_date") != day
+           or item.get("row_count") != 100 or item.get("research_only") is not True
+           or any(item.get(key) is not False for key in SAFE) for item in (first, last)):
+        return None
+    if any(not isinstance(last.get(key), str) or not SHA256.fullmatch(last[key]) for key in keys[2:]):
+        return None
+    try:
+        available = timestamp(last["available_at"], day)
+        target = trade_date(last["target_date"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if target <= day:
+        return None
+    return {"status": "READY", "source_date": day, "signal_date": day, "target_date": target,
+            "row_count": 100, "role": role, "available_at": available.isoformat(),
+            "cache_sha256": last["cache_sha256"], "publication_id": reader["publication_id"],
+            "writer_publication_id": writer["publication_id"], "RESEARCH_ONLY": True, **SAFE}
 
 
 def _observed_metric(codes, truth):

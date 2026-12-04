@@ -12,7 +12,7 @@ from v4_core.read_models.manager_evidence import manager_close_review, screen_di
 from v4_core.read_models.research_projections import machine_cards_v1, unavailable_stock_clues_v1
 from v4_core.read_models.vertical import VerticalReads
 from v4_core.read_models.workbench_native import KIND as WORKBENCH_KIND, SLOT as WORKBENCH_SLOT
-from v4_core.read_models.review_evidence import bind_hk_close_observation, summarize_hk_review
+from v4_core.read_models.review_evidence import bind_hk_close_observation, hk_close_cache_evidence, summarize_hk_review
 from v4_core.runner.native_d1 import POOL_MARKETS, STAGE7_POOL, stage7_supplement
 from v4_core.runner.evidence import EvidenceError, symbol as pool_symbol
 from v4_core.runner.schedule import MAIN_STAGES
@@ -190,6 +190,14 @@ class WorkflowReads:
         root_page = _page(len(memberships), start, limit)
         absent = (POOL_MARKETS.keys() | rejected.keys() | {"wechat_materials"}) - pool_pages.keys()
         lane_gaps = {reason.partition(":")[0]: reason.partition(":")[2] for reason in gaps}
+        for lane in ("a_share_bridge_pool", "a_share_quant_pool", "a_share_trend_pool"):
+            if lane in absent and lane in lane_gaps and not lane_gaps[lane]:
+                lane_gaps[lane] = "D1_LANE_RULE_AUTHORITY_UNAVAILABLE"
+        video_lane = "a_share_video_pool"
+        video_gap = "D1_VIDEO_SECOND_REVIEW_UNAVAILABLE"
+        if (video_lane in absent and video_lane in lane_gaps and not lane_gaps[video_lane]
+                and video_gap in groups.get("a_share_fupan_observation_pool", {}).get("cannot_confirm", [])):
+            lane_gaps[video_lane] = video_gap
         unavailable_pools = {
             name: {"status": "CANNOT_CONFIRM", "row_count": None, "rows": [],
                    "cannot_confirm": [rejected.get(name) or lane_gaps.get(name) or "NATIVE_D1_OWNER_SOURCE_UNAVAILABLE"]}
@@ -385,6 +393,8 @@ class WorkflowReads:
             a_review.update(top200_intersections=intersections, source_evidence=[*a_review.get("source_evidence", []), evidence],
                             source_status_rows=[*a_review.get("source_status_rows", []), evidence])
         hk = report["market_reviews"].get("HK", {})
+        if cache := hk_close_cache_evidence(self.day, self.read_product):
+            hk["post_close_hk100"] = cache
         if isinstance(model := hk.get("model_selection_review"), dict):
             hk["model_selection_review"] = summarize_hk_review(bind_hk_close_observation(
                 model, self.index, self.day, read=self.read_product))

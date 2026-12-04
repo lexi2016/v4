@@ -258,13 +258,14 @@ def formula_engine():
 
 def compute_original_marks(engine, engine_rows, chart_bars, receipt):
     """Compute on the complete prefix; retain only native chart lines and marks for its last 120 sessions."""
-    result = engine.compute(engine_rows, mode="prefix")
-    if (result.get("formula_sha256") != ORIGINAL_FORMULA_SHA256 or result.get("mode") != "prefix"
-            or result.get("field_count") != 51 or result.get("drawing_count") != 22
-            or len(result["rows"]) != len(engine_rows)):
-        raise ValueError("WORKBENCH_CURRENT_AUTHORITY_FORMULA_IDENTITY_MISMATCH")
+    from v4_core.workbench_chart_parallel import checked_formula_tail
+
+    return project_original_marks(checked_formula_tail(engine, engine_rows, ORIGINAL_FORMULA_SHA256), chart_bars, receipt)
+
+
+def project_original_marks(computed_tail, chart_bars, receipt):
     lines, marks, unresolved_by_day = {"白线": [], "黄线": []}, [], {}
-    for computed, bar in zip(engine.json_ready(result["rows"][-120:]), chart_bars[-120:]):
+    for computed, bar in zip(computed_tail, chart_bars[-120:], strict=True):
         day = bar["trade_date"].replace("-", "")
         if str(computed["trade_date"]) != day:
             raise ValueError("WORKBENCH_CURRENT_AUTHORITY_FORMULA_DATE_MISMATCH")

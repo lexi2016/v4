@@ -734,6 +734,7 @@ def main() -> None:
     origin = "CANDIDATE_DRY_RUN"
     recovery_resolver = None
     committed_resolver = None
+    dashboard_events = None
     clock = lambda: selected_clock or datetime.now(ZoneInfo("Asia/Shanghai"))
     resolver = lambda *_: SourceDecision("READY", "CANDIDATE_FIXTURE")
     ledger = PlanLedger(root / STATE_DIR, origin=origin)
@@ -750,13 +751,17 @@ def main() -> None:
         bindings = NativePlanOwners(config, calendar=calendar_store, clock=clock, ledger=ledger)
         recovery_resolver = bindings.resolve_recovery
         committed_resolver = bindings.resolve_committed
+        if natural:
+            dashboard_events = bindings.post_close_events
         owners, resolver = _bind_preopen_gate(
             bindings, logs=config.logs_dir, ledger=ledger, release=release, seal=seal, commit=commit, natural=natural,
         )
     dispatch = PlanDispatcher(
         ledger, clock=clock,
         release_sha256=seal, resolve_source=resolver,
-        owners=owners, event_source=CalendarPlanEvents(calendar_store) if calendar_store is not None else None,
+        owners=owners,
+        event_source=CalendarPlanEvents(calendar_store, dashboard_events=dashboard_events)
+        if calendar_store is not None else None,
         recovery_resolver=recovery_resolver,
         committed_resolver=committed_resolver,
     )
