@@ -1,0 +1,39 @@
+{
+  "contract_id": "PK10_TC_EXECUTION_DICTIONARY_V1_2_BULL_PATCH",
+  "canonical_act_id": "ACT-126",
+  "strategy_id": "PK_TC_V1_2_BULL_ANTICHAZE",
+  "source_commit": "ad0b74a3db44d78f3b43d905a1faeb83284da88b",
+  "base_dictionary": {
+    "contract_id": "PK10_TC_EXECUTION_DICTIONARY_V1_1",
+    "sha256": "8d3224089836bdd229fceb3062d86db90bc7d900b474febe4ca65d164f56b853"
+  },
+  "scope": {
+    "market_stage": "BULL",
+    "T1_admission": "q(ret20) <= 0.50 AND max20 < 0.095, with frozen completeness, eligibility and veto conditions",
+    "T1_and_T2_order_score": "(q(-ret20) + q(-amp20))/2",
+    "rank_population": "unchanged U_liq, empirical midpoint ranks per feature on its finite subset",
+    "rank_tie_break": "frozen V1.1 layer ordering",
+    "T2": "frozen relaxed admission and veto policy; score and required inputs are the BULL specification above",
+    "unchanged": ["BEAR", "RANGE", "UNKNOWN", "T3", "common_pool", "U_liq", "M03", "M04", "F4", "feature_calculation", "execution", "statistics"],
+    "new_features": 0,
+    "new_parameters": 0,
+    "parameter_grid_trials": 0
+  },
+  "execution_referee": {
+    "contract_id": "PK10_EXECUTION_REFEREE_V1_0",
+    "sha256": "fa92bb1b835eefd7fe6d71d158ba4c587a546939d230c87761d26a21e571bcec"
+  },
+  "statistics": {
+    "contract_id": "PK10_STATS_AGGREGATION_V1_0",
+    "selection_identity": "five-seat stage statistics under the new strategy display ID",
+    "primary": "HR_H5_40BP",
+    "stress": "HR_H5_60BP"
+  },
+  "research_constraints": {
+    "date_cutoff": "2024-12-31",
+    "fit": 0,
+    "research_only": true,
+    "orders_sent": false,
+    "production_allowed": false
+  }
+}
