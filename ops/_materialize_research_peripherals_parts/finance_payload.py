@@ -12,6 +12,15 @@ from ._namespace import read_global as _v4_global
 _FEED_CONCURRENCY = 3
 _FEED_SOCKET_TIMEOUT_SECONDS = 2
 _FEED_ROUND_SECONDS = 7.5
+_CIRCUIT_TRIPPED = "HTTP_503_CIRCUIT_TRIPPED"
+_CIRCUIT_OPEN = "HTTP_503_CIRCUIT_OPEN"
+_ROUND_DEADLINE = "FINANCE_FEED_ROUND_DEADLINE"
+_RETRYABLE_FEED_GAPS = frozenset({_CIRCUIT_TRIPPED, _CIRCUIT_OPEN, _ROUND_DEADLINE})
+
+
+def has_retryable_finance_gap(payload):
+    """Detect only the transient feed receipts defined by the bounded round."""
+    return any(row.get("error") in _RETRYABLE_FEED_GAPS for row in payload.get("feed_receipts", []))
 
 
 def _fetch_external_feeds(scope, fetcher, jobs, timeout, transport):
@@ -28,10 +37,10 @@ def _fetch_external_feeds(scope, fetcher, jobs, timeout, transport):
         # upstream 503 stops queued requests for this round only. Timeouts and
         # malformed documents do not open the circuit.
         if unavailable.is_set():
-            return None, {}, "HTTP_503_CIRCUIT_OPEN"
+            return None, {}, _CIRCUIT_OPEN
         remaining = deadline - monotonic()
         if remaining < 0.1:
-            return None, {}, "FINANCE_FEED_ROUND_DEADLINE"
+            return None, {}, _ROUND_DEADLINE
         cap = min(float(timeout), _FEED_SOCKET_TIMEOUT_SECONDS, remaining)
         try:
             # urllib opener state is local to a worker. Explicit injected
@@ -46,18 +55,20 @@ def _fetch_external_feeds(scope, fetcher, jobs, timeout, transport):
             receipt = error.receipt
             if receipt.get("http_status") == 503:
                 unavailable.set()
+                return None, receipt, _CIRCUIT_TRIPPED
             return None, receipt, receipt.get("error") or type(error).__name__
         except HTTPError as error:
             status = error.code
             error.close()
             if status == 503:
                 unavailable.set()
+                return None, {"http_status": status}, _CIRCUIT_TRIPPED
             return None, {"http_status": status}, f"HTTP_STATUS_{status}"
         except (URLError, TimeoutError, OSError, ValueError) as error:
             return None, {}, f"{type(error).__name__}:{str(error)[:240]}"
         if receipt.get("http_status") == 503:
             unavailable.set()
-            return None, receipt, "HTTP_STATUS_503"
+            return None, receipt, _CIRCUIT_TRIPPED
         return body, receipt, None
 
     executor = ThreadPoolExecutor(max_workers=min(_FEED_CONCURRENCY, len(jobs)))
@@ -67,7 +78,7 @@ def _fetch_external_feeds(scope, fetcher, jobs, timeout, transport):
         return [
             future.result()
             if future in done
-            else (None, {}, "FINANCE_FEED_ROUND_DEADLINE")
+            else (None, {}, _ROUND_DEADLINE)
             for future in futures
         ]
     finally:

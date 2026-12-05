@@ -1,25 +1,23 @@
 """infrastructure.scheduling.executor_registry: research_materials (review candidate, not deployment)."""
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
-from threading import Lock
+import subprocess
+import sys
+from threading import Lock, Thread
+from uuid import uuid4
 from typing import Any
 
 from domains.research_source_validation import collector_source_cutoff, strict_source_receipt_time
 from infrastructure.data_store import _sha256
+from ops._materialize_research_peripherals_parts.cli import OWNER_REFRESH_TIMEOUT_SECONDS
 
 from ._namespace import read_global as _v4_global
 
 
 _PERIPHERAL_MODULE = "ops.materialize_research_peripherals"
-# Keep discovery capped separately; successful sources still need time for the
-# existing URL resolver, translation and publication after discovery.
-_PERIPHERAL_CHILD_TIMEOUT_SECONDS = 60
 _PERIPHERAL_SOURCE_TIMEOUT_SECONDS = 2
 _PERIPHERAL_REFRESH_LOCK = Lock()
-_PERIPHERAL_REFRESH_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="research-peripheral-owner")
-_peripheral_refresh: Future[dict[str, Any]] | None = None
-_peripheral_identity: tuple[str, str] | None = None
+_peripheral_process: subprocess.Popen | None = None
 
 
 def _snapshot_peripheral_receipts(scope, data_root, trade_date, slot):
@@ -58,39 +56,49 @@ def _snapshot_peripheral_receipts(scope, data_root, trade_date, slot):
     }
 
 
-def _start_peripheral_refresh(executor, request):
-    global _peripheral_refresh, _peripheral_identity
+def _start_peripheral_refresh(scope, executor, request):
+    global _peripheral_process
     if request.mode.value != "LIVE":
         return {"status": "NOT_STARTED_NONLIVE"}
-    identity = (str(executor.data_root.resolve()), request.business_date)
+    if executor._runner is not _v4_global(scope, "_default_runner"):
+        # Injected runners must never bypass the caller's I/O boundary.
+        return {"status": "NOT_STARTED_CUSTOM_RUNNER"}
     with _PERIPHERAL_REFRESH_LOCK:
         evidence = {"module": _PERIPHERAL_MODULE}
-        if _peripheral_refresh is not None:
-            if not _peripheral_refresh.done():
-                return {**evidence, "status": "ALREADY_RUNNING"}
-            if _peripheral_identity == identity:
-                try:
-                    previous = _peripheral_refresh.result()
-                except (OSError, ValueError):
-                    evidence["previous_attempt"] = {"status": "OWNER_REFRESH_ERROR"}
-                else:
-                    evidence["previous_attempt"] = {
-                        "status": previous.get("status"), "exit_code": previous.get("exit_code"),
-                    }
-        # Existing fixed executor owns the subprocess and kills/reaps it on timeout.
-        _peripheral_refresh = _PERIPHERAL_REFRESH_EXECUTOR.submit(
-            executor._run,
-            _PERIPHERAL_MODULE,
-            [
-                "--data-root", str(executor.data_root),
-                "--trade-date", request.business_date,
-                "--source", "both", "--reuse-existing", "--owner-refresh",
-                "--timeout", str(_PERIPHERAL_SOURCE_TIMEOUT_SECONDS),
-            ],
-            timeout_seconds=_PERIPHERAL_CHILD_TIMEOUT_SECONDS,
-        )
-        _peripheral_identity = identity
-        return {**evidence, "status": "STARTED", "child_timeout_seconds": _PERIPHERAL_CHILD_TIMEOUT_SECONDS}
+        if _peripheral_process is not None and _peripheral_process.poll() is None:
+            return {**evidence, "status": "ALREADY_RUNNING"}
+        attempt_id = uuid4().hex
+        receipt_path = f"research/peripherals/owner_attempts/{request.business_date}/{attempt_id}.json"
+        try:
+            _peripheral_process = subprocess.Popen(
+                [
+                    sys.executable, "-m", _PERIPHERAL_MODULE,
+                    "--data-root", str(executor.data_root.absolute()),
+                    "--trade-date", request.business_date,
+                    "--source", "both", "--reuse-existing",
+                    "--supervise-owner-attempt", attempt_id,
+                    "--timeout", str(_PERIPHERAL_SOURCE_TIMEOUT_SECONDS),
+                ],
+                cwd=executor.repo_root,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except OSError as error:
+            return {**evidence, "status": "OWNER_START_FAILED", "error_type": type(error).__name__}
+        # Long-lived dispatchers reap children. A one-shot caller can exit
+        # immediately. Its independent supervisor still owns the refresh.
+        Thread(target=_peripheral_process.wait, name="research-peripheral-reap", daemon=True).start()
+        return {
+            **evidence,
+            "status": "STARTED",
+            "supervisor_pid": _peripheral_process.pid,
+            "attempt_id": attempt_id,
+            "receipt_path": receipt_path,
+            "child_timeout_seconds": OWNER_REFRESH_TIMEOUT_SECONDS,
+        }
 
 
 def _FixedExecutorRegistry__hourly_research_materials_body(_v4_scope, /, self, request):
@@ -102,7 +110,7 @@ def _FixedExecutorRegistry__hourly_research_materials_body(_v4_scope, /, self, r
         "ops.run_hourly_research",
     ]
     degraded_inputs = _snapshot_peripheral_receipts(_v4_scope, self.data_root, request.business_date, request.slot)
-    peripheral_refresh = _start_peripheral_refresh(self, request)
+    peripheral_refresh = _start_peripheral_refresh(_v4_scope, self, request)
     if refresh_zsxq:
         zsxq = self._run(
             modules[0],

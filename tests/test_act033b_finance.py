@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
 
@@ -14,7 +15,7 @@ from infrastructure.data_store import _sha256
 from infrastructure.owned_io import SafeRoot
 from infrastructure.research_peripheral_store import ResearchPeripheralStore
 from infrastructure.scheduling._executor_registry_parts import research_materials
-from infrastructure.scheduling.executor_registry import FixedExecutorRegistry, _default_runner
+from infrastructure.scheduling import executor_registry
 from ops import materialize_research_peripherals as peripherals
 
 
@@ -22,96 +23,158 @@ _TRADE_DATE = "20261204"
 _CHILD = "ops.materialize_research_peripherals"
 
 
-def test_hourly_publishes_while_owner_child_stalls_then_reaps_it(tmp_path):
-    requests = []
+_ONE_SHOT_RUNNER = """
+import json, os, sys, time
+from pathlib import Path
+from contracts.runtime_tasks import DispatchMode, DispatchRequest
+from infrastructure.scheduling.executor_registry import FixedExecutorRegistry
+
+root = Path(sys.argv[1])
+worker_marker = root / "owner-child.pid"
+registry = FixedExecutorRegistry(root, repo_root=Path.cwd())
+commands = []
+
+def fake_foreground(module, arguments):
+    commands.append(module)
+    if module == "ops.collect_hourly_research_input":
+        deadline = time.monotonic() + 1.5
+        while not worker_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert worker_marker.exists()
+        payload = {"status": "READY_WITH_RESEARCH_POOL", "row_count": 1}
+    else:
+        payload = {"status": "READY"}
+    return {"status": "SUCCEEDED", "exit_code": 0, "stdout": json.dumps(payload)}
+
+registry._run = fake_foreground
+trade_date = "20261204"
+request = DispatchRequest(trade_date, trade_date, trade_date, "1000", DispatchMode.LIVE)
+result = registry._hourly_research_materials(request)
+print(json.dumps({"pid": os.getpid(), "commands": commands, "result": result}))
+"""
+
+
+_OWNER_SITE_FIXTURE = """
+import os, sys, time
+from pathlib import Path
+arguments = sys.orig_argv
+if "--supervise-owner-attempt" in arguments and os.environ.get("ACT033B_FINANCE_REAL_TIMEOUT") != "1":
+    from ops._materialize_research_peripherals_parts import cli
+    cli.OWNER_REFRESH_TIMEOUT_SECONDS = 2
+elif "--owner-refresh" in arguments:
+    from ops._materialize_research_peripherals_parts import materialization
+    if os.environ.get("ACT033B_FINANCE_OWNER_STALL") == "1":
+        def stall_source(scope, /, *, data_root, **kwargs):
+            (Path(data_root) / "owner-child.pid").write_text(str(os.getpid()))
+            time.sleep(90)
+        materialization._materialize_external_finance_body = stall_source
+"""
+
+
+def _wait_until(predicate, seconds):
+    deadline = monotonic() + seconds
+    while not predicate():
+        if monotonic() >= deadline:
+            return False
+        sleep(0.02)
+    return True
+
+
+def _running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_hourly_publishes_and_one_shot_exits_while_supervisor_owns_stalled_child(tmp_path):
     source_store = ResearchPeripheralStore(tmp_path)
     before_cutoff = peripherals.build_external_finance_payload(
         _TRADE_DATE, fetched_at="2026-12-04T09:50:00+08:00", subscriptions=(),
     )
+    # The real CLI attempts refresh when the same-day valid rows have a typed
+    # transient discovery gap, which this process-bound fixture needs to stall.
+    before_cutoff["feed_receipts"] = [{
+        "feed_id": "fixture", "url": "https://news.google.com/rss/search", "elapsed_ms": 0,
+        "http_status": None, "error": "FINANCE_FEED_ROUND_DEADLINE",
+        "proxy_used": False, "fallback_used": False,
+    }]
     source_store.publish(before_cutoff)
     after_cutoff = peripherals.build_ai_news_payload(
         _TRADE_DATE, fetched_at="2026-12-04T10:02:00+08:00", page_html="",
     )
     source_store.publish(after_cutoff)
-    child_started = Event()
-    owner_cap_seconds = 60
-    canary_timeout_seconds = owner_cap_seconds if os.environ.get("ACT033B_FINANCE_REAL_TIMEOUT") == "1" else 2
-    child_pid_path = tmp_path / "owner-child.pid"
-
-    def runner(command, *, cwd, timeout_seconds, env):
-        module = command[2]
-        requests.append(module)
-        if module == _CHILD:
-            assert "--owner-refresh" in command
-            assert timeout_seconds == owner_cap_seconds
-            if child_started.is_set():
-                return subprocess.CompletedProcess(command, 0, "{}", "")
-            child_started.set()
-            return _default_runner(
-                [sys.executable, "-B", "-c",
-                 "import os,sys,time; from pathlib import Path; "
-                 "Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(90)",
-                 str(child_pid_path)],
-                cwd=cwd, timeout_seconds=canary_timeout_seconds, env=env,
-            )
-        if module == "ops.collect_hourly_research_input":
-            assert child_started.wait(1.0)
-            assert not research_materials._peripheral_refresh.done()
-            payload = {"status": "READY_WITH_RESEARCH_POOL", "row_count": 1}
-        elif module == "ops.run_hourly_research":
-            assert not research_materials._peripheral_refresh.done()
-            payload = {"status": "READY"}
-        else:
-            assert module == "ops.run_zsxq_hourly_delta"
-            payload = {"status": "READY"}
-        return subprocess.CompletedProcess(command, 0, json.dumps(payload), "")
-
-    request = DispatchRequest(_TRADE_DATE, _TRADE_DATE, _TRADE_DATE, "1000", DispatchMode.LIVE)
-    registry = FixedExecutorRegistry(tmp_path, runner=runner)
+    startup = tmp_path / "startup"
+    startup.mkdir()
+    (startup / "sitecustomize.py").write_text(_OWNER_SITE_FIXTURE)
+    project_root = Path(__file__).resolve().parents[1]
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(startup) + os.pathsep + str(project_root),
+        "ACT033B_FINANCE_OWNER_STALL": "1",
+    }
+    production_cap = 60
+    applied_timeout = production_cap if os.environ.get("ACT033B_FINANCE_REAL_TIMEOUT") == "1" else 2
     started = monotonic()
-    result = registry._hourly_research_materials(request)
-    main_wall_seconds = monotonic() - started
-    owner_future = research_materials._peripheral_refresh
-    assert main_wall_seconds < 2
+    one_shot = subprocess.run(
+        [sys.executable, "-B", "-c", _ONE_SHOT_RUNNER, str(tmp_path)],
+        cwd=project_root, env=env, capture_output=True, text=True, timeout=3, check=False,
+    )
+    main_seconds = monotonic() - started
+    assert one_shot.returncode == 0, one_shot.stderr
+    output = json.loads(one_shot.stdout)
+    result = output["result"]
+    owner = result["peripheral_refresh"]
+    worker_pid = int((tmp_path / "owner-child.pid").read_text())
+    supervisor_pid = owner["supervisor_pid"]
+    assert main_seconds < applied_timeout
+    assert not _running(output["pid"])
+    assert _running(worker_pid) and _running(supervisor_pid)
+    assert os.getpgid(worker_pid) == supervisor_pid == os.getpgid(supervisor_pid)
     assert result["status"] == "SUCCEEDED"
-    assert result["peripheral_refresh"]["status"] == "STARTED"
-    repeat = research_materials._start_peripheral_refresh(registry, request)
-    assert repeat["status"] == "ALREADY_RUNNING"
-    assert requests.count(_CHILD) == 1
-    assert "ops.run_hourly_research" in requests
+    assert owner["status"] == "STARTED"
+    assert owner["child_timeout_seconds"] == production_cap
+    assert "ops.run_hourly_research" in output["commands"]
     sources = {source["source"]: source for source in result["degraded_inputs"]["sources"]}
     assert sources["external_finance"]["payload_sha256"] == _sha256(before_cutoff)
     assert sources["ai_news"] == {
         "source": "ai_news", "status": "CANNOT_CONFIRM", "item_count": 0,
         "cannot_confirm": ["PERIPHERAL_RECEIPT_OUTSIDE_SLOT_CUTOFF"],
     }
-    assert owner_future.result(timeout=canary_timeout_seconds + 2)["status"] == "TIMEOUT"
-    owner_wall_seconds = monotonic() - started
-    child_pid = int(child_pid_path.read_text())
-    with pytest.raises(ProcessLookupError):
-        os.kill(child_pid, 0)
-    recovery = research_materials._start_peripheral_refresh(registry, request)
-    assert recovery["status"] == "STARTED"
-    assert recovery["previous_attempt"]["status"] == "TIMEOUT"
-    assert research_materials._peripheral_refresh.result(timeout=2)["status"] == "SUCCEEDED"
+    receipt_path = tmp_path / owner["receipt_path"]
+    assert not receipt_path.exists()
+    assert _wait_until(receipt_path.exists, applied_timeout + 3)
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["attempt_id"] == owner["attempt_id"]
+    assert receipt["status"] == "TIMEOUT" and receipt["exit_code"] == 124
+    assert receipt["timeout_seconds"] == applied_timeout and receipt["supervisor_pid"] == supervisor_pid
+    assert not _running(worker_pid)
+    assert _wait_until(lambda: not _running(supervisor_pid), 3)
+    with SafeRoot(tmp_path).kernel_lock("research/peripherals/.scheduled-refresh.lock", timeout=0):
+        pass  # The next scheduled owner can take the same durable lease.
+    assert source_store.read_exact(_TRADE_DATE, "external_finance") == before_cutoff
     print(json.dumps({
-        "case": "hourly_publish_while_owner_stalled",
-        "main_return_seconds": round(main_wall_seconds, 6),
-        "owner_timeout_and_reap_seconds": round(owner_wall_seconds, 6),
-        "owner_process_reaped": True,
-        "verified_payload_sha256": sources["external_finance"]["payload_sha256"],
-        "receipt_after_cutoff_excluded": True,
-        "parallel_owner_calls_before_timeout": 1,
-        "scheduler_owner_cap_seconds": owner_cap_seconds,
-        "canary_applied_timeout_seconds": canary_timeout_seconds,
-        "next_owner_attempt_status": "SUCCEEDED",
+        "case": "one_shot_hourly_exit_while_refresh_in_flight",
+        "one_shot_pid": output["pid"],
+        "supervisor_pid": supervisor_pid,
+        "worker_pid": worker_pid,
+        "owner_processes_alive_after_one_shot_exit": True,
+        "whole_one_shot_exit_seconds": round(main_seconds, 6),
+        "owner_worker_and_supervisor_reaped": True,
+        "timeout_receipt": receipt,
+        "same_day_verified_digest": sources["external_finance"]["payload_sha256"],
+        "post_cutoff_excluded": True,
+        "lease_reacquired_after_timeout": True,
     }))
 
 
 def test_peripheral_scheduler_does_not_start_live_refresh_in_replay(tmp_path):
     request = DispatchRequest(_TRADE_DATE, _TRADE_DATE, _TRADE_DATE, "1000", DispatchMode.REPLAY)
-    registry = FixedExecutorRegistry(tmp_path)
-    assert research_materials._start_peripheral_refresh(registry, request) == {"status": "NOT_STARTED_NONLIVE"}
+    registry = executor_registry.FixedExecutorRegistry(tmp_path)
+    assert research_materials._start_peripheral_refresh(vars(executor_registry), registry, request) == {
+        "status": "NOT_STARTED_NONLIVE",
+    }
 
 
 def test_owner_cli_cannot_start_second_publisher(tmp_path, capsys, monkeypatch):
@@ -235,3 +298,75 @@ def test_owner_refresh_records_source_exception_and_preserves_successful_sibling
     store = ResearchPeripheralStore(tmp_path)
     assert store.read_exact(_TRADE_DATE, "external_finance") is None
     assert store.read_exact(_TRADE_DATE, "ai_news")["status"] == "READY_EMPTY"
+
+
+def test_scheduled_finance_recovers_typed_503_gaps_without_hiding_verified_rows(tmp_path, capsys, monkeypatch):
+    from urllib.error import HTTPError
+
+    finance_owner = peripherals.materialize_external_finance
+    ai_owner = peripherals.materialize_ai_news
+    store = ResearchPeripheralStore(tmp_path)
+    finance_urls = [peripherals.google_rss_url(row["query"], 2) for row in peripherals.DEFAULT_SUBSCRIPTIONS]
+    feed_started = Event()
+    attempts = []
+
+    def article(title, slug):
+        return f"""<rss><channel><item><title>{title}</title>
+        <link>https://www.scmp.com/business/article/3367000/{slug}</link>
+        <pubDate>Fri, 04 Dec 2026 01:30:00 GMT</pubDate><description>Public research lead.</description>
+        <source url="https://www.scmp.com">South China Morning Post</source>
+        </item></channel></rss>""".encode()
+
+    def refresh_finance(**kwargs):
+        attempt = len(attempts)
+        attempts.append(attempt)
+
+        def feed(url, timeout):
+            if attempt == 0 and url == finance_urls[0]:
+                feed_started.set()
+                return article("Fresh China AI announcement", "china-ai-announcement")
+            if attempt < 2:
+                assert feed_started.wait(timeout=1)
+                raise HTTPError(url, 503, "offline fixture", None, None)
+            if url == finance_urls[0]:
+                return article("Fresh China AI announcement", "china-ai-announcement")
+            if url == finance_urls[1]:
+                return article("Fresh Hong Kong IPO announcement", "hong-kong-ipo-announcement")
+            return b"<rss><channel></channel></rss>"
+
+        return finance_owner(
+            **kwargs, fetch_rss=feed,
+            fetched_at=f"2026-12-04T{9 + attempt:02d}:40:00+08:00",
+            resolve_original_url=None, translate_text=None,
+        )
+
+    def refresh_ai(**kwargs):
+        return ai_owner(**kwargs, fetch_html=lambda *_: b"", fetched_at="2026-12-04T09:40:00+08:00")
+
+    monkeypatch.setattr(peripherals, "materialize_external_finance", refresh_finance)
+    monkeypatch.setattr(peripherals, "materialize_ai_news", refresh_ai)
+    ordinary = ["--data-root", str(tmp_path), "--trade-date", _TRADE_DATE, "--source", "both", "--reuse-existing"]
+    scheduled = [*ordinary, "--owner-refresh"]
+    assert peripherals.main(scheduled) == 0
+    first = store.read_exact(_TRADE_DATE, "external_finance")
+    assert first["status"] == "READY" and first["item_count"] == 1
+    codes = {row["error"] for row in first["feed_receipts"]}
+    assert {"HTTP_503_CIRCUIT_TRIPPED", "HTTP_503_CIRCUIT_OPEN"} <= codes
+    assert peripherals.main(ordinary) == 0 and attempts == [0]
+    assert peripherals.main(scheduled) == 0 and attempts == [0, 1]
+    assert store.read_exact(_TRADE_DATE, "external_finance") == first
+    assert peripherals.main(scheduled) == 0 and attempts == [0, 1, 2]
+    recovered = store.read_exact(_TRADE_DATE, "external_finance")
+    assert recovered["status"] == "READY" and recovered["item_count"] == 2
+    assert all(row["error"] is None for row in recovered["feed_receipts"])
+    assert peripherals.main(scheduled) == 0 and attempts == [0, 1, 2]
+    capsys.readouterr()
+    print(json.dumps({
+        "case": "partial_ready_503_retried_on_next_owner_round",
+        "first_items": first["item_count"],
+        "first_digest": _sha256(first),
+        "failed_refresh_retained_first_digest": True,
+        "recovered_items": recovered["item_count"],
+        "recovered_digest": _sha256(recovered),
+        "terminal_reuse_without_new_attempt": True,
+    }))

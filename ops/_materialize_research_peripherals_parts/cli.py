@@ -3,10 +3,21 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import json
+import os
+import re
+import subprocess
+import sys
+from time import monotonic
 
 from infrastructure.owned_io import LockAcquireTimeout, SafeRoot
 
 from ._namespace import read_global as _v4_global
+from .finance_payload import has_retryable_finance_gap
+
+# Public-feed discovery has its own 7.5-second deadline. Keep additional
+# time available for validated URL resolution, translation and publication.
+OWNER_REFRESH_TIMEOUT_SECONDS = 60
 
 
 def __detect_named_entities_body(_v4_scope, /, text):
@@ -108,14 +119,24 @@ def _parse_args_body(_v4_scope, /, argv):
         action="store_true",
         help="Use the existing publisher with a cross-process scheduled refresh lease.",
     )
+    parser.add_argument("--supervise-owner-attempt", metavar="ATTEMPT_ID", help="Supervise a scheduled owner refresh.")
     args = parser.parse_args(_v4_global(_v4_scope, 'list')(argv) if argv is not None else None)
-    if args.owner_refresh and (args.source != "both" or not args.reuse_existing or args.translate_existing):
-        parser.error("--owner-refresh requires --source both and --reuse-existing")
+    if args.owner_refresh or args.supervise_owner_attempt:
+        if args.source != "both" or not args.reuse_existing or args.translate_existing:
+            parser.error("the scheduled owner requires --source both and --reuse-existing")
+        if re.fullmatch(r"[0-9]{8}", args.trade_date) is None:
+            parser.error("the scheduled owner requires an 8-digit trade date")
+    if args.supervise_owner_attempt is not None and (
+        args.owner_refresh or re.fullmatch(r"[0-9a-f]{32}", args.supervise_owner_attempt) is None
+    ):
+        parser.error("the supervisor requires a unique attempt ID and cannot be the publisher")
     return args
 
 
 def _main_body(_v4_scope, /, argv):
     args = _v4_global(_v4_scope, 'parse_args')(argv)
+    if args.supervise_owner_attempt is not None:
+        return _supervise_owned_sources(args)
     if not args.owner_refresh:
         return _materialize_args(_v4_scope, args)
     with ExitStack() as stack:
@@ -135,9 +156,84 @@ def _main_body(_v4_scope, /, argv):
         return _materialize_owned_sources(_v4_scope, args)
 
 
+def _supervise_owned_sources(args):
+    command = [
+        sys.executable, "-m", "ops.materialize_research_peripherals",
+        "--data-root", str(args.data_root), "--trade-date", args.trade_date,
+        "--source", "both", "--reuse-existing", "--owner-refresh", "--timeout", str(args.timeout),
+    ]
+    started = monotonic()
+    receipt = {
+        "schema_version": "v4.research_peripheral_owner_attempt.v1",
+        "trade_date": args.trade_date,
+        "attempt_id": args.supervise_owner_attempt,
+        "supervisor_pid": os.getpid(),
+        "timeout_seconds": OWNER_REFRESH_TIMEOUT_SECONDS,
+        "production_allowed": False,
+        "buy_gate_updated": False,
+        "orders_sent": False,
+    }
+    try:
+        completed = subprocess.run(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=OWNER_REFRESH_TIMEOUT_SECONDS, check=False, text=True, encoding="utf-8", errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        receipt.update(status="TIMEOUT", exit_code=124)
+    except OSError as error:
+        receipt.update(status="WORKER_START_FAILED", exit_code=1, error_type=type(error).__name__)
+    else:
+        status = {0: "SUCCEEDED", 2: "PARTIAL", 3: "ALREADY_RUNNING"}.get(completed.returncode, "FAILED")
+        receipt.update(status=status, exit_code=completed.returncode)
+        try:
+            summary = json.loads(completed.stdout)
+        except (json.JSONDecodeError, UnicodeError):
+            summary = {}
+        outputs = _bounded_owner_outputs(summary, args.trade_date)
+        if outputs:
+            receipt["outputs"] = outputs
+    receipt["wall_seconds"] = round(monotonic() - started, 6)
+    relative = f"research/peripherals/owner_attempts/{args.trade_date}/{args.supervise_owner_attempt}.json"
+    SafeRoot(args.data_root).write_bytes(
+        relative, json.dumps(receipt, ensure_ascii=False).encode("utf-8"), require_absent=True,
+    )
+    return receipt["exit_code"]
+
+
+def _bounded_owner_outputs(summary, trade_date):
+    """Keep only the fixed source receipt descriptors from the child."""
+    if not isinstance(summary, dict) or summary.get("trade_date") != trade_date:
+        return []
+    outputs = summary.get("outputs")
+    if not isinstance(outputs, list) or len(outputs) != 2:
+        return []
+    evidence = []
+    for source, output in zip(("external_finance", "ai_news"), outputs, strict=True):
+        if not isinstance(output, dict) or output.get("source") != source:
+            return []
+        status, count = output.get("status"), output.get("item_count")
+        if status not in ("READY", "READY_EMPTY", "CANNOT_CONFIRM") or type(count) is not int or count < 0:
+            return []
+        payload_path = f"research/peripherals/{trade_date}/{source}.json"
+        receipt_path = f"receipts/research/peripherals/{trade_date}/{source}.json"
+        item = {"source": source, "status": status, "item_count": count}
+        if output.get("payload_path") == payload_path and output.get("receipt_path") == receipt_path:
+            item.update(payload_path=payload_path, receipt_path=receipt_path)
+        elif status == "CANNOT_CONFIRM" and count == 0 and output.get("failure_code") == "PERIPHERAL_SOURCE_REFRESH_FAILED":
+            item["failure_code"] = "PERIPHERAL_SOURCE_REFRESH_FAILED"
+        else:
+            return []
+        evidence.append(item)
+    return evidence
+
+
 def _existing_source(scope, args, store, source):
     payload = store.read_exact(args.trade_date, source)
     if not _v4_global(scope, "reuse_existing_payload")(payload):
+        return None
+    if args.owner_refresh and source == "external_finance" and has_retryable_finance_gap(payload):
+        # READY still serves its verified rows. A later owner may recover the
+        # skipped feeds; the store retains this snapshot if recovery fails.
         return None
     return {
         "payload": payload,
