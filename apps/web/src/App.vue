@@ -283,7 +283,7 @@ const aEmptyStateDetails = computed(() => {
 </script>
 
 <template>
-  <main class="dashboard-shell" :class="{ 'a-top200-view': aTop200Active }">
+  <main class="dashboard-shell" :class="{ 'a-top200-view': aTop200Active, 'stage-selection-view': !sopActive && !taskStatusActive && !researchActive && !closeReviewActive && !aTop200Active }">
     <header class="page-header">
       <div>
         <h1>{{ researchActive ? "V4 研报决策台" : closeReviewActive ? reviewTitle : taskStatusActive ? "V4 任务状态" : sopActive ? "V4 运行规程" : aTop200Active ? "A股收盘 Top200" : "V4 阶段选股" }}</h1>
@@ -327,7 +327,7 @@ const aEmptyStateDetails = computed(() => {
           <option v-for="stage in stageDefinitions" :key="stage.id" :value="stage.id">{{ stage.label }}</option>
         </select>
       </label>
-      <button type="button" :disabled="stageLoading || closeReviewLoading" @click="loadClosingStatus(); closeReviewActive ? loadCloseReview(reviewFocus, true) : loadStageFromUser()">刷新快照</button>
+      <button type="button" data-testid="refresh-snapshot" :disabled="stageLoading || closeReviewLoading" @click="loadClosingStatus(); closeReviewActive ? loadCloseReview(reviewFocus, true) : loadStageFromUser()">刷新快照</button>
       <span class="runtime-state">{{ researchActive ? "研究入口按自然日导航；阶段入口按A股或港股开市日导航" : "V4 · A/HK按各自市场日历导航；回执不代表进程存活，运行状态见任务页" }}</span>
     </section>
     <small v-if="selectedDate" class="selected-date-context" data-testid="selected-date-context">{{ selectedDateContext }}</small>

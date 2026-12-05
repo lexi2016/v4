@@ -28,6 +28,10 @@ button:disabled { cursor: wait; opacity: .58; }
   padding: 8px 14px; color: #254d71; background: #f8fbfd; border: 1px solid #9eb5c8; border-radius: 5px; font-weight: 700;
 }
 .control-panel button:hover, .entry-nav button:hover, .stage-actions button:hover { background: #eaf4fb; }
+.stage-selection-view .control-panel { flex-wrap: wrap; }
+.stage-selection-view .control-panel [data-testid="go-today"],
+.stage-selection-view .control-panel [data-testid="next-future-target-pool"],
+.stage-selection-view .control-panel [data-testid="refresh-snapshot"] { flex: 0 0 auto; white-space: nowrap; }
 .runtime-state { margin-left: auto; align-self: center; padding: 7px 10px; color: #805c18; background: #fff8dc; border: 1px solid #ead18a; border-radius: 5px; font-size: 12px; }
 .entry-nav { display: flex; gap: 7px; padding: 11px 32px; background: #e3ebf2; border-bottom: 1px solid #c3cfda; }
 .entry-nav button.active { color: #fff; background: #2d6f9f; border-color: #2d6f9f; }
