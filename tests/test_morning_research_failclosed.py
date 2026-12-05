@@ -94,8 +94,7 @@ def test_hourly_empty_collector_is_not_materialized(
         result[field] is False
         for field in ("production_allowed", "buy_gate_updated", "orders_sent")
     )
-    assert [command[2] for command in calls] == [
-        "ops.materialize_research_peripherals",
+    assert [command[2] for command in calls if command[2] != "ops.materialize_research_peripherals"] == [
         "ops.collect_hourly_research_input",
     ]
 
@@ -117,7 +116,7 @@ def test_zsxq_0830_empty_collector_is_not_materialized(tmp_path: Path) -> None:
     assert result["reason"] == "HOURLY_RESEARCH_INPUT_NOT_MATERIALIZED"
     assert result["row_count"] == 0
     assert result["hourly_artifact_status"] == "NOT_MATERIALIZED"
-    assert [command[2] for command in calls] == [
+    assert [command[2] for command in calls if command[2] != "ops.materialize_research_peripherals"] == [
         "ops.run_zsxq_hourly_delta",
         "ops.collect_hourly_research_input",
     ]
@@ -154,8 +153,7 @@ def test_dispatch_receipt_fail_closes_empty_hourly_input_without_artifact(
     assert aggregate["failure_class"] == "UPSTREAM_NOT_READY"
     assert not (data_root / "research" / "hourly").exists()
     assert not (data_root / "research" / "hourly" / "latest.json").exists()
-    assert [command[2] for command in calls] == [
-        "ops.materialize_research_peripherals",
+    assert [command[2] for command in calls if command[2] != "ops.materialize_research_peripherals"] == [
         "ops.collect_hourly_research_input",
     ]
 
@@ -192,8 +190,7 @@ def test_non_empty_hourly_collector_keeps_existing_runner_path(tmp_path: Path) -
     result = registry(_workload("hourly_research"), _request("0700"))
 
     assert result["status"] == "SUCCEEDED"
-    assert [command[2] for command in calls] == [
-        "ops.materialize_research_peripherals",
+    assert [command[2] for command in calls if command[2] != "ops.materialize_research_peripherals"] == [
         "ops.collect_hourly_research_input",
         "ops.run_hourly_research",
     ]

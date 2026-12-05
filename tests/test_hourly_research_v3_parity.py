@@ -113,14 +113,12 @@ def test_hourly_research_refreshes_paginated_zsxq_before_building_the_slot():
     assert result["workload_id"] == "hourly_research"
     assert result["modules"] == [
         "ops.run_zsxq_hourly_delta",
-        "ops.materialize_research_peripherals",
         "ops.collect_hourly_research_input",
         "ops.run_hourly_research",
     ]
-    assert [command[2] for command in calls] == result["modules"]
-    assert "--timeout" in calls[1]
-    assert calls[1][calls[1].index("--timeout") + 1] == "10"
-    assert "--slot" in calls[-1] and calls[-1][calls[-1].index("--slot") + 1] == "1800"
+    assert [command[2] for command in calls if command[2] != "ops.materialize_research_peripherals"] == result["modules"]
+    foreground = next(command for command in calls if command[2] == "ops.run_hourly_research")
+    assert foreground[foreground.index("--slot") + 1] == "1800"
 
 
 def test_hourly_research_runs_bounded_pdf_continuation_after_success_without_changing_main_status(tmp_path):
@@ -186,7 +184,7 @@ def _publish_exact_peripherals(data_root: Path, trade_date: str) -> None:
         "schema_version": "v3_5.research_peripheral.v1",
         "trade_date": trade_date,
         "status": "CANNOT_CONFIRM",
-        "fetched_at": "2026-08-17T12:00:00+08:00",
+        "fetched_at": "2026-08-15T12:00:00+08:00",
         "raw_item_count": 0,
         "item_count": 0,
         "overview": [],
@@ -238,26 +236,26 @@ def test_hourly_research_reuses_verified_exact_date_peripherals_after_refresh_ti
     result = registry(hourly, _request("1800"), None)
 
     assert result["status"] == "SUCCEEDED"
-    assert result["degraded_inputs"]["reason"] == "PERIPHERAL_REFRESH_TIMEOUT_REUSED_EXACT_DATE"
-    assert result["degraded_inputs"]["source_fetched_at"] == {
-        "ai_news": "2026-08-17T12:00:00+08:00",
-        "external_finance": "2026-08-17T12:00:00+08:00",
-    }
-    assert [command[2] for command in calls] == [
+    assert result["degraded_inputs"]["reason"] == "PERIPHERAL_RECEIPTS_AT_DISPATCH"
+    sources = result["degraded_inputs"]["sources"]
+    assert {source["source"] for source in sources} == {"ai_news", "external_finance"}
+    assert all(source["fetched_at"] == "2026-08-15T12:00:00+08:00" for source in sources)
+    assert all(len(source["payload_sha256"]) == 64 for source in sources)
+    assert [command[2] for command in calls if command[2] != "ops.materialize_research_peripherals"] == [
         "ops.run_zsxq_hourly_delta",
-        "ops.materialize_research_peripherals",
         "ops.collect_hourly_research_input",
         "ops.run_hourly_research",
     ]
 
 
-def test_hourly_research_refresh_timeout_fails_closed_without_exact_date_peripherals(tmp_path):
+def test_hourly_research_reports_absent_peripherals_when_owner_times_out(tmp_path):
     catalog = load_workload_catalog(CATALOG_PATH)
     hourly = next(row for row in catalog.workloads if row.workload_id == "hourly_research")
 
     def runner(command, *, cwd, timeout_seconds, env):
-        del cwd, env
-        raise subprocess.TimeoutExpired(command, timeout_seconds)
+        if command[2] == "ops.materialize_research_peripherals":
+            raise subprocess.TimeoutExpired(command, timeout_seconds)
+        return _runner([])(command, cwd=cwd, timeout_seconds=timeout_seconds, env=env)
 
     registry = FixedExecutorRegistry(
         data_root=tmp_path / "data",
@@ -265,8 +263,12 @@ def test_hourly_research_refresh_timeout_fails_closed_without_exact_date_periphe
         runner=runner,
     )
 
-    with pytest.raises(WorkloadExecutionError):
-        registry(hourly, _request("1800"), None)
+    result = registry(hourly, _request("1800"), None)
+    assert result["status"] == "SUCCEEDED"
+    sources = result["degraded_inputs"]["sources"]
+    assert len(sources) == 2
+    assert all(source["status"] == "CANNOT_CONFIRM" for source in sources)
+    assert all(source["cannot_confirm"] == ["PERIPHERAL_RECEIPT_ABSENT"] for source in sources)
 
 
 def test_hourly_research_fails_closed_when_same_day_source_is_missing():
@@ -282,9 +284,8 @@ def test_hourly_research_fails_closed_when_same_day_source_is_missing():
     with pytest.raises(WorkloadExecutionError):
         registry(hourly, _request("1800"), None)
 
-    assert [command[2] for command in calls] == [
+    assert [command[2] for command in calls if command[2] != "ops.materialize_research_peripherals"] == [
         "ops.run_zsxq_hourly_delta",
-        "ops.materialize_research_peripherals",
         "ops.collect_hourly_research_input",
     ]
 
@@ -362,9 +363,8 @@ def test_hourly_research_records_verified_artifact_but_requires_zsxq_refresh_ret
         "fallback_row_count": 575,
         "fallback_source_path": "research/incoming/20260815/0900.json",
     }
-    assert [command[2] for command in calls] == [
+    assert [command[2] for command in calls if command[2] != "ops.materialize_research_peripherals"] == [
         "ops.run_zsxq_hourly_delta",
-        "ops.materialize_research_peripherals",
         "ops.collect_hourly_research_input",
         "ops.run_hourly_research",
     ]
@@ -412,9 +412,8 @@ def test_hourly_research_refresh_failure_stays_closed_without_verified_same_day_
         registry(hourly, _request("0900"), None)
 
     assert caught.value.result["reason"] == "ZSXQ_REFRESH_FAILED_NO_VERIFIED_SAME_DAY_INPUT"
-    assert [command[2] for command in calls] == [
+    assert [command[2] for command in calls if command[2] != "ops.materialize_research_peripherals"] == [
         "ops.run_zsxq_hourly_delta",
-        "ops.materialize_research_peripherals",
         "ops.collect_hourly_research_input",
     ]
 

@@ -1,6 +1,79 @@
 """ops.materialize_research_peripherals: finance_payload (review candidate, not deployment)."""
 from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, wait
+from threading import Event
+from time import monotonic
+from urllib.error import HTTPError, URLError
+from xml.etree.ElementTree import ParseError
+
 from ._namespace import read_global as _v4_global
+
+_FEED_CONCURRENCY = 3
+_FEED_SOCKET_TIMEOUT_SECONDS = 2
+_FEED_ROUND_SECONDS = 7.5
+
+
+def _fetch_external_feeds(scope, fetcher, jobs, timeout, transport):
+    """Return one result per subscription in input order, including skipped feeds."""
+    if not jobs:
+        return []
+    deadline = monotonic() + _FEED_ROUND_SECONDS
+    unavailable = Event()
+    transport_error = _v4_global(scope, "TransportError")
+    normal_fetch = fetcher is _v4_global(scope, "fetch_url")
+
+    def fetch(url):
+        # All URLs come from the same fixed Google RSS origin. An explicit
+        # upstream 503 stops queued requests for this round only. Timeouts and
+        # malformed documents do not open the circuit.
+        if unavailable.is_set():
+            return None, {}, "HTTP_503_CIRCUIT_OPEN"
+        remaining = deadline - monotonic()
+        if remaining < 0.1:
+            return None, {}, "FINANCE_FEED_ROUND_DEADLINE"
+        cap = min(float(timeout), _FEED_SOCKET_TIMEOUT_SECONDS, remaining)
+        try:
+            # urllib opener state is local to a worker. Explicit injected
+            # transports retain their test/application seam.
+            worker_transport = transport
+            if normal_fetch and worker_transport is None:
+                worker_transport = _v4_global(scope, "ProxyAwareHTTPTransport")()
+            body, receipt = _v4_global(scope, "_fetch_feed")(
+                fetcher, url, cap, transport=worker_transport,
+            )
+        except transport_error as error:
+            receipt = error.receipt
+            if receipt.get("http_status") == 503:
+                unavailable.set()
+            return None, receipt, receipt.get("error") or type(error).__name__
+        except HTTPError as error:
+            status = error.code
+            error.close()
+            if status == 503:
+                unavailable.set()
+            return None, {"http_status": status}, f"HTTP_STATUS_{status}"
+        except (URLError, TimeoutError, OSError, ValueError) as error:
+            return None, {}, f"{type(error).__name__}:{str(error)[:240]}"
+        if receipt.get("http_status") == 503:
+            unavailable.set()
+            return None, receipt, "HTTP_STATUS_503"
+        return body, receipt, None
+
+    executor = ThreadPoolExecutor(max_workers=min(_FEED_CONCURRENCY, len(jobs)))
+    try:
+        futures = [executor.submit(fetch, url) for _, url in jobs]
+        done, _ = wait(futures, timeout=max(0.0, deadline - monotonic()))
+        return [
+            future.result()
+            if future in done
+            else (None, {}, "FINANCE_FEED_ROUND_DEADLINE")
+            for future in futures
+        ]
+    finally:
+        # The owning scheduler process bounds the child as well. In-flight
+        # sockets keep their own short timeout; a pending job is cancelable.
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 def _overview_from_details_body(_v4_scope, /, details):
@@ -70,53 +143,35 @@ def _build_external_finance_payload_body(_v4_scope, /, trade_date, *, fetched_at
     fetcher = fetch_rss or _v4_global(_v4_scope, 'fetch_url')
     rows: list[dict[str, Any]] = []
     cannot_confirm: list[str] = ["GOOGLE_NEWS_RSS_DISCOVERY_ONLY"]
-    source_urls: list[str] = []
     feed_receipts: list[dict[str, Any]] = []
     fetch_failures = 0
+    jobs = []
     for subscription in subscriptions:
         normalized = {_v4_global(_v4_scope, 'str')(key): _v4_global(_v4_scope, 'str')(value) for key, value in subscription.items()}
         feed_url = _v4_global(_v4_scope, 'google_rss_url')(normalized["query"], lookback_days)
-        source_urls.append(feed_url)
-        try:
-            raw_xml, receipt = _v4_global(_v4_scope, '_fetch_feed')(
-                fetcher,
-                feed_url,
-                timeout,
-                transport=transport,
-            )
-            rows.extend(
-                _v4_global(_v4_scope, 'parse_rss_items')(
-                    raw_xml,
-                    subscription_id=normalized["id"],
-                    theme_bucket=normalized.get("theme_bucket", normalized["id"]),
-                    fetched_at=fetched_dt,
-                    source_url=feed_url,
-                    limit=limit_per_feed,
+        jobs.append((normalized, feed_url))
+    outcomes = _fetch_external_feeds(_v4_scope, fetcher, jobs, timeout, transport)
+    for (subscription, feed_url), (raw_xml, receipt, error) in zip(jobs, outcomes, strict=True):
+        if error is None:
+            try:
+                rows.extend(
+                    _v4_global(_v4_scope, 'parse_rss_items')(
+                        raw_xml,
+                        subscription_id=subscription["id"],
+                        theme_bucket=subscription.get("theme_bucket", subscription["id"]),
+                        fetched_at=fetched_dt,
+                        source_url=feed_url,
+                        limit=limit_per_feed,
+                    )
                 )
-            )
-            feed_receipts.append(_v4_global(_v4_scope, '_feed_receipt')(normalized["id"], feed_url, receipt))
-        except _v4_global(_v4_scope, 'TransportError') as error:
+            except (ParseError, ValueError) as parse_error:
+                error = f"{type(parse_error).__name__}:{str(parse_error)[:240]}"
+        feed_receipts.append(
+            _v4_global(_v4_scope, '_feed_receipt')(subscription["id"], feed_url, receipt, error=error)
+        )
+        if error is not None:
             fetch_failures += 1
-            feed_receipts.append(
-                _v4_global(_v4_scope, '_feed_receipt')(
-                    normalized["id"],
-                    feed_url,
-                    _v4_global(_v4_scope, 'getattr')(error, "receipt", None),
-                    error=(_v4_global(_v4_scope, 'getattr')(error, "receipt", {}) or {}).get("error")
-                    or f"{_v4_global(_v4_scope, 'type')(error).__name__}:{error}",
-                )
-            )
-            cannot_confirm.append(f"EXTERNAL_FINANCE_FETCH_FAILED:{normalized['id']}")
-        except (_v4_global(_v4_scope, 'ET').ParseError, _v4_global(_v4_scope, 'TimeoutError'), _v4_global(_v4_scope, 'urllib').error.URLError, _v4_global(_v4_scope, 'OSError'), _v4_global(_v4_scope, 'ValueError')) as error:
-            fetch_failures += 1
-            feed_receipts.append(
-                _v4_global(_v4_scope, '_feed_receipt')(
-                    normalized["id"],
-                    feed_url,
-                    error=f"{_v4_global(_v4_scope, 'type')(error).__name__}:{error}",
-                )
-            )
-            cannot_confirm.append(f"EXTERNAL_FINANCE_FETCH_FAILED:{normalized['id']}")
+            cannot_confirm.append(f"EXTERNAL_FINANCE_FETCH_FAILED:{subscription['id']}")
     admission_rejections: list[str] = []
     details = _v4_global(_v4_scope, 'dedupe_and_rank')(
         rows,

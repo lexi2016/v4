@@ -1,5 +1,8 @@
 """ops.materialize_research_peripherals: cli (review candidate, not deployment)."""
 from __future__ import annotations
+
+from infrastructure.owned_io import LockAcquireTimeout, SafeRoot
+
 from ._namespace import read_global as _v4_global
 
 
@@ -97,11 +100,38 @@ def _parse_args_body(_v4_scope, /, argv):
         action="store_true",
         help="Use validated exact-date artifacts and fetch only missing sources.",
     )
-    return parser.parse_args(_v4_global(_v4_scope, 'list')(argv) if argv is not None else None)
+    parser.add_argument(
+        "--owner-refresh",
+        action="store_true",
+        help="Use the existing publisher with a cross-process scheduled refresh lease.",
+    )
+    args = parser.parse_args(_v4_global(_v4_scope, 'list')(argv) if argv is not None else None)
+    if args.owner_refresh and (args.source != "both" or not args.reuse_existing or args.translate_existing):
+        parser.error("--owner-refresh requires --source both and --reuse-existing")
+    return args
 
 
 def _main_body(_v4_scope, /, argv):
     args = _v4_global(_v4_scope, 'parse_args')(argv)
+    if not args.owner_refresh:
+        return _materialize_args(_v4_scope, args)
+    try:
+        with SafeRoot(args.data_root).kernel_lock(
+            "research/peripherals/.scheduled-refresh.lock", timeout=0.0,
+        ):
+            return _materialize_args(_v4_scope, args)
+    except LockAcquireTimeout:
+        print(_v4_global(_v4_scope, 'json').dumps({
+            "status": "PERIPHERAL_OWNER_REFRESH_ALREADY_RUNNING",
+            "trade_date": args.trade_date,
+            "production_allowed": False,
+            "buy_gate_updated": False,
+            "orders_sent": False,
+        }))
+        return 3
+
+
+def _materialize_args(_v4_scope, args):
     outputs: list[dict[str, Any]] = []
     selected_sources = (
         ("external_finance", "ai_news")
