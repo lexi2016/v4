@@ -21,6 +21,7 @@ from v4_core.api.routes_workbench import build_workbench_router
 from v4_core.api.workflows import build_workflow_router
 from v4_core.config import V4Config
 from v4_core.contracts.workflows import ALIASES, SHA256
+from v4_core.read_models.same_source_replay import SameSourceReplay
 from v4_core.storage.db import V4Store
 from v4_core.publication_index import PublicationIndex
 
@@ -107,10 +108,13 @@ def create_app(
     default_ui_compat: bool = False,
     runtime_identity: dict | None = None,
     scheduler_registration: dict | None = None,
+    same_source_replay: SameSourceReplay | None = None,
 ) -> FastAPI:
     cfg = config or V4Config.from_env()
     if default_ui_compat and (not cfg.native_workflows or (publication_index and publication_index.reference)):
         raise ValueError("DEFAULT_UI_COMPAT_REQUIRES_ISOLATED_NATIVE_BACKEND")
+    if same_source_replay is not None and (not default_ui_compat or cfg.api_port != 18875):
+        raise ValueError("SAME_SOURCE_REPLAY_REQUIRES_ISOLATED_18875")
     cfg.ensure_dirs()
     store = V4Store(cfg.db_path)
     event_bus = bus or EventBus(store=store)
@@ -216,7 +220,7 @@ def create_app(
     # Their first request then avoids materializing unrelated route contexts.
     research_router = build_research_router(store, index, native=native, dashboard_router=(
         app.router if default_ui_compat else None
-    ))
+    ), same_source_replay=same_source_replay)
 
     # Four consolidated pure-V4 domain routers (92 kept URLs; pure V4 namespace only; 6 pruned routes excluded)
     app.include_router(build_workbench_router(store, index, native=native, default_ui_compat=default_ui_compat))
@@ -225,7 +229,8 @@ def create_app(
     docs = sop_root or Path(os.environ.get("V4_SOP_ROOT", Path(__file__).resolve().parents[3] / "docs"))
     app.include_router(build_stage_router(store, index, native=native, default_ui_compat=default_ui_compat))
     app.include_router(research_router)
-    app.include_router(build_review_router(store, index, native=native, sop_root=docs.resolve(), default_ui_compat=default_ui_compat))
+    app.include_router(build_review_router(store, index, native=native, sop_root=docs.resolve(),
+                                           default_ui_compat=default_ui_compat, same_source_replay=same_source_replay))
     app.include_router(build_workflow_router(index, store))
 
     if panel_dir and panel_dir.is_dir():

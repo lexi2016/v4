@@ -169,7 +169,8 @@ def _scheduler_registration(request: Request) -> dict | None:
     return {"status": "VERIFIED", "jobs": jobs, "window_count": len(windows), "verified_at": facts.get("verified_at")}
 
 
-def build_review_router(store: V4Store, publication_index=None, *, native=False, sop_root=None, default_ui_compat=False) -> APIRouter:
+def build_review_router(store: V4Store, publication_index=None, *, native=False, sop_root=None,
+                        default_ui_compat=False, same_source_replay=None) -> APIRouter:
     router = APIRouter(tags=["review-status"])
 
     @router.get("/readyz")
@@ -305,9 +306,10 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             report = _review_slot_metrics(reads.review())
             close = reads.publication.owned.get("review", {}).get("close")
             payload = close["payload"] if close else {}
-            return _review_envelope({**report, "plan_run_id": payload.get("plan_run_id"),
-                              "slot_executions": payload.get("slot_executions", []), "data": payload},
-                             trade_date=reads.compact)
+            response = _review_envelope({**report, "plan_run_id": payload.get("plan_run_id"),
+                                         "slot_executions": payload.get("slot_executions", []), "data": payload},
+                                        trade_date=reads.compact)
+            return same_source_replay.review(response) if same_source_replay is not None else response
         requested_date = date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().isoformat())
         target_date = request_day(requested_date)
         compact = target_date.replace("-", "")

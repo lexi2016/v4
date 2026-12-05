@@ -283,6 +283,7 @@ def _clue_observation(row: dict, date: str) -> tuple[str, bool] | None:
 
 def build_research_router(
     store: V4Store, publication_index=None, *, native=False, dashboard_router: APIRouter | None = None,
+    same_source_replay=None,
 ) -> APIRouter:
     prefix, tags = "/api/v4", ["research-command"]
     router = APIRouter(prefix=prefix, tags=tags)
@@ -334,6 +335,8 @@ def build_research_router(
 
     def native_research_lane(reads, endpoint_mode):
         payload = reads.research(endpoint_mode)
+        if same_source_replay is not None:
+            payload = same_source_replay.research(payload)
         try:
             response = JSONResponse(payload)
         except TypeError:
