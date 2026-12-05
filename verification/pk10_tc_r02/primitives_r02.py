@@ -25,7 +25,7 @@ def linear_quantile(values,p):
 
 def rank_scores(values,midpoint):
     """Ascending average rank. Missing fields are never assigned an implicit rank."""
-    rows=sorted(((v,key) for key,v in values.items() if finite(v)))
+    rows=sorted(((v,key) for key,v in values.items() if isinstance(v,Fraction) or finite(v)))
     n=len(rows)
     offset=1 if midpoint else 0
     result={}
@@ -44,10 +44,14 @@ def rank_scores(values,midpoint):
 
 def bounded_rows(rows,end):
     """Select at most D, then validate without a future-row dependency."""
-    past=[r for r in rows if r["D"]<=end]
+    past=[]
+    for row in rows:
+        key=row.get("D")
+        if type(key) is not int:
+            raise ValueError("integer exchange-session ordinal required")
+        if key<=end:
+            past.append(row)
     keys=[r["D"] for r in past]
-    if any(isinstance(k,bool) or not isinstance(k,int) for k in keys):
-        raise ValueError("integer exchange sequence/date key required")
     if keys!=sorted(keys):
         raise ValueError("unordered admissible daily records")
     if len(set(keys))!=len(keys):

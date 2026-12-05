@@ -91,6 +91,11 @@ def veto(rows,day):
                 upper=features["upper"],CLV=features["CLV"],VR20=vr,M04_mean=mean,market_fact_valid=True)
 
 
+def log_return(previous,current):
+    ratio=current/previous
+    return log(ratio) if finite(ratio) and ratio>0 else log(current)-log(previous)
+
+
 def day_features(rows,day):
     """Known formulas on integer consecutive exchange-session ordinals."""
     past=bounded_rows(rows,day)
@@ -105,9 +110,9 @@ def day_features(rows,day):
     rows21=consecutive_tail(past,day,21)
     closes=[r.get("C") for r in rows21]
     close_complete=bool(closes) and all(finite(x) and x>0 for x in closes)
-    ret20_log=log(closes[-1])-log(closes[0]) if close_complete else None
+    ret20_log=log_return(closes[0],closes[-1]) if close_complete else None
     pairs=list(zip(closes[:-1],closes[1:],strict=True)) if close_complete else []
-    log_returns=[log(b)-log(a) for a,b in pairs]
+    log_returns=[log_return(a,b) for a,b in pairs]
     max20=max(b/a-1 for a,b in pairs) if pairs else None
 
     amounts=[r.get("amount") for r in consecutive_tail(past,day,20)]
@@ -144,13 +149,16 @@ def assemble(market,known_common,t12_admitted,t3_complete):
     """Synthesis from explicit contract inputs, with no choice of R02 q population.
 
     t12_admitted carries independent route score/admission annotations solely in test fixtures.
-    T3 candidates have both verified fields and an explicit supplied score.
+    T3 may derive verified scores from the unselected residual after T1/T2.
     """
-    if not distinct_symbols(known_common) or not distinct_symbols(t12_admitted) or not distinct_symbols(t3_complete):
+    if not distinct_symbols(known_common) or not distinct_symbols(t12_admitted):
         raise DictionaryIncomplete("true duplicate candidate")
     common={r["symbol"] for r in known_common}
-    if not all(r["symbol"] in common for r in (*t12_admitted,*t3_complete)):
+    if not all(r["symbol"] in common for r in t12_admitted):
         raise DictionaryIncomplete("candidate outside common pool")
+    if not callable(t3_complete):
+        if not distinct_symbols(t3_complete) or not all(r["symbol"] in common for r in t3_complete):
+            raise DictionaryIncomplete("duplicate or out-of-pool T3 candidate")
     slate=[]
     seen=set()
     def append(tier,rows):
@@ -172,7 +180,10 @@ def assemble(market,known_common,t12_admitted,t3_complete):
         if len(slate)<5:
             append("T2",[x for x in eligible if type(x["state_admission"]) is bool])
     if len(slate)<5:
-        append(T3,t3_complete)
+        residual=t3_complete(frozenset(seen)) if callable(t3_complete) else t3_complete
+        if not distinct_symbols(residual) or not all(r["symbol"] in common for r in residual):
+            raise DictionaryIncomplete("duplicate or out-of-pool T3 candidate")
+        append(T3,residual)
     if len(slate)==5:
         exception=None
     elif len(common)<5 and len(slate)==len(common):
