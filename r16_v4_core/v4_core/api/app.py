@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from v4_core.api.routes_research import build_research_router
@@ -109,12 +109,19 @@ def create_app(
     runtime_identity: dict | None = None,
     scheduler_registration: dict | None = None,
     same_source_replay: SameSourceReplay | None = None,
+    read_only_replay: bool = False,
 ) -> FastAPI:
     cfg = config or V4Config.from_env()
     if default_ui_compat and (not cfg.native_workflows or (publication_index and publication_index.reference)):
         raise ValueError("DEFAULT_UI_COMPAT_REQUIRES_ISOLATED_NATIVE_BACKEND")
-    if same_source_replay is not None and (not default_ui_compat or cfg.api_port != 18875):
-        raise ValueError("SAME_SOURCE_REPLAY_REQUIRES_ISOLATED_18875")
+    replay_allowed = (
+        cfg.api_host == "127.0.0.1" and cfg.api_port == 18874 and cfg.native_workflows
+        and default_ui_compat and read_only_replay
+    )
+    if same_source_replay is not None and not replay_allowed:
+        raise ValueError("SAME_SOURCE_REPLAY_REQUIRES_EXPLICIT_READ_ONLY_18874")
+    if read_only_replay and (same_source_replay is None or not replay_allowed):
+        raise ValueError("READ_ONLY_REPLAY_REQUIRES_EXPLICIT_18874_ADAPTER")
     cfg.ensure_dirs()
     store = V4Store(cfg.db_path)
     event_bus = bus or EventBus(store=store)
@@ -132,12 +139,20 @@ def create_app(
     app.state.config = cfg
     app.state.store = store
     app.state.event_bus = event_bus
+    app.state.read_only_replay = read_only_replay
     index = publication_index or PublicationIndex(cfg.data_dir, cfg.logs_dir)
     app.state.publication_index = index
     native = cfg.native_workflows and not index.reference
     app.state.runtime_identity = runtime_identity if default_ui_compat else None
     app.state.frontend_build_identity = lambda: _frontend_build(dist_dir, app.state.runtime_identity)
     app.state.scheduler_registration = scheduler_registration if default_ui_compat else None
+
+    if read_only_replay:
+        @app.middleware("http")
+        async def enforce_read_only_replay(request: Request, call_next):
+            if request.method not in {"GET", "HEAD"}:
+                return PlainTextResponse("read-only archive replay", status_code=405)
+            return await call_next(request)
 
     @app.get("/healthz")
     def healthz():
