@@ -1,0 +1,178 @@
+{
+  "schema": "HK017_VENDOR_5TEST_HARNESS_SPEC_V1",
+  "purpose": "Offline structure for a future, explicitly authorized commercial-feed sample trial",
+  "activation": null,
+  "commercial_vendor_assessment": "NOT_RUN",
+  "authorization_to_connect_or_download": false,
+  "research_download_bytes_this_harness": 0,
+  "fit": 0,
+  "source_of_current_test_data": "PINNED_SYNTHETIC_JSON_ONLY",
+  "fixture_claims_real_security_state": false,
+  "sample_code_hints": {
+    "01021": "REAL_LIFECYCLE_CANNOT_CONFIRM",
+    "01990": "REAL_LIFECYCLE_CANNOT_CONFIRM"
+  },
+  "candidate_vendor_register": [
+    {
+      "name": "RQData HK",
+      "priority": "PREFERRED_FOR_QUOTATION",
+      "acceptance": "UNVERIFIED_NOT_TESTED"
+    },
+    {
+      "name": "Wind",
+      "priority": "ALTERNATE_FOR_QUOTATION",
+      "acceptance": "UNVERIFIED_NOT_TESTED"
+    },
+    {
+      "name": "Choice",
+      "priority": "ALTERNATE_FOR_QUOTATION",
+      "acceptance": "UNVERIFIED_NOT_TESTED"
+    },
+    {
+      "name": "HKEX Marketplace DSSD",
+      "priority": "AUXILIARY_FOR_QUOTATION",
+      "acceptance": "UNVERIFIED_NOT_TESTED"
+    }
+  ],
+  "excluded_from_trial_scope": [
+    "Norgate",
+    "IBKR",
+    "Futu OpenD",
+    "EODHD standalone"
+  ],
+  "five_tests": [
+    {
+      "id": "V1_DELISTED_LIFECYCLE",
+      "must_have": [
+        "three lifecycle types",
+        "at least first and last synthetic trading rows per lifecycle",
+        "complete OHLCV",
+        "effective delisting reason",
+        "permanent instrument ID"
+      ],
+      "reject": [
+        "empty lifecycle input",
+        "missing OHLCV",
+        "post-delisting prices",
+        "unknown/missing delisting reason",
+        "identity reuse"
+      ]
+    },
+    {
+      "id": "V2_PERMANENT_ID_ON_REUSED_TICKER",
+      "must_have": [
+        "a five-digit code mapped to two distinct permanent IDs in non-overlapping inclusive lifetimes",
+        "at least one independent second-code vector rejected when same-code pair coverage disappears",
+        "permanent ID",
+        "issuer identity",
+        "date-effective bars"
+      ],
+      "reject": [
+        "no same-code distinct-ID pair",
+        "inclusive validity interval overlap even without shared bars",
+        "two IDs for same code/date",
+        "one ID across issuers",
+        "cross-issuer price join"
+      ]
+    },
+    {
+      "id": "V3_INDEPENDENT_OPEN_AND_ZERO_VOLUME",
+      "must_have": [
+        "independent Open provenance on each traded row",
+        "independent Open witness",
+        "volume",
+        "previous valid close",
+        "reported equality/difference counts and denominators versus prior close and same-day close",
+        "explicit zero-volume carry-forward control"
+      ],
+      "accept": [
+        "independent Open can legitimately equal previous close",
+        "volume=0 repeated close explicitly flagged"
+      ],
+      "reject": [
+        "empty bars",
+        "traded row marked CARRY_FORWARD",
+        "unwitnessed Open",
+        "misclassified zero-volume repeated close"
+      ]
+    },
+    {
+      "id": "V4_CORPORATE_ACTION_ADJUSTMENT",
+      "must_have": [
+        "dated ex-date per action",
+        "pre/post raw close witness",
+        "separate independent adjusted-close bridge witness",
+        "per-row raw OHLCV fingerprint",
+        "independent price and volume multiplier conventions",
+        "reverse consolidation synthetic witness with price bridge multiplier >1 and independent share-volume multiplier <1"
+      ],
+      "reject": [
+        "uniform all-date factor",
+        "wrong ex-date mapping",
+        "broken pre/post bridge",
+        "raw fingerprint mismatch",
+        "missing action",
+        "price multiplier reused as volume multiplier",
+        "consolidation factor with split direction"
+      ]
+    },
+    {
+      "id": "V5_CONNECT_MEMBERSHIP_AND_CCASS_CLOCK",
+      "sample_size": 20,
+      "sample_dates": [
+        "2015-01-02",
+        "2015-06-30",
+        "2016-01-04",
+        "2016-12-30",
+        "2017-06-30",
+        "2017-12-29",
+        "2018-03-29",
+        "2018-12-31",
+        "2019-06-28",
+        "2019-12-31",
+        "2020-06-30",
+        "2020-12-31",
+        "2021-06-30",
+        "2021-12-31",
+        "2022-06-30",
+        "2022-12-30",
+        "2023-03-13",
+        "2023-06-16",
+        "2025-06-30",
+        "2026-06-30"
+      ],
+      "scenario_slots": {
+        "2023-03-13": "2023_EXPANSION_SCENARIO_ONLY",
+        "2023-06-16": "HSI_REVIEW_SCENARIO_ONLY"
+      },
+      "rule": "Only explicit independently verified eligibility state may define buy/sell-only; market cap threshold alone is not an eligibility oracle. CCASS trade-to-settlement relation uses a fixture-certified synthetic ordered session calendar; no natural-day arithmetic.",
+      "reject": [
+        "empty membership or CCASS input",
+        "sample dates omitted",
+        "uncertified eligibility inferred from cap",
+        "unknown filled with guess",
+        "future source availability",
+        "CCASS settlement row assigned to T-2",
+        "CCASS available before settlement date 23:30 HKT",
+        "A00003/A00004 not removed from ex-Southbound concentration"
+      ]
+    }
+  ],
+  "required_future_raw_receipt": [
+    "provider",
+    "dataset and schema version",
+    "request scope",
+    "response publish time",
+    "first seen time",
+    "local available time",
+    "byte count",
+    "complete source SHA-256",
+    "independent dated authority cross-reference"
+  ],
+  "current_synthetic_acceptance": {
+    "passed": 5,
+    "total": 5,
+    "live_source_acceptance": "NOT_RUN",
+    "positive_fixture_coverage": "3 lifecycle types x first/last OHLCV; 2 non-overlapping permanent identities under the same five-digit code; traded Open equality/difference counts versus prior close and close plus zero-volume carry; 3 ex-date bridges including reverse consolidation price >1 and volume <1; 20 membership dates and a CCASS row"
+  }
+}

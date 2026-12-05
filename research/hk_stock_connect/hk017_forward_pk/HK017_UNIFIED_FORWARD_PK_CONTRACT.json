@@ -1,0 +1,1101 @@
+{
+  "schema": "HK017_UNIFIED_FORWARD_PK_V1",
+  "window": "7_ROUND_1",
+  "activation": null,
+  "natural_collection_authorized": false,
+  "zero_external_research_download_bytes": 0,
+  "flags": {
+    "STRICT_PIT": true,
+    "RESEARCH_ONLY": true,
+    "FIT": 0,
+    "P5.15": "0/0/0/0",
+    "V2.1": 0,
+    "SEALED_OOT_V2_TOUCH": 0,
+    "NO_GO": true,
+    "orders": 0,
+    "position_management": false,
+    "production_allowed": false,
+    "buy_gate_updated": false,
+    "orders_sent": false
+  },
+  "source_controls": {
+    "dispatch": "https://docs.google.com/document/d/1fpv0HKbVHY-_T0jYOH4e-3J8zP7_hjAcLJTRwrKAQY4/edit",
+    "Gemini_KB03": "https://docs.google.com/document/d/1U2mvCiVIv1OmjFRVi9U8VJtdRy9923Nt3wG9jaAeOgI/edit",
+    "ChatGPT_KB03": "https://drive.google.com/file/d/1c2wwTXr0xZf-Jh94f-WofB9SPGq-Ht72/view",
+    "prior_commit": "438307006aa2bda2b24a8240536c47bfa57f6a3c",
+    "legacy_spec": "HK017_LEGACY_4_MODELS_REMEDIATION_SPEC.json",
+    "edge_primary_bibliography": "Ardia, Guidotti, Kroencke (2024), DOI 10.1016/j.jfineco.2024.103916; official reference URL already cited by ChatGPT KB03",
+    "edge_verification_boundary": "Author runtime or complete local paper not available. Synthesized independent scalar oracle for published-form centered algebra and synthetic tau vectors. Gemini’s uncentered/negative-truncating snippet is intentionally not used as canonical."
+  },
+  "blacklist": [
+    "E1_E3",
+    "M3_05_DISTRIBUTION_RISK",
+    "P2_FLOOR_RELAX",
+    "P3",
+    "H20_PEAD_NDDR",
+    "US2_PLATFORM_BREAKOUT",
+    "P2_TP15",
+    "US3_SINGLE_DAY_LOWER_SHADOW",
+    "US4_PURE_LOW_RSI"
+  ],
+  "blacklist_matrix": [
+    {
+      "factor": "f1_edge_spread_compression",
+      "blacklist": "E1_E3",
+      "factor_atoms": [
+        "edge_ratio_windows",
+        "raw_tick_band"
+      ],
+      "required_atoms": [
+        "dynamic_exit_e1_e2_e3"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f1_edge_spread_compression",
+      "blacklist": "M3_05_DISTRIBUTION_RISK",
+      "factor_atoms": [
+        "edge_ratio_windows",
+        "raw_tick_band"
+      ],
+      "required_atoms": [
+        "distribution_risk_hard_veto"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f1_edge_spread_compression",
+      "blacklist": "P2_FLOOR_RELAX",
+      "factor_atoms": [
+        "edge_ratio_windows",
+        "raw_tick_band"
+      ],
+      "required_atoms": [
+        "p2_price_or_amount_relax"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f1_edge_spread_compression",
+      "blacklist": "P3",
+      "factor_atoms": [
+        "edge_ratio_windows",
+        "raw_tick_band"
+      ],
+      "required_atoms": [
+        "anchor_spike",
+        "subsequent_low_volume_price_floor"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f1_edge_spread_compression",
+      "blacklist": "H20_PEAD_NDDR",
+      "factor_atoms": [
+        "edge_ratio_windows",
+        "raw_tick_band"
+      ],
+      "required_atoms": [
+        "release_event_h20_pead_nddr"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f1_edge_spread_compression",
+      "blacklist": "US2_PLATFORM_BREAKOUT",
+      "factor_atoms": [
+        "edge_ratio_windows",
+        "raw_tick_band"
+      ],
+      "required_atoms": [
+        "platform_breakout_trigger"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f1_edge_spread_compression",
+      "blacklist": "P2_TP15",
+      "factor_atoms": [
+        "edge_ratio_windows",
+        "raw_tick_band"
+      ],
+      "required_atoms": [
+        "p2_tp15_execution_exit"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f1_edge_spread_compression",
+      "blacklist": "US3_SINGLE_DAY_LOWER_SHADOW",
+      "factor_atoms": [
+        "edge_ratio_windows",
+        "raw_tick_band"
+      ],
+      "required_atoms": [
+        "lower_wick_trigger",
+        "one_day_crash"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f1_edge_spread_compression",
+      "blacklist": "US4_PURE_LOW_RSI",
+      "factor_atoms": [
+        "edge_ratio_windows",
+        "raw_tick_band"
+      ],
+      "required_atoms": [
+        "pure_low_rsi_trigger"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f2_fip_stealth_drift",
+      "blacklist": "E1_E3",
+      "factor_atoms": [
+        "multi_day_fip_path",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "dynamic_exit_e1_e2_e3"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f2_fip_stealth_drift",
+      "blacklist": "M3_05_DISTRIBUTION_RISK",
+      "factor_atoms": [
+        "multi_day_fip_path",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "distribution_risk_hard_veto"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f2_fip_stealth_drift",
+      "blacklist": "P2_FLOOR_RELAX",
+      "factor_atoms": [
+        "multi_day_fip_path",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "p2_price_or_amount_relax"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f2_fip_stealth_drift",
+      "blacklist": "P3",
+      "factor_atoms": [
+        "multi_day_fip_path",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "anchor_spike",
+        "subsequent_low_volume_price_floor"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f2_fip_stealth_drift",
+      "blacklist": "H20_PEAD_NDDR",
+      "factor_atoms": [
+        "multi_day_fip_path",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "release_event_h20_pead_nddr"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f2_fip_stealth_drift",
+      "blacklist": "US2_PLATFORM_BREAKOUT",
+      "factor_atoms": [
+        "multi_day_fip_path",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "platform_breakout_trigger"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f2_fip_stealth_drift",
+      "blacklist": "P2_TP15",
+      "factor_atoms": [
+        "multi_day_fip_path",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "p2_tp15_execution_exit"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f2_fip_stealth_drift",
+      "blacklist": "US3_SINGLE_DAY_LOWER_SHADOW",
+      "factor_atoms": [
+        "multi_day_fip_path",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "lower_wick_trigger",
+        "one_day_crash"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f2_fip_stealth_drift",
+      "blacklist": "US4_PURE_LOW_RSI",
+      "factor_atoms": [
+        "multi_day_fip_path",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "pure_low_rsi_trigger"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f3_vpe_clv_asymmetry",
+      "blacklist": "E1_E3",
+      "factor_atoms": [
+        "amihud_asymmetry",
+        "body_efficiency",
+        "multi_day_clv"
+      ],
+      "required_atoms": [
+        "dynamic_exit_e1_e2_e3"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f3_vpe_clv_asymmetry",
+      "blacklist": "M3_05_DISTRIBUTION_RISK",
+      "factor_atoms": [
+        "amihud_asymmetry",
+        "body_efficiency",
+        "multi_day_clv"
+      ],
+      "required_atoms": [
+        "distribution_risk_hard_veto"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f3_vpe_clv_asymmetry",
+      "blacklist": "P2_FLOOR_RELAX",
+      "factor_atoms": [
+        "amihud_asymmetry",
+        "body_efficiency",
+        "multi_day_clv"
+      ],
+      "required_atoms": [
+        "p2_price_or_amount_relax"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f3_vpe_clv_asymmetry",
+      "blacklist": "P3",
+      "factor_atoms": [
+        "amihud_asymmetry",
+        "body_efficiency",
+        "multi_day_clv"
+      ],
+      "required_atoms": [
+        "anchor_spike",
+        "subsequent_low_volume_price_floor"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f3_vpe_clv_asymmetry",
+      "blacklist": "H20_PEAD_NDDR",
+      "factor_atoms": [
+        "amihud_asymmetry",
+        "body_efficiency",
+        "multi_day_clv"
+      ],
+      "required_atoms": [
+        "release_event_h20_pead_nddr"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f3_vpe_clv_asymmetry",
+      "blacklist": "US2_PLATFORM_BREAKOUT",
+      "factor_atoms": [
+        "amihud_asymmetry",
+        "body_efficiency",
+        "multi_day_clv"
+      ],
+      "required_atoms": [
+        "platform_breakout_trigger"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f3_vpe_clv_asymmetry",
+      "blacklist": "P2_TP15",
+      "factor_atoms": [
+        "amihud_asymmetry",
+        "body_efficiency",
+        "multi_day_clv"
+      ],
+      "required_atoms": [
+        "p2_tp15_execution_exit"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f3_vpe_clv_asymmetry",
+      "blacklist": "US3_SINGLE_DAY_LOWER_SHADOW",
+      "factor_atoms": [
+        "amihud_asymmetry",
+        "body_efficiency",
+        "multi_day_clv"
+      ],
+      "required_atoms": [
+        "lower_wick_trigger",
+        "one_day_crash"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f3_vpe_clv_asymmetry",
+      "blacklist": "US4_PURE_LOW_RSI",
+      "factor_atoms": [
+        "amihud_asymmetry",
+        "body_efficiency",
+        "multi_day_clv"
+      ],
+      "required_atoms": [
+        "pure_low_rsi_trigger"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f4_stepwise_vol_vs_pulse",
+      "blacklist": "E1_E3",
+      "factor_atoms": [
+        "multi_day_volume_entropy",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "dynamic_exit_e1_e2_e3"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f4_stepwise_vol_vs_pulse",
+      "blacklist": "M3_05_DISTRIBUTION_RISK",
+      "factor_atoms": [
+        "multi_day_volume_entropy",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "distribution_risk_hard_veto"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f4_stepwise_vol_vs_pulse",
+      "blacklist": "P2_FLOOR_RELAX",
+      "factor_atoms": [
+        "multi_day_volume_entropy",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "p2_price_or_amount_relax"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f4_stepwise_vol_vs_pulse",
+      "blacklist": "P3",
+      "factor_atoms": [
+        "multi_day_volume_entropy",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "anchor_spike",
+        "subsequent_low_volume_price_floor"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f4_stepwise_vol_vs_pulse",
+      "blacklist": "H20_PEAD_NDDR",
+      "factor_atoms": [
+        "multi_day_volume_entropy",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "release_event_h20_pead_nddr"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f4_stepwise_vol_vs_pulse",
+      "blacklist": "US2_PLATFORM_BREAKOUT",
+      "factor_atoms": [
+        "multi_day_volume_entropy",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "platform_breakout_trigger"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f4_stepwise_vol_vs_pulse",
+      "blacklist": "P2_TP15",
+      "factor_atoms": [
+        "multi_day_volume_entropy",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "p2_tp15_execution_exit"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f4_stepwise_vol_vs_pulse",
+      "blacklist": "US3_SINGLE_DAY_LOWER_SHADOW",
+      "factor_atoms": [
+        "multi_day_volume_entropy",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "lower_wick_trigger",
+        "one_day_crash"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f4_stepwise_vol_vs_pulse",
+      "blacklist": "US4_PURE_LOW_RSI",
+      "factor_atoms": [
+        "multi_day_volume_entropy",
+        "penalize_single_pulse"
+      ],
+      "required_atoms": [
+        "pure_low_rsi_trigger"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f5_intraday_giveback_decay",
+      "blacklist": "E1_E3",
+      "factor_atoms": [
+        "multi_day_giveback_slope",
+        "weighted_entry_score"
+      ],
+      "required_atoms": [
+        "dynamic_exit_e1_e2_e3"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f5_intraday_giveback_decay",
+      "blacklist": "M3_05_DISTRIBUTION_RISK",
+      "factor_atoms": [
+        "multi_day_giveback_slope",
+        "weighted_entry_score"
+      ],
+      "required_atoms": [
+        "distribution_risk_hard_veto"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f5_intraday_giveback_decay",
+      "blacklist": "P2_FLOOR_RELAX",
+      "factor_atoms": [
+        "multi_day_giveback_slope",
+        "weighted_entry_score"
+      ],
+      "required_atoms": [
+        "p2_price_or_amount_relax"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f5_intraday_giveback_decay",
+      "blacklist": "P3",
+      "factor_atoms": [
+        "multi_day_giveback_slope",
+        "weighted_entry_score"
+      ],
+      "required_atoms": [
+        "anchor_spike",
+        "subsequent_low_volume_price_floor"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f5_intraday_giveback_decay",
+      "blacklist": "H20_PEAD_NDDR",
+      "factor_atoms": [
+        "multi_day_giveback_slope",
+        "weighted_entry_score"
+      ],
+      "required_atoms": [
+        "release_event_h20_pead_nddr"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f5_intraday_giveback_decay",
+      "blacklist": "US2_PLATFORM_BREAKOUT",
+      "factor_atoms": [
+        "multi_day_giveback_slope",
+        "weighted_entry_score"
+      ],
+      "required_atoms": [
+        "platform_breakout_trigger"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f5_intraday_giveback_decay",
+      "blacklist": "P2_TP15",
+      "factor_atoms": [
+        "multi_day_giveback_slope",
+        "weighted_entry_score"
+      ],
+      "required_atoms": [
+        "p2_tp15_execution_exit"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f5_intraday_giveback_decay",
+      "blacklist": "US3_SINGLE_DAY_LOWER_SHADOW",
+      "factor_atoms": [
+        "multi_day_giveback_slope",
+        "weighted_entry_score"
+      ],
+      "required_atoms": [
+        "lower_wick_trigger",
+        "one_day_crash"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f5_intraday_giveback_decay",
+      "blacklist": "US4_PURE_LOW_RSI",
+      "factor_atoms": [
+        "multi_day_giveback_slope",
+        "weighted_entry_score"
+      ],
+      "required_atoms": [
+        "pure_low_rsi_trigger"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f6_short_pressure_divergence",
+      "blacklist": "E1_E3",
+      "factor_atoms": [
+        "designated_short_only",
+        "multi_day_clv",
+        "short_turnover_ratio"
+      ],
+      "required_atoms": [
+        "dynamic_exit_e1_e2_e3"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f6_short_pressure_divergence",
+      "blacklist": "M3_05_DISTRIBUTION_RISK",
+      "factor_atoms": [
+        "designated_short_only",
+        "multi_day_clv",
+        "short_turnover_ratio"
+      ],
+      "required_atoms": [
+        "distribution_risk_hard_veto"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f6_short_pressure_divergence",
+      "blacklist": "P2_FLOOR_RELAX",
+      "factor_atoms": [
+        "designated_short_only",
+        "multi_day_clv",
+        "short_turnover_ratio"
+      ],
+      "required_atoms": [
+        "p2_price_or_amount_relax"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f6_short_pressure_divergence",
+      "blacklist": "P3",
+      "factor_atoms": [
+        "designated_short_only",
+        "multi_day_clv",
+        "short_turnover_ratio"
+      ],
+      "required_atoms": [
+        "anchor_spike",
+        "subsequent_low_volume_price_floor"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f6_short_pressure_divergence",
+      "blacklist": "H20_PEAD_NDDR",
+      "factor_atoms": [
+        "designated_short_only",
+        "multi_day_clv",
+        "short_turnover_ratio"
+      ],
+      "required_atoms": [
+        "release_event_h20_pead_nddr"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f6_short_pressure_divergence",
+      "blacklist": "US2_PLATFORM_BREAKOUT",
+      "factor_atoms": [
+        "designated_short_only",
+        "multi_day_clv",
+        "short_turnover_ratio"
+      ],
+      "required_atoms": [
+        "platform_breakout_trigger"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f6_short_pressure_divergence",
+      "blacklist": "P2_TP15",
+      "factor_atoms": [
+        "designated_short_only",
+        "multi_day_clv",
+        "short_turnover_ratio"
+      ],
+      "required_atoms": [
+        "p2_tp15_execution_exit"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f6_short_pressure_divergence",
+      "blacklist": "US3_SINGLE_DAY_LOWER_SHADOW",
+      "factor_atoms": [
+        "designated_short_only",
+        "multi_day_clv",
+        "short_turnover_ratio"
+      ],
+      "required_atoms": [
+        "lower_wick_trigger",
+        "one_day_crash"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f6_short_pressure_divergence",
+      "blacklist": "US4_PURE_LOW_RSI",
+      "factor_atoms": [
+        "designated_short_only",
+        "multi_day_clv",
+        "short_turnover_ratio"
+      ],
+      "required_atoms": [
+        "pure_low_rsi_trigger"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f7_ccass_exsb_conc_deposit",
+      "blacklist": "E1_E3",
+      "factor_atoms": [
+        "custody_shock_penalty",
+        "ex_southbound",
+        "settlement_pit"
+      ],
+      "required_atoms": [
+        "dynamic_exit_e1_e2_e3"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f7_ccass_exsb_conc_deposit",
+      "blacklist": "M3_05_DISTRIBUTION_RISK",
+      "factor_atoms": [
+        "custody_shock_penalty",
+        "ex_southbound",
+        "settlement_pit"
+      ],
+      "required_atoms": [
+        "distribution_risk_hard_veto"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f7_ccass_exsb_conc_deposit",
+      "blacklist": "P2_FLOOR_RELAX",
+      "factor_atoms": [
+        "custody_shock_penalty",
+        "ex_southbound",
+        "settlement_pit"
+      ],
+      "required_atoms": [
+        "p2_price_or_amount_relax"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f7_ccass_exsb_conc_deposit",
+      "blacklist": "P3",
+      "factor_atoms": [
+        "custody_shock_penalty",
+        "ex_southbound",
+        "settlement_pit"
+      ],
+      "required_atoms": [
+        "anchor_spike",
+        "subsequent_low_volume_price_floor"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f7_ccass_exsb_conc_deposit",
+      "blacklist": "H20_PEAD_NDDR",
+      "factor_atoms": [
+        "custody_shock_penalty",
+        "ex_southbound",
+        "settlement_pit"
+      ],
+      "required_atoms": [
+        "release_event_h20_pead_nddr"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f7_ccass_exsb_conc_deposit",
+      "blacklist": "US2_PLATFORM_BREAKOUT",
+      "factor_atoms": [
+        "custody_shock_penalty",
+        "ex_southbound",
+        "settlement_pit"
+      ],
+      "required_atoms": [
+        "platform_breakout_trigger"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f7_ccass_exsb_conc_deposit",
+      "blacklist": "P2_TP15",
+      "factor_atoms": [
+        "custody_shock_penalty",
+        "ex_southbound",
+        "settlement_pit"
+      ],
+      "required_atoms": [
+        "p2_tp15_execution_exit"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f7_ccass_exsb_conc_deposit",
+      "blacklist": "US3_SINGLE_DAY_LOWER_SHADOW",
+      "factor_atoms": [
+        "custody_shock_penalty",
+        "ex_southbound",
+        "settlement_pit"
+      ],
+      "required_atoms": [
+        "lower_wick_trigger",
+        "one_day_crash"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f7_ccass_exsb_conc_deposit",
+      "blacklist": "US4_PURE_LOW_RSI",
+      "factor_atoms": [
+        "custody_shock_penalty",
+        "ex_southbound",
+        "settlement_pit"
+      ],
+      "required_atoms": [
+        "pure_low_rsi_trigger"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f8_southbound_stealth_flow",
+      "blacklist": "E1_E3",
+      "factor_atoms": [
+        "flow_persistence",
+        "settlement_pit",
+        "southbound_buyable_only"
+      ],
+      "required_atoms": [
+        "dynamic_exit_e1_e2_e3"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f8_southbound_stealth_flow",
+      "blacklist": "M3_05_DISTRIBUTION_RISK",
+      "factor_atoms": [
+        "flow_persistence",
+        "settlement_pit",
+        "southbound_buyable_only"
+      ],
+      "required_atoms": [
+        "distribution_risk_hard_veto"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f8_southbound_stealth_flow",
+      "blacklist": "P2_FLOOR_RELAX",
+      "factor_atoms": [
+        "flow_persistence",
+        "settlement_pit",
+        "southbound_buyable_only"
+      ],
+      "required_atoms": [
+        "p2_price_or_amount_relax"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f8_southbound_stealth_flow",
+      "blacklist": "P3",
+      "factor_atoms": [
+        "flow_persistence",
+        "settlement_pit",
+        "southbound_buyable_only"
+      ],
+      "required_atoms": [
+        "anchor_spike",
+        "subsequent_low_volume_price_floor"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f8_southbound_stealth_flow",
+      "blacklist": "H20_PEAD_NDDR",
+      "factor_atoms": [
+        "flow_persistence",
+        "settlement_pit",
+        "southbound_buyable_only"
+      ],
+      "required_atoms": [
+        "release_event_h20_pead_nddr"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f8_southbound_stealth_flow",
+      "blacklist": "US2_PLATFORM_BREAKOUT",
+      "factor_atoms": [
+        "flow_persistence",
+        "settlement_pit",
+        "southbound_buyable_only"
+      ],
+      "required_atoms": [
+        "platform_breakout_trigger"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f8_southbound_stealth_flow",
+      "blacklist": "P2_TP15",
+      "factor_atoms": [
+        "flow_persistence",
+        "settlement_pit",
+        "southbound_buyable_only"
+      ],
+      "required_atoms": [
+        "p2_tp15_execution_exit"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f8_southbound_stealth_flow",
+      "blacklist": "US3_SINGLE_DAY_LOWER_SHADOW",
+      "factor_atoms": [
+        "flow_persistence",
+        "settlement_pit",
+        "southbound_buyable_only"
+      ],
+      "required_atoms": [
+        "lower_wick_trigger",
+        "one_day_crash"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    },
+    {
+      "factor": "f8_southbound_stealth_flow",
+      "blacklist": "US4_PURE_LOW_RSI",
+      "factor_atoms": [
+        "flow_persistence",
+        "settlement_pit",
+        "southbound_buyable_only"
+      ],
+      "required_atoms": [
+        "pure_low_rsi_trigger"
+      ],
+      "matched_atoms": [],
+      "mechanical_status": "NO_STRUCTURAL_MATCH"
+    }
+  ],
+  "mechanical_scope": "Logical mandatory atom sets checked for all 72 cells. No outcome correlation, redundancy on realized signals, authorized activation or empirical superiority established.",
+  "factor_statuses": {
+    "f1_edge_spread_compression": "CLEAN_READY",
+    "f2_fip_stealth_drift": "CLEAN_READY",
+    "f3_vpe_clv_asymmetry": "CLEAN_READY",
+    "f4_stepwise_vol_vs_pulse": "CLEAN_READY",
+    "f5_intraday_giveback_decay": "CLEAN_READY",
+    "f6_short_pressure_divergence": "BLOCKED_MISSING_FEED",
+    "f7_ccass_exsb_conc_deposit": "BLOCKED_MISSING_FEED",
+    "f8_southbound_stealth_flow": "BLOCKED_MISSING_FEED"
+  },
+  "factor_rules": {
+    "f1_edge_spread_compression": "-ln((EDGE10+1e-4)/(EDGE30+1e-4)) - 0.5×EDGE20/(adjusted_range20+1e-4); minimum active pairs 6/10/15, one lag anchor, nonnegative sqrt(abs(s²)).",
+    "f2_fip_stealth_drift": "Compounded cumulative sign s; returns >1e-6 or <-1e-6 used in ID_Z=s*(n_neg−n_pos)/(n_neg+n_pos), D_max=max(0,s*r)/sum(abs(r)); clip[−2,2](compound/(sample_sd*sqrt(n)+1e-4)) * (−ID_Z) * (1−D_max). 12 valid traded returns in last 20.",
+    "f3_vpe_clv_asymmetry": "20-day amount-weighted CLV less equal CLV, +0.5×amount-weighted signed body/HL, +0.25×clipped[−2,2] log(up-day median Amihud/down-day median Amihud), guards with 1e-6 and HKD million. At least 10 range days and 3 returns per Amihud side. Insufficient sign coverage remains missing.",
+    "f4_stepwise_vol_vs_pulse": "Clipped[−1.5,1.5] log((med(amount5)+1)/(med(prior15)+1)) × normalized 10-day Shannon entropy +0.5×Spearman against time −2×(max(amount share)−1/n). Minimum 3/8/7; true constant series has Spearman 0.",
+    "f5_intraday_giveback_decay": "−10×time slope of last 10 valid within-calendar High−Close over High−Low − weighted 5-day mean with amount. H=L or untraded days masked. Minimum 6 slope / 3 weighted-days.",
+    "f6_short_pressure_divergence": "−clip[(SSR5−SSR20)/(sample_SD20+0.02),−3,3]×(1−CLV5); designation and source require known, same-day observation, and 3/10/3 minima. Explicit non-designated row only gets rank 0.5 in an audit fusion column, never as factor vote.",
+    "f7_ccass_exsb_conc_deposit": "Delta10 top-ten concentration excluding A00003,A00004 +2×delta10 ex-SB HHI −5×excess over +0.015 custody/issued increase if jointly the raw custody-share rise exceeds half settled-date mapped preceding-five volume. Exact 11 consecutive certified settlement snapshots, action-window and lag volume known.",
+    "f8_southbound_stealth_flow": "+0.6×clipped standardized 10-day net changes in (A00003+A00004)/issued, +0.4×signed positive-day persistence −0.5×correlation to execution-day return. Current and historical dates must be authorized BUYABLE; 7/12/6 min coverage, with current change known. Sell-only is official status, not inferred from the HKD 4B heuristic."
+  },
+  "hard_pool": {
+    "same_day_ordinary_equity_positive_authority": true,
+    "suspended": false,
+    "SFC_365_clear_and_complete": true,
+    "official_SH_SZ_buyable_status": "BUYABLE",
+    "raw_close_hkd_min_inclusive": 1.0,
+    "amount_hkd_min_inclusive": 10000000,
+    "refill": false,
+    "q5": "Maximum raw unadjusted HKD high / minimum raw low - 1 over exactly 20 continuous positive traded official HK market sessions. Require independently verified comparable window at D, exact first session, valid evidence digest, and complete certified raw quote status. Exact average rank divided by available count >0.80 retains ties. Missing or incomparable range remains in eligible equal baseline but cannot rank.",
+    "authority": "Rank requires manifest completeness. Synthetic oracle validates shape and carries hashes; future authority requires signature resolution, source coverage, published/available_at metadata, known SFC dates, non-suspension, independent ordinary equity and authoritative raw/adjusted corporate-action book. One permanent instrument ID per code throughout a frozen series is an upstream prerequisite; no ticker-reuse joins."
+  },
+  "information_clock": {
+    "earliest_eligible_prospective_day": "2026-12-07",
+    "earliest_effective": "T+1",
+    "price_freeze_hkt": "19:30:00, research-only design carried from HK016; not activated",
+    "conditional_cap_hkt": "23:59:00 inclusive, separate predeclared late cohort only, requires new independent approval",
+    "policy": "Use certified dated market, Connect and settlement calendars, hash the exact source manifests and every actual available_at. Do not mix early/late candidate versus benchmark comparisons or insert late source into early price/Q5. Intraday web collector prohibited.",
+    "custody": "A T 23:30-or-later delivery stays settlement T and must become visible before the late cutoff; T-2 is a verified execution alignment for historical volume/returns only. Complete A00003/A00004 and compatible action/share series are prerequisites."
+  },
+  "ranking": {
+    "gemini": "f1 raw bands (0,.5],(.5,10],(10,20],(20,50],(50,inf); per-band midrank divided by finite count. Other factors matched cohort Q5 midrank/count. Equal daily ensemble exactly f1–f5 (20% each), all five required; no lower-rank or cross-bucket refill.",
+    "chatgpt": "PIT contemporaneous 1%/99% winsorization of each factor, rank-z residual from deterministic linear projection versus intercept and log(raw_close × certified volume), range20, PIT turnover ratio. Fewer than six valid rows, rank-deficient controls or constant residual yields unknown. No retained weights, no trained model (FIT=0); diagnostic-only.",
+    "tie": "descending finite score then five-digit normalized code ascending, max five; no duplicate normalized code.",
+    "legacy_seat": "Only Z_LEGACY_8_POINTS can be evaluated synthetically in the same Q5 within the certified A hard pool at the unchanged gate ≥55; no new points and no input fallback. All four results invariant to future input edits; the other three are status-only."
+  },
+  "seats": [
+    "P2_B",
+    "P2_C",
+    "A_HARD_POOL_EQUAL",
+    "RANGE20D_Q5_EQUAL",
+    "f1_edge_spread_compression",
+    "f2_fip_stealth_drift",
+    "f3_vpe_clv_asymmetry",
+    "f4_stepwise_vol_vs_pulse",
+    "f5_intraday_giveback_decay",
+    "f6_short_pressure_divergence",
+    "f7_ccass_exsb_conc_deposit",
+    "f8_southbound_stealth_flow",
+    "q5_stealth_ohlcv_score",
+    "Z_LEGACY_8_POINTS"
+  ],
+  "seat_policy": "P2-B/C reference-only read-only frozen contract; no synthetic replication, strategy changes or score when no certified binding. A eligible equal and full Q5 equal are frozen comparator seats; Top5-Q5 is an explicitly separate read-only observation.",
+  "evaluation": {
+    "entry": "T+1 verified Connect close, aligned to HK016. Later Connect closing exits H2/H3/H5 counted after entry session. All intervening HK market sessions need complete action, suspension and raw field certificates. Unknown returns never qualify. T+1 independent open is for separate tail diagnostic. Economic OHLC ratios use a shared certified point-in-time total-return basis SHA across the observed path. Independently valid raw entry Open/Low remains useful as the tail diagnostic.",
+    "primary": "Only H5 arithmetic equal-weight candidate net return minus equal-weight frozen same-day A pool net return, paired same information cohort. Preserve missing fixed legs, no survivor reweighting.",
+    "cost": "Each side max(certified numerical EDGE/2, predeclared minimum slippage) plus dated signed-off all-in statutory/fee rate. Buy at reference*(1+cost), sell at reference*(1−cost); no fixed known-valid fee imputed. 5 bps minimum in the synthetic test example only; actual dated fee/cost pins must be frozen before authorization.",
+    "diagnostic": "H2/H3 net, theta 2/5% and MFE10/20 use high after entry close and are bound observations with no executable TP. T+1 open-to-low compared to a frozen fifth-percentile over maximum 60 strictly prior available complete observations (minimum 40) with no whole-sample thresholds. Wilder/Cutler RSI14 read-only labels, never a gate or model score.",
+    "sample": "HK016 clock only after opening authority, first 20 complete prospective dates within first 60 certified Connect sessions, then follow already frozen observation dates to H20. No interim tuning, walk-forward fitting, old two windows or sealed dataset."
+  }
+}
