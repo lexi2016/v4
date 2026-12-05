@@ -1,8 +1,11 @@
 """Exercise incremental collection against replayed CLI pages, without network."""
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import subprocess
+
+import pytest
 
 from ops import run_zsxq_hourly_delta as owner
 
@@ -100,6 +103,27 @@ def test_exact_failed_slot_can_retry_without_using_uncommitted_history(tmp_path)
     assert result["topic_count"] == 2
     assert result["incremental"]["prior_group_watermarks"] == {}
     assert json.loads(status.read_bytes())["fetch_ok"] is True
+
+
+@pytest.mark.parametrize("page", [{}, {"topics": None}, {"topics_brief": {}}, {"topics": ""}])
+def test_033b_provider_missing_or_non_list_topics_cannot_publish_watermark(tmp_path, page):
+    def malformed(argv, **_):
+        return subprocess.CompletedProcess(argv, 0, json.dumps({**page, "has_more": False}), "")
+
+    with pytest.raises(RuntimeError, match="ZSXQ_CLI_ROWS_INVALID"):
+        materialize(tmp_path, "1800", malformed, analyzer=analysis)
+    assert not (tmp_path / "research_module/runtime_outputs/zsxq_hourly").exists()
+    assert not (tmp_path / "external_sources/zsxq_hourly").exists()
+    attempt, = (tmp_path / "external_sources/zsxq_hourly_attempts").glob("*.json")
+    receipt = json.loads(attempt.read_bytes())
+    assert receipt["phase"] == "PAGE_COLLECTION" and receipt["outcome"] == "FAILED"
+    assert receipt["provider_parent_telemetry"]["failed_page_calls"] == 1
+
+    empty = Pages({group: [([], False)] for group, _ in GROUPS})
+    result = materialize(tmp_path, "1900", empty, analyzer=analysis)
+    assert result["status"] == "READY_EMPTY"
+    assert result["incremental"]["prior_group_watermarks"] == {}
+    assert result["recent_topics_sha256"] == hashlib.sha256(Path(result["paths"]["recent_topics"]).read_bytes()).hexdigest()
 
 
 def test_analysis_cache_keeps_fresh_counters_and_detects_content_edits(tmp_path, monkeypatch):

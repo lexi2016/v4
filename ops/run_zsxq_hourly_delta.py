@@ -206,7 +206,9 @@ def _read_provider_page(command, runner, telemetry, marker, group_number, page_n
         except json.JSONDecodeError as error:
             attempt["outcome"] = "INVALID_JSON"
             raise RuntimeError(f"ZSXQ_CLI_JSON_INVALID:{group_number}") from error
-        rows = (payload.get("topics_brief") or payload.get("topics") or []) if isinstance(payload, dict) else None
+        rows = None
+        if isinstance(payload, dict):
+            rows = payload["topics_brief"] if "topics_brief" in payload else payload.get("topics")
         if not isinstance(rows, list):
             attempt["outcome"] = "INVALID_ROWS"
             raise RuntimeError(f"ZSXQ_CLI_ROWS_INVALID:{group_number}")
