@@ -94,44 +94,56 @@ def _value(data, field, holding, day):
     return _money(holding.principal * dec(factor)), raw
 
 
-def _freeze(data, selected, cash, held, lane, day, mode, side, stats):
+def _freeze(data, selected, cash, held, lane, day, mode, side, stats, *, nav_name_cap=None):
     if not selected:
         return []
     quota = (cash / len(selected)).quantize(TICK, rounding=ROUND_FLOOR)
     intents = []
-    active_codes = {item.order.code for item in held}
+    held_marks = Counter()
+    for item in held:
+        held_marks[item.order.code] += item.mark
     slots = max(MAX_BUYS, len(selected)) - len(held)
     for rank, code in enumerate(selected):
-        if rank >= slots:
+        if nav_name_cap is None and rank >= slots:
             stats["COHORT_SLOT_UNAVAILABLE"] += 1
             continue
         if code is None or not 0 <= code < len(data["codes"]):
             stats["SYMBOL_NOT_IN_SIGNED_MARKS"] += 1
             continue
-        if code in active_codes:
+        if nav_name_cap is None and code in held_marks:
             stats["ALREADY_HELD_IN_COHORT"] += 1
             continue
+        reserve = quota
+        if nav_name_cap is not None:
+            reserve = min(quota, nav_name_cap - held_marks[code])
+            if reserve <= 0:
+                stats["NO_PRIOR_NAV_SYMBOL_HEADROOM"] += 1
+                continue
         close, _, _ = _native(data, "market_close", code, day - 1)
         if not close:
             stats["MISSING_SIGNED_SIGNAL_CLOSE"] += 1
             continue
         size_price = (close * Decimal("1.02")).quantize(TICK, rounding=ROUND_FLOOR)
         cap = size_price if mode == "CAP_2PCT" else None
-        quantity = _quantity(quota, size_price, side, LOT_UNIT)
+        quantity = _quantity(reserve, size_price, side, LOT_UNIT)
         if quantity == 0:
             stats["INSUFFICIENT_WHOLE_LOT_BUDGET"] += 1
             continue
         # Both modes receive the full frozen name allocation. Neither can
         # borrow another order's headroom or resize at the observed opening.
-        reserve = quota
         intents.append(Intent(code, lane, day - 1, day, quantity, close, cap, reserve))
     if sum((item.reserved for item in intents), Decimal(0)) > cash:
         raise RuntimeError("B150_PREOPEN_OVER_RESERVATION")
     return intents
 
 
-def replay(data, days, picks, *, horizon, fee_bp, mode):
-    """Trade D+1 simulated open and common D+H simulated open/defer."""
+def replay(data, days, picks, *, horizon, fee_bp, mode, pooled_nav_cap_divisor=None):
+    """Trade D+1 simulated open and common D+H simulated open/defer.
+
+    The optional pooled allocation caps the fee-inclusive new reservation plus
+    each symbol's prior-close marks at prior NAV divided by the supplied divisor.
+    Legacy callers keep the original revolving sleeves and funding rules.
+    """
     days = tuple(map(int, days))
     if (horizon not in HORIZONS or fee_bp not in FEES or mode not in EXECUTION_MODES
             or not days or len(days) != len(picks) or any(b != a + 1 for a, b in zip(days, days[1:]))):
@@ -139,11 +151,16 @@ def replay(data, days, picks, *, horizon, fee_bp, mode):
     if any(len(set(x for x in row if x is not None)) !=
            sum(x is not None for x in row) for row in picks):
         raise ValueError("B150_INVALID_RANKED_PICKS")
+    pooled = pooled_nav_cap_divisor is not None
+    if pooled and (type(pooled_nav_cap_divisor) is not int or pooled_nav_cap_divisor < 2
+                   or any(2 * len(row) > pooled_nav_cap_divisor for row in picks)):
+        raise ValueError("B150_INVALID_POOLED_NAV_BUDGET")
     side = Decimal(fee_bp) / Decimal(20_000)
-    piece = (INITIAL_CASH / horizon).quantize(TICK, rounding=ROUND_FLOOR)
-    cash = [piece] * horizon
+    lanes = 1 if pooled else horizon
+    piece = (INITIAL_CASH / lanes).quantize(TICK, rounding=ROUND_FLOOR)
+    cash = [piece] * lanes
     cash[0] += INITIAL_CASH - sum(cash)
-    holdings = [[] for _ in range(horizon)]
+    holdings = [[] for _ in range(lanes)]
     closed = []
     rejects = Counter()
     n = len(days)
@@ -156,11 +173,24 @@ def replay(data, days, picks, *, horizon, fee_bp, mode):
     gap_n, gap_over_cap_n = np.zeros(n, dtype=int), np.zeros(n, dtype=int)
     sell_defer = Counter()
     cash_flows = Decimal(0)
+    prior_close_nav = INITIAL_CASH
+    peak_reserve_ratio = Decimal(0)
+    peak_name_reserve_ratio = Decimal(0)
     for local, day in enumerate(days):
         if local:
-            lane = (local - 1) % horizon
+            lane = (local - 1) % lanes
             picked_n[local - 1] = len(picks[local - 1])
-            intents = _freeze(data, picks[local - 1], cash[lane], holdings[lane], lane, day, mode, side, rejects)
+            name_cap = ((prior_close_nav / pooled_nav_cap_divisor).quantize(TICK, rounding=ROUND_FLOOR)
+                        if pooled else None)
+            intents = _freeze(data, picks[local - 1], cash[lane], holdings[lane], lane, day, mode, side,
+                              rejects, nav_name_cap=name_cap)
+            if pooled and intents:
+                frozen_total = sum(item.reserved for item in intents)
+                if frozen_total > prior_close_nav / 2:
+                    raise RuntimeError("B150_DAILY_NAV_BUDGET_EXCEEDED")
+                peak_reserve_ratio = max(peak_reserve_ratio, frozen_total / prior_close_nav)
+                peak_name_reserve_ratio = max(peak_name_reserve_ratio,
+                                              max(item.reserved for item in intents) / prior_close_nav)
         else:
             intents = []
         # Exit proceeds are unavailable to all opening buy decisions, including
@@ -248,12 +278,13 @@ def replay(data, days, picks, *, horizon, fee_bp, mode):
         if closing_cash != INITIAL_CASH + cash_flows or any(amount < 0 for amount in cash):
             raise RuntimeError("B150_CASH_CONSERVATION")
         invested[local] = float(marks)
-        nav[local] = float(marks + closing_cash)
+        prior_close_nav = marks + closing_cash
+        nav[local] = float(prior_close_nav)
         if np.count_nonzero(filled_n[max(local - 1, 0):local]) and not session_attempt_n[local]:
             raise RuntimeError("B150_FILL_WITHOUT_OPEN_ORDER")
 
     returns = nav / np.r_[float(INITIAL_CASH), nav[:-1]] - 1
-    return {"returns": returns, "nav": nav, "invested": invested, "buys": buy, "sells": sell, "fees": fees,
+    book = {"returns": returns, "nav": nav, "invested": invested, "buys": buy, "sells": sell, "fees": fees,
             "orders": order_n, "picks": picked_n, "source_picks": source_pick_n, "filled": filled_n, "opening_rejects": rejected_open_n,
             "orders_by_session": session_attempt_n, "gap_sum": gap_sum, "gap_n": gap_n,
             "positive_gap_sum": gap_positive_sum, "gap_over_cap_n": gap_over_cap_n,
@@ -261,3 +292,8 @@ def replay(data, days, picks, *, horizon, fee_bp, mode):
             "reject_reasons": dict(rejects), "sell_defer_reasons": dict(sell_defer),
             "carry_mark_days": int(np.count_nonzero(close_carry_n)), "carry_mark_positions": int(close_carry_n.sum()),
             "frozen_last_signal_count": len(picks[-1]), "cash_end": float(sum(cash))}
+    if pooled:
+        book["allocation"] = {"pooled_nav_cap_divisor": pooled_nav_cap_divisor,
+                              "peak_daily_frozen_reserve_over_prior_nav": float(peak_reserve_ratio),
+                              "peak_new_name_reserve_over_prior_nav": float(peak_name_reserve_ratio)}
+    return book
