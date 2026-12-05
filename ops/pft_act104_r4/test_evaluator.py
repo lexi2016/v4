@@ -1,4 +1,4 @@
-"""E1–E5 offline tests. Every open price and ticket is an in-memory fixture."""
+"""E1–E5 and P1–P5. Every open price and ticket is an in-memory fixture."""
 
 from dataclasses import replace
 from datetime import date, timedelta
@@ -9,8 +9,10 @@ import unittest
 from pft_v4_pk_execution_evaluator import (
     BLOCK_LENGTH,
     BOOTSTRAP_REPLICATES,
+    BOOTSTRAP_SEED,
     CommonDay,
     EXECUTABLE,
+    EXIT_UNFILLED_PENDING,
     ExecutionEvidence,
     ExitObservation,
     HORIZONS,
@@ -33,7 +35,9 @@ REGIME_FIELDS = {
     "fallback_share", "fill_rate", "net_return_mean", "P05", "CVaR5",
     "worst_day", "max_drawdown", "DATA_ANOMALY", "RULE_VIOLATION",
     "MISSING_ARCHIVE", "UNKNOWN_EXEC", "UNMATURED",
+    EXIT_UNFILLED_PENDING,
 }
+RISK_FIELDS = ("fill_rate", "net_return_mean", "P05", "CVaR5", "worst_day", "max_drawdown")
 
 
 def _tickets(day, *, fallback_rank=None):
@@ -182,7 +186,7 @@ class ExecutionFreezeTests(unittest.TestCase):
         slots = result["ledger"][0]["slots"]
         self.assertEqual([slot["outcomes"][3]["status"] for slot in slots], [EXECUTABLE, *["RULE_VIOLATION"] * 4])
         self.assertEqual([slot["raw_submissions"] for slot in slots], [(row,) for row in submitted] + [()])
-        self.assertFalse(result["eligible_for_crown"])
+        self.assertFalse(result["score_complete"])
         self.assertFalse(result["runnable_real_evaluation"])
         for horizon in HORIZONS:
             row = result["scores"][40]["horizons"][horizon]
@@ -245,6 +249,7 @@ class ExecutionFreezeTests(unittest.TestCase):
             "P05": Fraction(-1, 10), "CVaR5": Fraction(-41, 210), "worst_day": Fraction(-1, 5),
             "max_drawdown": Fraction(7, 25), "DATA_ANOMALY": 0, "RULE_VIOLATION": 0,
             "MISSING_ARCHIVE": 0, "UNKNOWN_EXEC": 0, "UNMATURED": 0,
+            EXIT_UNFILLED_PENDING: 0,
         })
         stress = result["scores"][60]["by_regime"]["BEAR"][3]
         self.assertEqual(stress["P05"], Fraction("-0.102"))
@@ -297,6 +302,170 @@ class ExecutionFreezeTests(unittest.TestCase):
         comparison = paired_block_ci(left, unresolved)
         self.assertEqual(comparison["status"], "UNRESOLVED_COMMON_WINDOW")
         self.assertIsNone(comparison["ci_low"])
+
+    def test_P1_unfilled_exit_keeps_held_position_and_unresolved_score(self):
+        day = CommonDay(CALENDAR[0], "BEAR", POOL)
+        tickets = _tickets(day)
+        entered = _executed(0, (100, 101, 102))
+        rejected_exit = ExitObservation(CALENDAR[4], KNOWN_NOT_FILLED)
+        held = replace(entered, exits={**entered.exits, 3: rejected_exit})
+        evidence = {ticket.ticket_sha256: held for ticket in tickets}
+
+        at_rejection = _review([day], {day.D: tickets}, evidence, as_of=CALENDAR[4])
+        result = _review([day], {day.D: tickets}, evidence, as_of=CALENDAR[6])
+        for early_slot, final_slot in zip(at_rejection["ledger"][0]["slots"], result["ledger"][0]["slots"], strict=True):
+            pending = final_slot["outcomes"][3]
+            self.assertEqual(early_slot["outcomes"][3], pending)
+            self.assertEqual(pending["status"], EXIT_UNFILLED_PENDING)
+            self.assertEqual(pending["position_state"], "OPEN")
+            self.assertEqual((pending["entry_session"], pending["exit_session"]), (CALENDAR[1], CALENDAR[4]))
+            self.assertIsNone(pending["gross_return"])
+            for cost in (40, 60):
+                self.assertEqual(pending["by_cost"][cost], {"hit": None, "net_return": None})
+            for horizon in (4, 5):
+                self.assertEqual(early_slot["outcomes"][horizon]["status"], "UNMATURED")
+                self.assertEqual(final_slot["outcomes"][horizon]["status"], EXECUTABLE)
+
+        for cost in (40, 60):
+            score = result["scores"][cost]
+            self.assertIsNone(score["point_score"])
+            h3 = score["horizons"][3]
+            self.assertEqual((h3["denominator"], h3["resolved_count"], h3["hits_observed"]), (5, 0, 0))
+            self.assertEqual(h3["status_counts"][EXIT_UNFILLED_PENDING], 5)
+            self.assertEqual(h3["status_counts"][KNOWN_MISS], 0)
+            self.assertIsNone(h3["hit_rate"])
+            bear = score["by_regime"]["BEAR"][3]
+            self.assertEqual(bear[EXIT_UNFILLED_PENDING], 5)
+            self.assertEqual(bear["5_of_5_coverage"], 1)
+            self.assertTrue(all(bear[field] is None for field in RISK_FIELDS))
+            self.assertEqual([score["horizons"][h]["hit_rate"] for h in (4, 5)], [1, 1])
+        self.assertFalse(result["score_complete"])
+        self.assertFalse(result["crown_authorized"])
+
+        first = tickets[0].ticket_sha256
+        delayed = replace(held, exits={**held.exits, 3: ExitObservation(CALENDAR[5], EXECUTABLE, 101)})
+        altered = _review([day], {day.D: tickets}, {**evidence, first: delayed})
+        self.assertEqual(altered["ledger"][0]["slots"][0]["outcomes"][3]["status"], "DATA_ANOMALY")
+
+        no_entry = ExecutionEvidence(KNOWN_NOT_FILLED, no_fill_confirmed_session=CALENDAR[1])
+        missed = _review([day], {day.D: tickets}, {**evidence, first: no_entry})
+        for outcome in missed["ledger"][0]["slots"][0]["outcomes"].values():
+            self.assertEqual(outcome["status"], KNOWN_MISS)
+            self.assertIsNone(outcome["entry_session"])
+            self.assertEqual([outcome["by_cost"][cost]["hit"] for cost in (40, 60)], [0, 0])
+
+    def test_P2_signal_clock_requires_shanghai_session_and_cutoff(self):
+        calendar = (
+            "2026-02-02", "2026-02-03", "2026-02-04", "2026-02-05",
+            "2026-02-06", "2026-02-09", "2026-02-10",
+        )
+        day = CommonDay(calendar[0], "RANGE", POOL)
+        tickets = _tickets(day)
+        evidence = {
+            ticket.ticket_sha256: ExecutionEvidence(
+                EXECUTABLE, calendar[1], 100,
+                {horizon: ExitObservation(calendar[horizon + 1], EXECUTABLE, 101) for horizon in HORIZONS},
+            )
+            for ticket in tickets
+        }
+        cases = (
+            ("previous Shanghai date", "2026-02-01T14:55:00+08:00", "RULE_VIOLATION"),
+            ("after cutoff", "2026-02-02T15:00:01+08:00", "RULE_VIOLATION"),
+            ("source-zone date crosses Shanghai midnight", "2026-02-02T00:30:00+09:00", "RULE_VIOLATION"),
+            ("same Shanghai date before cutoff", "2026-02-02T06:55:00+00:00", EXECUTABLE),
+        )
+        for case, timestamp, status in cases:
+            with self.subTest(case=case):
+                submitted = (replace(tickets[0], signal_timestamp=timestamp), *tickets[1:])
+                result = evaluate(calendar, [day], {day.D: submitted}, evidence, as_of_session=calendar[-1])
+                first_slot = result["ledger"][0]["slots"][0]
+                self.assertEqual(first_slot["outcomes"][3]["status"], status)
+                self.assertEqual(result["common_slots_per_horizon"], 5)
+                self.assertEqual(result["score_complete"], status == EXECUTABLE)
+
+    def test_P3_off_calendar_violation_blocks_regime_and_point_scores(self):
+        day = CommonDay(CALENDAR[0], "BEAR", POOL)
+        tickets = _tickets(day, fallback_rank=5)
+        evidence = {ticket.ticket_sha256: _executed(0, (101, 101, 101)) for ticket in tickets}
+        outside = CommonDay("2000-12-31", "BEAR", POOL)
+        stray = _tickets(outside)[:1]
+        baseline = _review([day], {day.D: tickets}, evidence)
+        blocked = _review([day], {day.D: tickets, outside.D: stray}, evidence)
+
+        self.assertTrue(baseline["score_complete"])
+        self.assertFalse(blocked["score_complete"])
+        self.assertEqual(blocked["off_calendar_submissions"], {outside.D: stray})
+        self.assertEqual(blocked["off_calendar_submission_status"], "RULE_VIOLATION")
+        self.assertEqual(blocked["off_calendar_rule_violation_count"], 1)
+        self.assertEqual(blocked["common_slots_per_horizon"], 5)
+        self.assertEqual(blocked["dispatch_slot_counts"]["RULE_VIOLATION"], 0)
+        for cost in (40, 60):
+            score = blocked["scores"][cost]
+            self.assertIsNone(score["point_score"])
+            self.assertEqual(score["off_calendar_rule_violation_count"], 1)
+            for horizon in HORIZONS:
+                measure = score["horizons"][horizon]
+                self.assertEqual((measure["denominator"], measure["resolved_count"]), (5, 5))
+                self.assertIsNone(measure["hit_rate"])
+                bear = score["by_regime"]["BEAR"][horizon]
+                original = baseline["scores"][cost]["by_regime"]["BEAR"][horizon]
+                self.assertTrue(all(original[field] is not None and bear[field] is None for field in RISK_FIELDS))
+                for field in REGIME_FIELDS.difference(RISK_FIELDS):
+                    self.assertEqual(bear[field], original[field])
+
+    def test_P4_paired_ci_rejects_other_seeds_and_replays_fixed_samples(self):
+        for seed in (0, BOOTSTRAP_SEED + 1, float(BOOTSTRAP_SEED), str(BOOTSTRAP_SEED), True, None):
+            with self.subTest(seed=seed):
+                with self.assertRaisesRegex(ValueError, str(BOOTSTRAP_SEED)):
+                    paired_block_ci({}, {}, seed=seed)
+
+        calendar = tuple((date(2001, 1, 1) + timedelta(days=index)).isoformat() for index in range(106))
+        days = [CommonDay(session, "BEAR", POOL) for session in calendar[:100]]
+        issued = {day.D: _tickets(day) for day in days}
+
+        def evidence_for(*, variable):
+            return {
+                ticket.ticket_sha256: ExecutionEvidence(
+                    EXECUTABLE, calendar[index + 1], 100,
+                    {
+                        horizon: ExitObservation(
+                            calendar[index + 1 + horizon], EXECUTABLE,
+                            101 if variable and index % 2 == 0 else 100,
+                        )
+                        for horizon in HORIZONS
+                    },
+                )
+                for index, day in enumerate(days) for ticket in issued[day.D]
+            }
+
+        mixed_evidence, baseline_evidence = evidence_for(variable=True), evidence_for(variable=False)
+        for count in (6, 7, 11, 12, 100):
+            with self.subTest(common_days=count):
+                selected = days[:count]
+                dispatches = {day.D: issued[day.D] for day in selected}
+                left = evaluate(calendar, selected, dispatches, mixed_evidence, as_of_session=calendar[-1])
+                right = evaluate(calendar, selected, dispatches, baseline_evidence, as_of_session=calendar[-1])
+                default = paired_block_ci(left, right)
+                explicit = paired_block_ci(left, right, seed=BOOTSTRAP_SEED)
+                self.assertEqual(repr(default).encode(), repr(explicit).encode())
+                self.assertEqual(default["status"], "COMPUTED")
+                self.assertEqual((default["seed"], default["block_length"], default["replicates"]), (20261205, 5, 10_000))
+                self.assertEqual(default["left_minus_right"], Fraction((count + 1) // 2, count))
+                self.assertLess(default["ci_low"], default["ci_high"])
+
+    def test_P5_complete_score_never_authorizes_crown(self):
+        day = CommonDay(CALENDAR[0], "BULL", POOL)
+        tickets = _tickets(day)
+        evidence = {ticket.ticket_sha256: _executed(0, (101, 101, 101)) for ticket in tickets}
+        complete = _review([day], {day.D: tickets}, evidence)
+        unresolved = _review([day], {day.D: tickets}, {})
+        self.assertEqual([complete["scores"][cost]["point_score"] for cost in (40, 60)], [1, 1])
+        self.assertTrue(complete["score_complete"])
+        self.assertFalse(unresolved["score_complete"])
+        for result in (complete, unresolved):
+            self.assertFalse(result["crown_authorized"])
+            self.assertFalse(result["runnable_real_evaluation"])
+            self.assertNotIn("eligible_for_crown", result)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""ACT-104 R4. Pure in-memory execution scoring for synthetic verification.
+"""ACT-104 R6. Pure in-memory execution scoring for synthetic verification.
 
 The caller supplies the ordered exchange calendar, common qualified dates and
 pools, normalized R1 tickets, and adjudicated open execution evidence. This
@@ -8,8 +8,8 @@ before any real binding. This freeze does not admit real evaluation.
 
 Prices are finite decimal values, converted to exact rational numbers. Rates
 and returns in the result are Fractions. Net return is exit/entry - 1 minus
-the full round-trip cost. R1's KNOWN_MISS is the ledger spelling for the
-execution input KNOWN_NOT_FILLED. Missing outcome fields remain None.
+the full round-trip cost. R1's KNOWN_MISS requires a confirmed unfilled entry.
+An unfilled exit leaves a held position pending. Missing outcome fields remain None.
 """
 
 from collections import Counter, defaultdict
@@ -27,8 +27,10 @@ REGIMES = ("BULL", "RANGE", "BEAR", "UNKNOWN")
 EXECUTABLE = "EXECUTABLE"
 KNOWN_NOT_FILLED = "KNOWN_NOT_FILLED"
 KNOWN_MISS = "KNOWN_MISS"
+EXIT_UNFILLED_PENDING = "EXIT_UNFILLED_PENDING"
 UNRESOLVED = (
     "DATA_ANOMALY", "RULE_VIOLATION", "MISSING_ARCHIVE", "UNKNOWN_EXEC", "UNMATURED",
+    EXIT_UNFILLED_PENDING,
 )
 STATUS_CODES = (EXECUTABLE, KNOWN_MISS, *UNRESOLVED)
 BLOCK_LENGTH = 5
@@ -105,11 +107,13 @@ def _valid_clock(ticket):
         signal = datetime.fromisoformat(ticket.signal_timestamp)
         cutoff = datetime.fromisoformat(ticket.t_cut_D)
         session = _session_date(ticket.D)
-    except (ValueError, TypeError):
+        if signal.utcoffset() is None or cutoff.utcoffset() is None:
+            return False
+        signal = signal.astimezone(_SHANGHAI)
+        cutoff = cutoff.astimezone(_SHANGHAI)
+    except (ValueError, TypeError, OverflowError):
         return False
-    if signal.utcoffset() is None or cutoff.utcoffset() is None:
-        return False
-    return cutoff.astimezone(_SHANGHAI).date() == session and signal <= cutoff
+    return signal.date() == cutoff.date() == session and signal <= cutoff
 
 
 def _valid_ticket(ticket, common_day):
@@ -152,6 +156,7 @@ def _row(status, attempt_session, entry_session=None, exit_session=None, gross_r
         "attempt_session": attempt_session,
         "entry_session": entry_session,
         "exit_session": exit_session,
+        "position_state": "OPEN" if status == EXIT_UNFILLED_PENDING else None,
         "gross_return": gross_return,
         "by_cost": by_cost,
     }
@@ -162,10 +167,10 @@ def _row_for_observation(observation, attempt, entry, target, entry_price):
         return _row("MISSING_ARCHIVE", attempt, entry, target)
     if observation.session != target:
         return _row("DATA_ANOMALY", attempt, entry, target)
+    if observation.status in (KNOWN_NOT_FILLED, EXIT_UNFILLED_PENDING):
+        return _row(EXIT_UNFILLED_PENDING, attempt, entry, target)
     if observation.status in UNRESOLVED:
         return _row(observation.status, attempt, entry, target)
-    if observation.status == KNOWN_NOT_FILLED:
-        return _row(KNOWN_MISS, attempt, entry, target)
     exit_price = _number(observation.open_price)
     if observation.status != EXECUTABLE or exit_price is None:
         return _row("DATA_ANOMALY", attempt, entry, target)
@@ -185,7 +190,7 @@ def _rank_outcomes(evidence, dispatch_state, calendar, indexes, dispatch_index, 
         return same_outcome("UNMATURED")
     if evidence is None:
         return same_outcome("MISSING_ARCHIVE")
-    if evidence.status in UNRESOLVED:
+    if evidence.status in UNRESOLVED and evidence.status != EXIT_UNFILLED_PENDING:
         return same_outcome(evidence.status)
     if evidence.status == KNOWN_NOT_FILLED:
         return _known_no_fill(evidence, indexes, attempt_index, as_of_index, same_outcome)
@@ -307,24 +312,26 @@ def _drawdown(daily_returns):
     return worst
 
 
-def _regime_report(days, cost, horizon):
-    """Exact 16 fields per regime/cost/horizon.
+def _regime_report(days, cost, horizon, off_calendar_rule_violation_count):
+    """R1 regime fields plus the pending-exit outcome count.
 
     Coverage counts complete valid original dispatches; route shares condition
     on verified tickets. Fill rate counts complete executable paths / all
     original slots, and net_return_mean conditions on executable paths. The
     four downside fields use chronological 1/5-weighted daily opportunity
-    returns. Known misses contribute no modeled P&L. Unresolved outcomes make
-    the full fill and return metrics unavailable. P05 is inverse empirical CDF;
-    CVaR5 averages the lowest 5% of mass using a fractional boundary. Drawdown
-    is positive, from NAV 1 with a zero floor on the hypothetical path.
+    returns. Known misses contribute no modeled P&L. Unresolved outcomes and
+    candidate-wide off-calendar violations block fill and return metrics.
+    P05 is inverse empirical CDF. CVaR5 averages the lowest 5% of mass using a
+    fractional boundary. Drawdown is positive, from NAV 1 with a zero floor on
+    the hypothetical path.
     """
     slots = [slot for day in days for slot in day["slots"]]
     dispatched = [slot["ticket"] for slot in slots if slot["qualified_ticket"]]
     rows = [slot["outcomes"][horizon] for slot in slots]
     counts = _counts(rows)
     day_count = len(days)
-    complete = day_count > 0 and not any(counts[status] for status in UNRESOLVED)
+    complete = (day_count > 0 and not off_calendar_rule_violation_count
+                and not any(counts[status] for status in UNRESOLVED))
     report = {
         "day_count": day_count,
         "original_slot_count": len(slots),
@@ -366,14 +373,14 @@ def _regime_report(days, cost, horizon):
     return report
 
 
-def _score(ledger, cost, off_calendar_submissions):
+def _score(ledger, cost, off_calendar_rule_violation_count):
     denominators = len(RANKS) * len(ledger)
     horizon_results = {}
     for horizon in HORIZONS:
         rows = [slot["outcomes"][horizon] for day in ledger for slot in day["slots"]]
         counts = _counts(rows)
         hits = sum(row["by_cost"][cost]["hit"] == 1 for row in rows)
-        complete = denominators > 0 and not off_calendar_submissions and not any(
+        complete = denominators > 0 and not off_calendar_rule_violation_count and not any(
             counts[status] for status in UNRESOLVED
         )
         horizon_results[horizon] = {
@@ -387,9 +394,13 @@ def _score(ledger, cost, off_calendar_submissions):
     return {
         "point_score": sum(rates) / len(HORIZONS) if all(rate is not None for rate in rates) else None,
         "horizons": horizon_results,
+        "off_calendar_rule_violation_count": off_calendar_rule_violation_count,
         "by_regime": {
             regime: {
-                horizon: _regime_report([day for day in ledger if day["regime"] == regime], cost, horizon)
+                horizon: _regime_report(
+                    [day for day in ledger if day["regime"] == regime],
+                    cost, horizon, off_calendar_rule_violation_count,
+                )
                 for horizon in HORIZONS
             }
             for regime in REGIMES
@@ -456,13 +467,15 @@ def evaluate(
             "objective_data_anomaly": objective_anomaly,
         })
 
-    scores = {cost: _score(ledger, cost, off_calendar_submissions) for cost in COSTS_BPS}
+    off_calendar_rule_violation_count = sum(map(len, off_calendar_submissions.values()))
+    scores = {cost: _score(ledger, cost, off_calendar_rule_violation_count) for cost in COSTS_BPS}
     dispatch_counts = Counter(slot["dispatch_state"] for day in ledger for slot in day["slots"])
     return {
         "common_identity": (calendar, as_of_session, tuple(common_identity)),
         "ledger": tuple(ledger),
         "off_calendar_submissions": off_calendar_submissions,
         "off_calendar_submission_status": "RULE_VIOLATION" if off_calendar_submissions else None,
+        "off_calendar_rule_violation_count": off_calendar_rule_violation_count,
         "common_day_count": len(ledger),
         "common_slots_per_horizon": len(RANKS) * len(ledger),
         "dispatch_slot_counts": {
@@ -470,7 +483,8 @@ def evaluate(
             "DATA_ANOMALY": dispatch_counts["DATA_ANOMALY"],
             "RULE_VIOLATION": dispatch_counts["RULE_VIOLATION"],
         },
-        "eligible_for_crown": scores[40]["point_score"] is not None,
+        "score_complete": all(score["point_score"] is not None for score in scores.values()),
+        "crown_authorized": False,
         "runnable_real_evaluation": RUNNABLE_REAL_EVALUATION,
         "scores": scores,
     }
@@ -491,7 +505,10 @@ def paired_block_ci(left, right, *, cost_bps=40, seed=BOOTSTRAP_SEED):
     An incomplete, mismatched, or non-resampleable common window has no CI.
     The direction diagnostic does not confer a crown; external coverage,
     risk, family and independent review gates still govern a competition.
+    The seed argument accepts only the pre-registered integer seed.
     """
+    if type(seed) is not int or seed != BOOTSTRAP_SEED:
+        raise ValueError(f"paired block seed must be {BOOTSTRAP_SEED}")
     left_score = left["scores"][cost_bps]["point_score"]
     right_score = right["scores"][cost_bps]["point_score"]
     count = left["common_day_count"]

@@ -1,0 +1,267 @@
+{
+  "schema": "PFT_V4_FINALE_R6_COMMON_CONTRACT_V1_2_1_CODE_FROZEN",
+  "version": "1.2.1",
+  "stage": "R6_EVALUATOR_CODE_PATCH_FROZEN",
+  "runnable_real_evaluation": false,
+  "admission": {
+    "state": "CANNOT_CONFIRM",
+    "meaning": "本件冻结有明确授权的共同规则。实盘、历史真实验证和共同赛评价依赖下列未绑定字段，准入前不得运行。",
+    "requires_exact_binding_before_use": true
+  },
+  "authority": {
+    "required_reader": "V4_AUTHORITY_RESEARCH_PANEL_READER",
+    "signature_status": "CANNOT_CONFIRM",
+    "market_required": "CN_A",
+    "development_bounds_authorized": [
+      "2020-01-17",
+      "2025-12-31"
+    ],
+    "common_calendar": {
+      "dates": null,
+      "date_manifest_sha256": null,
+      "exchange_session_calendar_id": null,
+      "status": "CANNOT_CONFIRM"
+    },
+    "data_identity": {
+      "generation": null,
+      "manifest_sha256": null,
+      "run_id": null,
+      "input_projection_sha256": null,
+      "reader_implementation_sha256": null,
+      "adjustment_basis": null,
+      "status": "CANNOT_CONFIRM"
+    },
+    "eligibility": {
+      "same_pool_for_all_candidates": true,
+      "predicate_sha256": null,
+      "per_day_pool_sha256": null,
+      "status": "CANNOT_CONFIRM"
+    },
+    "signal_cutoff": {
+      "time_zone": "Asia/Shanghai",
+      "field": "t_cut(D)",
+      "exact_rule": null,
+      "status": "CANNOT_CONFIRM"
+    },
+    "competition_round_10": {
+      "authorized_in_round_1": false,
+      "status": "SEALED_UNTOUCHED"
+    }
+  },
+  "selection": {
+    "days": "ALL_COMMON_QUALIFIED_EVALUATION_DAYS_INCL_BEAR",
+    "slots_per_day": 5,
+    "ranks": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "distinct_eligible_only": true,
+    "cash_or_placeholder_allowed": false,
+    "require": [
+      "D",
+      "security_id",
+      "rank",
+      "ticket_sha256",
+      "signal_timestamp",
+      "t_cut_D",
+      "market_regime_id",
+      "stock_phase_id",
+      "route_branch_id",
+      "fallback_triggered",
+      "fallback_reason",
+      "code_sha256",
+      "config_sha256"
+    ],
+    "ticket_writing": "ONE_PASS_APPEND_ONLY_NO_POSTHOC_ROUTE_CHOICE",
+    "qualified_pool_lt_5_or_pit_not_verifiable": {
+      "state": "DATA_ANOMALY",
+      "retain_day": true,
+      "retain_raw_evidence": true,
+      "fill_with_ineligible": false,
+      "drop_from_slot_ledger": false
+    },
+    "active_under_reporting_or_invalid": {
+      "state": "RULE_VIOLATION",
+      "eligible_for_crown": false,
+      "keep_common_denominator": true,
+      "examples": [
+        "missing_or_empty",
+        "duplicate",
+        "CASH_or_placeholder",
+        "out_of_pool"
+      ]
+    },
+    "fallback": {
+      "cascade": [
+        "PHASE_PRIMARY",
+        "SECONDARY",
+        "LOW_CONFIDENCE_OR_UNKNOWN",
+        "FULL_ELIGIBLE_POOL_DETERMINISTIC_ORDER"
+      ],
+      "stable_tie_break": [
+        "score_DESC",
+        "symbol_ASC"
+      ],
+      "thresholds": null,
+      "actual_router_and_fallback_code_sha256": "e99a97c671b2e04703aa55eb7183d312c74985d9bae0d9fc3d5f9227042b2ff0",
+      "status": "CANNOT_CONFIRM"
+    }
+  },
+  "pit": {
+    "timezone": "Asia/Shanghai",
+    "feature_gate": "available_at <= t_cut(D) and observation_date <= D",
+    "allowed": "UNIDIRECTIONAL_ROLLING_OR_EXPANDING_PREFIX_ONLY",
+    "forbidden": [
+      "retrospective_regime_labels",
+      "zigzag_backfill",
+      "centered_windows",
+      "full_sample_scaling",
+      "bidirectional_state_smoothing",
+      "posthoc_route_selection"
+    ],
+    "market_states": [
+      "BULL",
+      "RANGE",
+      "BEAR",
+      "UNKNOWN"
+    ],
+    "actual_market_stage_rule": null,
+    "actual_stock_stage_rule": null,
+    "actual_regime_router_sha256": "e99a97c671b2e04703aa55eb7183d312c74985d9bae0d9fc3d5f9227042b2ff0",
+    "actual_route_config_sha256": "deb9a476e58d2f7184d51c1d9fe2ac6f21cf815ab51e4dcba6aff6a697ca3376",
+    "status": "CANNOT_CONFIRM",
+    "invariance_witness": [
+      "market_regime_id",
+      "stock_phase_id",
+      "route_branch_id",
+      "fallback_triggered",
+      "fallback_reason",
+      "score",
+      "rank",
+      "ticket_sha256"
+    ]
+  },
+  "execution": {
+    "entry_attempt": "D+1_OPEN",
+    "holding_sessions": [
+      3,
+      4,
+      5
+    ],
+    "exits_if_entry_on_time": {
+      "3": "D+4_OPEN",
+      "4": "D+5_OPEN",
+      "5": "D+6_OPEN"
+    },
+    "delayed_entry": "EXIT_H_TRADING_SESSIONS_AFTER_ACTUAL_ENTRY_OPEN_USING_COMMON_EXECUTION_POLICY",
+    "exact_delay_and_executability_ticket_rules": {
+      "status": "CANNOT_CONFIRM",
+      "timing_and_rejection_manifest_sha256": null
+    },
+    "known_unfilled": {
+      "status": "KNOWN_MISS",
+      "hit": 0,
+      "keep_issued_rank": true,
+      "replacement_allowed": false
+    },
+    "missing_unknown_and_unmatured": [
+      "MISSING_ARCHIVE",
+      "UNKNOWN_EXEC",
+      "UNMATURED"
+    ],
+    "unknown_numeric_fill": false,
+    "actual_execution_evaluator_sha256": "d7b98bb668e35a4c3f1f1533a848be76b63cf48d1794084443d3e263658c11c3",
+    "exit_unfilled": {
+      "status": "EXIT_UNFILLED_PENDING",
+      "hit": null,
+      "position_state": "OPEN",
+      "keep_issued_rank": true,
+      "resolved": false
+    }
+  },
+  "evaluation": {
+    "common_total_slots_per_horizon": "5 * N_common_days",
+    "keep_violations_anomalies_and_unresolved_in_slot_ledger": true,
+    "hit_definition": "EXECUTABLE_AND_NET_RETURN_GT_0",
+    "known_miss_value": 0,
+    "unknown_numeric_fill": false,
+    "require_dispatch_slot_and_outcome_counts": true,
+    "point_score_formula_on_fully_evaluable_common_days": "Arithmetic mean of 3-, 4-, and 5-session executable net-positive opportunity hit rates, each from five slots per common day.",
+    "no_point_score_claim_for_unresolved_full_window": true,
+    "roundtrip_cost_bps": {
+      "primary": 40,
+      "stress": 60
+    },
+    "comparison": {
+      "paired_unit": "COMMON_SESSION",
+      "method": "PRE_REGISTERED_PAIRED_BLOCK_CONFIDENCE_INTERVAL",
+      "block_length": 5,
+      "comparison_family_manifest_sha256": null,
+      "min_fill_coverage": null,
+      "risk_limits": null,
+      "status": "CANNOT_CONFIRM"
+    },
+    "report_per_market_stage": [
+      "day_count",
+      "original_slot_count",
+      "5_of_5_coverage",
+      "primary_share",
+      "fallback_share",
+      "fill_rate",
+      "net_return_mean",
+      "P05",
+      "CVaR5",
+      "worst_day",
+      "max_drawdown",
+      "DATA_ANOMALY",
+      "RULE_VIOLATION",
+      "MISSING_ARCHIVE",
+      "UNKNOWN_EXEC",
+      "UNMATURED",
+      "EXIT_UNFILLED_PENDING"
+    ],
+    "winner_rule": "INDEPENDENT_COMMON_REVIEW_ONLY; IF_RELIABLE_DIFFERENCE_OR_REQUIRED_COVERAGE_ABSENT_REPORT_TIE_OR_NO_WINNER",
+    "score_complete": {
+      "type": "boolean",
+      "meaning": "FULLY_EVALUABLE_COMMON_WINDOW"
+    },
+    "crown_authorized": false
+  },
+  "gate_plan": {
+    "T1": "BEAR_NO_PRIMARY_SIGNAL_FALLBACK_5_OF_5",
+    "T2": "OBJECTIVE_POOL_LT_5_DAY_AND_EVIDENCE_RETAINED",
+    "T3": "VIOLATION_REJECTED_WITHOUT_DENOMINATOR_SHRINK",
+    "T4": "KNOWN_UNFILLED_MISS_WITH_ORIGINAL_RANK_AND_UNRESOLVED_SEPARATE",
+    "T5": "TEN_TRANSITION_ANCHORS_PHYSICAL_PREFIX_INVARIANCE",
+    "T6": "D_PLUS_1_TO_20_FUTURE_MUTATION_NO_D_CHANGE",
+    "real_market_anchors": "NOT_RUN",
+    "real_regime_and_router": "NOT_RUN"
+  },
+  "redlines": {
+    "FIT": 0,
+    "fixed_research_fits": 0,
+    "tuning_fits": 0,
+    "STRICT_PIT": true,
+    "RESEARCH_ONLY": true,
+    "production_allowed": false,
+    "buy_gate_updated": false,
+    "orders_sent": false,
+    "orders": 0,
+    "NO_GO": true,
+    "P5.15": "0/0/0/0",
+    "V2.1": 0,
+    "SEALED_OOT_V2_TOUCH": 0
+  },
+  "evidence_scope": "REAL_EVALUATOR_CODE_SYNTHETIC_FIXTURE_VERIFICATION_ONLY",
+  "task_id": "ACT-104-R6-EVALUATOR-P0-PATCH-01",
+  "formal_project": "ACT-104",
+  "input_sha256": {
+    "R1_contract": "9abc4f591ab1ad64d2b07d53d9675bd426eae3dc709e1a9640f6b392ae4f2646",
+    "R2_receipt": "3f5bab2cefbd3f3ac94a8aad325e5a497a27e827db0dbd5a141c652b9b5583ab",
+    "R3_router": "e99a97c671b2e04703aa55eb7183d312c74985d9bae0d9fc3d5f9227042b2ff0",
+    "R3_route_config": "deb9a476e58d2f7184d51c1d9fe2ac6f21cf815ab51e4dcba6aff6a697ca3376"
+  }
+}
