@@ -172,10 +172,12 @@ describe("ReviewView", () => {
     } as const;
     render(ReviewView, { props: { payload: blocked } });
 
-    expect(screen.getByText("HK 收盘证据未物化；不把缺失显示为 0 命中。")).toBeTruthy();
-    expect(screen.queryByText("0.2 模型")).toBeNull();
-    expect(screen.queryByText("收盘 Top20")).toBeNull();
-    expect(screen.queryByText("未命中")).toBeNull();
+    const hkPanel = screen.getByRole("region", { name: "HK close review" });
+    expect(within(hkPanel).getByText("REFERENCE_NOT_IMPORTED · 全港股通收盘涨幅Top20覆盖率")).toBeTruthy();
+    expect(within(hkPanel).getByText("所选日期的收盘 Top20 归因及七阶段证据未发布，命中统计待核。")).toBeTruthy();
+    expect(within(hkPanel).queryByText(/(?:^|[^0-9])0\s*\/\s*20|(?:^|[^0-9])0\s*命中|零\s*命中|未命中/)).toBeNull();
+    expect(within(hkPanel).queryByText("0.2 模型")).toBeNull();
+    expect(within(hkPanel).queryByText("收盘 Top20")).toBeNull();
   });
 
   it("puts the 16:08 HK close review before the secondary A review", () => {
