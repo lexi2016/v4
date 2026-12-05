@@ -1,0 +1,472 @@
+{
+  "schema": "ACT104_R7_REAL_DEV_ADMISSION_HOLD_V1",
+  "task_id": "ACT-104-R7-REAL-DEV-BASELINE-AND-MARKET-RHYTHM-01",
+  "project": "ACT-104",
+  "round": "7/10",
+  "decision": "HOLD_BLOCKER",
+  "evidence_scope": "REAL_DEV_LOGICAL_CUTOFF_PRE_V4_SHARED_CHECK",
+  "market": "CN_A",
+  "development_window": [
+    "2020-01-17",
+    "2025-12-31"
+  ],
+  "FIT": 0,
+  "fixed_research_fits": 0,
+  "tuning_fits": 0,
+  "STRICT_PIT": true,
+  "RESEARCH_ONLY": true,
+  "NO_GO": true,
+  "orders": 0,
+  "orders_sent": false,
+  "production_allowed": false,
+  "buy_gate_updated": false,
+  "P5.15": "0/0/0/0",
+  "V2.1": 0,
+  "SEALED_OOT_V2_TOUCH": 0,
+  "crown_authorized": false,
+  "round_10": "SEALED_UNTOUCHED",
+  "runnable_real_evaluation": false,
+  "R1_synthetic_reruns": 0,
+  "R3_C1_C4_reruns": 0,
+  "R6_P_E_reruns": 0,
+  "entry_date_cutoff": "LOGICAL_NOT_PHYSICAL",
+  "downstream_2026_plus_rows": 0,
+  "real_scoring_or_diagnostic_input_rows": 0,
+  "predicate_sha256": null,
+  "N_common_days": null,
+  "eligible_pool_under_five_days": null,
+  "prefix_invariance": {
+    "status": "NOT_RUN",
+    "requested": 10,
+    "executed": 0,
+    "passed": null
+  },
+  "baseline": {
+    "CAND_R3_PURE_ROUTER": {
+      "status": "NOT_RUN",
+      "metrics": null
+    },
+    "CAND_OLD31_FROZEN_BASE": {
+      "status": "NOT_RUN",
+      "metrics": null,
+      "missing_full_window_binding": true
+    },
+    "paired_95pct_ci": {
+      "status": "NOT_RUN",
+      "estimate": null,
+      "ci": null
+    }
+  },
+  "market_rhythm": {
+    "year_by_regime": "NOT_RUN",
+    "transition_and_extreme_windows": "NOT_RUN",
+    "stage_residual_smd": "NOT_RUN",
+    "R8_supported_single_variable": null
+  },
+  "cutoff_witness": {
+    "CN_A_key_market_scope_verified": true,
+    "columns": [
+      "ts_code",
+      "trade_date",
+      "market_type"
+    ],
+    "coverage_by_requested_symbol": {
+      "000001.SZ": 1444,
+      "430047.BJ": 0,
+      "600000.SH": 1444
+    },
+    "downstream_2026_plus_rows": 0,
+    "downstream_max_date": 20251231,
+    "downstream_min_date": 20200117,
+    "downstream_rows": 2888,
+    "market_type_counts": {
+      "A_SHARE": 2888
+    },
+    "numeric_market_payload_columns_requested": 0,
+    "numeric_market_payload_rows_read": 0,
+    "physical_2026_plus_rows_decoded": null,
+    "physical_date_pruning_proven": false,
+    "source_reader_return_rows": 2888,
+    "status": "PASS_LOGICAL_CUTOFF_KEYS_ONLY"
+  },
+  "preflight": {
+    "actual": {
+      "2026_plus_rows_scored_or_diagnosed": 0,
+      "JOINT54_cross_ledger_dedup": "NOT_RUN",
+      "R3_input_rows": 0,
+      "R3_real_router": "NOT_RUN",
+      "R6_input_rows": 0,
+      "R6_real_evaluator": "NOT_RUN",
+      "economic_evaluation": "NOT_RUN",
+      "market_rhythm_diagnostic": "NOT_RUN",
+      "market_rhythm_input_rows": 0,
+      "old31_real_scoring": "NOT_RUN",
+      "paired_block_ci": "NOT_RUN",
+      "real_anchors_requested": 10,
+      "real_anchors_run": 0,
+      "real_blind_cases_60": "NOT_RUN",
+      "real_prefix_invariance": "NOT_RUN",
+      "regime_metrics": "NOT_RUN",
+      "round_10": "SEALED_UNTOUCHED",
+      "same_D_same_pool_comparison": "NOT_RUN"
+    },
+    "authority": {
+      "CN_A_eligibility_predicate_sha256": null,
+      "N_common_days": null,
+      "common_exchange_calendar_sha256": null,
+      "development_PIT_snapshot_vintage": null,
+      "execution_policy_sha256": null,
+      "same_D_common_pool_sha256": null,
+      "status": "CANNOT_CONFIRM",
+      "t_cut_D_rule_sha256": null
+    },
+    "blockers": {
+      "DEVELOPMENT_PIT_IDENTITY": "The verified publisher does not certify PIT. The active A-share anchor is QFQ as of 2026-12-04; no per-D adjustment, availability, calendar or common eligibility authority is bound. The owner's ST field is legacy static context.",
+      "EXECUTION_TICKETS_AND_REAL_ANCHORS": "Current common cutoff, real execution timing, and ten real transition anchors are unbound.",
+      "FROZEN_OLD31_FULL_WINDOW": "The archived T5 custody covers folds in 2022–2025. It does not bind OOF scores for 2020–2021 or prove same-D same-pool equivalence."
+    },
+    "crown_authorized": false,
+    "decision": "HOLD_BLOCKER",
+    "development_window_yyyymmdd": [
+      20200117,
+      20251231
+    ],
+    "evidence_scope": "REAL_DEV_LOGICAL_CUTOFF_PRE_V4_SHARED_CHECK",
+    "flags": {
+      "FIT": 0,
+      "NO_GO": true,
+      "P5.15": "0/0/0/0",
+      "RESEARCH_ONLY": true,
+      "SEALED_OOT_V2_TOUCH": 0,
+      "STRICT_PIT": true,
+      "V2.1": 0,
+      "buy_gate_updated": false,
+      "fixed_research_fits": 0,
+      "orders": 0,
+      "orders_sent": false,
+      "production_allowed": false,
+      "tuning_fits": 0
+    },
+    "frozen_code": {
+      "R3_config_sha256": "deb9a476e58d2f7184d51c1d9fe2ac6f21cf815ab51e4dcba6aff6a697ca3376",
+      "R3_router_sha256": "e99a97c671b2e04703aa55eb7183d312c74985d9bae0d9fc3d5f9227042b2ff0",
+      "R6_evaluator_sha256": "d7b98bb668e35a4c3f1f1533a848be76b63cf48d1794084443d3e263658c11c3"
+    },
+    "key_canary": {
+      "CN_A_key_market_scope_verified": true,
+      "columns": [
+        "ts_code",
+        "trade_date",
+        "market_type"
+      ],
+      "coverage_by_requested_symbol": {
+        "000001.SZ": 1444,
+        "430047.BJ": 0,
+        "600000.SH": 1444
+      },
+      "downstream_2026_plus_rows": 0,
+      "downstream_max_date": 20251231,
+      "downstream_min_date": 20200117,
+      "downstream_rows": 2888,
+      "market_type_counts": {
+        "A_SHARE": 2888
+      },
+      "numeric_market_payload_columns_requested": 0,
+      "numeric_market_payload_rows_read": 0,
+      "physical_2026_plus_rows_decoded": null,
+      "physical_date_pruning_proven": false,
+      "source_reader_return_rows": 2888,
+      "status": "PASS_LOGICAL_CUTOFF_KEYS_ONLY"
+    },
+    "old31_custody": {
+      "2020_2021_T5_fold_coverage": "NO_IN_CUSTODY_RECEIPT",
+      "ACT098_model_receipt_sha256": "86b7b6061508847ade1bcfbb41ffd4902d7eb910cdb203cfc4399d495b97f9c1",
+      "ACT098_result_sha256": "02d324bfe6a60031a0932e3fc0ca799e6c92b5cbf668f4b5afcae342b8705106",
+      "ACT100_result_sha256": "ea56578e9b55365f54e0b871f98a340ac0fd8a14317dc06df091961ac4c76d15",
+      "R7_full_requested_window_score_binding": "HOLD_BLOCKER",
+      "T5_historical_fold_paths_expected": 8,
+      "T5_historical_fold_paths_present": 8,
+      "T5_historical_fold_years": [
+        2022,
+        2023,
+        2024,
+        2025
+      ],
+      "feature_count": 31,
+      "prior_design_calendar_by_size_pool": {
+        "A": {
+          "first": 20220104,
+          "last": 20251121,
+          "n": 941,
+          "sha256": "6a1daea4ec7bff876ec6991c634841826ded9878fa6cc73fcbb4a580566e07b0"
+        },
+        "B": {
+          "first": 20220104,
+          "last": 20251121,
+          "n": 941,
+          "sha256": "6a1daea4ec7bff876ec6991c634841826ded9878fa6cc73fcbb4a580566e07b0"
+        }
+      },
+      "score_payloads_opened": 0
+    },
+    "preflight_status": "COMPLETE_ADMISSION_BLOCKED",
+    "runnable_real_evaluation": false,
+    "source_binding": {
+      "A_market_basis": {
+        "amount_basis": "RAW_TURNOVER",
+        "asof_date": 20261204,
+        "price_basis": "QFQ_ASOF",
+        "volume_basis": "QFQ_EVENT_VOLUME"
+      },
+      "data_vintage_yyyymmdd": 20261204,
+      "paired_generation_id": "ca261673ef530969364a981d768e550c688d9694d8dd3e6baf16030248a60353",
+      "paired_generation_manifest_sha256": "c67348b4aa8aa35e3a81ec52d6aa6df041f5d52eb29635bc39815ae8e4f6f045",
+      "paired_pointer_sha256": "f46e5d32e6b1247891c4dd15eb63dddbec74ab0c00bffd4634c0bdeb87df7582",
+      "producer_pit_certified": false,
+      "publisher_generation_id": "fedc61d47d5f09e5d2a31c3f469d9fe8dfcd967317c3d96afc4af234f750c2c2",
+      "publisher_input_sha256": "14fe628ffb4bb374f91c26a3fcee833c173bef79df5035c0f93a73cdccb07ea3",
+      "publisher_receipt_sha256": "35b80d76ee308413392cdab32f8e5a50047f531d260b70a7b567e81554f5ebe9",
+      "publisher_run_directory": "/Users/lexi/Library/Application Support/com.lexi.v35.local/state/research_panel_daily/a_formula_runs/qfq_fedc61d47d5f09e5d2a3",
+      "publisher_run_id": null,
+      "reader_path": "/Users/lexi/Library/Application Support/com.lexi.v4.local/candidates/v4-r2-20261202-act032p-stage-api-r1/app/ops/research_panel_logical.py",
+      "reader_sha256": "b73cb6e3164b81a77620c431229f1e77184d8be18a82a2b598961a05b0637cb6",
+      "roles": {
+        "backtest": {
+          "PIT_evidence_fields_absent_from_contract_probe": [
+            "available_at",
+            "observed_at",
+            "first_available_at",
+            "observation_date",
+            "exchange_session_id",
+            "session_calendar_sha256",
+            "eligible_pool_sha256",
+            "eligibility_predicate_sha256",
+            "is_st_at_D",
+            "is_suspended_at_D",
+            "adjustment_available_at",
+            "adjustment_vintage_at_D",
+            "t_cut_D"
+          ],
+          "PIT_evidence_fields_present_from_contract_probe": [],
+          "arrow_schema_sha256": "f1d1335dd5e0fd7413ada3715708d65d05223154335dcb798d5157d186f48100",
+          "closure_block_metadata_stamps_verified": 6669,
+          "closure_payload_sha256_recomputed": false,
+          "column_count": 85,
+          "descriptor_sha256": "2dbbe4d4d6e17da056b512f9c555825431bd3406fd4a155cdd3bb190c1c5b98d",
+          "descriptor_stat_verified": true,
+          "key_fields": {
+            "market_type": "dictionary<values=string, indices=int8, ordered=0>",
+            "trade_date": "int32",
+            "ts_code": "dictionary<values=string, indices=int16, ordered=0>"
+          },
+          "related_fields_present": [
+            "tradeable_basic"
+          ],
+          "role_path": "/Users/lexi/Library/Application Support/com.lexi.v35.local/state/workspace/数据/backtest_panels/data_layer_daily_formula_increment_update_v1/tdx_backtest_base_panel_5y_v3_current_to_20261204_qfq_fedc61d47d5f09e5/panel/tdx_backtest_base_panel_5y_v3_current_to_20261204.parquet"
+        },
+        "selector": {
+          "PIT_evidence_fields_absent_from_contract_probe": [
+            "available_at",
+            "observed_at",
+            "first_available_at",
+            "observation_date",
+            "exchange_session_id",
+            "session_calendar_sha256",
+            "eligible_pool_sha256",
+            "eligibility_predicate_sha256",
+            "is_st_at_D",
+            "is_suspended_at_D",
+            "adjustment_available_at",
+            "adjustment_vintage_at_D",
+            "t_cut_D"
+          ],
+          "PIT_evidence_fields_present_from_contract_probe": [],
+          "arrow_schema_sha256": "55a1e4a0915f7ecc831703e439d60403fb4231fbf95ebfc65f66280447d5ce56",
+          "closure_block_metadata_stamps_verified": 6669,
+          "closure_payload_sha256_recomputed": false,
+          "column_count": 233,
+          "descriptor_sha256": "a1704e0434034570ae56bbaf908e6a927f915a273935abdb6f9350561e00a0dc",
+          "descriptor_stat_verified": true,
+          "key_fields": {
+            "market_type": "string",
+            "trade_date": "string",
+            "ts_code": "string"
+          },
+          "related_fields_present": [
+            "is_st_snapshot"
+          ],
+          "role_path": "/Users/lexi/Library/Application Support/com.lexi.v35.local/state/workspace/数据/selector_ready_panels/data_layer_daily_formula_increment_update_v1/selector_ready_current_to_20261204_qfq_fedc61d47d5f09e5/selector_ready_current_to_20261204.parquet"
+        }
+      },
+      "selected_field_basis": {
+        "is_limit_down_est": {
+          "basis": "LEGACY_RAW_CONTEXT",
+          "historical_values": "RETAIN_ORIGINAL",
+          "new_dates": "NULL",
+          "recomputed": false,
+          "scope": "A"
+        },
+        "is_limit_up_est": {
+          "basis": "LEGACY_RAW_CONTEXT",
+          "historical_values": "RETAIN_ORIGINAL",
+          "new_dates": "NULL",
+          "recomputed": false,
+          "scope": "A"
+        },
+        "is_one_word_limit_up_est": {
+          "basis": "LEGACY_RAW_CONTEXT",
+          "historical_values": "RETAIN_ORIGINAL",
+          "new_dates": "NULL",
+          "recomputed": false,
+          "scope": "A"
+        },
+        "is_st_snapshot": {
+          "basis": "LEGACY_STATIC_CONTEXT",
+          "historical_values": "RETAIN_ORIGINAL",
+          "new_dates": "NULL",
+          "recomputed": false,
+          "scope": "A"
+        },
+        "limit_board_count_est": {
+          "basis": "LEGACY_RAW_CONTEXT",
+          "historical_values": "RETAIN_ORIGINAL",
+          "new_dates": "NULL",
+          "recomputed": false,
+          "scope": "A"
+        },
+        "limit_down_approx": {
+          "basis": "LEGACY_RAW_CONTEXT",
+          "historical_values": "RETAIN_ORIGINAL",
+          "new_dates": "NULL",
+          "recomputed": false,
+          "scope": "A"
+        },
+        "limit_down_board_count_est": {
+          "basis": "LEGACY_RAW_CONTEXT",
+          "historical_values": "RETAIN_ORIGINAL",
+          "new_dates": "NULL",
+          "recomputed": false,
+          "scope": "A"
+        },
+        "limit_down_price_est": {
+          "basis": "LEGACY_RAW_CONTEXT",
+          "historical_values": "RETAIN_ORIGINAL",
+          "new_dates": "NULL",
+          "recomputed": false,
+          "scope": "A"
+        },
+        "limit_up_approx": {
+          "basis": "LEGACY_RAW_CONTEXT",
+          "historical_values": "RETAIN_ORIGINAL",
+          "new_dates": "NULL",
+          "recomputed": false,
+          "scope": "A"
+        },
+        "limit_up_price_est": {
+          "basis": "LEGACY_RAW_CONTEXT",
+          "historical_values": "RETAIN_ORIGINAL",
+          "new_dates": "NULL",
+          "recomputed": false,
+          "scope": "A"
+        },
+        "market_limit_down_count_est": {
+          "basis": "LEGACY_MARKET_CONTEXT",
+          "historical_values": "RETAIN_ORIGINAL",
+          "new_dates": "NULL",
+          "recomputed": false,
+          "scope": "A"
+        },
+        "market_limit_up_count_est": {
+          "basis": "LEGACY_MARKET_CONTEXT",
+          "historical_values": "RETAIN_ORIGINAL",
+          "new_dates": "NULL",
+          "recomputed": false,
+          "scope": "A"
+        },
+        "market_max_limit_board_count_est": {
+          "basis": "LEGACY_MARKET_CONTEXT",
+          "historical_values": "RETAIN_ORIGINAL",
+          "new_dates": "NULL",
+          "recomputed": false,
+          "scope": "A"
+        },
+        "price_limit_pct_est": {
+          "basis": "LEGACY_RAW_CONTEXT",
+          "historical_values": "RETAIN_ORIGINAL",
+          "new_dates": "NULL",
+          "recomputed": false,
+          "scope": "A"
+        },
+        "price_limit_source": {
+          "basis": "LEGACY_RAW_CONTEXT",
+          "historical_values": "RETAIN_ORIGINAL",
+          "new_dates": "NULL",
+          "recomputed": false,
+          "scope": "A"
+        }
+      }
+    },
+    "task_id": "ACT-104-R7-REAL-DEV-BASELINE-AND-MARKET-RHYTHM-01"
+  },
+  "runtime": {
+    "source_sha256": "ce86f3e37e201e8372f31be4f1eafc5fee3d3a4d35ba884eaeba5b32fa7ff506",
+    "pinned_python": "/Users/lexi/Library/Application Support/com.lexi.v4.local/runtime/venvs/v4-mac/bin/python",
+    "python_version": "3.14.6",
+    "pyarrow_version": "25.0.1",
+    "py_compile": "PASS",
+    "py_compile_child_exit": 0,
+    "preflight_child_exit": 2,
+    "preflight_status": "COMPLETE_ADMISSION_BLOCKED",
+    "sandbox_profile_sha256": "ac1c688cc1b77ebfd4cc053cc4c16aed53aee2093154ca9dc0007dba3735d36f",
+    "sandbox_network_probe": "DENIED",
+    "command_template": "/usr/bin/sandbox-exec -D R7_SCRIPT=\"<absolute script>\" -D R7_TMP=\"<absolute temporary dir>\" -f <R7_PREFLIGHT.sb> <pinned Python> -I -B <absolute script> --key-canary",
+    "preflight_stdout_sha256": "e1cfe075aadcef674beae1eb9497ea809403962812791ff2c6ea4cf078895b32",
+    "preflight_timing_sha256": "389cf4b95d0a327fc659772a7c4d0e5ed496876afa8e8a8c8c1be49c291eae14",
+    "elapsed_seconds": 1.57,
+    "maximum_resident_bytes": 351453184,
+    "controller_verified_R6_contract_sha256": "5ced530327b55a83805d93f525ec1880bf3a0a314afde491737461f59b78730b",
+    "initial_canary": {
+      "source_sha256": "5bc0d4627a81e5d7699fb45e90272a59896f7540128a6ea3530e664eabe2d6bd",
+      "stdout_sha256": "b6c3f1615f9bad4f2c6cb8eec6ce6dddcbcadffc6537ec694c259ee23702a54d",
+      "wrapper_exit": 1,
+      "child_exit": null,
+      "reason": "macOS zsh reserved status variable stopped exit-code capture after the child emitted JSON",
+      "replacement_reason": "Use the corrected wrapper and gate on observed A_SHARE market typing"
+    }
+  },
+  "independent_review": {
+    "same_sha_review": "PASS",
+    "authority_decision": "HOLD_BLOCKER",
+    "role": "sol_high_reviewer",
+    "model": "gpt-6.2-sol",
+    "reasoning_effort": "high",
+    "source_sha256": "ce86f3e37e201e8372f31be4f1eafc5fee3d3a4d35ba884eaeba5b32fa7ff506",
+    "scope": "preflight code and same-SHA sandbox evidence",
+    "reran_evaluator_or_tests": false,
+    "market_score_or_sealed_payload_opens": 0,
+    "caveats": [
+      "selector key-only canary; 2 of 3 predeclared symbols returned keys",
+      "no physical date-pruning proof or rehash of closure blocks",
+      "OLD_31 eight fold paths present for 2022–2025; no score payload opens",
+      "0 of 10 real prefix anchors executed, economics NOT_RUN"
+    ]
+  },
+  "cleanup": {
+    "status": "PASS",
+    "removed": [
+      {
+        "path": "tmp/ACT104_R7_RUN_SCRIPT.pyc",
+        "bytes_before": 29842,
+        "allocated_bytes_before": 32768
+      }
+    ],
+    "retained": [
+      "frozen script",
+      "first and final preflight evidence",
+      "sandbox policy and receipts"
+    ],
+    "full_panel_copies_created": 0,
+    "residual_files": 0,
+    "residual_bytes": 0
+  }
+}
