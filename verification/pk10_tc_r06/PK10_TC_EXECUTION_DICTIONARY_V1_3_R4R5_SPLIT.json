@@ -1,0 +1,60 @@
+{
+  "contract_id": "PK10_TC_EXECUTION_DICTIONARY_V1_3_R4R5_SPLIT",
+  "canonical_act_id": "ACT-127",
+  "strategy_id": "PK_TC_V1_3_R4R5_SPLIT",
+  "source_commit": "7048bebc839c9ff0fd9b21ce2a9281934c35873d",
+  "base_dictionary": {
+    "contract_id": "PK10_TC_EXECUTION_DICTIONARY_V1_1",
+    "sha256": "8d3224089836bdd229fceb3062d86db90bc7d900b474febe4ca65d164f56b853"
+  },
+  "r5_dictionary": {
+    "contract_id": "PK10_TC_EXECUTION_DICTIONARY_V1_2_BULL_PATCH",
+    "sha256": "d7078dd19a7be26586074be876da76d13764d9816312cc47a0239a530478ce17"
+  },
+  "scope": {
+    "market_stage": "BULL",
+    "routing": "Use the same qualified as-of BULL state with temperature 4 (R4) or 5 (R5). Other market rows use V1.1.",
+    "R4": {
+      "T1_admission": "max20 < 0.095 with frozen completeness, eligibility and veto conditions; no q(ret20) bound",
+      "T1_and_T2_order_score": "(q(clip(rv_mom, P20, P80)) + q(-amp20))/2",
+      "ranking": "exact V1.1 RANGE cross-sectional clipping and midpoint-rank kernel"
+    },
+    "R5": {
+      "T1_admission": "q(ret20) <= 0.50 AND max20 < 0.095 with frozen completeness, eligibility and veto conditions",
+      "T1_and_T2_order_score": "(q(-ret20) + q(-amp20))/2",
+      "ranking": "exact V1.2 BULL branch"
+    },
+    "rank_population": "unchanged selector U_liq: market_fact_valid with finite amt20 >= 150000000",
+    "T2": "frozen relaxed T1 admission and veto rule; the same branch score and required data apply",
+    "unchanged": ["BEAR", "RANGE", "UNKNOWN", "T3", "common_pool", "U_liq", "M03", "M04", "F4", "tie_breaks", "feature_calculation", "execution", "statistics"],
+    "new_features": 0,
+    "new_parameters": 0,
+    "parameter_grid_trials": 0
+  },
+  "diagnostic": {
+    "id": "BASE_ULIQ_EW",
+    "membership": "daily common pool members with finite amt20 >= 150000000, amount screen only",
+    "weight": "equal",
+    "controls_for_tradability": "same frozen execution referee and absent-ticket rules as BASE_UNIVERSE_EW",
+    "in_formal_family": false
+  },
+  "execution_referee": {
+    "contract_id": "PK10_EXECUTION_REFEREE_V1_0",
+    "sha256": "fa92bb1b835eefd7fe6d71d158ba4c587a546939d230c87761d26a21e571bcec"
+  },
+  "statistics": {
+    "contract_id": "PK10_STATS_AGGREGATION_V1_0",
+    "primary": "HR_H5_40BP",
+    "role": "candidate five-seat statistics; diagnostic variable-seat equal weight",
+    "formal_controls": ["PK_TC_V1_STAGE", "BASE_UNIVERSE_EW", "BASE_ACT117_REF"],
+    "holm_m": 3,
+    "fixed_paired_days": 2394
+  },
+  "research_constraints": {
+    "date_cutoff": "2024-12-31",
+    "fit": 0,
+    "research_only": true,
+    "orders_sent": false,
+    "production_allowed": false
+  }
+}
