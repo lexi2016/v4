@@ -37,6 +37,8 @@ PDF_QUEUE_RETRY_BACKOFF_SECONDS = 300
 PAGE_LIMIT_RECOVERY_TRANSIENT_CODE = "PDF_RECOVERY_SOURCE_TEMPORARILY_UNAVAILABLE"
 MAX_PAGE_IMAGE_BYTES = 32 * 1024 * 1024
 MAX_ATTEMPTS = 2
+PDF_PROCESSING_CONTRACT_VERSION = "v4.zsxq_pdf_document_processing.v1"
+BOUNDED_PAGINATION_REASON = "ZSXQ_PAGINATION_BOUNDED_HAS_MORE"
 PERMANENT_FAILURE_CODES = frozenset(
     {
         "PDF_SIZE_LIMIT_EXCEEDED",
@@ -51,6 +53,8 @@ PERMANENT_FAILURE_CODES = frozenset(
         "DOWNLOAD_REDIRECT_UNSAFE",
     }
 )
+# A page-limit failure retains its existing guarded revalidation route.
+DETERMINISTIC_BREAKER_CODES = PERMANENT_FAILURE_CODES - {"PDF_PAGE_LIMIT_EXCEEDED"}
 RENDER_SCALE_TO = 2600
 DEFAULT_CLI = Path(
     "/Users/lexi/Documents/Codex/2026-08-13/v35-019ff682/"
@@ -154,6 +158,17 @@ def _store_io(store: NativeDataStore) -> Any:
     return io
 
 
+def pdf_hourly_source_admissible(status: Mapping[str, Any]) -> bool:
+    if status.get("fetch_ok") is not True:
+        return False
+    if status.get("status") in ("READY", "READY_EMPTY"):
+        return True
+    return (
+        status.get("status") == "PARTIAL"
+        and status.get("cannot_confirm") == [BOUNDED_PAGINATION_REASON]
+    )
+
+
 def _source_binding(
     store: NativeDataStore,
     *,
@@ -169,13 +184,22 @@ def _source_binding(
         f"research_module/runtime_outputs/zsxq_hourly/{trade_date}/{slot}/"
         f"v35_zsxq_hourly_status_{trade_date}_{slot}.json"
     )
-    status = _json_read(store, status_relative)
+    def read_source_bytes(relative: str) -> tuple[dict[str, Any], str]:
+        try:
+            raw = _store_io(store).read_bytes(relative)
+            value = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError) as error:
+            raise ZsxqPdfError("SOURCE_JSON_UNREADABLE") from error
+        if not isinstance(value, dict):
+            raise ZsxqPdfError("SOURCE_JSON_INVALID")
+        return value, _sha256(raw)
+
+    status, status_hash = read_source_bytes(status_relative)
     if (
         status.get("trade_date") != trade_date
         or str(status.get("slot")) != slot
         or status.get("latest_run_id") != source_run_id
-        or status.get("fetch_ok") is not True
-        or status.get("status") not in {"READY", "READY_EMPTY"}
+        or not pdf_hourly_source_admissible(status)
     ):
         raise ZsxqPdfError("SOURCE_STATUS_BINDING_MISMATCH")
     for key in ("production_allowed", "buy_gate_updated", "orders_sent"):
@@ -183,14 +207,15 @@ def _source_binding(
             raise ZsxqPdfError("SOURCE_SAFETY_BOUNDARY_MISSING")
 
     run_relative = f"external_sources/zsxq_hourly/{source_run_id}"
-    if (status.get("paths") or {}).get("run_dir") != run_relative:
+    paths = status.get("paths")
+    if not isinstance(paths, dict) or paths.get("run_dir") != run_relative:
         raise ZsxqPdfError("SOURCE_RUN_PATH_MISMATCH")
     fetch_relative = f"{run_relative}/zsxq_recent_topics_fetch_result.json"
     recent_relative = f"{run_relative}/zsxq_recent_topics.json"
     summary_relative = f"{run_relative}/zsxq_summary.json"
-    fetch_result = _json_read(store, fetch_relative)
-    recent = _json_read(store, recent_relative)
-    summary = _json_read(store, summary_relative)
+    fetch_result, fetch_hash = read_source_bytes(fetch_relative)
+    recent, recent_hash = read_source_bytes(recent_relative)
+    summary, summary_hash = read_source_bytes(summary_relative)
     if fetch_result.get("success") is not True or recent.get("success") is not True:
         raise ZsxqPdfError("SOURCE_FETCH_NOT_READY")
     for payload in (fetch_result, summary):
@@ -198,15 +223,25 @@ def _source_binding(
             if payload.get(key) is not False:
                 raise ZsxqPdfError("SOURCE_SAFETY_BOUNDARY_MISSING")
 
-    hashes: dict[str, str] = {}
-    for label, relative in (
-        ("status", status_relative),
-        ("fetch_result", fetch_relative),
-        ("recent_topics", recent_relative),
-        ("summary", summary_relative),
-    ):
-        raw = _store_io(store).read_bytes(relative)
-        hashes[label] = _sha256(raw)
+    if status["status"] == "PARTIAL":
+        topics = recent.get("topics_brief")
+        groups = fetch_result.get("groups")
+        if status.get("fetch_result_sha256") != fetch_hash or status.get("summary_sha256") != summary_hash:
+            raise ZsxqPdfError("SOURCE_PARTIAL_ARTIFACT_HASH_MISMATCH")
+        if (
+            not isinstance(topics, list)
+            or type(fetch_result.get("count")) is not int
+            or not len(topics) == fetch_result["count"] == recent.get("count") == status.get("topic_count")
+            or recent.get("has_more") is not True
+            or not isinstance(groups, list)
+            or not any(
+                isinstance(group, dict) and group.get("source_has_more") is True
+                and group.get("reached_since") is False and not group.get("error")
+                for group in groups
+            )
+        ):
+            raise ZsxqPdfError("SOURCE_PARTIAL_COVERAGE_UNVERIFIED")
+    hashes = {"status": status_hash, "fetch_result": fetch_hash, "recent_topics": recent_hash, "summary": summary_hash}
     return status, fetch_result, recent, summary, hashes
 
 
@@ -698,6 +733,18 @@ def _engine_run_is_retryable(engine_run: Mapping[str, Any]) -> bool:
     return status in {"PENDING", "PROCESSING", "PARTIAL"}
 
 
+def _deterministic_failure_open(document: Mapping[str, Any], source_sha256: str, document_id: str) -> bool:
+    failure = document.get("deterministic_failure")
+    return (
+        isinstance(failure, Mapping)
+        and failure.get("source_sha256") == source_sha256
+        and failure.get("document_id") == document_id
+        and failure.get("contract_version") == PDF_PROCESSING_CONTRACT_VERSION
+        and isinstance(failure.get("error_code"), str)
+        and failure["error_code"] in DETERMINISTIC_BREAKER_CODES
+    )
+
+
 def _metadata_matches(source: Mapping[str, Any], live: Mapping[str, Any]) -> bool:
     if str(live.get("file_id") or "") != str(source.get("file_id") or ""):
         return False
@@ -760,6 +807,13 @@ def _latest_engine_run(document_row: Mapping[str, Any]) -> tuple[str, dict[str, 
         ),
         default=None,
     )
+
+
+def _queue_engine_view(document_row: Mapping[str, Any]) -> tuple[str | None, dict[str, Any]] | None:
+    latest = _latest_engine_run(document_row)
+    if latest is None and document_row.get("engine_binding_pending") is True:
+        return None, {"status": "PENDING"}
+    return latest
 
 
 def _source_row_for_document(
@@ -1235,6 +1289,8 @@ def _process_one(
     *,
     store: NativeDataStore,
     source: dict[str, Any],
+    document_row: dict[str, Any],
+    source_sha256: str,
     artifact_state: dict[str, Any],
     cache: dict[str, Any],
     processing_root: str,
@@ -1310,6 +1366,7 @@ def _process_one(
     engine_suffix = engine_identity[:16]
     pages_relative = f"{processing_root}/pages/{source['document_key']}_{engine_suffix}.json"
     receipt_relative = f"{processing_root}/receipts/{source['document_key']}_{engine_suffix}.json"
+    failure_stage = "DOCUMENT_METADATA"
     try:
         if int(source.get("expected_size") or 0) > MAX_PDF_BYTES:
             raise ZsxqPdfError("PDF_SIZE_LIMIT_EXCEEDED")
@@ -1320,6 +1377,7 @@ def _process_one(
             raise ZsxqPdfError("SOURCE_HASH_MISSING")
         if source.get("source_hash_algorithm") is not None:
             raise ZsxqPdfError("SOURCE_HASH_ALGORITHM_MUST_REMAIN_UNKNOWN")
+        failure_stage = "DOCUMENT_DOWNLOAD"
         cached_pdf = _verified_partial_pdf(store, source, artifact_state, pdf_relative)
         if cached_pdf is not None:
             raw, pdf_sha, actual_pdf_path = cached_pdf
@@ -1333,6 +1391,7 @@ def _process_one(
             actual_pdf_path = _safe_artifact_path(store.root, pdf_relative)
         artifact_state["real_pdf_path"] = str(actual_pdf_path)
 
+        failure_stage = "DOCUMENT_OCR"
         page_count = page_counter(actual_pdf_path)
         if type(page_count) is not int or page_count < 1:
             raise ZsxqPdfError("PDF_PAGE_COUNT_INVALID")
@@ -1550,12 +1609,21 @@ def _process_one(
         artifact_state.update(
             status="FAILED" if permanent or attempts + 1 >= MAX_ATTEMPTS else "PENDING",
             failure_class="PERMANENT" if permanent else "TRANSIENT",
+            failure_stage=failure_stage,
             last_error_code=code,
             downloaded_at=downloaded_at,
             ocr_started_at=ocr_started_at,
             updated_at=_iso(now()),
             duration_seconds=round(time.monotonic() - started_monotonic, 3),
         )
+        if code in DETERMINISTIC_BREAKER_CODES and not recovery_claimed:
+            document_row["deterministic_failure"] = {
+                "source_sha256": source_sha256,
+                "document_id": source["document_key"],
+                "contract_version": PDF_PROCESSING_CONTRACT_VERSION,
+                "error_code": code,
+                "failure_stage": failure_stage,
+            }
         persist()
         return {"file_id": source["file_id"], "status": artifact_state["status"], "error_code": code, "reused": False}
 
@@ -1672,6 +1740,8 @@ def process_pdf_batch(
         raise ZsxqPdfError("PDF_DOCUMENT_KEY_INVALID")
     if file_id is not None and document_key is not None:
         raise ZsxqPdfError("PDF_DOCUMENT_SELECTOR_CONFLICT")
+    if enqueue_only and (file_id is not None or document_key is not None):
+        raise ZsxqPdfError("PDF_ENQUEUE_SELECTOR_CONFLICT")
     if (
         (_recovery_authorization_id is None) != (document_key is None)
         or (_recovery_continuation and _recovery_authorization_id is None)
@@ -1693,6 +1763,7 @@ def process_pdf_batch(
         slot=slot,
         source_run_id=source_run_id,
     )
+    source_coverage = "BOUNDED_PARTIAL" if status["status"] == "PARTIAL" else "SOURCE_WINDOW_COMPLETE"
     try:
         documents = enumerate_pdf_documents(recent, trade_date=trade_date, source_run_id=source_run_id)
     except ZsxqPdfError as error:
@@ -1748,17 +1819,19 @@ def process_pdf_batch(
         }
     if file_id is not None and not any(row["file_id"] == str(file_id) for row in documents):
         raise ZsxqPdfError("REQUESTED_FILE_NOT_IN_SOURCE_RUN")
-    if engine_info is None:
-        vision_module, vision_source_sha, vision_config_sha = _load_vision_module()
-        engine_info = {
-            "engine": str(getattr(vision_module, "ENGINE", "macOS Vision Swift executable")),
-            "vision_source_sha256": vision_source_sha,
-            "vision_config_sha256": vision_config_sha,
-        }
-    version = _renderer_version(renderer_path) if page_counter is None or page_renderer is None else "TEST_INJECTED"
-    engine_identity, engine_descriptor = _artifact_engine_identity(
-        engine_info, renderer_version=version, renderer_path=renderer_path
-    )
+    engine_identity = engine_descriptor = None
+    if not enqueue_only:
+        if engine_info is None:
+            vision_module, vision_source_sha, vision_config_sha = _load_vision_module()
+            engine_info = {
+                "engine": str(getattr(vision_module, "ENGINE", "macOS Vision Swift executable")),
+                "vision_source_sha256": vision_source_sha,
+                "vision_config_sha256": vision_config_sha,
+            }
+        version = _renderer_version(renderer_path) if page_counter is None or page_renderer is None else "TEST_INJECTED"
+        engine_identity, engine_descriptor = _artifact_engine_identity(
+            engine_info, renderer_version=version, renderer_path=renderer_path
+        )
     metadata_call = metadata_lookup or (lambda selected_cli, selected_file_id: _cli_file_metadata(selected_cli, selected_file_id))
     url_call = url_lookup or (lambda selected_cli, selected_file_id: _cli_download_url(selected_cli, selected_file_id))
     get_bytes = downloader or _download_pdf_bytes
@@ -1830,14 +1903,14 @@ def process_pdf_batch(
             separators=(",", ":"),
         ).encode("utf-8")
     )
-    processing_run_id = (
-        f"pdfproc_{source_run_id}_{source_signature[:12]}_{engine_identity[:12]}"
-    )
+    engine_tag = engine_identity[:12] if engine_identity is not None else "enqueue"
+    processing_run_id = f"pdfproc_{source_run_id}_{source_signature[:12]}_{engine_tag}"
     _safe_run_id(processing_run_id)
     processing_root = f"external_sources/zsxq_hourly/{processing_run_id}"
     batch_started_at = _iso(now())
     batch_start_monotonic = time.monotonic()
     outcomes: list[dict[str, Any]] = []
+    blocked: set[str] = set()
     try:
         lock_budget_seconds = time_budget_seconds - (time.monotonic() - batch_start_monotonic)
         if lock_budget_seconds <= 0:
@@ -1868,11 +1941,14 @@ def process_pdf_batch(
                 "input_sha256": input_hashes,
                 "topic_count": len(recent.get("topics_brief") or []),
                 "pdf_reference_count": len(documents),
-                "enumeration_complete": True,
+                "enumeration_complete": source_coverage == "SOURCE_WINDOW_COMPLETE",
                 "enumeration_scope": "topics_brief.files_all_topics_including_noise",
+                "source_coverage": source_coverage,
                 "fetch_count": fetch_result.get("count"),
                 "source_fetched_at": status.get("fetched_at"),
-                "processing_run_id": processing_run_id,
+                "processing_run_id": (
+                    processing_run_id if engine_identity is not None else (prior_source or {}).get("processing_run_id")
+                ),
             }
             for source in documents:
                 source["source_fetched_at"] = status.get("fetched_at")
@@ -1882,6 +1958,17 @@ def process_pdf_batch(
                 )
                 if row.get("source") != source:
                     raise ZsxqPdfError("SOURCE_DOCUMENT_IDENTITY_COLLISION")
+                if _recovery_authorization_id is None and _deterministic_failure_open(
+                    row, source_signature, source["document_key"]
+                ):
+                    blocked.add(source["document_key"])
+                    continue
+                if engine_identity is None:
+                    # Queue admission registers source identity; the worker binds its real engine when processing.
+                    if _latest_engine_run(row) is None:
+                        row["engine_binding_pending"] = True
+                    continue
+                row.pop("engine_binding_pending", None)
                 row.setdefault("engine_runs", {}).setdefault(
                     engine_identity,
                     {
@@ -1909,7 +1996,10 @@ def process_pdf_batch(
                     raise ZsxqPdfError("PDF_RECOVERY_TARGET_STATE_MISMATCH")
                 chosen = [selected]
             elif file_id is not None:
-                selected = next((row for row in documents if row["file_id"] == str(file_id)), None)
+                selected = next(
+                    (row for row in documents if row["file_id"] == str(file_id) and row["document_key"] not in blocked),
+                    None,
+                )
                 if selected is not None:
                     engine_run = index["documents"][selected["document_key"]]["engine_runs"][engine_identity]
                     if (
@@ -1998,6 +2088,8 @@ def process_pdf_batch(
                 chosen = []
                 if not enqueue_only:
                     for source in documents:
+                        if source["document_key"] in blocked:
+                            continue
                         engine_run = index["documents"][source["document_key"]]["engine_runs"][engine_identity]
                         if _engine_run_is_retryable(engine_run):
                             chosen.append(source)
@@ -2021,6 +2113,8 @@ def process_pdf_batch(
                 outcome = _process_one(
                     store=store,
                     source=source,
+                    document_row=document_row,
+                    source_sha256=source_signature,
                     artifact_state=engine_run,
                     cache=cache,
                     processing_root=processing_root,
@@ -2095,7 +2189,7 @@ def process_pdf_batch(
                     latest[1]
                     for entry in index["documents"].values()
                     if isinstance(entry, Mapping)
-                    for latest in [_latest_engine_run(entry)]
+                    for latest in [_queue_engine_view(entry)]
                     if latest is not None
                 ]
                 ready_count = sum(1 for run in runs if run.get("status") == "READY")
@@ -2154,7 +2248,6 @@ def process_pdf_batch(
                     "diagnostic_redaction_note": "One transient diagnostic output contained an unrelated group metadata URL; no API response, signed file URL, or credential field was persisted.",
                     **SAFETY,
                 }
-                _write_json(store, f"{processing_root}/processing_receipt.json", batch_receipt)
             else:
                 ready_count, partial_count, failed_count, pending_count = queue_counts()
                 if pending_count:
@@ -2170,7 +2263,20 @@ def process_pdf_batch(
                 batch_receipt["failed_total"] = failed_count
                 batch_receipt["batch_completed_at"] = _iso(now())
                 batch_receipt["batch_duration_seconds"] = round(time.monotonic() - batch_start_monotonic, 3)
-                _write_json(store, f"{processing_root}/processing_receipt.json", batch_receipt)
+            if source_coverage == "BOUNDED_PARTIAL":
+                if not documents:
+                    result_status = "CANNOT_CONFIRM"
+                elif result_status == "READY":
+                    result_status = "PARTIAL"
+            batch_receipt.update(
+                status=result_status,
+                source_coverage=source_coverage,
+                engine_binding="DEFERRED_TO_WORKER" if engine_identity is None else "BOUND",
+                deterministic_circuit_open_document_count=len(blocked),
+            )
+            if source_coverage == "BOUNDED_PARTIAL":
+                batch_receipt["cannot_confirm"] = [BOUNDED_PAGINATION_REASON]
+            _write_json(store, f"{processing_root}/processing_receipt.json", batch_receipt)
         return {
             "status": result_status,
             "processing_run_id": processing_run_id,
@@ -2180,6 +2286,10 @@ def process_pdf_batch(
             "slot": slot,
             "topic_count": len(recent.get("topics_brief") or []),
             "pdf_reference_count": len(documents),
+            "source_coverage": source_coverage,
+            "engine_binding": batch_receipt["engine_binding"],
+            "deterministic_circuit_open_document_count": len(blocked),
+            "cannot_confirm": batch_receipt.get("cannot_confirm", []),
             "processed_this_batch": outcomes,
             "done_total": batch_receipt.get("done_total", ready_count),
             "partial_total": batch_receipt.get("partial_total", partial_count),
@@ -3157,7 +3267,7 @@ def pending_pdf_tasks(
         if source_run_id in excluded:
             continue
         source_meta = index["sources"].get(source_run_id)
-        latest = _latest_engine_run(row)
+        latest = _queue_engine_view(row)
         if not isinstance(source_meta, Mapping) or latest is None:
             continue
         if source_run_id not in verified_sources:
@@ -3187,10 +3297,12 @@ def pending_pdf_tasks(
                 verified_sources[source_run_id] = (_error_code(error), False)
         if not verified_sources[source_run_id][1]:
             continue
+        if _deterministic_failure_open(row, str(source_meta["source_signature"]), str(document_id)):
+            continue
         _engine_identity, run = latest
         status = str(run.get("status") or "").upper()
         retryable = _engine_run_is_retryable(run)
-        if not retryable and run.get("last_error_code") == "PDF_PAGE_LIMIT_EXCEEDED":
+        if not retryable and _engine_identity and run.get("last_error_code") == "PDF_PAGE_LIMIT_EXCEEDED":
             engine_prefix = _engine_identity[:12]
             expected_processing_run_id = (
                 f"pdfproc_{source_run_id}_{str(source_meta.get('source_signature') or '')[:12]}_{engine_prefix}"
@@ -3500,7 +3612,7 @@ def process_pdf_continuation(
             latest[1]
             for document in index["documents"].values()
             if isinstance(document, Mapping)
-            for latest in [_latest_engine_run(document)]
+            for latest in [_queue_engine_view(document)]
             if latest is not None
         ]
         done_total = sum(1 for row in latest_runs if row.get("status") == "READY")
@@ -3695,13 +3807,16 @@ def read_pdf_ingestion_projection(data_root: Path, research_date: str) -> dict[s
                 "can_open_detail": bool(detail),
                 "local_source": True,
             })
+        sources = index.get("sources")
+        date_sources = {
+            str(source_run_id): row
+            for source_run_id, row in (sources.items() if isinstance(sources, Mapping) else [])
+            if isinstance(row, Mapping) and row.get("trade_date") == selected_date
+        }
+        bounded_partial = any(row.get("source_coverage") == "BOUNDED_PARTIAL" for row in date_sources.values())
+        if bounded_partial:
+            cannot_confirm.append(BOUNDED_PAGINATION_REASON)
         if not items:
-            sources = index.get("sources")
-            date_sources = {
-                str(source_run_id): row
-                for source_run_id, row in (sources.items() if isinstance(sources, Mapping) else [])
-                if isinstance(row, Mapping) and row.get("trade_date") == selected_date
-            }
             if not date_sources:
                 return {
                     "schema_version": "v4.zsxq_pdf_ingestion_projection.v1",
@@ -3722,7 +3837,7 @@ def read_pdf_ingestion_projection(data_root: Path, research_date: str) -> dict[s
                     "status": "CANNOT_CONFIRM",
                     "research_date": selected_date,
                     "items": [],
-                    "cannot_confirm": sorted({"PDF_SOURCE_ENUMERATION_MISSING", error.code}),
+                    "cannot_confirm": sorted({"PDF_SOURCE_ENUMERATION_MISSING", error.code, *cannot_confirm}),
                     **SAFETY,
                 }
             if enumerated_total != 0:
@@ -3761,9 +3876,12 @@ def read_pdf_ingestion_projection(data_root: Path, research_date: str) -> dict[s
         }
         if not items:
             cannot_confirm.append(f"NO_PDF_REFERENCES_ENUMERATED:{selected_date}")
+        projected_status = _aggregate_projection_status(counts, materialized=True)
+        if bounded_partial and projected_status == "READY":
+            projected_status = "PARTIAL"
         return {
             "schema_version": "v4.zsxq_pdf_ingestion_projection.v1",
-            "status": _aggregate_projection_status(counts, materialized=True),
+            "status": projected_status,
             "research_date": selected_date,
             **counts,
             "done_count": counts["completed_count"],

@@ -1,6 +1,11 @@
 """infrastructure.scheduling.executor_registry: research_jobs (review candidate, not deployment)."""
 from __future__ import annotations
 import json
+import re
+
+from infrastructure.owned_path import resolve_owned_path
+from infrastructure.zsxq_pdf_ingestion import pdf_hourly_source_admissible
+
 from ._namespace import read_global as _v4_global
 
 
@@ -8,24 +13,64 @@ def _zsxq_pdf_post_success(self, request, result):
     """Attach bounded PDF progress after the existing research chain succeeds."""
     if result.get("status") != "SUCCEEDED":
         return result
+    progress = {
+        "schema_version": "v4.zsxq_pdf_continuation.v1",
+        "status": "CANNOT_CONFIRM",
+        "processed_document_count": 0,
+        "queued_document_count": 0,
+        "done_total": 0,
+        "partial_total": 0,
+        "failed_total": 0,
+        "pending_total": 0,
+        "time_budget_seconds": 180,
+        "max_documents": 0,
+        "mode": "ENQUEUE_ONLY_BACKGROUND_DRAIN",
+        "late_processing": True,
+        "pit_status": "NON_PIT_CURRENT_KNOWLEDGE_SUPPLEMENT",
+        "production_allowed": False,
+        "buy_gate_updated": False,
+        "orders_sent": False,
+    }
+    result["pdf_ingestion"] = progress
+
+    def fail(stage, code):
+        progress.update(failure_stage=stage, error_code=code)
+        return result
+
     date = str(request.business_date)
     slot = str(request.slot)
+    if not re.fullmatch(r"[0-9]{8}", date) or not re.fullmatch(r"0830|(?:0[9]|1[0-9]|2[0-3])00", slot):
+        return fail("SOURCE_BINDING", "PDF_SOURCE_WINDOW_INVALID")
     status_relative = (
         f"research_module/runtime_outputs/zsxq_hourly/{date}/{slot}/"
         f"v35_zsxq_hourly_status_{date}_{slot}.json"
     )
     try:
-        status_path = self.data_root / status_relative
+        status_path = resolve_owned_path(self.data_root, status_relative)
+    except OSError:
+        return fail("SOURCE_READ", "PDF_SOURCE_STATUS_UNREADABLE")
+    except ValueError:
+        return fail("SOURCE_READ", "PDF_SOURCE_STATUS_PATH_UNSAFE")
+    try:
         source_status = json.loads(status_path.read_text(encoding="utf-8"))
-        source_run_id = str(source_status.get("latest_run_id") or "")
-        if (
-            source_status.get("trade_date") != date
-            or str(source_status.get("slot")) != slot
-            or source_status.get("fetch_ok") is not True
-            or source_status.get("status") not in {"READY", "READY_EMPTY"}
-            or not source_run_id
-        ):
-            raise ValueError("ZSXQ_SOURCE_STATUS_NOT_READY")
+    except OSError:
+        return fail("SOURCE_READ", "PDF_SOURCE_STATUS_UNREADABLE")
+    except (UnicodeError, ValueError):
+        return fail("SOURCE_READ", "PDF_SOURCE_STATUS_JSON_INVALID")
+    if not isinstance(source_status, dict):
+        return fail("SOURCE_READ", "PDF_SOURCE_STATUS_JSON_INVALID")
+    source_run_id = source_status.get("latest_run_id")
+    if (
+        source_status.get("trade_date") != date
+        or str(source_status.get("slot")) != slot
+        or not isinstance(source_run_id, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", source_run_id)
+    ):
+        return fail("SOURCE_BINDING", "PDF_SOURCE_STATUS_IDENTITY_MISMATCH")
+    if not pdf_hourly_source_admissible(source_status):
+        return fail("SOURCE_BINDING", "PDF_SOURCE_STATUS_NOT_ADMISSIBLE")
+    progress.update(source_run_id=source_run_id, source_status=source_status["status"])
+    try:
         pdf_result = self._run(
             "ops.run_zsxq_hourly_delta",
             [
@@ -40,52 +85,46 @@ def _zsxq_pdf_post_success(self, request, result):
             ],
             timeout_seconds=290,
         )
-        try:
-            payload = json.loads(str(pdf_result.get("stdout") or ""))
-        except (json.JSONDecodeError, TypeError):
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
-        result["pdf_ingestion"] = {
-            "schema_version": payload.get("schema_version", "v4.zsxq_pdf_batch_receipt.v1"),
-            "status": payload.get("status", "CANNOT_CONFIRM"),
-            "runner_status": pdf_result.get("status"),
-            "source_run_id": source_run_id,
-            "error_code": payload.get("error_code") or (payload.get("cannot_confirm") or [None])[0],
-            "processed_document_count": payload.get("processed_document_count", 0),
-            "queued_document_count": payload.get("pdf_reference_count", 0),
-            "done_total": payload.get("done_total", 0),
-            "partial_total": payload.get("partial_total", 0),
-            "failed_total": payload.get("failed_total", 0),
-            "pending_total": payload.get("pending_total", 0),
-            "time_budget_seconds": 180,
-            "max_documents": 0,
-            "mode": "ENQUEUE_ONLY_BACKGROUND_DRAIN",
-            "late_processing": True,
-            "pit_status": "NON_PIT_CURRENT_KNOWLEDGE_SUPPLEMENT",
-            "production_allowed": False,
-            "buy_gate_updated": False,
-            "orders_sent": False,
-        }
-    except Exception as error:
-        result["pdf_ingestion"] = {
-            "schema_version": "v4.zsxq_pdf_continuation.v1",
-            "status": "CANNOT_CONFIRM",
-            "error_code": f"PDF_POST_SUCCESS_FAILED:{type(error).__name__}",
-            "processed_document_count": 0,
-            "done_total": 0,
-            "partial_total": 0,
-            "failed_total": 0,
-            "pending_total": 0,
-            "time_budget_seconds": 180,
-            "max_documents": 0,
-            "mode": "ENQUEUE_ONLY_BACKGROUND_DRAIN",
-            "late_processing": True,
-            "pit_status": "NON_PIT_CURRENT_KNOWLEDGE_SUPPLEMENT",
-            "production_allowed": False,
-            "buy_gate_updated": False,
-            "orders_sent": False,
-        }
+    except OSError:
+        return fail("LAUNCH", "PDF_ENQUEUE_LAUNCH_FAILED")
+    except (TypeError, ValueError, RuntimeError):
+        return fail("LAUNCH", "PDF_ENQUEUE_LAUNCH_CONTRACT_INVALID")
+    if not isinstance(pdf_result, dict):
+        return fail("RECEIPT", "PDF_ENQUEUE_RECEIPT_INVALID")
+    progress["runner_status"] = pdf_result.get("status")
+    if progress["runner_status"] == "TIMEOUT":
+        return fail("ENQUEUE", "PDF_ENQUEUE_TIMEOUT")
+    try:
+        payload = json.loads(str(pdf_result.get("stdout") or ""))
+    except (ValueError, TypeError):
+        return fail("RECEIPT", "PDF_ENQUEUE_RECEIPT_INVALID")
+    if not isinstance(payload, dict):
+        return fail("RECEIPT", "PDF_ENQUEUE_RECEIPT_INVALID")
+    reasons = payload.get("cannot_confirm")
+    code = payload.get("error_code") or (reasons[0] if isinstance(reasons, list) and reasons else None)
+    if not code:
+        typed = re.fullmatch(r"ZsxqPdfError: ([A-Z0-9_]{1,80})", str(payload.get("reason") or ""))
+        code = typed.group(1) if typed else None
+    if progress["runner_status"] != "SUCCEEDED" or payload.get("status") == "CANNOT_CONFIRM":
+        if not isinstance(code, str) or not re.fullmatch(r"[A-Z0-9_]{1,80}", code):
+            code = "PDF_ENQUEUE_FAILED"
+        return fail("ENQUEUE", code)
+    if payload.get("status") not in ("READY", "READY_EMPTY", "PARTIAL", "PENDING", "FAILED"):
+        return fail("RECEIPT", "PDF_ENQUEUE_RECEIPT_INVALID")
+    progress.update(
+        schema_version=payload.get("schema_version") or progress["schema_version"],
+        status=payload.get("status", "CANNOT_CONFIRM"),
+        processed_document_count=payload.get("processed_document_count", 0),
+        queued_document_count=payload.get("pdf_reference_count", 0),
+        done_total=payload.get("done_total", 0),
+        partial_total=payload.get("partial_total", 0),
+        failed_total=payload.get("failed_total", 0),
+        pending_total=payload.get("pending_total", 0),
+        source_coverage=payload.get("source_coverage"),
+        engine_binding=payload.get("engine_binding"),
+        cannot_confirm=reasons if isinstance(reasons, list) else [],
+        deterministic_circuit_open_document_count=payload.get("deterministic_circuit_open_document_count", 0),
+    )
     return result
 
 

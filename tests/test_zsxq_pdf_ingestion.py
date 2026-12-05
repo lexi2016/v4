@@ -1055,6 +1055,112 @@ def test_download_size_mismatch_remains_retryable(tmp_path):
     assert final_run["engine_runs"][first["engine_identity"]]["attempts"] == 2
 
 
+def _bounded_033b_source(root, *, no_pdfs=False):
+    store = NativeDataStore(root)
+    source = f"external_sources/zsxq_hourly/{RUN_ID}"
+    status_path = f"research_module/runtime_outputs/zsxq_hourly/{DATE}/{SLOT}/v35_zsxq_hourly_status_{DATE}_{SLOT}.json"
+    fetch_path = f"{source}/zsxq_recent_topics_fetch_result.json"
+    recent_path = f"{source}/zsxq_recent_topics.json"
+    summary_path = f"{source}/zsxq_summary.json"
+    status, fetch, recent = (store._read(path) for path in (status_path, fetch_path, recent_path))
+    fetch["groups"] = [{"source_has_more": True, "reached_since": False, "error": None}]
+    recent["has_more"] = True
+    if no_pdfs:
+        for topic in recent["topics_brief"]:
+            topic["files"] = []
+    store._write(fetch_path, fetch)
+    store._write(recent_path, recent)
+    status.update(
+        status="PARTIAL",
+        cannot_confirm=["ZSXQ_PAGINATION_BOUNDED_HAS_MORE"],
+        topic_count=len(recent["topics_brief"]),
+        fetch_result_sha256=hashlib.sha256((root / fetch_path).read_bytes()).hexdigest(),
+        summary_sha256=hashlib.sha256((root / summary_path).read_bytes()).hexdigest(),
+    )
+    store._write(status_path, status)
+    return store, summary_path
+
+
+@pytest.mark.parametrize("no_pdfs, expected_count, expected_status", [
+    (False, 3, "PENDING"), (True, 0, "CANNOT_CONFIRM"),
+])
+def test_pdf_033b_bounded_pages_enqueue_known_documents_never_certify_empty(
+    tmp_path, monkeypatch, no_pdfs, expected_count, expected_status
+):
+    from infrastructure import zsxq_pdf_ingestion as pdf_module
+
+    root, _ = _fixture(tmp_path)
+    store, summary_path = _bounded_033b_source(root, no_pdfs=no_pdfs)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("enqueue-only invoked a provider or OCR callback")
+
+    monkeypatch.setattr(pdf_module, "_load_vision_module", forbidden)
+    monkeypatch.setattr(pdf_module, "_renderer_version", forbidden)
+    opts = dict(data_root=root, trade_date=DATE, slot=SLOT, source_run_id=RUN_ID,
+                enqueue_only=True, page_counter=forbidden, page_renderer=forbidden,
+                metadata_lookup=forbidden, url_lookup=forbidden, downloader=forbidden, ocr_page=forbidden)
+    result = process_pdf_batch(**opts)
+    assert result["status"] == expected_status
+    assert result["source_coverage"] == "BOUNDED_PARTIAL"
+    assert result["pdf_reference_count"] == expected_count and result["processed_this_batch"] == []
+    assert len(pending_pdf_tasks(root)) == expected_count
+    indexed = store._read(STATE_RELATIVE)
+    assert indexed["sources"][RUN_ID]["enumeration_complete"] is False
+    assert all(row["engine_binding_pending"] and not row["engine_runs"] for row in indexed["documents"].values())
+    projection = read_pdf_ingestion_projection(root, DATE)
+    assert "ZSXQ_PAGINATION_BOUNDED_HAS_MORE" in projection["cannot_confirm"]
+    assert projection["status"] != "READY_EMPTY"
+    store._write(summary_path, {**store._read(summary_path), "drift": True})
+    with pytest.raises(ZsxqPdfError, match="SOURCE_PARTIAL_ARTIFACT_HASH_MISMATCH"):
+        process_pdf_batch(**opts)
+
+
+def test_pdf_033b_deterministic_document_failure_persists_across_engines_and_allows_new_source(tmp_path):
+    root, files = _fixture(tmp_path)
+    first, _ = _process(root, files, downloader=lambda _url, _size: b"x" * len(PDF_BYTES))
+    assert first["processed_this_batch"][0]["error_code"] == "PDF_MAGIC_INVALID"
+    store = NativeDataStore(root)
+    index = store._read(STATE_RELATIVE)
+    doc_id, doc = next((k, r) for k, r in index["documents"].items() if r["source"]["file_id"] == FILE_ID)
+    assert doc["deterministic_failure"] == {
+        "source_sha256": index["sources"][RUN_ID]["source_signature"],
+        "document_id": doc_id,
+        "contract_version": "v4.zsxq_pdf_document_processing.v1",
+        "error_code": "PDF_MAGIC_INVALID",
+        "failure_stage": "DOCUMENT_DOWNLOAD",
+    }
+    assert FILE_ID not in {task["file_id"] for task in pending_pdf_tasks(root)}
+    called = []
+
+    def metadata(_, file_id):
+        called.append(file_id)
+        return files[file_id]
+
+    opts = dict(data_root=root, trade_date=DATE, slot=SLOT, source_run_id=RUN_ID,
+                file_id=FILE_ID, engine_info={**ENGINE, "vision_source_sha256": "c" * 64},
+                metadata_lookup=metadata, url_lookup=lambda *_: "https://download.invalid/file",
+                downloader=lambda *_: PDF_BYTES, page_counter=lambda _: 1,
+                page_renderer=lambda _, n, out: _write_fake_page(out, n),
+                ocr_page=lambda _: {"status": "OCR_OK", "text": "fixture", "method": ENGINE["engine"]})
+    again = process_pdf_batch(**opts)
+    assert again["deterministic_circuit_open_document_count"] == 1
+    assert again["processed_this_batch"] == [] and called == []
+    assert len(store._read(STATE_RELATIVE)["documents"][doc_id]["engine_runs"]) == 1
+
+    new_id = RUN_ID + "_new"
+    status_path = f"research_module/runtime_outputs/zsxq_hourly/{DATE}/{SLOT}/v35_zsxq_hourly_status_{DATE}_{SLOT}.json"
+    status = store._read(status_path)
+    old_dir = status["paths"]["run_dir"]
+    new_dir = f"external_sources/zsxq_hourly/{new_id}"
+    for filename in ("zsxq_recent_topics_fetch_result.json", "zsxq_recent_topics.json", "zsxq_summary.json"):
+        store._write(f"{new_dir}/{filename}", store._read(f"{old_dir}/{filename}"))
+    store._write(status_path, {**status, "latest_run_id": new_id, "paths": {"run_dir": new_dir}})
+    advanced = process_pdf_batch(**{**opts, "source_run_id": new_id})
+    assert advanced["deterministic_circuit_open_document_count"] == 0 and called == [FILE_ID]
+    assert advanced["processed_this_batch"][0]["status"] == "READY"
+
+
 def test_queue_tick_advances_multiple_documents_across_bounded_calls(tmp_path, monkeypatch):
     root, files = _fixture(tmp_path)
     from infrastructure import zsxq_pdf_ingestion as pdf_module
