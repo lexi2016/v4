@@ -1,0 +1,56 @@
+{
+  "contract": "PK10_STATS_AGGREGATION_V1_0",
+  "scope": "ACT-125-R1 conditional research statistics",
+  "arms": {
+    "stage": "PK_TC_V1_STAGE",
+    "controls": ["BASE_UNIVERSE_EW", "BASE_ACT117_REF"]
+  },
+  "metrics": {
+    "primary": "HR_H5_40BP",
+    "aliases": {"HR": "HR_H5_40BP", "HR_PRIMARY": "HR_H5_40BP"},
+    "cost_stress": "HR_H5_60BP",
+    "auxiliary": "HR_EQ_H345_AUX",
+    "auxiliary_rule": "Arithmetic mean of H3, H4 and H5 hit rates at 40 bp, only when all three are assessed. Otherwise null.",
+    "net_unit": "basis_points",
+    "net_input": "Referee net return at 40 bp, converted to basis points. Net 40 equals gross return in basis points minus 40. Derive net 60 by subtracting the 20 bp incremental cost from net 40, without rounding before hit classification.",
+    "hit_rule": "Strictly positive net return after the applicable cost. Exactly zero is a miss."
+  },
+  "daily": {
+    "stage_original_attempted_seats": 5,
+    "seat_denominator": "Every original attempted seat, including known unfillable and unresolved. Missing stage seats must be explicit unresolved placeholders. Controls supply their full positive original attempted-seat list.",
+    "entry_ticket_statuses": ["FILLABLE_OPEN", "KNOWN_UNFILLABLE", "UNKNOWN_TICKET", "DATA_MISSING"],
+    "fillable_horizon_statuses": ["MATURE_EXECUTABLE", "UNKNOWN_TICKET", "DATA_MISSING", "NOT_MATURED"],
+    "known_unfillable": "Counts as a miss for every horizon and contributes null net return.",
+    "unresolved": "Any UNKNOWN_TICKET, DATA_MISSING or NOT_MATURED makes that horizon/day hit rate null at either cost. An absent horizon outcome for FILLABLE_OPEN is DATA_MISSING.",
+    "entry_window_unmatured": "When D+1 exceeds the cutoff and no entry ticket is issued, use pre_entry_outcome NOT_MATURED with null entry_ticket and no per-horizon payload. This original seat is NOT_MATURED with null net and unresolved hit status for H3, H4 and H5. It counts in the original seat denominator and contributes zero to the fillable and matured numerators.",
+    "fillable_rate": "Entry tickets with FILLABLE_OPEN divided by original attempted seats, including fillable seats whose horizon exit data are missing or immature.",
+    "matured_rate": "Seats with FILLABLE_OPEN and a MATURE_EXECUTABLE result for the specified horizon divided by original attempted seats.",
+    "mean_and_median_net_40bp_bps": "Only finite net returns of mature executable seats. Null if that set is empty. Descriptive on observed seats even if unresolved seats make the hit rate null."
+  },
+  "paired_sop": {
+    "primary": "Equal-weight mean of daily stage minus control HR_H5_40BP for each control. Use one common intersection of ordered exchange dates with assessed HR_H5_40BP for all three arms.",
+    "secondary": "Equal-weight mean of paired daily stage minus control H5 mean net 40 bp in basis points. For each control use dates in the common primary intersection where both H5 means exist. Report paired day count, common-primary day count and their ratio. Empty secondary sets have null spread and interval.",
+    "formal_primary_test_names": [
+      "PK_TC_V1_STAGE_vs_BASE_UNIVERSE_EW",
+      "PK_TC_V1_STAGE_vs_BASE_ACT117_REF"
+    ],
+    "calendar": "Use the caller's complete ordered exchange-date calendar in YYYY-MM-DD. Missing arm/day observations remain holes at their original positions.",
+    "block_length_exchange_dates": 20,
+    "tail": "Retain the final nonempty block at its original length. Give every block, including the tail and wholly unusable blocks, equal selection probability.",
+    "rng": "NumPy PCG64",
+    "seed": 20261205,
+    "resamples": 9999,
+    "resampling": "Draw the original number of blocks with replacement per attempt using the same block indices for both controls and both metrics. Copies of a block retain every valid daily spread and every hole. Recompute the mean over usable daily spread copies, weighting each copy equally.",
+    "zero_usable_draws": "Count and exclude draws with zero usable paired days from the CI and null test. If the observed comparison or all draws are empty, report null inferential results. Do not redraw.",
+    "ci": {"percentiles": [2.5, 97.5], "method": "linear"},
+    "primary_p_value": "Center each usable resampled mean by subtracting the observed mean. Two-sided raw p is (1 + count(abs(centered resampled mean) >= abs(observed mean))) / (1 + usable draws).",
+    "holm": {
+      "m": 2,
+      "familywise_alpha": 0.05,
+      "rejection_rule": "Reject a formal primary null at 95% familywise confidence when its Holm-adjusted p value is at most 0.05. A null adjusted p is unassessed.",
+      "scope": "Formal primary names only. Missing p values stay null and the family size remains two."
+    },
+    "annualized_cumulative_approximation_reference_only": true,
+    "annualized_cumulative_approximation_note": "Any annualized or cumulative approximation based on overlapping horizons is reference only. This contract computes neither and uses neither in inference."
+  }
+}
