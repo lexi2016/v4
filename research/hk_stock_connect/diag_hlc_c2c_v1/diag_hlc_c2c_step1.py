@@ -161,13 +161,17 @@ def response_records(day_root):
     return records
 
 
+def json_bytes(document):
+    return frozen.canonical(document)+b"\n"
+
+
 def publish_json(path, document):
-    """Exclusive immutable publish, with equal idempotent repeats."""
-    payload = frozen.canonical(document)+b"\n"
+    """Exclusive durable publish, with equal idempotent repeats and exact readback."""
+    payload = json_bytes(document)
     path.parent.mkdir(parents=True,exist_ok=True)
     if path.exists():
-        require(path.read_bytes()==payload, "immutable record would be overwritten")
-        return
+        require(not path.is_symlink() and path.read_bytes()==payload, "immutable record would be overwritten")
+        return frozen.digest(payload)
     fd,temporary = tempfile.mkstemp(prefix=".stage-",dir=path.parent)
     try:
         with os.fdopen(fd,"wb") as output:
@@ -175,27 +179,100 @@ def publish_json(path, document):
             output.flush()
             os.fsync(output.fileno())
         os.link(temporary,path)
+        directory = os.open(path.parent,os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        require(not path.is_symlink() and path.read_bytes()==payload,"immutable publication readback mismatch")
+        return frozen.digest(payload)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
 
+def pointer_document(record):
+    return {key:value for key,value in record.items() if key not in (
+        "sealed_at","partition","live_pointer_sha256")} | {"status":"PUBLICATION_POINTER"}
+
+
 def publish_live_final(path, record, day, clock):
-    fd, tmp = tempfile.mkstemp(prefix=".stage-final-",dir=path.parent)
-    try:
-        with os.fdopen(fd,"wb") as stream:
-            stream.write(frozen.canonical(record)+b"\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        if partition(day,clock()) is None:
-            return False
-        os.link(tmp,path)
-        linked_at = clock()
-        if partition(day,linked_at) is None:
-            path.unlink()
-            return False
-        return True
-    finally:
-        Path(tmp).unlink(missing_ok=True)
+    decision_at = frozen.parse_time(record["decision_at"])
+    require(record["status"]=="SEALED_DIAGNOSTIC" and record["date"]==day.isoformat(),
+            "invalid live final decision")
+    if partition(day,clock()) is None:
+        return None
+    pointer = path.with_name("live_final_pointer.json")
+    pointer_sha = publish_json(pointer,pointer_document(record))
+    if partition(day,clock()) is None:
+        return None
+    candidate = record | {"status":"PUBLICATION_PENDING","sealed_at":None,"partition":None,
+                          "live_pointer_sha256":pointer_sha}
+    final_sha = publish_json(path,candidate)
+    sealed_at = clock()
+    phase = partition(day,sealed_at)
+    if phase is None:
+        return None
+    require(decision_at <= sealed_at,"publication clock reversed")
+    # Only the post-final, post-fsync readback clock certifies the immutable
+    # pending payload. The proof is an observation of an earlier publication.
+    publish_json(path.with_name("live_final_ack.json"),
+                 {"date":day.isoformat(),"final_sha256":final_sha,"live_pointer_sha256":pointer_sha,
+                  "sealed_at":sealed_at.isoformat(),"partition":phase})
+    return read_final(path.parents[2],day)
+
+
+def read_live_attempt(day_root, directory, day):
+    path = directory/"final.json"
+    ack = directory/"live_final_ack.json"
+    pointer_path = directory/"live_final_pointer.json"
+    require(not any(evidence.is_symlink() for evidence in (directory,path,ack,pointer_path)),
+            "unsafe final publication evidence path")
+    if not ack.is_file():
+        return None
+    body = path.read_bytes()
+    candidate = frozen.no_duplicate_json(body)
+    proof_raw = ack.read_bytes()
+    proof = frozen.no_duplicate_json(proof_raw)
+    pointer = pointer_path.read_bytes()
+    actual = frozen.parse_time(proof["sealed_at"])
+    decided = frozen.parse_time(candidate["decision_at"])
+    phase = partition(day,actual)
+    require(candidate["schema"]==SCHEMA and candidate["date"]==proof["date"]==day.isoformat()
+            and candidate["status"]=="PUBLICATION_PENDING" and candidate["attempt_id"]==directory.name
+            and json_bytes(candidate)==body and json_bytes(proof)==proof_raw
+            and candidate["sealed_at"] is None and candidate["partition"] is None
+            and proof["final_sha256"]==frozen.digest(body)
+            and proof["live_pointer_sha256"]==candidate["live_pointer_sha256"]==frozen.digest(pointer)
+            and pointer==json_bytes(pointer_document(candidate))
+            and decided<=actual and phase is not None and proof["partition"]==phase,
+            "invalid final publication readback witness")
+    record = candidate | {"status":"SEALED_DIAGNOSTIC","sealed_at":proof["sealed_at"],"partition":phase}
+    open_snapshot(day_root,record)
+    return record
+
+
+def read_final(day_root, day):
+    attempts = day_root/"attempts"
+    deadline = day_root/"final.json"
+    require(not attempts.is_symlink() and not deadline.is_symlink(),"unsafe day final path")
+    accepted = []
+    if attempts.is_dir():
+        for directory in sorted(attempts.iterdir()):
+            if re.fullmatch(r"[0-9T._-]+",directory.name):
+                result = read_live_attempt(day_root,directory,day)
+                if result is not None:
+                    accepted.append(result)
+    require(len(accepted)<=1 and not (accepted and deadline.exists()),"conflicting verified daily publications")
+    if accepted:
+        return accepted[0]
+    if not deadline.is_file():
+        return None
+    body = deadline.read_bytes()
+    record = frozen.no_duplicate_json(body)
+    require(json_bytes(record)==body and record["schema"]==SCHEMA and record["date"]==day.isoformat()
+            and record["status"] in (PARTIAL,"SCHEDULER_MISSED") and record.get("sealed_at") is None,
+            "invalid deadline final")
+    return record
 
 
 def open_snapshot(day_root, final):
@@ -209,10 +286,17 @@ def open_snapshot(day_root, final):
     manifest = frozen.no_duplicate_json(blob)
     receipts = unload(location.parent/"attempt_commit.json")
     require(receipts["manifest_sha256"]==final["attempt_sha256"],"attempt commitment and final pointer differ")
+    require(manifest["date"]==final["date"] and manifest["role"]==final["role"],"attempt scope differs from final")
     if final["status"]=="SEALED_DIAGNOSTIC":
         day = dt.date.fromisoformat(final["date"])
-        require(partition(day,frozen.parse_time(final["sealed_at"])) is not None
-                and partition(day,frozen.parse_time(receipts["committed_at"])) is not None,
+        committed = frozen.parse_time(receipts["committed_at"])
+        rank = manifest["rank"]
+        require(final["role"]!="SIGNAL" or (
+                rank is not None and rank["funnel"]["counts"]["positive_class_certified"]>0),
+                "accepted signal has no positively certified ordinary class")
+        require(manifest["status"]=="OBSERVATION_CANDIDATE" and not manifest["errors"]
+                and partition(day,frozen.parse_time(final["sealed_at"])) is not None
+                and partition(day,committed) is not None and committed<=frozen.parse_time(final["decision_at"]),
                 "accepted diagnostic outside natural sealed partition")
     for field in ("rank","marks"):
         if manifest[field] is not None:
@@ -225,10 +309,8 @@ def final_states(state):
     output = {}
     for day in SESSIONS:
         root = state/"days"/day.isoformat()
-        final = root/"final.json"
-        if final.is_file():
-            decision = unload(final)
-            require(decision["date"]==day.isoformat(),"date partition modified")
+        decision = read_final(root,day)
+        if decision is not None:
             output[day] = decision,open_snapshot(root,decision)
     return output
 
@@ -236,15 +318,17 @@ def final_states(state):
 def final_document(day, role, classification, attempt_path=None, reason=None):
     return {"schema":SCHEMA,"date":day.isoformat(),"role":role,"status":classification,"reason":reason,
             "attempt_id":attempt_path.parent.name if attempt_path else None,
-            "attempt_sha256":frozen.digest(attempt_path.read_bytes()) if attempt_path else None,"guards":GUARDS}
+            "attempt_sha256":frozen.digest(attempt_path.read_bytes()) if attempt_path else None,
+            "decision_at":None,"sealed_at":None,"partition":None,"guards":GUARDS,
+            **({"rank":None} if classification!="SEALED_DIAGNOSTIC" else {})}
 
 
 def adjudicate(state, instant):
     for day in SESSIONS:
         day_root = state/"days"/day.isoformat()
-        final = day_root/"final.json"
-        if final.exists() or instant <= cutoff(day,ABSOLUTE):
+        if instant <= cutoff(day,ABSOLUTE) or read_final(day_root,day) is not None:
             continue
+        final = day_root/"final.json"
         role = "SIGNAL" if day in SIGNAL_DAYS else "PATH"
         prior = response_records(day_root)
         if not prior:
@@ -253,7 +337,8 @@ def adjudicate(state, instant):
                                                    reason="NO_IMMUTABLE_ATTEMPT_BY_DEADLINE"))
             continue
         eligible = [(path,record) for path,record in prior
-                    if record["attempt_commit"]["partition"] is not None and not (path/"late_final_refused.json").exists()]
+                    if record["attempt_commit"]["partition"] is not None and not (path/"late_final_refused.json").exists()
+                    and record["status"]!="OBSERVATION_CANDIDATE"]
         latest_path,latest = eligible[-1] if eligible else (None,None)
         publish_json(final,final_document(day,role,PARTIAL,
                                          latest_path/"manifest.json" if latest_path else None,
@@ -262,14 +347,17 @@ def adjudicate(state, instant):
 
 def stop_for_sources(finals):
     consecutive = []
-    for day in SIGNAL_DAYS:
+    for day in SESSIONS:
+        if day not in SIGNAL_DAYS and not active_tickers(finals,day):
+            consecutive.clear()
+            continue
         if day not in finals:
             break
         status = finals[day][0]["status"]
         if status == "SEALED_DIAGNOSTIC":
             consecutive.clear()
         else:
-            consecutive.append({"date":day.isoformat(),"status":status})
+            consecutive.append({"date":day.isoformat(),"role":finals[day][0]["role"],"status":status})
         if len(consecutive) == 2:
             return {"reason":"TWO_CONSECUTIVE_DAYS_WITHOUT_REQUIRED_SOURCE_CERTIFICATION","days":consecutive}
     return None
@@ -290,47 +378,76 @@ EX_HEADER = re.compile(rb'^\s*CODE\s+NAME OF STOCK\s+EX-ENTITLEMENT ITEM\s*$')
 EX_ROW = re.compile(rb'^\s*(\d{1,5})\s+(\S.*)$')
 
 
-def explicit_ex_entitlements(raw):
-    """Only positive original rows, below the dated quote's official other_info anchor."""
+EX_END = re.compile(rb"^\s*2\.\s+[A-Z][A-Z /&()'-]*\s*$")
+
+
+def ex_entitlement_table(raw):
+    """A full recognized table has a parsed body and a subsequent numbered section."""
     anchor = OTHER_INFO.search(raw)
     if not anchor:
-        return {}
+        return {},False
     lines = raw[anchor.end():anchor.end()+12_000].splitlines()
     first = next((i for i,line in enumerate(lines[:12])
                   if line.strip()==b"1. STOCKS EX-ENTITLEMENT TODAY"),None)
     if first is None:
-        return {}
+        return {},False
     heading = next((i for i in range(first+1,min(first+6,len(lines))) if EX_HEADER.fullmatch(lines[i])),None)
     if heading is None:
-        return {}
+        return {},False
     positives = {}
     current = None
+    explicit_zero = False
     start_line = raw.count(b"\n",0,anchor.end())+1
     for i,line in enumerate(lines[heading+1:],heading+1):
         if not line.strip():
-            if current is not None:
-                break
+            continue
+        if EX_END.fullmatch(line):
+            return positives,bool(positives) or explicit_zero
+        if line.strip()==b"NIL" and not positives and not explicit_zero:
+            explicit_zero = True
             continue
         record = EX_ROW.fullmatch(line)
-        if record:
+        if record and not explicit_zero:
             ticker = record[1].decode("ascii").zfill(5)
             current = {"source_line":start_line+i,"raw_lines":[line.decode("latin1")]}
             positives.setdefault(ticker,[]).append(current)
-        elif current is not None and line.startswith(b"        "):
+        elif current is not None and line.startswith(b"                      "):
             current["raw_lines"].append(line.decode("latin1"))
         else:
             break
-    return positives
+    return positives,False
 
 
-def marks_for(quotes, positives=None):
+def explicit_ex_entitlements(raw):
+    return ex_entitlement_table(raw)[0]
+
+
+def marks_for(quotes, positives=None, ex_evidence=None, news=None):
     observed = positives or {}
-    return {ticker:{"quote_status":row["quote_status"],"currency":row.get("currency"),"close":row.get("closing"),
-                    "high":row.get("high"),"PRV_CLO_displayed":row.get("previous_close"),
-                    "official_ex_flag":True if ticker in observed else None,"ex_source_rows":observed.get(ticker),
-                    "ex_flag_reason":"EXPLICIT_OTHER_INFO_ROW" if ticker in observed else "NO_CERTIFIED_POSITIVE_EX_FLAG",
-                    "action_status":"CONFIRMED_EX_ENTITLEMENT" if ticker in observed else "CANNOT_CONFIRM_ACTION_CARRY_IN"}
-            for ticker,row in quotes.items()}
+    ex_proof, news_proof = ex_evidence or {}, news or {}
+    joint = (ex_proof.get("complete") is True and news_proof.get("complete_exact_query_verified") is True
+             and ex_proof.get("date") == news_proof.get("date")
+             and isinstance(ex_proof.get("date"),str)
+             and frozen.looks_like_sha(ex_proof.get("raw_sha256"))
+             and frozen.looks_like_sha(news_proof.get("raw_sha256")))
+    hits = set(news_proof.get("all_reported_tickers",[]))
+    result = {}
+    for ticker,row in quotes.items():
+        affirmative = ticker in observed
+        verified = joint and not affirmative and ticker not in hits
+        status = ("CONFIRMED_EX_ENTITLEMENT" if affirmative else "VERIFIED_NO_ACTION" if verified
+                  else "CANNOT_CONFIRM_SAME_DAY_NEWS_HIT" if joint and ticker in hits
+                  else "CANNOT_CONFIRM_ACTION_CARRY_IN")
+        result[ticker] = {
+            "quote_status":row["quote_status"],"currency":row.get("currency"),"close":row.get("closing"),
+            "high":row.get("high"),"PRV_CLO_displayed":row.get("previous_close"),
+            "official_ex_flag":True if affirmative else False if verified else None,
+            "ex_source_rows":observed.get(ticker),"action_status":status,
+            "ex_flag_reason":"EXPLICIT_OTHER_INFO_ROW" if affirmative else
+                              "COMPLETE_DATE_SCOPED_NO_HIT" if verified else "NO_CERTIFIED_POSITIVE_EX_FLAG",
+            "action_evidence_date":ex_proof.get("date"),"pre_observation_carry_in":"CANNOT_CONFIRM",
+        }
+    return result
 
 
 def acquire_day(state, day, role, supporting_codes, guard, clock, fetch=sources.request_source):
@@ -396,7 +513,9 @@ def acquire_day(state, day, role, supporting_codes, guard, clock, fetch=sources.
             parsed = parser(raw,day,scoped)
             require(parsed["parser_version"]==frozen.PARSER_VERSION and parsed["asof"]==day.isoformat()
                     and parsed["raw_sha256"]==frozen.digest(raw),"raw quote scope or parser identity mismatch")
-            return {"parsed":parsed,"exact_ex_entitlement_rows":explicit_ex_entitlements(raw)}
+            ex_rows,complete = ex_entitlement_table(raw)
+            return {"parsed":parsed,"exact_ex_entitlement_rows":ex_rows,
+                    "ex_table":{"date":day.isoformat(),"raw_sha256":parsed["raw_sha256"],"complete":complete}}
 
         def quotes():
             for previous,record in reversed(earlier):
@@ -428,14 +547,14 @@ def acquire_day(state, day, role, supporting_codes, guard, clock, fetch=sources.
         def announcements():
             body = get("hkexnews_actions")
             seen = frozen.parse_time(acquisitions[-1]["first_seen_time"])
-            return sources.news_titles(body,day,seen)
+            return sources.news_titles(body,day,seen,acquisitions[-1])
 
         news = capture("hkexnews_actions",announcements)
         scores,marks = None,None
         missing_certified,missing_unknown,path_missing = [],[],[]
         if parsed:
             observed = {row["ticker"]:row for row in parsed["quotes"]}
-            marks = marks_for(observed,quote_result["exact_ex_entitlement_rows"])
+            marks = marks_for(observed,quote_result["exact_ex_entitlement_rows"],quote_result["ex_table"],news)
             path_missing = missing_certified_quotes(
                 dict.fromkeys(supporting_codes,frozen.AssetClass.ORDINARY_EQUITY.value),observed)
             if role=="PATH" and path_missing:
@@ -480,6 +599,7 @@ def acquire_day(state, day, role, supporting_codes, guard, clock, fetch=sources.
                                        "rank_funnel_scope":"SOURCE_COVERAGE_ONLY_IF_UNSEALED"},
                     "marks_sha256":frozen.digest(frozen.canonical(marks)) if prepare_in_time and marks is not None else None,
                     "official_actions_headlines":news if prepare_in_time else None,
+                    "official_ex_entitlement_table":quote_result["ex_table"] if quote_result and prepare_in_time else None,
                     "download_bytes":sum(r["response_bytes"] for r in acquisitions),
                     "path3_baseline_sha256":PIN,"path3_pre_post_15_identical":guard.hashes,"guards":GUARDS}
         file = stage/"manifest.json"
@@ -493,25 +613,19 @@ def acquire_day(state, day, role, supporting_codes, guard, clock, fetch=sources.
         publish_json(destination/"attempt_commit.json",
                      {"date":day.isoformat(),"committed_at":committed.isoformat(),"partition":attempt_partition,
                       "manifest_sha256":frozen.digest(published.read_bytes())})
-        checked = clock()
-        acceptance = partition(day,checked) if candidate and attempt_partition else None
-        if acceptance is not None:
-            final_receipt = final_document(day,role,"SEALED_DIAGNOSTIC",published)
-            final_receipt.update(sealed_at=checked.isoformat(),partition=acceptance)
-            # The attempt files and their commitment are already published. Build and fsync
-            # the final pointer, then require the actual pre-link time to remain on date.
-            if publish_live_final(day_root/"final.json",final_receipt,day,clock):
-                manifest.update(status="SEALED_DIAGNOSTIC",sealed_at=checked.isoformat(),partition=acceptance)
-            else:
-                publish_json(destination/"late_final_refused.json",
-                             {"status":PARTIAL,"reason":"PHYSICAL_FINAL_PUBLICATION_AFTER_DEADLINE","observed_at":clock().isoformat()})
-                manifest.update(status=PARTIAL,rank=None)
-        else:
-            if candidate:
-                publish_json(destination/"late_final_refused.json",
-                             {"status":PARTIAL,"reason":"FINAL_PUBLICATION_NOT_STARTED_BEFORE_DEADLINE",
-                              "observed_at":checked.isoformat()})
-            manifest.update(status=PARTIAL,rank=None)
+        decided = clock()
+        if candidate and attempt_partition and partition(day,decided) is not None:
+            proposed = final_document(day,role,"SEALED_DIAGNOSTIC",published) | {"decision_at":decided.isoformat()}
+            live = publish_live_final(destination/"final.json",proposed,day,clock)
+            if live is not None:
+                manifest.update(status=live["status"],decision_at=live["decision_at"],
+                                sealed_at=live["sealed_at"],partition=live["partition"])
+                return manifest
+        if candidate:
+            publish_json(destination/"late_final_refused.json",
+                         {"status":PARTIAL,"reason":"FINAL_PUBLICATION_NOT_VERIFIED_BEFORE_DEADLINE",
+                          "observed_at":clock().isoformat()})
+        manifest.update(status=PARTIAL,rank=None)
         return manifest
     finally:
         if stage.is_dir():
@@ -597,7 +711,8 @@ def tick(state, guard, clock=now_hk, acquire=acquire_day):
                 "error_source_ids":sorted(result["errors"]),"network_calls":len(result["acquisitions"]),
                 "N_TopK":None if result["rank"] is None else result["rank"]["N_TopK"],
                 "Q5_score":None if result["rank"] is None else result["rank"]["Q5_score"],
-                "stop":stop}
+                "sealed_at":result["sealed_at"],"stop":stop,
+                **({"rank":None} if result["rank"] is None else {})}
     finally:
         guard()
 

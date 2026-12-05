@@ -55,7 +55,7 @@ class NaturalGuard(unittest.TestCase):
     def test_failed_overwrite_and_late_pointer_are_rejected(self):
         with tempfile.TemporaryDirectory() as name:
             path=Path(name)/"final.json"
-            record={"sealed_at":hkt(D,23,58).isoformat()}
+            record=runner.final_document(D,"SIGNAL","SEALED_DIAGNOSTIC") | {"decision_at":hkt(D,23,58).isoformat()}
             late_check=iter([hkt(D,23,58),hkt(D,23,59,1)])
             self.assertFalse(runner.publish_live_final(path,record,D,lambda:next(late_check)))
             self.assertFalse(path.is_file())
@@ -198,9 +198,9 @@ class Observation(unittest.TestCase):
                      mock.patch.object(sources,"szse_page",return_value=((1,1,1),["00001"])), \
                      mock.patch.object(sources,"news_titles",return_value={"headline_rows":1}):
                     result=runner.acquire_day(state,D,"SIGNAL",set(),guard,lambda:hkt(D,19),fetch)
-                final=state/"days"/str(D)/"final.json"
-                day_root=final.parent
-                attempt=runner.response_records(day_root)[0][1]
+                day_root=state/"days"/str(D)
+                attempt_root,attempt=runner.response_records(day_root)[0]
+                final=attempt_root/"final.json"
                 self.assertIsNone(attempt["sealed_at"])
                 if missing:
                     self.assertEqual(result["status"],runner.PARTIAL)
@@ -210,7 +210,8 @@ class Observation(unittest.TestCase):
                 else:
                     self.assertEqual(result["rank"]["N_TopK"],0)
                     self.assertEqual(result["status"],"SEALED_DIAGNOSTIC")
-                    self.assertEqual(runner.unload(final)["sealed_at"],hkt(D,19).isoformat())
+                    self.assertEqual(runner.read_final(day_root,D)["sealed_at"],hkt(D,19).isoformat())
+                    self.assertIsNone(runner.unload(final)["sealed_at"])
 
     def test_late_retry_after_missing_rosters_reuses_prior_raw_exactly(self):
         with tempfile.TemporaryDirectory() as name:
@@ -237,8 +238,10 @@ class Returns(unittest.TestCase):
         marks={}
         for n,date in enumerate(CAL[1:7]):
             marks[date]={r["ticker"]:{"close":100+r["score"]*n,"high":105+r["score"]*n,
-                         "quote_status":"TRADED","currency":"HKD","action_status":"VERIFIED_NO_ACTION"}
+                         "quote_status":"TRADED","currency":"HKD","action_status":"VERIFIED_NO_ACTION",
+                         "action_evidence_date":str(date)}
                          for r in cohort}
+        marks[D]={r["ticker"]:{"action_status":"VERIFIED_NO_ACTION","action_evidence_date":str(D)} for r in cohort}
         for row in marks[CAL[1]].values():
             row["high"]=10000.
         frozen_cohort={"cohort":cohort,"top5":top}
@@ -264,7 +267,7 @@ class Returns(unittest.TestCase):
         exit_=CAL[6]
         days=CAL[1:7]
         marks={day:{"00001":{"close":8,"high":9,"currency":"HKD","quote_status":"TRADED",
-                            "action_status":"VERIFIED_NO_ACTION"}} for day in days[:-1]}
+                            "action_status":"VERIFIED_NO_ACTION","action_evidence_date":str(day)}} for day in days[:-1]}
         row=labels.label_path("00001",days,marks,set(days[:-1]))
         self.assertEqual((row["entry"],row["exit"],row["status"]),(str(entry),str(exit_),"IMMATURE"))
         closed=labels.label_path("00001",days,marks,set(days))
@@ -283,6 +286,214 @@ class Returns(unittest.TestCase):
         self.assertFalse(runner.study_exclusion_summary(scope,[make(3)]*5)["5"]["strictly_above_15pct_confirmed"])
         above=runner.study_exclusion_summary(scope,[make(4)]*5)["5"]
         self.assertTrue(above["strictly_above_15pct_confirmed"])
+
+
+class Step1R1Publication(unittest.TestCase):
+    def candidate(self, root, decision, name="2026-12-07T19-29-50.000000"):
+        attempt=root/"attempts"/name/"manifest.json"
+        rank={"funnel":{"counts":{"positive_class_certified":1}}}
+        manifest={"date":str(D),"role":"SIGNAL","status":"OBSERVATION_CANDIDATE","errors":{},"rank":rank,"marks":None,
+                  "rank_sha256":frozen.digest(frozen.canonical(rank))}
+        pin=runner.publish_json(attempt,manifest)
+        runner.publish_json(attempt.parent/"attempt_commit.json",
+                            {"manifest_sha256":pin,"committed_at":hkt(D,19,29,55).isoformat(),
+                             "partition":"BY_1930_HKT"})
+        return attempt.parent/"final.json",runner.final_document(D,"SIGNAL","SEALED_DIAGNOSTIC",attempt) | {
+            "decision_at":decision.isoformat()}
+
+    def test_actual_final_publication_crosses_preferred_cutoff_not_decision_or_aux_pointer(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name)
+            decision=hkt(D,19,29,58)
+            path,record=self.candidate(root,decision)
+            times=iter((decision,hkt(D,19,29,59),hkt(D,19,30,1)))
+            final=runner.publish_live_final(path,record,D,lambda:next(times))
+            self.assertEqual(final["sealed_at"],hkt(D,19,30,1).isoformat())
+            self.assertEqual(final["partition"],"LATE_WITHIN_2359_HKT")
+            self.assertEqual(final["decision_at"],decision.isoformat())
+            self.assertEqual(runner.unload(path)["status"],"PUBLICATION_PENDING")
+            self.assertEqual(runner.read_final(root,D),final)
+
+    def test_post_final_hard_cutoff_and_unconfirmed_pending_fail_closed(self):
+        with tempfile.TemporaryDirectory() as name:
+            state=Path(name)
+            root=state/"days"/str(D)
+            decision=hkt(D,23,58,58)
+            path,record=self.candidate(root,decision)
+            times=iter((decision,hkt(D,23,58,59),hkt(D,23,59,1)))
+            result=runner.publish_live_final(path,record,D,lambda:next(times))
+            self.assertIsNone(result)
+            self.assertIsNone(runner.read_final(root,D))
+            self.assertFalse((path.parent/"live_final_ack.json").exists())
+            runner.adjudicate(state,hkt(D,23,59,2))
+            final=runner.read_final(root,D)
+            self.assertEqual(final["status"],runner.PARTIAL)
+            self.assertIsNone(final["sealed_at"])
+            self.assertIsNone(final["attempt_id"])
+
+    def test_exact_hard_boundary_and_tampered_payload_rejected(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name)
+            decision=hkt(D,23,58,58)
+            path,record=self.candidate(root,decision)
+            times=iter((decision,hkt(D,23,58,59),hkt(D,23,59)))
+            result=runner.publish_live_final(path,record,D,lambda:next(times))
+            self.assertEqual(result["sealed_at"],hkt(D,23,59).isoformat())
+            mutated=runner.unload(path) | {"decision_at":hkt(D,23,58,57).isoformat()}
+            path.write_bytes(runner.json_bytes(mutated))
+            with self.assertRaisesRegex(ValueError,"readback witness"):
+                runner.read_final(root,D)
+
+    def test_orphaned_primary_candidate_does_not_obstruct_genuine_same_day_retry(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name)
+            first_path,first_record=self.candidate(root,hkt(D,19,29,58))
+            pointer_sha=runner.publish_json(first_path.with_name("live_final_pointer.json"),
+                                            runner.pointer_document(first_record))
+            pending=first_record | {"status":"PUBLICATION_PENDING","live_pointer_sha256":pointer_sha}
+            runner.publish_json(first_path,pending)
+            self.assertIsNone(runner.read_final(root,D))
+            second_path,second_record=self.candidate(root,hkt(D,23,42),"2026-12-07T23-42-00.000000")
+            result=runner.publish_live_final(second_path,second_record,D,lambda:hkt(D,23,42,1))
+            self.assertEqual(result["attempt_id"],second_path.parent.name)
+            self.assertEqual(result["sealed_at"],hkt(D,23,42,1).isoformat())
+            self.assertEqual(runner.unload(first_path),pending)
+
+    def test_tampered_bytes_at_atomic_publish_break_readback(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name)
+            decision=hkt(D,19,29,58)
+            path,record=self.candidate(root,decision)
+            real=runner.os.link
+            def corrupt(source,dest):
+                real(source,dest)
+                if dest==path:
+                    Path(dest).write_bytes(b'{}')
+            with mock.patch.object(runner.os,"link",side_effect=corrupt), \
+                    self.assertRaisesRegex(ValueError,"publication readback"):
+                runner.publish_live_final(path,record,D,lambda:decision)
+            self.assertFalse((path.parent/"live_final_ack.json").exists())
+
+
+class Step1R1Consecutive(unittest.TestCase):
+    def state(self, signal_status):
+        return {day:(runner.final_document(day,"SIGNAL",status),
+                     {"rank":{"cohort":[{"ticker":"00001","score":0.0}]}} if status=="SEALED_DIAGNOSTIC" else None)
+                for day,status in zip(runner.SIGNAL_DAYS,signal_status,strict=True)}
+
+    def test_signal_path_crossing_and_two_path_failures(self):
+        ok="SEALED_DIAGNOSTIC"
+        for tail,want in ((runner.PARTIAL,("SIGNAL","PATH")),(ok,("PATH","PATH"))):
+            with self.subTest(tail=tail):
+                states=self.state([ok]*4+[tail])
+                d1,d2=CAL[5:7]
+                states[d1]=(runner.final_document(d1,"PATH",runner.PARTIAL),None)
+                if tail==ok:
+                    self.assertIsNone(runner.stop_for_sources(states))
+                states[d2]=(runner.final_document(d2,"PATH","SCHEDULER_MISSED"),None)
+                stop=runner.stop_for_sources(states)
+                self.assertEqual(tuple(row["role"] for row in stop["days"]),want)
+
+    def test_nonrequired_path_does_not_create_a_second_failure(self):
+        ok="SEALED_DIAGNOSTIC"
+        states=self.state([ok]*4+[runner.PARTIAL])
+        for _,attempt in states.values():
+            if attempt:
+                attempt["rank"]["cohort"]=[]
+        d1=CAL[5]
+        states[d1]=(runner.final_document(d1,"PATH",runner.PARTIAL),None)
+        self.assertIsNone(runner.stop_for_sources(states))
+
+
+class Step1R1Actions(unittest.TestCase):
+    def quote_evidence(self, full=True):
+        raw=(FIXTURES/"hkex_ex_entitlement_20261204_excerpt.txt").read_bytes()
+        self.assertEqual(frozen.digest(raw),"febda8879e89f7047ee6dd076af4c1a4cea450c2e9022db6195084ccc0d1d630")
+        if full:
+            raw+=b"2. OTHER DAILY INFORMATION\n"
+        records,complete=runner.ex_entitlement_table(raw)
+        return records,{"date":str(D),"complete":complete,"raw_sha256":frozen.digest(raw)}
+
+    def report(self, extra=None, receipt_fields=None, row_fields=None):
+        row={"DATE_TIME":"07/12/2026 19:07","TITLE":"Board meeting","STOCK_CODE":"00001, 00002",
+             "FILE_LINK":"/listedco/listconews/sehk/notice.pdf"} | (row_fields or {})
+        doc={"pageNo":1,"pageCount":1,"recordCount":1,"result":[row]} | (extra or {})
+        body=frozen.canonical(doc)
+        first=hkt(D,19,8)
+        receipt={"status":200,"error":None,"source_id":"hkexnews_actions","page":1,"first_seen_time":first.isoformat(),
+                 "url":sources.authorities(D)["hkexnews_actions"],"raw_sha256":frozen.digest(body),
+                 "response_bytes":len(body)} | (receipt_fields or {})
+        return sources.news_titles(body,D,first,receipt)
+
+    def test_joint_date_proof_zero_all_headline_hits_and_positive_ex_override(self):
+        observed,proof=self.quote_evidence()
+        self.assertTrue(proof["complete"])
+        news=self.report()
+        self.assertTrue(news["complete_exact_query_verified"])
+        self.assertEqual(news["possibly_relevant_same_day_headlines"],[])
+        codes=("00001","00002","00003","01308")
+        result=runner.marks_for({code:quote(code) for code in codes},observed,proof,news)
+        self.assertEqual(result["00001"]["action_status"],"CANNOT_CONFIRM_SAME_DAY_NEWS_HIT")
+        self.assertEqual(result["00002"]["action_status"],"CANNOT_CONFIRM_SAME_DAY_NEWS_HIT")
+        self.assertEqual(result["00003"]["action_status"],"VERIFIED_NO_ACTION")
+        self.assertEqual(result["00003"]["pre_observation_carry_in"],"CANNOT_CONFIRM")
+        self.assertEqual(result["01308"]["action_status"],"CONFIRMED_EX_ENTITLEMENT")
+
+    def test_unsupported_truncated_tampered_or_undated_sources_cannot_certify_no_action(self):
+        observed,proof=self.quote_evidence()
+        missing=runner.marks_for({"00003":quote("00003")},observed,self.quote_evidence(False)[1],self.report())
+        self.assertNotEqual(missing["00003"]["action_status"],"VERIFIED_NO_ACTION")
+        news_cases=(
+            self.report(extra={"pageCount":2}), self.report(extra={"totalCount":2}),
+            self.report(extra={"pageNo":None}), self.report(extra={"hasMore":"true"}),
+            self.report(receipt_fields={"status":206}), self.report(receipt_fields={"raw_sha256":"0"*64}),
+            self.report(receipt_fields={"url":"https://www1.hkexnews.hk/search/titleSearchServlet.do"}),
+            self.report(row_fields={"STOCK_CODE":"00001 and unknown"}),
+            self.report() | {"date":str(DEC4)},
+        )
+        for case in news_cases:
+            with self.subTest(case=case):
+                row=runner.marks_for({"00003":quote("00003")},observed,proof,case)["00003"]
+                self.assertNotEqual(row["action_status"],"VERIFIED_NO_ACTION")
+                self.assertIsNone(row["official_ex_flag"])
+
+    def test_actions_are_required_on_signal_and_entry_without_moving_price_denominators(self):
+        marks={d:{"00001":{"close":8,"high":9,"currency":"HKD","quote_status":"TRADED",
+                           "action_status":"VERIFIED_NO_ACTION","action_evidence_date":str(d)}} for d in CAL[:4]}
+        names={"cohort":[{"ticker":"00001","score":0.2}],"top5":["00001"]}
+        result=labels.settle(D,CAL,names,marks,set(marks))["H"]["2"]["paths"]["00001"]
+        self.assertEqual((result["entry"],result["exit"],result["raw_pct"]),(str(CAL[1]),str(CAL[3]),0))
+        for day in (D,CAL[1]):
+            changed={d:dict(value) for d,value in marks.items()}
+            changed[day]["00001"]=changed[day]["00001"] | {"action_status":"CONFIRMED_EX_ENTITLEMENT"}
+            denied=labels.settle(D,CAL,names,changed,set(changed))["H"]["2"]["paths"]["00001"]
+            self.assertEqual(denied["excluded_union_causes"],["CORPORATE_ACTION"])
+            self.assertIsNone(denied["raw_pct"])
+
+    def test_legacy_unbound_no_action_is_not_date_verified(self):
+        day=CAL[1]
+        marks={d:{"00001":{"close":8,"high":9,"currency":"HKD","quote_status":"TRADED",
+                           "action_status":"VERIFIED_NO_ACTION","action_evidence_date":str(d)}} for d in CAL[:4]}
+        del marks[day]["00001"]["action_evidence_date"]
+        names={"cohort":[{"ticker":"00001","score":0.2}],"top5":["00001"]}
+        row=labels.settle(D,CAL,names,marks,set(marks))["H"]["2"]["paths"]["00001"]
+        self.assertEqual(row["excluded_union_causes"],["ACTION_COVERAGE_UNKNOWN"])
+        self.assertIsNone(row["net_pct"])
+
+    def test_generic_dated_master_blocks_integrated_ranking_and_seal(self):
+        generic=sources.master_rows((FIXTURES/"hkex_lot_list").read_bytes(),D)
+        with tempfile.TemporaryDirectory() as name:
+            state=Path(name)
+            guard,fetch=Observation().setup()
+            with mock.patch.object(sources,"master_rows",return_value=generic), \
+                    mock.patch.object(sources,"sse_buyable",return_value={"00001":"股票"}), \
+                    mock.patch.object(sources,"szse_page",return_value=((1,1,1),["00001"])), \
+                    mock.patch.object(sources,"news_titles",return_value={"headline_rows":1}):
+                part=runner.acquire_day(state,D,"SIGNAL",set(),guard,lambda:hkt(D,19),fetch)
+            self.assertIn("positive_ordinary_equity",part["errors"])
+            self.assertIsNone(part["rank"])
+            self.assertIsNone(part["sealed_at"])
+            self.assertIsNone(runner.read_final(state/"days"/str(D),D))
 
 
 if __name__=="__main__":

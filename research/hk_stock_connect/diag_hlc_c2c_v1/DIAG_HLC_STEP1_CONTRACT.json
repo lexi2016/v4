@@ -1,5 +1,6 @@
 {
   "schema": "DIAG_HLC_C2C_V1_STEP1_NATURAL",
+  "revision": "Step1-R1",
   "investment_scope": "RESEARCH_ONLY",
   "strict_pit": true,
   "signal_dates_HKT": ["2026-12-07","2026-12-08","2026-12-09","2026-12-10","2026-12-11"],
@@ -9,6 +10,7 @@
   "first_request_window_HKT": ["16:30","23:59"],
   "preferred_seal_by_HKT": "19:30",
   "absolute_seal_by_HKT": "23:59",
+  "seal_evidence": "Attempt-local pending final.json is atomically published and file/directory-fsynced with exact byte readback before sampling sealed_at. The immutable live_final_ack.json binds final.json and live_final_pointer.json to that time and its actual partition. Readers require one valid witness; orphans cannot block a fresh attempt or be read as accepted.",
   "maximum_attempts_per_session": 2,
   "maximum_response_bytes_per_session": 45000000,
   "natural_source_availability": "Actual complete same-day first observation and subsequent validation. HTTP Date and Last-Modified do not certify exact publication time.",
@@ -17,7 +19,7 @@
     "positive_equity": "Requires explicit dated official ordinary-share classification. Equity Securities (Main Board) alone is unknown, including cases covering stapled securities. The official ProductType=1 specification is a taxonomy reference only.",
     "product_type_reference": "https://www.hkex.com.hk/-/media/HKEX-Market/Services/Market-Data-Services/Infrastructure/HKEX-Orion-Market-Data-Platform-Securities-Market-OMD-C/HKEX_OMDC_Binary_Interface_Specifications_v1%2C-d-%2C39a.pdf#page=25",
     "certified_quote_coverage": "Every positively classed ordinary instrument has an exact attributed traded quote or explicit suspension/zero-trade status before successful ranking. Valid under-floor rows may produce Q5=0.",
-    "company_action": "Exact HKEX other_info positive ex-entitlement rows only. HKEXnews titles and absence of positive flags do not certify full effective or carry-in coverage."
+    "company_action": "For each date, explicit positive HKEX other_info ex-entitlement rows take precedence. A date-scoped VERIFIED_NO_ACTION needs a recognized complete exact dated ex table with no ticker hit and an HTTP-200 exact all-headline HKEXnews date query with raw SHA, complete single-page counts and parsed codes for every row and no ticker hit. Pre-observation carry-in stays CANNOT_CONFIRM."
   },
   "rank": {
     "step0_rule_unchanged": true,
@@ -34,11 +36,11 @@
     "market": "equal-weight complete frozen D hard pool, no reweight",
     "MFE_upper_bound": "highest verified raw high strictly after entry close through exit; include zero at entry",
     "RankIC": "daily Spearman on observed paired hard-pool support; null on insufficient or flat support",
-    "exclusions": "confirmed effective action or suspension and missing/cannot-confirm required path data; one count per ticker/signal/horizon regardless of multiple causes",
+    "exclusions": "confirmed effective action or suspension and missing/cannot-confirm required path data; dated action eligibility covers signal date through exit, while the return price remains T+1 close to T+1+H close; one count per ticker/signal/horizon regardless of multiple causes",
     "partial_identification": "Lee and Manski bounds are CANNOT_CONFIRM without separately certified identification and outcome support"
   },
   "stop": {
-    "source": "two consecutive signal dates fail required source or class/quote certification by deadline, including distinct missed callbacks",
+    "source": "two consecutive verified Connect sessions with required source or quote/qualification failures, across SIGNAL and active required PATH sessions, including distinct missed callbacks; an irrelevant PATH session does not count",
     "exclusion": "once five signal-date statuses are final, stop if aggregate H5 excluded union / frozen cohort denominator strictly exceeds 15%; observed subset ratio is provisional before that",
     "after_stop": "no subsequent acquisition or evaluation; only report already materialized evidence"
   },

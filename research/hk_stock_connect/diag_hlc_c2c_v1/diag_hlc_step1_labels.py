@@ -35,12 +35,25 @@ def score_ic(scores, label_net):
             "paired_N":len(paired),"status":"OBSERVED_PAIRED_SUPPORT"}
 
 
-def label_path(ticker, days, day_marks, closed_days):
-    """days[0] is entry close. Effective actions on later dates contaminate the path."""
+def label_path(ticker, days, day_marks, closed_days, signal_day=None):
+    """Prices run from entry close; dated action eligibility runs from signal through exit."""
     causes = set()
     observed = []
     unresolved = False
-    for index,day in enumerate(days):
+    action_days = ([signal_day] if signal_day is not None else [])+list(days)
+    for day in action_days:
+        row = day_marks.get(day,{}).get(ticker)
+        if row is not None and row.get("action_status") in CORP_FLAGS:
+            causes.add("CORPORATE_ACTION")
+        elif row is None and day != signal_day:
+            continue  # The missing path quote below represents this absent mark.
+        elif (row is None or row.get("action_status") != "VERIFIED_NO_ACTION"
+              or row.get("action_evidence_date") != day.isoformat()):
+            if day in closed_days:
+                causes.add("ACTION_COVERAGE_UNKNOWN")
+            else:
+                unresolved = True
+    for day in days:
         row = day_marks.get(day,{}).get(ticker)
         if row is None:
             observed.append(None)
@@ -56,13 +69,6 @@ def label_path(ticker, days, day_marks, closed_days):
         elif quote != "TRADED" or row.get("currency") != "HKD" or not (
                 finite(row.get("close")) and finite(row.get("high")) and 0<row["close"]<=row["high"]):
             causes.add("MISSING_QUOTE")
-        if index and row.get("action_status") in CORP_FLAGS:
-            causes.add("CORPORATE_ACTION")
-        elif index and row.get("action_status") != "VERIFIED_NO_ACTION":
-            if day in closed_days:
-                causes.add("ACTION_COVERAGE_UNKNOWN")
-            else:
-                unresolved = True
     result = {"entry":days[0].isoformat(),"exit":days[-1].isoformat(),
               "status":"EXCLUDED" if causes else "IMMATURE" if unresolved else "MATURE",
               "excluded_union_causes":sorted(causes),"raw_pct":None,"net_pct":None,"MFE_upper_bound_pct":None}
@@ -94,7 +100,7 @@ def settle(signal_day, sessions, frozen, day_marks, closed_days):
     for h in HORIZONS:
         days = sessions[index+1:index+2+h]
         require(len(days)==h+1, "authorized Connect calendar does not cover the horizon")
-        paths = {ticker:label_path(ticker,days,day_marks,closed_days) for ticker in scores}
+        paths = {ticker:label_path(ticker,days,day_marks,closed_days,signal_day) for ticker in scores}
         net = {ticker:row["net_pct"] for ticker,row in paths.items() if row["status"]=="MATURE"}
         raw = {ticker:paths[ticker]["raw_pct"] for ticker in net}
         selection_valid = len(top5)==TOP_K and set(top5)<=net.keys()

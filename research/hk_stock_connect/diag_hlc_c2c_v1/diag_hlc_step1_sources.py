@@ -13,7 +13,7 @@ import urllib.request
 import zipfile
 from dataclasses import dataclass
 
-from diag_hlc_c2c_v1 import AssetClass, HK, code, no_duplicate_json, require
+from diag_hlc_c2c_v1 import AssetClass, HK, code, no_duplicate_json, parse_time, require
 
 HKEX = "https://www.hkex.com.hk"
 SSE = "https://query.sse.com.cn"
@@ -242,8 +242,16 @@ def master_rows(body, day):
         book.close()
 
 
-def news_titles(body, day, first_seen):
-    """Only parsed same-day headline signals. No verified no-action assertion."""
+def count_value(value):
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value,str) and value.isascii() and value.isdecimal():
+        return int(value)
+    return None
+
+
+def news_titles(body, day, first_seen, receipt=None):
+    """Parse dated headlines. Only a proven full exact query can prove a ticker's no-hit."""
     doc = no_duplicate_json(body)
     rows = doc["result"]
     if isinstance(rows,str):
@@ -252,8 +260,10 @@ def news_titles(body, day, first_seen):
     reported = doc.get("rowCount",doc.get("recordCount"))
     require(rows or reported is not None, "empty HKEXnews result has no completed count witness")
     if reported is not None:
-        require(str(reported) == str(len(rows)), "HKEXnews reported count does not match")
+        require(count_value(reported)==len(rows), "HKEXnews reported count does not match")
     events = []
+    all_hits = set()
+    complete_tickers = True
     for row in rows:
         date_time = row["DATE_TIME"]
         event = None
@@ -268,9 +278,35 @@ def news_titles(body, day, first_seen):
         title = row["TITLE"]
         link = row["FILE_LINK"]
         require(isinstance(title,str) and isinstance(link,str), "HKEXnews row fields invalid")
+        code_field = row.get("STOCK_CODE")
+        codes = re.split(r"[,;\s]+",code_field.strip()) if isinstance(code_field,str) else []
+        if not codes or not all(code(ticker) and ticker!="00000" for ticker in codes):
+            complete_tickers = False
+        else:
+            all_hits.update(codes)
         if ADJ_TITLE.search(title):
-            events.append({"title":title,"release_hkt":event.isoformat(),"stock_codes":str(row["STOCK_CODE"]),
+            events.append({"title":title,"release_hkt":event.isoformat(),"stock_codes":str(code_field),
                            "file_link":link})
-    return {"headline_rows":len(rows),"explicit_count_echoed":reported is not None,
+    raw_sha = hashlib.sha256(body).hexdigest()
+    received = receipt or {}
+    exact_request = (
+        received.get("status")==200 and received.get("error") is None and received.get("page")==1
+        and received.get("source_id")=="hkexnews_actions"
+        and received.get("url")==authorities(day)["hkexnews_actions"]
+        and received.get("raw_sha256")==raw_sha and received.get("response_bytes")==len(body)
+        and received.get("first_seen_time") is not None
+        and parse_time(received["first_seen_time"])==first_seen and first_seen.date()==day
+    )
+    counts = [count_value(doc[key]) for key in ("recordCount","totalCount","total") if key in doc]
+    total_verified = bool(counts) and all(value==len(rows) for value in counts)
+    more,success = doc.get("hasMore"),doc.get("success")
+    pages_verified = (count_value(doc.get("pageCount"))==1 and count_value(doc.get("pageNo"))==1
+                      and (more is None or more is False)
+                      and doc.get("error") in (None,"") and (success is None or success is True))
+    return {"date":day.isoformat(),"headline_rows":len(rows),"explicit_count_echoed":reported is not None,
+            "complete_exact_query_verified":bool(exact_request and total_verified and pages_verified and complete_tickers),
+            "query_url":authorities(day)["hkexnews_actions"],"raw_sha256":raw_sha,
+            "total_echo_verified":total_verified,"one_page_echo_verified":pages_verified,
+            "all_ticker_codes_parsed":complete_tickers,"all_reported_tickers":sorted(all_hits),
             "possibly_relevant_same_day_headlines":events,"carry_in_coverage":"CANNOT_CONFIRM",
             "verified_no_action_tickers":[]}
