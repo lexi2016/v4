@@ -112,11 +112,19 @@ def test_review_preserves_missing_fields_and_null_stage_status(inputs):
     assert hk["status"] == "CANNOT_CONFIRM" and hk["post_close_hk100"] == {"existing": True}
     rows = hk["model_selection_review"]["top20_attribution"]
     assert len(rows) == 20 and sum(row["model_0_2_hit"] for row in rows) == 10
+    assert hk["model_selection_review"]["row_counts"] == {"close_top20": 20}
     assert all(row["stage_union_hit"] is None and row["classification"] is None for row in rows)
     assert "stage_union" not in hk["model_selection_review"]
     assert "model_selection_review" not in before["market_reviews"]["HK"]
     assert output["same_source_replay"]["execution_mode"] == "READ_ONLY_ARCHIVE_REPLAY"
     assert set(output["same_source_replay"]["sources"]) == {"A.market_regime", "A.risk_tone", "HK.top20_attribution"}
+    native_counts = before["market_reviews"]["HK"]
+    native_counts["model_selection_review"] = {
+        "status": "CANNOT_CONFIRM", "row_counts": {"close_top20": 12, "stage_rows": None},
+    }
+    filled = replay.review(before)["market_reviews"]["HK"]["model_selection_review"]
+    assert filled["row_counts"] == {"close_top20": 12, "stage_rows": None}
+    assert len(filled["top20_attribution"]) == 20
 
 
 def test_exact_news_reuses_owner_binding_and_keeps_other_sources(inputs):

@@ -172,6 +172,11 @@ class SameSourceReplay:
         if rows:
             model = {**(model or {}), "status": "MODEL_REVIEW_PARTIAL_STAGE_EVIDENCE",
                      "attribution_evidence_status": "PARTIAL_RESEARCH_ONLY", "top20_attribution": rows}
+            counts = model.get("row_counts")
+            counts = counts if isinstance(counts, dict) else {}
+            close_count = counts.get("close_top20")
+            if type(close_count) is not int or not 0 <= close_count <= 20:
+                model["row_counts"] = {**counts, "close_top20": len(rows)}
             hk = {**hk, "model_selection_review": model}
             changed["HK.top20_attribution"] = self.hk_review
         if not changed:
