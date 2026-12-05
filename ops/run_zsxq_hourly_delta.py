@@ -10,11 +10,14 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import stat
 import struct
 import subprocess
+import sys
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from time import monotonic
 from typing import Any, Callable, Iterable, Mapping
@@ -24,6 +27,7 @@ from zoneinfo import ZoneInfo
 from infrastructure.data_store import NativeDataStore
 from infrastructure.isolated_package_loader import load_isolated_package_module
 from infrastructure.owned_path import resolve_owned_path
+from infrastructure.research_source_evidence import read_zsxq_slot_evidence
 from infrastructure.zsxq_pdf_ingestion import (
     process_next_pdf_task,
     process_pdf_batch,
@@ -57,6 +61,11 @@ SAFETY = {
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 Analyzer = Callable[[dict[str, Any], Path, Path], dict[str, Any]]
 _PROVIDER_TELEMETRY_SCHEMA = "v4.zsxq_owner_parent_telemetry.v1"
+_INCREMENTAL_SCHEMA = "v4.zsxq_hourly_incremental.v1"
+_HASH = re.compile(r"[0-9a-f]{64}")
+_STATUS_ROOT = "research_module/runtime_outputs/zsxq_hourly"
+_SLOTS = ("0830", *(f"{hour:02d}00" for hour in range(9, 24)))
+_SUMMARY_METADATA = {"ok", "action", "mode", "source_mode", "recent_fetch", *SAFETY}
 _MACHO_DYLIB_COMMANDS = {0xC, 0x18, 0x1F, 0x20, 0x23}
 
 
@@ -243,6 +252,25 @@ def _topic_key(group_id: str, row: Mapping[str, Any]) -> str:
     return f"{group_id}:sha256:{hashlib.sha256(body.encode('utf-8')).hexdigest()}"
 
 
+def _content_sha256(row: Mapping[str, Any]) -> str:
+    """Ignore refreshable engagement counts, not topic or attachment content."""
+    semantic = {key: value for key, value in row.items() if key != "counts"}
+    files = semantic.get("files")
+    if isinstance(files, list):
+        semantic["files"] = [
+            {key: value for key, value in item.items() if key != "download_count"}
+            if isinstance(item, Mapping) else item
+            for item in files
+        ]
+    return _digest_json(semantic)
+
+
+def _digest_json(value: Any) -> str:
+    return hashlib.sha256(json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")).hexdigest()
+
+
 def collect_paginated_topics(
     *,
     cli: Path,
@@ -253,6 +281,7 @@ def collect_paginated_topics(
     max_pages: int = 20,
     process_runner: Runner | None = None,
     provider_telemetry: dict[str, Any] | None = None,
+    group_since: Mapping[str, datetime] | None = None,
 ) -> dict[str, Any]:
     if as_of.tzinfo is None or since.tzinfo is None:
         raise ValueError("ZSXQ pagination boundaries must be timezone-aware")
@@ -266,15 +295,23 @@ def collect_paginated_topics(
         observation = provider_telemetry
     runner = _observed_cli_page if process_runner is None else process_runner
     collected: dict[str, dict[str, Any]] = {}
+    content_by_key: dict[str, str] = {}
     group_results: list[dict[str, Any]] = []
     bounded_has_more = False
     total_pages = 0
     for group_number, (group_id, group_name) in enumerate(groups, start=1):
+        lower = (group_since or {}).get(group_id, since)
+        if lower.tzinfo is None or lower < since or lower > as_of:
+            raise ValueError("ZSXQ group pagination boundary is invalid")
         cursor = ""
         pages = 0
         group_keys: set[str] = set()
         source_has_more = False
         reached_since = False
+        coverage_confirmed = False
+        provider_pages_valid = True
+        duplicate_contents = 0
+        updated_topics = 0
         while pages < page_cap:
             command = [
                 str(executable),
@@ -292,7 +329,7 @@ def collect_paginated_topics(
             pages += 1
             total_pages += 1
             page_times: list[tuple[datetime, str]] = []
-            before_count = len(group_keys)
+            before_count = len(group_keys) + updated_topics
             for raw in rows:
                 if not isinstance(raw, Mapping):
                     continue
@@ -304,27 +341,44 @@ def collect_paginated_topics(
                 page_times.append((created_at, raw_time))
                 if created_at > as_of:
                     continue
-                if created_at < since:
-                    reached_since = True
+                if created_at < lower:
                     continue
                 key = _topic_key(group_id, row)
-                if key in collected:
-                    continue
                 row["group"] = {"group_id": group_id, "name": group_name}
+                content = _content_sha256(row)
+                if previous := collected.get(key):
+                    if content_by_key[key] == content:
+                        duplicate_contents += 1
+                        continue
+                    modified_at = _parse_time(row.get("modify_time"))
+                    prior_modified_at = _parse_time(previous.get("modify_time")) or created_at
+                    if modified_at is None or not prior_modified_at < modified_at <= as_of:
+                        continue
+                    updated_topics += 1
                 collected[key] = row
+                content_by_key[key] = content
                 group_keys.add(key)
             source_has_more = bool(payload.get("has_more"))
-            if not rows or not source_has_more or reached_since:
+            ordered = all(a[0] >= b[0] for a, b in zip(page_times, page_times[1:]))
+            cursor_bound = _parse_time(cursor)
+            provider_pages_valid &= (type(payload.get("has_more")) is bool
+                                     and payload.get("success") is not False
+                                     and payload.get("ok") is not False
+                                     and len(page_times) == len(rows) and ordered
+                                     and (cursor_bound is None or not page_times or page_times[0][0] <= cursor_bound))
+            reached_since = bool(provider_pages_valid and page_times and page_times[-1][0] < lower)
+            if not source_has_more or reached_since:
+                coverage_confirmed = provider_pages_valid
                 break
             if not page_times:
                 break
             next_cursor = min(page_times, key=lambda item: item[0])[1]
             if not next_cursor or next_cursor == cursor:
                 break
-            if len(group_keys) == before_count and cursor:
+            if len(group_keys) + updated_topics == before_count and cursor:
                 break
             cursor = next_cursor
-        if source_has_more and not reached_since and pages >= page_cap:
+        if not coverage_confirmed:
             bounded_has_more = True
         group_results.append(
             {
@@ -334,15 +388,20 @@ def collect_paginated_topics(
                 "deduped_count": len(group_keys),
                 "source_has_more": source_has_more,
                 "reached_since": reached_since,
+                "coverage_confirmed": coverage_confirmed,
+                "source_since": lower.isoformat(),
+                "duplicate_content_rows": duplicate_contents,
+                "updated_topic_rows": updated_topics,
             }
         )
     topics = sorted(
-        collected.values(),
-        key=lambda row: str(row.get("create_time") or ""),
+        collected,
+        key=lambda key: str(collected[key].get("create_time") or ""),
         reverse=True,
     )
     return {
-        "topics": topics,
+        "topics": [collected[key] for key in topics],
+        "analysis_input_sha256": _digest_json([(key, content_by_key[key]) for key in topics]),
         "group_results": group_results,
         "page_count": total_pages,
         "bounded_has_more": bounded_has_more,
@@ -388,27 +447,129 @@ def _selector_environment(selector_panel: Path):
             os.environ[key] = previous
 
 
-def _previous_success_time(data_root: Path, trade_date: str, slot: str) -> datetime | None:
-    root = resolve_owned_path(
-        data_root, f"research_module/runtime_outputs/zsxq_hourly/{trade_date}"
-    )
+def _prior_slot_statuses(data_root: Path, trade_date: str, slot: str, as_of: datetime) -> list[dict[str, Any]]:
+    root = resolve_owned_path(data_root, f"{_STATUS_ROOT}/{trade_date}")
     if not root.is_dir():
-        return None
-    candidates: list[datetime] = []
-    for path in root.glob("*/v35_zsxq_*_status_*.json"):
+        return []
+    candidates = []
+    for path in sorted(root.glob("*/v35_zsxq_*_status_*.json"), reverse=True):
+        prior_slot = path.parent.name
+        if prior_slot not in _SLOTS or prior_slot >= slot:
+            continue
+        relative = f"{_STATUS_ROOT}/{trade_date}/{prior_slot}/v35_zsxq_hourly_status_{trade_date}_{prior_slot}.json"
         try:
+            if path != resolve_owned_path(data_root, relative):
+                continue
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
+        except (OSError, UnicodeError, ValueError):
             continue
-        raw_slot = str(payload.get("slot") or path.parent.name)
-        if not raw_slot.isdigit() or int(raw_slot) >= int(slot):
+        if (not isinstance(payload, dict) or payload.get("status_path") != relative
+                or payload.get("schema_version") != "v3_5.zsxq_hourly_delta.v1"
+                or payload.get("source") != "zsxq" or payload.get("trade_date") != trade_date
+                or payload.get("slot") != prior_slot or payload.get("fetch_ok") is not True
+                or any(payload.get(key) is not False for key in SAFETY)):
             continue
-        if payload.get("fetch_ok") is not True:
+        observed = _parse_time(payload.get("fetched_at"))
+        if observed is not None and observed <= as_of:
+            candidates.append(payload)
+    return candidates
+
+
+def _group_watermarks(
+    root: Path, prior: list[dict[str, Any]], groups: tuple[tuple[str, str], ...],
+    *, floor: datetime, as_of: datetime,
+) -> dict[str, datetime]:
+    remaining = dict(groups)
+    result = {}
+    for status in prior:
+        if not remaining:
+            break
+        boundary = _parse_time(status.get("source_cutoff"))
+        observed = _parse_time(status.get("fetched_at"))
+        expected = datetime.strptime(status["trade_date"] + status["slot"], "%Y%m%d%H%M").replace(
+            tzinfo=SHANGHAI, second=59
+        )
+        if boundary != expected or observed is None or not floor <= min(boundary, observed) <= as_of:
             continue
-        parsed = _parse_time(payload.get("fetched_at"))
-        if parsed is not None:
-            candidates.append(parsed)
-    return max(candidates) if candidates else None
+        incremental = status.get("incremental")
+        if isinstance(incremental, dict) and incremental.get("schema") == _INCREMENTAL_SCHEMA:
+            # New receipts pin the physical fetch bytes. No partial group may advance.
+            run_id = status.get("latest_run_id")
+            if not isinstance(run_id, str) or not re.fullmatch(
+                status["trade_date"] + "_" + status["slot"] + r"00_[0-9]{12}", run_id
+            ):
+                continue
+            try:
+                path = resolve_owned_path(root, f"external_sources/zsxq_hourly/{run_id}/zsxq_recent_topics_fetch_result.json")
+                raw = path.read_bytes()
+                if hashlib.sha256(raw).hexdigest() != incremental.get("fetch_sha256"):
+                    continue
+                receipt = json.loads(raw)
+            except (OSError, UnicodeError, ValueError):
+                continue
+            if (not isinstance(receipt, dict) or receipt.get("ok") is not True
+                    or receipt.get("success") is not True or receipt.get("page_count") != status.get("page_count")
+                    or any(receipt.get(key) is not False for key in SAFETY)):
+                continue
+            covered = {
+                (g.get("group_id"), g.get("group_name")) for g in (receipt.get("groups") or [])
+                if isinstance(g, dict) and g.get("coverage_confirmed") is True
+                and isinstance(g.get("group_id"), str) and isinstance(g.get("group_name"), str)
+            }
+        else:
+            # Bootstrap only from the existing verified, fully completed slot contract.
+            if status.get("status") not in {"READY", "READY_EMPTY"} or status.get("cannot_confirm"):
+                continue
+            evidence = read_zsxq_slot_evidence(root, status["trade_date"], status["slot"])
+            if evidence is None or evidence.status != status:
+                continue
+            covered = {
+                (g.get("group_id"), g.get("group_name")) for g in evidence.fetch_result.get("groups", [])
+                if isinstance(g, dict) and isinstance(g.get("group_id"), str) and isinstance(g.get("group_name"), str)
+                and (g.get("source_has_more") is False or g.get("reached_since") is True)
+            }
+        for group_id, group_name in covered:
+            if remaining.get(group_id) == group_name:
+                result[group_id] = min(boundary, observed)
+                del remaining[group_id]
+    return result
+
+
+def _analysis_context(selector_panel: Path, refetch_root: Path) -> str | None:
+    if refetch_root.resolve() != DEFAULT_REFETCH_ROOT:
+        return None
+    try:
+        source = refetch_root / "shared_research/v3_zsxq_adapter.py"
+        return _digest_json({
+            "schema": _INCREMENTAL_SCHEMA,
+            "analyzer_sha256": _file_hash(source),
+            "selector_sha256": _file_hash(selector_panel),
+            "pyarrow_version": version("pyarrow"),
+            "python": sys.version,
+        })
+    except (OSError, ValueError, PackageNotFoundError):
+        return None
+
+
+def _cached_analysis(
+    root: Path, prior: list[dict[str, Any]], *, content: str, context: str, count: int,
+) -> dict[str, Any] | None:
+    for status in prior:
+        cached = status.get("incremental")
+        if (not isinstance(cached, dict) or cached.get("schema") != _INCREMENTAL_SCHEMA
+                or cached.get("analysis_input_sha256") != content or cached.get("analysis_context_sha256") != context
+                or not _HASH.fullmatch(str(cached.get("summary_sha256") or ""))):
+            continue
+        evidence = read_zsxq_slot_evidence(root, status["trade_date"], status["slot"])
+        if (evidence is not None and evidence.status == status
+                and evidence.summary_sha256 == cached.get("summary_sha256")
+                and evidence.fetch_result_sha256 == cached.get("fetch_sha256")
+                and evidence.summary.get("raw_topic_count") == count
+                and isinstance(evidence.summary.get("stock_lookup_health"), dict)
+                and evidence.summary["stock_lookup_health"].get("ok") is True
+                and evidence.summary.get("stock_lookup_error") in {None, ""}):
+            return {key: value for key, value in evidence.summary.items() if key not in _SUMMARY_METADATA}
+    return None
 
 
 def materialize_zsxq_hourly_delta(
@@ -428,17 +589,18 @@ def materialize_zsxq_hourly_delta(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     datetime.strptime(trade_date, "%Y%m%d")
-    if slot != "0830" and slot not in tuple(f"{hour:02d}00" for hour in range(9, 24)):
+    if slot not in _SLOTS:
         raise ValueError("ZSXQ delta slot must be 0830 or 0900 through 2300")
-    status_relative = (
-        f"research_module/runtime_outputs/zsxq_hourly/{trade_date}/{slot}/"
-        f"v35_zsxq_hourly_status_{trade_date}_{slot}.json"
-    )
+    status_relative = f"{_STATUS_ROOT}/{trade_date}/{slot}/v35_zsxq_hourly_status_{trade_date}_{slot}.json"
     status_path = resolve_owned_path(data_root, status_relative)
-    if status_path.is_file():
-        existing = json.loads(status_path.read_text(encoding="utf-8"))
+    original_status = status_path.read_bytes() if status_path.is_file() else None
+    if original_status is not None:
+        existing = json.loads(original_status)
         if existing.get("fetch_ok") is True and existing.get("status") in {"READY", "READY_EMPTY"}:
-            return {**existing, "reused": True}
+            evidence = read_zsxq_slot_evidence(data_root, trade_date, slot)
+            if evidence is None:
+                raise ValueError("ZSXQ existing slot evidence is not verified")
+            return {**evidence.status, "reused": True}
     observed = now or datetime.now(SHANGHAI)
     if observed.tzinfo is None:
         observed = observed.replace(tzinfo=SHANGHAI)
@@ -448,8 +610,10 @@ def materialize_zsxq_hourly_delta(
         tzinfo=SHANGHAI, second=59
     )
     floor = as_of - timedelta(days=max(1, int(lookback_days)))
-    previous = _previous_success_time(Path(data_root), trade_date, slot)
-    since = max(floor, previous) if previous is not None else floor
+    groups = tuple(groups)
+    prior = _prior_slot_statuses(Path(data_root), trade_date, slot, as_of)
+    watermarks = _group_watermarks(Path(data_root), prior, groups, floor=floor, as_of=as_of)
+    since = min((watermarks.get(group_id, floor) for group_id, _ in groups), default=floor)
     run_id = observed.strftime(f"{trade_date}_{slot}00_%H%M%S%f")
     store = NativeDataStore(data_root)
     telemetry: dict[str, Any] = {}
@@ -457,7 +621,7 @@ def materialize_zsxq_hourly_delta(
     try:
         fetched = collect_paginated_topics(
             cli=Path(cli), groups=groups, as_of=as_of, since=since, page_limit=page_limit, max_pages=max_pages,
-            process_runner=process_runner, provider_telemetry=telemetry,
+            process_runner=process_runner, provider_telemetry=telemetry, group_since=watermarks,
         )
         phase = "ANALYZER"
         recent = {
@@ -466,7 +630,19 @@ def materialize_zsxq_hourly_delta(
             "has_more": bool(fetched["bounded_has_more"]),
             "topics_brief": fetched["topics"],
         }
-        summary = (analyzer or _default_analyzer)(recent, Path(selector_panel), Path(refetch_root))
+        context = _analysis_context(Path(selector_panel), Path(refetch_root)) if analyzer is None else None
+        content = fetched["analysis_input_sha256"] if context is not None else None
+        cached_summary = _cached_analysis(
+            Path(data_root), prior, content=content, context=context, count=len(fetched["topics"])
+        ) if context is not None else None
+        if context is not None and _analysis_context(Path(selector_panel), Path(refetch_root)) != context:
+            context, cached_summary = None, None
+        summary = cached_summary if cached_summary is not None else (
+            analyzer or _default_analyzer)(recent, Path(selector_panel), Path(refetch_root))
+        if context is not None and cached_summary is None and (
+            _analysis_context(Path(selector_panel), Path(refetch_root)) != context
+        ):
+            context = None
     except Exception as error:
         if telemetry:
             relative = f"external_sources/zsxq_hourly_attempts/{run_id}-{uuid4().hex}.json"
@@ -490,10 +666,10 @@ def materialize_zsxq_hourly_delta(
         "provider_parent_telemetry": telemetry,
         **SAFETY,
     }
-    NativeDataStore(data_root)._write(
+    store._write(
         f"{output_relative}/zsxq_recent_topics_fetch_result.json", fetch_result
     )
-    NativeDataStore(data_root)._write(
+    store._write(
         f"{output_relative}/zsxq_recent_topics.json", recent
     )
     summary_payload = {
@@ -505,7 +681,7 @@ def materialize_zsxq_hourly_delta(
         **summary,
         **SAFETY,
     }
-    NativeDataStore(data_root)._write(
+    store._write(
         f"{output_relative}/zsxq_summary.json", summary_payload
     )
     cannot_confirm = (
@@ -545,13 +721,31 @@ def materialize_zsxq_hourly_delta(
         "cannot_confirm": cannot_confirm,
         "status_path": status_relative,
         "reused": False,
+        "incremental": {
+            "schema": _INCREMENTAL_SCHEMA,
+            "fetch_sha256": _file_hash(output_dir / "zsxq_recent_topics_fetch_result.json"),
+            "summary_sha256": _file_hash(output_dir / "zsxq_summary.json"),
+            "analysis_input_sha256": content,
+            "analysis_context_sha256": context,
+            "analysis_reused": cached_summary is not None,
+            "analysis_topics_parsed": 0 if cached_summary is not None else len(fetched["topics"]),
+            "prior_group_watermarks": {group_id: mark.isoformat() for group_id, mark in watermarks.items()},
+        },
         **SAFETY,
     }
-    store._write(status_relative, payload)
-    store._write(
-        "research_module/runtime_outputs/zsxq_hourly/latest_zsxq_hourly_status.json",
-        payload,
-    )
+    latest = f"{_STATUS_ROOT}/latest_zsxq_hourly_status.json"
+    with store._io.kernel_lock(f"{_STATUS_ROOT}/.incremental-publication.lock"):
+        # Each slot receipt is the durable checkpoint. Publish it only after its owned bytes.
+        current_status = status_path.read_bytes() if status_path.is_file() else None
+        if current_status != original_status:
+            existing = read_zsxq_slot_evidence(data_root, trade_date, slot)
+            if existing is None:
+                raise ValueError("ZSXQ slot evidence changed during collection")
+            return {**existing.status, "reused": True}
+        store._write(status_relative, payload)
+        previous = store._read(latest) if resolve_owned_path(data_root, latest).is_file() else {}
+        if (trade_date, slot) >= (str(previous.get("trade_date", "")), str(previous.get("slot", ""))):
+            store._write(latest, payload)
     return payload
 
 
