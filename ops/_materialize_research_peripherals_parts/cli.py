@@ -1,6 +1,9 @@
 """ops.materialize_research_peripherals: cli (review candidate, not deployment)."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+
 from infrastructure.owned_io import LockAcquireTimeout, SafeRoot
 
 from ._namespace import read_global as _v4_global
@@ -115,100 +118,123 @@ def _main_body(_v4_scope, /, argv):
     args = _v4_global(_v4_scope, 'parse_args')(argv)
     if not args.owner_refresh:
         return _materialize_args(_v4_scope, args)
-    try:
-        with SafeRoot(args.data_root).kernel_lock(
-            "research/peripherals/.scheduled-refresh.lock", timeout=0.0,
-        ):
-            return _materialize_args(_v4_scope, args)
-    except LockAcquireTimeout:
-        print(_v4_global(_v4_scope, 'json').dumps({
-            "status": "PERIPHERAL_OWNER_REFRESH_ALREADY_RUNNING",
-            "trade_date": args.trade_date,
-            "production_allowed": False,
-            "buy_gate_updated": False,
-            "orders_sent": False,
-        }))
-        return 3
-
-
-def _materialize_args(_v4_scope, args):
-    outputs: list[dict[str, Any]] = []
-    selected_sources = (
-        ("external_finance", "ai_news")
-        if args.source == "both"
-        else (args.source,)
-    )
-    if args.reuse_existing:
-        store = _v4_global(_v4_scope, 'ResearchPeripheralStore')(args.data_root)
-        for source in selected_sources:
-            payload = store.read_exact(args.trade_date, source)
-            if _v4_global(_v4_scope, 'reuse_existing_payload')(payload):
-                outputs.append(
-                    {
-                        "payload": payload,
-                        "payload_path": f"research/peripherals/{args.trade_date}/{source}.json",
-                        "receipt_path": f"receipts/research/peripherals/{args.trade_date}/{source}.json",
-                        "reused": True,
-                    }
-                )
-        selected_sources = _v4_global(_v4_scope, 'tuple')(
-            source
-            for source in selected_sources
-            if not _v4_global(_v4_scope, 'any')(item["payload"]["source"] == source for item in outputs)
-        )
-    if args.translate_existing:
-        for source in selected_sources:
-            outputs.append(
-                _v4_global(_v4_scope, 'materialize_existing_translations')(
-                    data_root=args.data_root,
-                    trade_date=args.trade_date,
-                    source=source,
-                    timeout=args.timeout,
-                )
-            )
-    elif "external_finance" in selected_sources:
-        outputs.append(
-            _v4_global(_v4_scope, 'materialize_external_finance')(
-                data_root=args.data_root,
-                trade_date=args.trade_date,
-                lookback_days=args.lookback_days,
-                limit_per_feed=args.limit_per_feed,
-                max_items=args.max_items,
-                timeout=args.timeout,
-            )
-        )
-    if not args.translate_existing and "ai_news" in selected_sources:
-        outputs.append(
-            _v4_global(_v4_scope, 'materialize_ai_news')(
-                data_root=args.data_root,
-                trade_date=args.trade_date,
-                source_url=args.ai_url,
-                timeout=args.timeout,
-                limit=args.limit,
-            )
-        )
-    _v4_global(_v4_scope, 'print')(
-        _v4_global(_v4_scope, 'json').dumps(
-            {
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(SafeRoot(args.data_root).kernel_lock(
+                "research/peripherals/.scheduled-refresh.lock", timeout=0.0,
+            ))
+        except LockAcquireTimeout:
+            print(_v4_global(_v4_scope, 'json').dumps({
+                "status": "PERIPHERAL_OWNER_REFRESH_ALREADY_RUNNING",
                 "trade_date": args.trade_date,
-                "source": args.source,
-                "outputs": [
-                    {
-                        "source": item["payload"]["source"],
-                        "status": item["payload"]["status"],
-                        "item_count": item["payload"]["item_count"],
-                        "payload_path": item["payload_path"],
-                        "receipt_path": item["receipt_path"],
-                    }
-                    for item in outputs
-                ],
-            },
-            ensure_ascii=False,
+                "production_allowed": False,
+                "buy_gate_updated": False,
+                "orders_sent": False,
+            }))
+            return 3
+        return _materialize_owned_sources(_v4_scope, args)
+
+
+def _existing_source(scope, args, store, source):
+    payload = store.read_exact(args.trade_date, source)
+    if not _v4_global(scope, "reuse_existing_payload")(payload):
+        return None
+    return {
+        "payload": payload,
+        "payload_path": f"research/peripherals/{args.trade_date}/{source}.json",
+        "receipt_path": f"receipts/research/peripherals/{args.trade_date}/{source}.json",
+        "reused": True,
+    }
+
+
+def _fetch_source(scope, args, source):
+    if args.translate_existing:
+        return _v4_global(scope, "materialize_existing_translations")(
+            data_root=args.data_root, trade_date=args.trade_date, source=source, timeout=args.timeout,
         )
+    if source == "external_finance":
+        return _v4_global(scope, "materialize_external_finance")(
+            data_root=args.data_root,
+            trade_date=args.trade_date,
+            lookback_days=args.lookback_days,
+            limit_per_feed=args.limit_per_feed,
+            max_items=args.max_items,
+            timeout=args.timeout,
+        )
+    return _v4_global(scope, "materialize_ai_news")(
+        data_root=args.data_root,
+        trade_date=args.trade_date,
+        source_url=args.ai_url,
+        timeout=args.timeout,
+        limit=args.limit,
     )
-    safe_status = _v4_global(_v4_scope, 'all')(
+
+
+def _source_summary(item):
+    return {
+        "source": item["payload"]["source"],
+        "status": item["payload"]["status"],
+        "item_count": item["payload"]["item_count"],
+        "payload_path": item["payload_path"],
+        "receipt_path": item["receipt_path"],
+    }
+
+
+def _emit_source_summary(scope, args, outputs):
+    print(_v4_global(scope, "json").dumps({
+        "trade_date": args.trade_date,
+        "source": args.source,
+        "outputs": outputs,
+    }, ensure_ascii=False))
+
+
+def _source_ready(item):
+    return (
         item["payload"]["status"] in {"READY", "READY_EMPTY"}
         and "ZH_TRANSLATION_INCOMPLETE" not in item["payload"]["cannot_confirm"]
-        for item in outputs
     )
-    return 0 if safe_status else 2
+
+
+def _materialize_owned_sources(scope, args):
+    def run_source(source):
+        try:
+            store = _v4_global(scope, "ResearchPeripheralStore")(args.data_root)
+            item = _existing_source(scope, args, store, source)
+            if item is None:
+                item = _fetch_source(scope, args, source)
+            return _source_summary(item), _source_ready(item)
+        except (OSError, ValueError, _v4_global(scope, "TransportError")) as error:
+            return {
+                "source": source,
+                "status": "CANNOT_CONFIRM",
+                "item_count": 0,
+                "payload_path": None,
+                "receipt_path": None,
+                "failure_code": "PERIPHERAL_SOURCE_REFRESH_FAILED",
+                "error_type": type(error).__name__,
+            }, False
+
+    # Each source uses the original store transaction and can publish while
+    # its sibling is still fetching or enriching. Both share the owner lease.
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="research-peripheral-source") as executor:
+        results = list(executor.map(run_source, ("external_finance", "ai_news")))
+    _emit_source_summary(scope, args, [summary for summary, _ in results])
+    return 0 if all(ready for _, ready in results) else 2
+
+
+def _materialize_args(scope, args):
+    sources = ("external_finance", "ai_news") if args.source == "both" else (args.source,)
+    outputs = []
+    if args.reuse_existing:
+        store = _v4_global(scope, "ResearchPeripheralStore")(args.data_root)
+        pending = []
+        for source in sources:
+            item = _existing_source(scope, args, store, source)
+            if item is None:
+                pending.append(source)
+            else:
+                outputs.append(item)
+        sources = pending
+    outputs.extend(_fetch_source(scope, args, source) for source in sources)
+    _emit_source_summary(scope, args, [_source_summary(item) for item in outputs])
+    return 0 if all(_source_ready(item) for item in outputs) else 2

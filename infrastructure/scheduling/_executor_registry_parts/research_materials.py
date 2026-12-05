@@ -12,7 +12,9 @@ from ._namespace import read_global as _v4_global
 
 
 _PERIPHERAL_MODULE = "ops.materialize_research_peripherals"
-_PERIPHERAL_CHILD_TIMEOUT_SECONDS = 9
+# Keep discovery capped separately; successful sources still need time for the
+# existing URL resolver, translation and publication after discovery.
+_PERIPHERAL_CHILD_TIMEOUT_SECONDS = 60
 _PERIPHERAL_SOURCE_TIMEOUT_SECONDS = 2
 _PERIPHERAL_REFRESH_LOCK = Lock()
 _PERIPHERAL_REFRESH_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="research-peripheral-owner")
