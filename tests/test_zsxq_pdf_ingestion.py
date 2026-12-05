@@ -1197,6 +1197,27 @@ def test_pdf_033b_deterministic_document_failure_persists_across_engines_and_all
     assert advanced["processed_this_batch"][0]["status"] == "READY"
 
 
+def test_pdf_033b_contract_rollover_keeps_separate_permanent_engine_guard(tmp_path, monkeypatch):
+    from infrastructure import zsxq_pdf_ingestion as pdf_module
+
+    root, files = _fixture(tmp_path)
+    failed, _ = _process(root, files, downloader=lambda *_: b"x" * len(PDF_BYTES))
+    assert failed["processed_this_batch"][0]["error_code"] == "PDF_MAGIC_INVALID"
+    monkeypatch.setattr(pdf_module, "PDF_PROCESSING_CONTRACT_VERSION", "v4.zsxq_pdf_document_processing.v2")
+
+    same_engine, calls = _process(root, files)
+    assert same_engine["deterministic_circuit_open_document_count"] == 0
+    assert same_engine["processed_this_batch"] == [] and not any(calls.values())
+    assert FILE_ID not in {task["file_id"] for task in pending_pdf_tasks(root)}
+
+    monkeypatch.setitem(globals(), "ENGINE", {**ENGINE, "vision_source_sha256": "c" * 64})
+    next_engine, calls = _process(root, files)
+    assert next_engine["engine_identity"] != failed["engine_identity"]
+    assert next_engine["deterministic_circuit_open_document_count"] == 0
+    assert next_engine["processed_this_batch"][0]["status"] == "READY"
+    assert calls["metadata"] == calls["download"] == 1
+
+
 def test_queue_tick_advances_multiple_documents_across_bounded_calls(tmp_path, monkeypatch):
     root, files = _fixture(tmp_path)
     from infrastructure import zsxq_pdf_ingestion as pdf_module
