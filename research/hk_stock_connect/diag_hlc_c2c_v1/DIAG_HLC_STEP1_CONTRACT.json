@@ -1,0 +1,52 @@
+{
+  "schema": "DIAG_HLC_C2C_V1_STEP1_NATURAL",
+  "investment_scope": "RESEARCH_ONLY",
+  "strict_pit": true,
+  "signal_dates_HKT": ["2026-12-07","2026-12-08","2026-12-09","2026-12-10","2026-12-11"],
+  "connect_sessions_HKT": ["2026-12-07","2026-12-08","2026-12-09","2026-12-10","2026-12-11","2026-12-14","2026-12-15","2026-12-16","2026-12-17","2026-12-18","2026-12-21"],
+  "last_H5_dates_by_signal": ["2026-12-15","2026-12-16","2026-12-17","2026-12-18","2026-12-21"],
+  "connect_calendar_reference": "https://www.hkex.com.hk/-/media/HKEX-Market/Mutual-Market/Stock-Connect/Reference-Materials/Trading-Hour%2C-Trading-and-Settlement-Calendar/2026-Calendar_pdf_e.pdf",
+  "first_request_window_HKT": ["16:30","23:59"],
+  "preferred_seal_by_HKT": "19:30",
+  "absolute_seal_by_HKT": "23:59",
+  "maximum_attempts_per_session": 2,
+  "maximum_response_bytes_per_session": 45000000,
+  "natural_source_availability": "Actual complete same-day first observation and subsequent validation. HTTP Date and Last-Modified do not certify exact publication time.",
+  "sources": {
+    "rank_required": ["dated complete SSE BUY_SELL","dated complete SZSE BUY_SELL","exact dated HKEX instrument master","exact dated full-session HKEX quote and short sections","same-day HKEXnews title acquisition"],
+    "positive_equity": "Requires explicit dated official ordinary-share classification. Equity Securities (Main Board) alone is unknown, including cases covering stapled securities. The official ProductType=1 specification is a taxonomy reference only.",
+    "product_type_reference": "https://www.hkex.com.hk/-/media/HKEX-Market/Services/Market-Data-Services/Infrastructure/HKEX-Orion-Market-Data-Platform-Securities-Market-OMD-C/HKEX_OMDC_Binary_Interface_Specifications_v1%2C-d-%2C39a.pdf#page=25",
+    "certified_quote_coverage": "Every positively classed ordinary instrument has an exact attributed traded quote or explicit suspension/zero-trade status before successful ranking. Valid under-floor rows may produce Q5=0.",
+    "company_action": "Exact HKEX other_info positive ex-entitlement rows only. HKEXnews titles and absence of positive flags do not certify full effective or carry-in coverage."
+  },
+  "rank": {
+    "step0_rule_unchanged": true,
+    "N_TopK": "number of retained Top5 rows",
+    "Q5_score": "magnitude of fifth signed score only when five names exist; signed fifth retained in Top5",
+    "short_missing": "same frozen median and individual ticker flags"
+  },
+  "forward": {
+    "horizons": [2,3,5],
+    "entry": "T+1 verified close",
+    "exit": "T+1+H verified close",
+    "fixed_total_fee_reference_bp": 36.54,
+    "fee_scope": "apply once to each comparator's raw path return",
+    "market": "equal-weight complete frozen D hard pool, no reweight",
+    "MFE_upper_bound": "highest verified raw high strictly after entry close through exit; include zero at entry",
+    "RankIC": "daily Spearman on observed paired hard-pool support; null on insufficient or flat support",
+    "exclusions": "confirmed effective action or suspension and missing/cannot-confirm required path data; one count per ticker/signal/horizon regardless of multiple causes",
+    "partial_identification": "Lee and Manski bounds are CANNOT_CONFIRM without separately certified identification and outcome support"
+  },
+  "stop": {
+    "source": "two consecutive signal dates fail required source or class/quote certification by deadline, including distinct missed callbacks",
+    "exclusion": "once five signal-date statuses are final, stop if aggregate H5 excluded union / frozen cohort denominator strictly exceeds 15%; observed subset ratio is provisional before that",
+    "after_stop": "no subsequent acquisition or evaluation; only report already materialized evidence"
+  },
+  "path3": {"baseline_files":15,"baseline_manifest_sha256":"08f42d490986156cca18c9d4909f9b96cac3a8f1f6ae7f08dcdc916c0b2ba2e7","same_digest_set_before_and_after_every_request":true,"production_clock_unchanged":"16:30 HKT","T0":null,"formal_rows":0,"status":"HOLD_AND_FIX"},
+  "FIT": 0,
+  "P5.15": "0/0/0/0",
+  "V2.1": 0,
+  "SEALED_OOT_V2_TOUCH": 0,
+  "NO_GO": true,
+  "orders": 0
+}
