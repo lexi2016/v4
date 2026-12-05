@@ -706,6 +706,7 @@ def materialize_zsxq_hourly_delta(
         "effective_topic_count": int(summary.get("effective_topic_count") or 0),
         "page_count": int(fetched["page_count"]),
         "fetch_ok": True,
+        "recent_topics_sha256": _file_hash(output_dir / "zsxq_recent_topics.json"),
         "risk_boundary": "research-only official OAuth CLI; no push or trading",
         "write_policy": "read_only",
         "default_status": "RESEARCH_ONLY",

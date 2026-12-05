@@ -1075,6 +1075,7 @@ def _bounded_033b_source(root, *, no_pdfs=False):
         cannot_confirm=["ZSXQ_PAGINATION_BOUNDED_HAS_MORE"],
         topic_count=len(recent["topics_brief"]),
         fetch_result_sha256=hashlib.sha256((root / fetch_path).read_bytes()).hexdigest(),
+        recent_topics_sha256=hashlib.sha256((root / recent_path).read_bytes()).hexdigest(),
         summary_sha256=hashlib.sha256((root / summary_path).read_bytes()).hexdigest(),
     )
     store._write(status_path, status)
@@ -1114,6 +1115,41 @@ def test_pdf_033b_bounded_pages_enqueue_known_documents_never_certify_empty(
     store._write(summary_path, {**store._read(summary_path), "drift": True})
     with pytest.raises(ZsxqPdfError, match="SOURCE_PARTIAL_ARTIFACT_HASH_MISMATCH"):
         process_pdf_batch(**opts)
+
+
+@pytest.mark.parametrize("published_status", ["PARTIAL", "READY"])
+def test_pdf_033b_partial_attachment_bytes_must_match_the_publisher_pin(tmp_path, published_status):
+    root, _ = _fixture(tmp_path)
+    store, _ = _bounded_033b_source(root)
+    status_path = f"research_module/runtime_outputs/zsxq_hourly/{DATE}/{SLOT}/v35_zsxq_hourly_status_{DATE}_{SLOT}.json"
+    status = store._read(status_path)
+    status["status"] = published_status
+    if published_status == "READY":
+        status["incremental"] = {
+            "fetch_sha256": status.pop("fetch_result_sha256"),
+            "summary_sha256": status.pop("summary_sha256"),
+        }
+    declared = status.pop("recent_topics_sha256")
+    store._write(status_path, status)
+    opts = dict(data_root=root, trade_date=DATE, slot=SLOT, source_run_id=RUN_ID, enqueue_only=True)
+    with pytest.raises(ZsxqPdfError, match="SOURCE_RECENT_TOPICS_HASH_REQUIRED"):
+        process_pdf_batch(**opts)
+
+    status["recent_topics_sha256"] = declared
+    store._write(status_path, status)
+    source = root / f"external_sources/zsxq_hourly/{RUN_ID}/zsxq_recent_topics.json"
+    original = source.read_bytes()
+    tampered = original.replace(FILE_ID.encode(), (FILE_ID[:-1] + "9").encode(), 1)
+    assert tampered != original and len(tampered) == len(original)
+    source.write_bytes(tampered)
+    with pytest.raises(ZsxqPdfError, match="SOURCE_RECENT_TOPICS_HASH_MISMATCH"):
+        process_pdf_batch(**opts)
+    assert not (root / STATE_RELATIVE).exists()
+
+    source.write_bytes(original)
+    result = process_pdf_batch(**opts)
+    assert result["source_coverage"] == "BOUNDED_PARTIAL"
+    assert result["pdf_reference_count"] == 3
 
 
 def test_pdf_033b_deterministic_document_failure_persists_across_engines_and_allows_new_source(tmp_path):

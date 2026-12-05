@@ -158,15 +158,21 @@ def _store_io(store: NativeDataStore) -> Any:
     return io
 
 
+def _pdf_source_bounded(status: Mapping[str, Any]) -> bool:
+    gaps = status.get("cannot_confirm")
+    return status.get("status") == "PARTIAL" or (
+        isinstance(gaps, list) and BOUNDED_PAGINATION_REASON in gaps
+    )
+
+
 def pdf_hourly_source_admissible(status: Mapping[str, Any]) -> bool:
     if status.get("fetch_ok") is not True:
         return False
-    if status.get("status") in ("READY", "READY_EMPTY"):
-        return True
-    return (
-        status.get("status") == "PARTIAL"
-        and status.get("cannot_confirm") == [BOUNDED_PAGINATION_REASON]
-    )
+    if _pdf_source_bounded(status):
+        return status.get("status") in ("PARTIAL", "READY", "READY_EMPTY") and (
+            status.get("cannot_confirm") == [BOUNDED_PAGINATION_REASON]
+        )
+    return status.get("status") in ("READY", "READY_EMPTY")
 
 
 def _source_binding(
@@ -216,6 +222,11 @@ def _source_binding(
     fetch_result, fetch_hash = read_source_bytes(fetch_relative)
     recent, recent_hash = read_source_bytes(recent_relative)
     summary, summary_hash = read_source_bytes(summary_relative)
+    bounded = _pdf_source_bounded(status)
+    if bounded and "recent_topics_sha256" not in status:
+        raise ZsxqPdfError("SOURCE_RECENT_TOPICS_HASH_REQUIRED")
+    if "recent_topics_sha256" in status and status["recent_topics_sha256"] != recent_hash:
+        raise ZsxqPdfError("SOURCE_RECENT_TOPICS_HASH_MISMATCH")
     if fetch_result.get("success") is not True or recent.get("success") is not True:
         raise ZsxqPdfError("SOURCE_FETCH_NOT_READY")
     for payload in (fetch_result, summary):
@@ -223,10 +234,15 @@ def _source_binding(
             if payload.get(key) is not False:
                 raise ZsxqPdfError("SOURCE_SAFETY_BOUNDARY_MISSING")
 
-    if status["status"] == "PARTIAL":
+    if bounded:
         topics = recent.get("topics_brief")
         groups = fetch_result.get("groups")
-        if status.get("fetch_result_sha256") != fetch_hash or status.get("summary_sha256") != summary_hash:
+        incremental = status.get("incremental")
+        incremental = incremental if isinstance(incremental, dict) else {}
+        if (
+            status.get("fetch_result_sha256", incremental.get("fetch_sha256")) != fetch_hash
+            or status.get("summary_sha256", incremental.get("summary_sha256")) != summary_hash
+        ):
             raise ZsxqPdfError("SOURCE_PARTIAL_ARTIFACT_HASH_MISMATCH")
         if (
             not isinstance(topics, list)
@@ -1763,7 +1779,7 @@ def process_pdf_batch(
         slot=slot,
         source_run_id=source_run_id,
     )
-    source_coverage = "BOUNDED_PARTIAL" if status["status"] == "PARTIAL" else "SOURCE_WINDOW_COMPLETE"
+    source_coverage = "BOUNDED_PARTIAL" if _pdf_source_bounded(status) else "SOURCE_WINDOW_COMPLETE"
     try:
         documents = enumerate_pdf_documents(recent, trade_date=trade_date, source_run_id=source_run_id)
     except ZsxqPdfError as error:
