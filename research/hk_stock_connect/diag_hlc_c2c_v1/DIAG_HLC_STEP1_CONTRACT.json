@@ -1,6 +1,6 @@
 {
   "schema": "DIAG_HLC_C2C_V1_STEP1_NATURAL",
-  "revision": "Step1-R1",
+  "revision": "Step1-R2",
   "investment_scope": "RESEARCH_ONLY",
   "strict_pit": true,
   "signal_dates_HKT": ["2026-12-07","2026-12-08","2026-12-09","2026-12-10","2026-12-11"],
@@ -34,6 +34,7 @@
     "fixed_total_fee_reference_bp": 36.54,
     "fee_scope": "apply once to each comparator's raw path return",
     "market": "equal-weight complete frozen D hard pool, no reweight",
+    "action_carry_in_gate": "Every required mark from signal through exit needs date-bound VERIFIED_NO_ACTION and separately proven pre_observation_carry_in=VERIFIED_NO_PENDING_ACTION with a canonical SHA-256 evidence reference. The current source always records CANNOT_CONFIRM and cannot issue that proof. Closed dates with missing or unknown action coverage exclude the path from MATURE, qualified raw and net results, RankIC, MFE, and the complete benchmark. A pending date remains immature if no closed-date exclusion applies. Observed price levels may remain in read-only diagnostics.",
     "MFE_upper_bound": "highest verified raw high strictly after entry close through exit; include zero at entry",
     "RankIC": "daily Spearman on observed paired hard-pool support; null on insufficient or flat support",
     "exclusions": "confirmed effective action or suspension and missing/cannot-confirm required path data; dated action eligibility covers signal date through exit, while the return price remains T+1 close to T+1+H close; one count per ticker/signal/horizon regardless of multiple causes",

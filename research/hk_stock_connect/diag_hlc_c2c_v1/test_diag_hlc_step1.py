@@ -16,6 +16,10 @@ D=runner.SIGNAL_DAYS[0]
 CAL=runner.SESSIONS
 FIXTURES=runner.REPO.parent/"handoff/fixtures"
 DEC4=dt.date(2026,12,4)
+VERIFIED_CARRY_IN = {
+    "pre_observation_carry_in": labels.CARRY_IN_VERIFIED,
+    "pre_observation_carry_in_evidence_sha256": hashlib.sha256(b"synthetic carry-in proof").hexdigest(),
+}
 
 
 def hkt(date,hour,minute=0,second=0):
@@ -239,9 +243,10 @@ class Returns(unittest.TestCase):
         for n,date in enumerate(CAL[1:7]):
             marks[date]={r["ticker"]:{"close":100+r["score"]*n,"high":105+r["score"]*n,
                          "quote_status":"TRADED","currency":"HKD","action_status":"VERIFIED_NO_ACTION",
-                         "action_evidence_date":str(date)}
+                         "action_evidence_date":str(date),**VERIFIED_CARRY_IN}
                          for r in cohort}
-        marks[D]={r["ticker"]:{"action_status":"VERIFIED_NO_ACTION","action_evidence_date":str(D)} for r in cohort}
+        marks[D]={r["ticker"]:{"action_status":"VERIFIED_NO_ACTION","action_evidence_date":str(D),
+                                **VERIFIED_CARRY_IN} for r in cohort}
         for row in marks[CAL[1]].values():
             row["high"]=10000.
         frozen_cohort={"cohort":cohort,"top5":top}
@@ -262,12 +267,52 @@ class Returns(unittest.TestCase):
         self.assertIsNone(censored["Lee"]["lower"])
         self.assertIsNone(censored["Manski"]["upper"])
 
+    def test_hk015_four_dates_uncertified_carry_in_never_settles(self):
+        cohort = [{"ticker":f"{n:05}","score":n} for n in range(1,7)]
+        frozen_cohort = {"cohort":cohort,"top5":[row["ticker"] for row in cohort[:5]]}
+        marks = {day:{row["ticker"]:{
+            "quote_status":"TRADED","currency":"HKD","close":price+offset*(row["score"]-1),
+            "high":price+offset*(row["score"]-1)+1,"action_status":"VERIFIED_NO_ACTION",
+            "action_evidence_date":day.isoformat(),"pre_observation_carry_in":"CANNOT_CONFIRM",
+        } for row in cohort} for offset,(day,price) in enumerate(zip(CAL[:4],(100,100,109,120),strict=True))}
+        horizon = labels.settle(D,CAL,frozen_cohort,marks,set(marks))["H"]["2"]
+        self.assertEqual(horizon["mature_N"],0)
+        self.assertEqual(horizon["RankIC"]["paired_N"],0)
+        self.assertEqual(horizon["exclusion_rate"]["exclusive_union_N"],6)
+        for field in ("selection_raw_pct","selection_net_pct","equal_weight_fixed_pool_net_pct",
+                      "equal_weight_fixed_pool_raw_pct","fixed_pool_delta_net_pp","fixed_pool_delta_raw_pp"):
+            self.assertIsNone(horizon[field])
+        row = horizon["paths"]["00001"]
+        self.assertEqual((row["status"],row["excluded_union_causes"]),("EXCLUDED",["ACTION_COVERAGE_UNKNOWN"]))
+        self.assertIsNone(row["raw_pct"])
+        self.assertIsNone(row["net_pct"])
+        self.assertIsNone(row["MFE_upper_bound_pct"])
+        self.assertEqual([day["close"] for day in row["observed_price_path_only"]],[100,109,120])
+
+    def test_any_required_date_needs_explicit_dated_action_and_carry_in_proof(self):
+        marks = {day:{"00001":{"quote_status":"TRADED","currency":"HKD","close":8,"high":9,
+                               "action_status":"VERIFIED_NO_ACTION","action_evidence_date":day.isoformat(),
+                               **VERIFIED_CARRY_IN}} for day in CAL[:4]}
+        for day in CAL[:4]:
+            for amendment in ({"pre_observation_carry_in":None},
+                              {"pre_observation_carry_in_evidence_sha256":"malformed"},
+                              {"action_status":"ACTION_COVERAGE_UNKNOWN"}):
+                with self.subTest(day=day,amendment=amendment):
+                    changed = marks | {day:{"00001":marks[day]["00001"] | amendment}}
+                    path = labels.label_path("00001",CAL[1:4],changed,set(marks),D)
+                    self.assertEqual((path["status"],path["excluded_union_causes"]),
+                                     ("EXCLUDED",["ACTION_COVERAGE_UNKNOWN"]))
+                    self.assertIsNone(path["net_pct"])
+        path = labels.label_path("00001",CAL[1:4],marks,set(marks),D)
+        self.assertEqual(path["status"],"MATURE")
+
     def test_missed_final_path_is_missing_not_immature_after_cutoff(self):
         entry=CAL[1]
         exit_=CAL[6]
         days=CAL[1:7]
         marks={day:{"00001":{"close":8,"high":9,"currency":"HKD","quote_status":"TRADED",
-                            "action_status":"VERIFIED_NO_ACTION","action_evidence_date":str(day)}} for day in days[:-1]}
+                            "action_status":"VERIFIED_NO_ACTION","action_evidence_date":str(day),
+                            **VERIFIED_CARRY_IN}} for day in days[:-1]}
         row=labels.label_path("00001",days,marks,set(days[:-1]))
         self.assertEqual((row["entry"],row["exit"],row["status"]),(str(entry),str(exit_),"IMMATURE"))
         closed=labels.label_path("00001",days,marks,set(days))
@@ -459,7 +504,8 @@ class Step1R1Actions(unittest.TestCase):
 
     def test_actions_are_required_on_signal_and_entry_without_moving_price_denominators(self):
         marks={d:{"00001":{"close":8,"high":9,"currency":"HKD","quote_status":"TRADED",
-                           "action_status":"VERIFIED_NO_ACTION","action_evidence_date":str(d)}} for d in CAL[:4]}
+                           "action_status":"VERIFIED_NO_ACTION","action_evidence_date":str(d),
+                           **VERIFIED_CARRY_IN}} for d in CAL[:4]}
         names={"cohort":[{"ticker":"00001","score":0.2}],"top5":["00001"]}
         result=labels.settle(D,CAL,names,marks,set(marks))["H"]["2"]["paths"]["00001"]
         self.assertEqual((result["entry"],result["exit"],result["raw_pct"]),(str(CAL[1]),str(CAL[3]),0))
@@ -473,7 +519,8 @@ class Step1R1Actions(unittest.TestCase):
     def test_legacy_unbound_no_action_is_not_date_verified(self):
         day=CAL[1]
         marks={d:{"00001":{"close":8,"high":9,"currency":"HKD","quote_status":"TRADED",
-                           "action_status":"VERIFIED_NO_ACTION","action_evidence_date":str(d)}} for d in CAL[:4]}
+                           "action_status":"VERIFIED_NO_ACTION","action_evidence_date":str(d),
+                           **VERIFIED_CARRY_IN}} for d in CAL[:4]}
         del marks[day]["00001"]["action_evidence_date"]
         names={"cohort":[{"ticker":"00001","score":0.2}],"top5":["00001"]}
         row=labels.settle(D,CAL,names,marks,set(marks))["H"]["2"]["paths"]["00001"]

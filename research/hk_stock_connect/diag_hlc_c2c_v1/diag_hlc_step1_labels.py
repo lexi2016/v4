@@ -1,12 +1,14 @@
 """Observed-path arithmetic for the frozen DIAG hard pool and Top5."""
 from __future__ import annotations
 
+import re
 import statistics
 from collections import Counter
 
 from diag_hlc_c2c_v1 import FEE_BPS, HORIZONS, TOP_K, finite, require
 
 CORP_FLAGS = {"CONFIRMED_EX_ENTITLEMENT", "CONFIRMED_EFFECTIVE_ACTION"}
+CARRY_IN_VERIFIED = "VERIFIED_NO_PENDING_ACTION"
 
 
 def average_ranks(values):
@@ -35,6 +37,15 @@ def score_ic(scores, label_net):
             "paired_N":len(paired),"status":"OBSERVED_PAIRED_SUPPORT"}
 
 
+def has_verified_carry_in(row):
+    digest = row.get("pre_observation_carry_in_evidence_sha256")
+    return (
+        row.get("pre_observation_carry_in") == CARRY_IN_VERIFIED
+        and isinstance(digest, str)
+        and re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+    )
+
+
 def label_path(ticker, days, day_marks, closed_days, signal_day=None):
     """Prices run from entry close; dated action eligibility runs from signal through exit."""
     causes = set()
@@ -48,7 +59,8 @@ def label_path(ticker, days, day_marks, closed_days, signal_day=None):
         elif row is None and day != signal_day:
             continue  # The missing path quote below represents this absent mark.
         elif (row is None or row.get("action_status") != "VERIFIED_NO_ACTION"
-              or row.get("action_evidence_date") != day.isoformat()):
+              or row.get("action_evidence_date") != day.isoformat()
+              or not has_verified_carry_in(row)):
             if day in closed_days:
                 causes.add("ACTION_COVERAGE_UNKNOWN")
             else:
@@ -73,7 +85,17 @@ def label_path(ticker, days, day_marks, closed_days, signal_day=None):
               "status":"EXCLUDED" if causes else "IMMATURE" if unresolved else "MATURE",
               "excluded_union_causes":sorted(causes),"raw_pct":None,"net_pct":None,"MFE_upper_bound_pct":None}
     if causes or unresolved:
-        return result
+        return result | {"observed_price_path_only": [
+            {"date":day.isoformat(),
+             "quote_status":row.get("quote_status"),
+             "currency":row.get("currency"),
+             "close":row["close"] if finite(row.get("close")) else None,
+             "high":row["high"] if finite(row.get("high")) else None,
+             "action_status":row.get("action_status"),
+             "pre_observation_carry_in":row.get("pre_observation_carry_in")}
+            if row is not None else {"date":day.isoformat(),"quote_status":"MISSING"}
+            for day,row in zip(days,observed,strict=True)
+        ]}
     entry,exit_ = observed[0]["close"],observed[-1]["close"]
     ret = (exit_/entry-1)*100
     high = max(row["high"] for row in observed[1:])

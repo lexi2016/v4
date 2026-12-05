@@ -1,0 +1,71 @@
+{
+  "schema": "HK016_A_LAYER_RANGE20D_Q5_PREREG_V1",
+  "status": "FROZEN_DESIGN_PENDING_SOURCE_AND_ACTIVATION",
+  "activation_receipt": null,
+  "natural_results": "NOT_RUN",
+  "origin": {
+    "dispatch": "https://docs.google.com/document/d/1QHjMU6TpgQFWXlbyw6jX-NPrDIf-UdvomzaGJcsXTMo/edit",
+    "red_team": "https://docs.google.com/document/d/1lrlzdjX2awcCalFmC58VoLyxTg6-GWuv/edit",
+    "prior_probe": "HK-014 range_20d Q5 observation motivated the single hypothesis. Its proxy sample and Lift do not enter the new protocol's estimates or certification.",
+    "choices_frozen_here": ["19:30 HKT candidate-only cutoff","exact midrank with strict 80% boundary","first 20 eligible signal dates within the first 60 Connect sessions after activation","one primary prospective H5 daily net-excess mean and sign rule","36.54 bp fixed research reference aligned to DIAG_HLC_C2C_V1 Step 1"]
+  },
+  "signal": {
+    "earliest_natural_date_HKT": "2026-12-07",
+    "requires_new_natural_sessions": true,
+    "clock": "19:30:00 Asia/Hong_Kong, candidate-only design pending separate activation and dated-source permission",
+    "day_D": "A verified Connect service session. D is also T-1 relative to the D+1 reference entry. Freeze exact roster, market calendar, inputs, hard pool, Q5, and paths contract before later data arrives.",
+    "late_and_missing": "A late or incomplete day stays visibly unavailable; never replace or backfill it as an eligible observed day.",
+    "legacy_path3": {"original_1630_status":"HOLD_AND_FIX / NO_GO","T0":null,"1930_authorized":false}
+  },
+  "hard_pool": {
+    "required": ["Exact D official, complete SSE and SZSE editions with at least one BUY_SELL membership","Positive dated official ORDINARY_EQUITY certificate","Exact dated HKD raw unadjusted TRADED quote, non-suspended","SFC status CLEAR with a fully covered preceding 365 calendar days and point-in-time evidence as of D"],
+    "min_close_HKD_inclusive": 1.0,
+    "min_turnover_HKD_inclusive": 10000000,
+    "certification": "Unknown, missing or late evidence is never a pass. Each used scheduled field has its observed availability no later than the D cutoff and exact SHA-256 via the dated source manifest. Source IDs, raw files and date/hash binding are activation prerequisites.",
+    "no_other_features_filter": true
+  },
+  "single_hypothesis": {
+    "name": "A_RANGE20D_Q5_H5_NET_EXCESS_POSITIVE",
+    "formula": "max(High over 20 exact consecutive HK market sessions ending D) / min(Low over same 20) - 1",
+    "basis": "20 exact OHLC marks known by D cutoff, positive, raw HKD, comparable under separately verified window-wide corporate-action/identity evidence, no suspended or missing day bridging.",
+    "feature_missing": "A known eligible member with an uncertified range remains in the fixed comparator pool and has no Q5 rank. Record numerator and denominator and exact excluded codes. Never fill a range, select it, or remove the member from the fixed denominator.",
+    "Q5": "Across D hard-pool members with verified range, ascending average rank divided by verified count > 0.80. Use exact comparisons and retain all ties assigned the same bucket.",
+    "Top5": "Observational subset of Q5 only. Sort by range descending then normalized five-digit HK ticker ascending. Retain up to five; no lower-bucket refill.",
+    "observational_fields": ["Wilder_RSI14 as of D","Cutler_RSI14 as of D"],
+    "suppress_rank_when_source_manifest_incomplete": true
+  },
+  "forward_evaluation": {
+    "entry": "D+1 verified raw close, official Connect session index; reference price only",
+    "exit": "D+1+H verified raw close on the frozen official Connect calendar",
+    "close_horizons_connect_sessions": [2,3,5],
+    "net_return_pct": "100*(exit_close/entry_close-1)-0.3654",
+    "fee_bp_total_reference": 36.54,
+    "fee_convention": "Same fixed total per round-trip reference once for each side of the comparison, consistent with DIAG HLC Step 1 research arithmetic. No commissions, fills, paid fees, or positions are assumed.",
+    "comparator": "Every D hard-pool member equal-weighted including Q5; no advance knowledge or later member reweighting.",
+    "primary_statistic": "Arithmetic mean of 20 paired daily H5 equal-weight Q5 net return minus full frozen D pool net return, percentage points, dates weighted equally.",
+    "falsification": "At the single scheduled complete fixed-sample readout, primary mean <= 0 is inconsistent with the directional hypothesis. Positive mean is directional description only, no permission or predictive acceptance. Missing paired daily H5 support yields CANNOT_CONFIRM.",
+    "secondary_observations": ["H2/H3/H5 Q5 and Top5 net and net excess","theta touches at 2% and 5% by H2/H3/H5","MFE10 and MFE20"],
+    "touches": "Single fixed entry-close denominator, use verified raw HK market-session High strictly after D+1 entry close through each H exit. Equality touches. Touch is an upper-bound discovery diagnostic with no executable intraday assumption.",
+    "mfe": "MFE10/MFE20 = max(0, max observed verified High strictly after entry close through the 10th/20th subsequent Connect session / entry_close - 1). Exact terminal date and intervening HK market-session path required.",
+    "action_and_missing": "Missing, unresolved, suspended, identity change, confirmed effective action or unknown pre-observation action carry-in in a required marking path excludes all affected qualified outputs. Do not impute, reweight or release a complete cohort mean when a required path is missing. Keep source and raw observations separated."
+  },
+  "frozen_sample": {
+    "cap_eligible_frozen_signal_dates": 20,
+    "cap_elapsed_Connect_service_dates_after_activation": 60,
+    "actual_start_and_final_dates": null,
+    "time_count": "From the first verified Connect session on or after the later of 2026-12-07 and a separately approved activation. Count every verified Connect session, including failed or empty days.",
+    "stop": "Freeze the first 20 qualifying dates with nonempty Q5 or cease new observations after 60 Connect sessions, whichever occurs first. Follow only already frozen marks to their predefined H20 terminal. No interim outcome reads for decisions, alternative thresholds, extension, re-running earlier days, future day replacement, or fitting.",
+    "incomplete_primary": "If fewer than 20 frozen signals or any of the 20 have incomplete primary support, report CANNOT_CONFIRM with counts at the one readout."
+  },
+  "guards": {
+    "STRICT_PIT": true, "RESEARCH_ONLY": true, "FIT": 0, "P5.15":"0/0/0/0", "V2.1":0,
+    "SEALED_OOT_V2_TOUCH":0, "NO_GO":true, "orders":0, "production_allowed":false,
+    "buy_gate_updated":false, "orders_sent":false, "position_management":false
+  },
+  "synthetic_acceptance": {
+    "scope": "Pure in-memory ranking oracle, no market source, API, schedule, natural data, position or backtest.",
+    "fixture": "synthetic_fixture.json",
+    "tests": "test_range20d_q5.py",
+    "checks": ["Both exact inclusive floors and lower neighbors","Future rows and later publication cannot affect D","Normalized ticker stable ties and strict 80 percent boundary","Connect, SFC, positive classification, liquidity, quote, and window proof fail closed","No replacement of missing historic observations","Calendar and duplicate input guards"]
+  }
+}
