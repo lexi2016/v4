@@ -1,0 +1,100 @@
+{
+  "contract_id": "PK10_EXECUTION_REFEREE_V1_0",
+  "task": "ACT-124",
+  "alias": "PK10-TC-R03",
+  "status": "FROZEN_SYNTHETIC_ONLY",
+  "signal_window": {
+    "last_signal_date": "2024-12-31",
+    "last_accessible_session": "2024-12-31",
+    "sessions_after_cutoff_are_inaccessible": true,
+    "unmatured_seat_status": "NOT_MATURED",
+    "unmatured_entry_ticket_status": null,
+    "not_matured_is_entry_ticket_state": false
+  },
+  "entry": {
+    "session": "D+1",
+    "price_field": "O",
+    "ticket_states": ["FILLABLE_OPEN", "KNOWN_UNFILLABLE", "UNKNOWN_TICKET", "DATA_MISSING"],
+    "fillable_requires": ["verified ticket", "finite positive open", "open below finite positive limit-up", "finite positive volume"],
+    "known_unfillable_reasons": ["one-price limit-up", "suspended", "delisted"],
+    "delayed_entry_allowed": false,
+    "max_wait_trading_days": 0,
+    "allow_substitution": false,
+    "known_unfillable_counts_as_miss_in_five_slot_denominator": true
+  },
+  "execution_membership": {
+    "member_labels_entrypoint": "adjudicate_members(exchange_sessions, tape, members, signal_date)",
+    "member_width": "arbitrary nonempty distinct symbols",
+    "five_slot_stage_entrypoint": "adjudicate(exchange_sessions, tape, stage_slate, signal_date)",
+    "stage_width": 5,
+    "all_group_widths_share_same_ticket_and_return_label_implementation": true
+  },
+  "holding_and_exit": {
+    "from_actual_entry": true,
+    "horizons_trading_sessions": [3, 4, 5],
+    "exit_price_field": "O",
+    "calendar_convention": "D+1 entry open, then exit open at E+H, consistent with ACT-122 D+4/D+5/D+6",
+    "blocked_exit_reasons": ["suspended", "one-price limit-down"],
+    "blocked_exit_action": "advance to first verified sellable session not beyond cutoff",
+    "record": ["H_actual", "exit_delay_days"],
+    "unverified_or_missing_exit": "preserve unresolved row; invalidate horizon day denominator"
+  },
+  "returns": {
+    "gross": "exit_open / entry_open - 1",
+    "total_cost_bps": [0, 40, 60],
+    "net": "gross - total_cost_bps / 10000",
+    "positive_net_hit": true,
+    "primary": "H5_40BP",
+    "stress": "H5_60BP",
+    "other_reported_horizons": ["H3", "H4"]
+  },
+  "pool_quality": {
+    "ledger_fields": ["symbol", "data_quality_status", "missing_fields", "affected_tier", "exclusion_reason"],
+    "pool_states": ["FULL_5_CLEAN", "FULL_5_WITH_POOL_MISSING"],
+    "pool_missing_rate": "pool_missing_count / common_pool_size",
+    "slate_shortfall_rate": "slate_shortfall / 5",
+    "common_pool_size_includes_excluded_bad_source_symbols": true,
+    "source_isolation": "evaluate per-symbol data quality and retain five clean selectable seats where the frozen engine permits; never globally block the day for one missing candidate",
+    "selection_shrinkage": "report pool_missing_count/common_pool_size and slate_shortfall separately",
+    "full_five_slots_enter_denominator_when_evaluable": true,
+    "selection_engine": "PK10_TC_EXECUTION_DICTIONARY_V1_1, including existing T3 fallback"
+  },
+  "REFERENCE_AGGREGATION": {
+    "name": "BASE_ACT117_REF",
+    "members": ["M1_TOW", "M2_SHORT_FIP"],
+    "daily_aggregation": "equal-weight union after symbol deduplication",
+    "same_execution_referee": true,
+    "independent_branch_metrics": true
+  },
+  "COMPARISON_FAMILY": {
+    "formal_family": ["PK_TC_V1_STAGE_vs_BASE_UNIVERSE_EW", "PK_TC_V1_STAGE_vs_BASE_ACT117_REF"],
+    "paired_dates": "strict intersection of all three groups' valid evaluable days",
+    "bootstrap": {"B": 9999, "CI": 0.95, "block_sessions": 20, "calendar_basis": "original exchange sessions"},
+    "primary_metric": "H5_40BP",
+    "bootstrap_execution": "NOT_RUN_SYNTHETIC_CONTRACT_ONLY"
+  },
+  "safety": {
+    "REAL_G0_STATUS": "HOLD_PENDING_BOUNDED_V4_READER",
+    "RESEARCH_ONLY": true,
+    "real_market_bytes_read": 0,
+    "post_2024_market_bytes_read": 0,
+    "FIT": 0,
+    "formal_backtests": 0,
+    "buy_gate_updated": false,
+    "orders_sent": false,
+    "PRODUCTION_ALLOWED": false
+  },
+  "frozen_v1_sha256": {
+    "contract": "901807c86a75f931c89783eaf1fa1bfbdefb6fa40d5873a908fbd12c7479b42c",
+    "manifest": "efa2c445a71202d9a21f5975446353ceafd1ca35c05d5363aa2f8ae77a24fdba",
+    "recorder": "b5a2fad5d7c21bd231afd9f93827b82076cefab2b827a5a5a84635c073cc663e",
+    "dictionary_v1_1": "8d3224089836bdd229fceb3062d86db90bc7d900b474febe4ca65d164f56b853"
+  },
+  "lineage": {
+    "common_contract": "PK10_COMMON_CONTRACT_V1_1.json",
+    "common_contract_sha256": "4b16e41ab291f8d7351194453c3fdf39aaebbd1b2198e178e9db30b71e8268cc",
+    "selection_dictionary": "PK10_TC_EXECUTION_DICTIONARY_V1_1.json",
+    "selection_dictionary_sha256": "8d3224089836bdd229fceb3062d86db90bc7d900b474febe4ca65d164f56b853",
+    "execution_referee": "PK10_EXECUTION_REFEREE_V1_0.json"
+  }
+}
