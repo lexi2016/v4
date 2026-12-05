@@ -1,4 +1,5 @@
 """Thin, date-bound views over the same native publication."""
+from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -88,10 +89,25 @@ class WorkflowReads:
             pass
         return self
 
-    def stage(self, stage: str | None, market=None, limit=50):
+    def stage(self, stage: str | None, market=None, limit=50, *, same_source_replay=None):
         stage = stage or (max(self.publication.owned_stages, key=STAGE_CLOCKS.get)
                           if self.publication.owned_stages else "STAGE_0925")
         result = VerticalReads(self.publication, stage).stage(market, limit)
+        if same_source_replay is not None and stage == "STAGE_0925":
+            groups = self.publication.owned_stages.get(stage, {})
+            slot_ref = f"{self.day}/stage/{stage}"
+            claimed_but_unavailable = self.snapshot and slot_ref in self.snapshot.references and not groups
+            if "A" not in groups and not claimed_but_unavailable:
+                if evidence := same_source_replay.a_auction_stage(result):
+                    group, source = evidence
+                    # Project with the same stage DTO builder. Never persist this view as a native stage.
+                    replay = replace(
+                        self.publication,
+                        owned_stages={**self.publication.owned_stages, stage: {**groups, "A": group}},
+                        source_index={**self.publication.source_index, f"A/{stage}": source},
+                    )
+                    result = VerticalReads(replay, stage).stage(market, limit)
+                    result["same_source_replay"] = same_source_replay.auction_evidence()
         observation = self.publication.owned.get("observation", {}).get(stage)
         if observation:
             record = observation["payload"]
@@ -244,11 +260,11 @@ class WorkflowReads:
                 "rejected_pools": {}, "unavailable_pools": {},
                 "page": {"page": page, "limit": limit, "offset": start, "total": 0}, "write_policy": "read_only"}
 
-    def research(self, mode="EXACT"):
+    def research(self, mode="EXACT", *, same_source_replay=None):
         result = VerticalReads(self.publication).research(mode)
         if self.publication.owned.get("announcements"):
             result["official_announcements"] = self.announcements()
-        return result
+        return same_source_replay.research(result) if same_source_replay is not None else result
 
     def announcements(self, *, symbol=None, event_id=None, product_sha256=None, limit=100):
         record = self.publication.owned.get("announcements", {}).get("exact")

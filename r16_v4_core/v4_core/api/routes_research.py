@@ -334,9 +334,9 @@ def build_research_router(
                 "RESEARCH_ONLY": True, "write_policy": "read_only", **_NO_SIDE_EFFECTS, **view}
 
     def native_research_lane(reads, endpoint_mode):
-        payload = reads.research(endpoint_mode)
-        if same_source_replay is not None:
-            payload = same_source_replay.research(payload)
+        payload = reads.research(endpoint_mode, same_source_replay=same_source_replay)
+        if same_source_replay is not None and endpoint_mode == "LATEST":
+            payload = {**payload, "selected_date": reads.compact, "source_date": payload["research_date"]}
         try:
             response = JSONResponse(payload)
         except TypeError:
@@ -1157,7 +1157,8 @@ def build_research_router(
                 if not dates:
                     return {**material_gap(snapshot, "RESEARCH_OWNER_PUBLICATION_UNAVAILABLE"),
                             "schema_version": "v3_5.research_lane.v1", "endpoint_mode": "LATEST",
-                            "research_date": "", "recommendation_status": "RESEARCH_ONLY"}
+                            "research_date": "", "selected_date": None, "source_date": None,
+                            "recommendation_status": "RESEARCH_ONLY"}
                 return native_research_lane(workflow_reads(publication_index, dates[0], snapshot.publication_id),
                                             endpoint_mode)
             return native_research_lane(exact_research(research_date or date, publication_id), endpoint_mode)

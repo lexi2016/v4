@@ -242,7 +242,8 @@ def create_app(
     app.include_router(build_top200_router(store, index if default_ui_compat else None))
     app.include_router(build_sse_router(event_bus, store=store, publication_index=index if native else None))
     docs = sop_root or Path(os.environ.get("V4_SOP_ROOT", Path(__file__).resolve().parents[3] / "docs"))
-    app.include_router(build_stage_router(store, index, native=native, default_ui_compat=default_ui_compat))
+    app.include_router(build_stage_router(store, index, native=native, default_ui_compat=default_ui_compat,
+                                          same_source_replay=same_source_replay))
     app.include_router(research_router)
     app.include_router(build_review_router(store, index, native=native, sop_root=docs.resolve(),
                                            default_ui_compat=default_ui_compat, same_source_replay=same_source_replay))

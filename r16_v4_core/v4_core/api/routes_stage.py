@@ -254,7 +254,8 @@ def _build_stage_payload(
     }
 
 
-def build_stage_router(store: V4Store, publication_index=None, *, native=False, default_ui_compat=False) -> APIRouter:
+def build_stage_router(store: V4Store, publication_index=None, *, native=False, default_ui_compat=False,
+                       same_source_replay=None) -> APIRouter:
     router = APIRouter(prefix="/api/v4", tags=["stage-selection"])
 
     @router.get("/meta/stages")
@@ -504,7 +505,8 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
                 if (not record or record["execution_mode"] != "BACKFILL"
                         or backfill_run_id not in {record["run_id"], record["publication_id"]}):
                     raise HTTPException(404, "PUBLICATION_STAGE_BACKFILL_UNAVAILABLE")
-            result = reads.stage(stage, market.upper() if market else None, limit)
+            result = reads.stage(stage, market.upper() if market else None, limit,
+                                 same_source_replay=same_source_replay if backfill_run_id is None else None)
             if backfill_run_id is not None:
                 result["backfill_run_id"] = backfill_run_id
             return result
@@ -565,7 +567,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
             bound = bool((workflow and stage_id in STAGE_CLOCKS) or (reads and stage_id == SLICE_STAGE))
             try:
                 if workflow and stage_id in STAGE_CLOCKS:
-                    payload = workflow.stage(stage_id)
+                    payload = workflow.stage(stage_id, same_source_replay=same_source_replay)
                 elif reads and stage_id == SLICE_STAGE:
                     payload = reads.stage(None, 50)
                 else:

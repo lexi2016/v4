@@ -1,12 +1,26 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import AshareHistoryPanel from "./AshareHistoryPanel.vue";
-import type { AShareCloseBoard, AShareCloseModel, AShareCloseRole, AShareRichRow, AShareReview } from "../../contracts/review";
+import type { AShareCloseBoard, AShareCloseMarket, AShareCloseModel, AShareCloseRole, AShareRichRow, AShareReview } from "../../contracts/review";
 
 const props = defineProps<{ review: AShareReview }>();
 const model = computed<AShareCloseModel>(() => props.review.model_review ?? {});
 const modelReady = computed(() => model.value.status === "INDEPENDENT_CLOSE_REVIEW_READY");
-const market = computed(() => model.value.market_summary ?? {});
+function hasMarketMetrics(row: AShareCloseMarket | undefined): row is AShareCloseMarket {
+  return !!row && [
+    row.up_count, row.down_count, row.flat_count, row.limit_up_count, row.limit_down_count, row.amount_yi, row.market_width,
+  ].some((value) => Number.isFinite(value));
+}
+
+const market = computed<AShareCloseMarket>(() => {
+  const summary = model.value.market_summary;
+  const picture = props.review.big_picture?.[0] as AShareCloseMarket | undefined;
+  if (hasMarketMetrics(summary)) return summary;
+  if (hasMarketMetrics(picture)) return picture;
+  return summary ?? picture ?? {};
+});
+const hasMarketSummary = computed(() => hasMarketMetrics(market.value));
+
 const reviewSurface = computed(() => props.review.review_surface ?? {});
 const partialStage = computed(() => reviewSurface.value.tier === "V3_RICH_PARTIAL");
 
@@ -103,7 +117,13 @@ function richValue(row: AShareRichRow, ...keys: string[]): string {
 }
 
 function percent(value?: number) {
-  return typeof value === "number" ? `${(value * 100).toFixed(2)}%` : "未确认";
+  return typeof value === "number" && Number.isFinite(value) ? `${(value * 100).toFixed(2)}%` : "未确认";
+}
+
+function marketAmount(value?: number) {
+  return typeof value === "number" && Number.isFinite(value)
+    ? value.toLocaleString("zh-CN", { maximumFractionDigits: 4, useGrouping: false }) + " 亿"
+    : "未确认";
 }
 
 function pct(value?: number) {
@@ -152,6 +172,13 @@ function videoStatus(): string {
           <article><span>主线方向</span><strong>{{ layeredRows.filter((row) => !String(richValue(row, "today_role", "role")).includes("风险")).map((row) => boardName(row)).join("、") || "未确认" }}</strong></article>
           <article><span>风险方向</span><strong>{{ label(review.risk_tone) }}</strong></article>
           <article><span>{{ partialStage ? "阶段验证锚" : "明日先看" }}</span><strong>{{ richAnchors.slice(0, 5).map((row) => stockName(row)).join("、") || "未确认" }}</strong></article>
+        </div>
+        <div v-if="hasMarketSummary" class="product-boundary" data-testid="a-replay-market-summary">
+          <h3>市场总览与独立量化结论</h3>
+          <p>上涨 {{ market.up_count ?? "未确认" }} / 下跌 {{ market.down_count ?? "未确认" }} / 平盘 {{ market.flat_count ?? "未确认" }} · 市场宽度 {{ percent(market.market_width) }}</p>
+          <p>涨停 {{ market.limit_up_count ?? "未确认" }} · 跌停 {{ market.limit_down_count ?? "未确认" }} · 成交额 {{ marketAmount(market.amount_yi) }}</p>
+          <p v-if="market.boundary">{{ market.boundary }}</p>
+          <p v-if="model.safety?.SHADOW_ONLY === true">仅影子观察<span v-if="model.shadow_watch_pool?.abstain"> · 弱市弃权</span></p>
         </div>
         <div class="product-boundary">
           <p><strong>视频状态：</strong>{{ videoStatus() }}</p>
@@ -215,6 +242,10 @@ function videoStatus(): string {
         <section class="review-row-section"><h3>视频差距和改进</h3><p>{{ videoStatus() }}；未跨日期补视频。</p><div class="review-table-wrap"><table><thead><tr><th>项目</th><th>旧版问题</th><th>本次状态</th><th>仍缺</th></tr></thead><tbody><tr v-for="row in richVideoGaps" :key="String(row.id ?? row.row_id)"><td>{{ richValue(row, "gap_type", "项目", "title") }}</td><td>{{ richValue(row, "old_problem", "旧版问题") }}</td><td>{{ richValue(row, "status", "result") }}</td><td>{{ richValue(row, "cannot_confirm", "仍缺") }}</td></tr><tr v-if="!richVideoGaps.length"><td colspan="4">当天视频未锁定；视频差距不写成其他日期的证据。</td></tr></tbody></table></div></section>
         <section class="review-row-section"><h3>研报/资讯催化矩阵</h3><div class="review-table-wrap"><table><thead><tr><th>方向</th><th>催化</th><th>质量</th><th>边界</th></tr></thead><tbody><tr v-for="row in richCatalysts" :key="String(row.id ?? row.direction)"><td>{{ richValue(row, "direction", "theme") }}</td><td>{{ richValue(row, "catalyst", "reason") }}</td><td>{{ label(row.quality) }}</td><td>{{ richValue(row, "boundary", "cannot_confirm") }}</td></tr><tr v-if="!richCatalysts.length"><td colspan="4">催化矩阵未命中；研报只作背景，不替代量价证据。</td></tr></tbody></table></div></section>
         <section class="review-row-section"><h3>数据源与 SHA</h3><p v-for="row in richSources" :key="String(row.id ?? row.source)">{{ richValue(row, "source", "name") }}：{{ label(row.status) }} · {{ richValue(row, "reason", "cannot_confirm") }}</p><p>Review Core run：{{ review.source_run_id || "未确认" }} · bundle SHA：{{ review.review_core_bundle?.bundle_sha256 || review.artifact_sha256 || review.source_sha256 || "未确认" }} · manifest SHA：{{ review.review_core_bundle?.manifest_sha256 || "未确认" }} · receipt SHA：{{ review.review_core_bundle?.receipt_sha256 || "未确认" }}</p><p>production_allowed=false · buy_gate_updated=false · orders_sent=false</p></section>
+        <section v-if="review.quality_gate?.length" class="review-row-section" data-testid="a-replay-quality-gates">
+          <h3>质量门禁</h3>
+          <p v-for="row in review.quality_gate" :key="String(row.item)">{{ richValue(row, "item") }} · {{ richValue(row, "status") }}</p>
+        </section>
         <section v-if="review.close_chain" class="review-row-section"><h3>收盘自动链 · V3 图谱顺序</h3><p>{{ label(review.close_chain.status) }} · 缺失节点 {{ review.close_chain.cannot_confirm?.length ?? 0 }}</p><div class="review-table-wrap"><table><thead><tr><th>时点</th><th>节点</th><th>业务</th><th>状态</th><th>证据/原因</th></tr></thead><tbody><tr v-for="row in review.close_chain.nodes ?? []" :key="String(row.task_id)" data-testid="close-chain-row"><td>{{ row.slot }}</td><td>{{ row.task_id }}</td><td>{{ row.label }}</td><td>{{ label(row.status) }}</td><td>{{ row.reason }}</td></tr></tbody></table></div></section>
       </details>
     </template>

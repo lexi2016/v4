@@ -64,6 +64,55 @@ describe("AshareReviewPanel rich V3 product contract", () => {
     expect(screen.queryByText("strong_branch")).toBeNull();
   });
 
+  it("renders the same-day market summary, three watch triggers and audited close chain", () => {
+    const tradeDate = "20261204";
+    const review = {
+      ...richReview,
+      trade_date: tradeDate,
+      review_surface: { tier: "V3_RICH_PARTIAL", status: "PARTIAL_STAGE_EVIDENCE", trade_date: tradeDate },
+      big_picture: [{ trade_date: tradeDate, up_count: 1000 }],
+      model_review: {
+        market_summary: { up_count: 459, down_count: 5093, flat_count: 22, market_width: 0.082347,
+          limit_up_count: 38, limit_down_count: 69, amount_yi: 20386.0639, boundary: "15:00 PIT 未确认" },
+        safety: { SHADOW_ONLY: true },
+        shadow_watch_pool: { abstain: true },
+      },
+      trigger_rows: [],
+      next_day_trigger_tree: ["stronger", "inline", "weaker"].map((direction) => ({
+        trade_date: tradeDate, direction, upgrade: "风险线收敛", invalidation: "广度仍弱", recommendation_status: "WATCH_ONLY",
+      })),
+      close_chain: { trade_date: tradeDate, status: "PARTIAL_REVIEW", nodes: [
+        { task_id: "frozen", status: "READY", reason: "已就绪" },
+        { task_id: "video", status: "NOT_MATERIALIZED", reason: "当日视频缺失" },
+      ] },
+      quality_gate: [{ item: "15:00 PIT", status: "CANNOT_CONFIRM" }],
+    };
+    render(AshareReviewPanel, { props: { review } });
+    const summary = screen.getByTestId("a-replay-market-summary");
+    expect(summary.textContent).toContain("上涨 459 / 下跌 5093 / 平盘 22");
+    expect(summary.textContent).toContain("8.23%");
+    expect(summary.textContent).toContain("20386.0639 亿");
+    expect(summary.textContent).toContain("弱市弃权");
+    expect(screen.getAllByTestId("rich-trigger-row")).toHaveLength(3);
+    expect(screen.getAllByTestId("rich-trigger-row")[0].textContent).toContain("广度仍弱");
+    expect(screen.getByTestId("a-replay-quality-gates").textContent).toContain("CANNOT_CONFIRM");
+    expect(screen.getAllByTestId("close-chain-row")).toHaveLength(2);
+  });
+
+  it.each([
+    [{}, [{ up_count: 777 }]],
+    [{ up_count: 777 }, [{ up_count: 459 }]],
+  ])("does not mask a meaningful overview with an empty or lower-priority field", (summary, picture) => {
+    render(AshareReviewPanel, { props: { review: {
+      ...richReview,
+      big_picture: picture,
+      model_review: { market_summary: summary },
+    } } });
+    const overview = screen.getByTestId("a-replay-market-summary");
+    expect(overview.textContent).toContain("上涨 777");
+    expect(overview.textContent).not.toContain("459");
+  });
+
   it("shows exact-date video empty state and proxy boundary in the product", () => {
     render(AshareReviewPanel, { props: { review: richReview } });
     expect(screen.getByText("当天视频未锁定")).toBeTruthy();

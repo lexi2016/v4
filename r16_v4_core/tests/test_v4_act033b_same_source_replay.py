@@ -1,13 +1,20 @@
 """Focused offline regression for the opt-in 033B reader."""
 
 from copy import deepcopy
+from datetime import datetime
 from hashlib import sha256
 import json
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
+from fastapi.testclient import TestClient
 
 from v4_core.api.app import create_app
 from v4_core.config import V4Config
+from v4_core.contracts.publication import PublicationState
+from v4_core.publication_index import Publication
 from v4_core.read_models.same_source_replay import SameSourceReplay
 from v4_core.runner.live_research_owner import SAFETY, canonical
 
@@ -25,7 +32,7 @@ def _write(path, obj):
 
 @pytest.fixture
 def inputs(tmp_path):
-    root = tmp_path / "owner"
+    root = tmp_path / "com.lexi.v35.local/state"
     a = {
         "trade_date": DAY, "schema_version": "v3_5.a_share_review.v1", "write_policy": "review_only_read_only",
         "source_role": "V3_5_NATIVE_CLOSE_MODEL", "market_regime": "retreat_or_negative_breadth",
@@ -148,7 +155,7 @@ def test_writes_and_older_pin_do_not_promote_replay(inputs, tmp_path):
     for patch in ({"publication_id": "d" * 64}, {"trade_date": "20261207"}):
         before = _review() | patch
         assert replay.review(before) is before
-    for patch in ({"research_date": "20261203"}, {"endpoint_mode": "LATEST"}, {"publication_id": "d" * 64}):
+    for patch in ({"research_date": "20261203"}, {"endpoint_mode": "UNSUPPORTED"}, {"publication_id": "d" * 64}):
         before = _lane() | patch
         assert replay.research(before) is before
 
@@ -185,3 +192,287 @@ def test_tampered_artifact_fails_closed_without_blocking_other_domains(inputs):
     with pytest.raises(ValueError, match="AUDIT_PATH_INVALID"):
         SameSourceReplay.from_audit(audit_path=replay.root.parent / "bad-audit.json",
                                    audit_sha256=bad["sha256"], owner_root=replay.root, publication_id=HEAD)
+
+
+def _swap_source(audit, group, artifact, receipt):
+    artifact_path = _reference_path(audit, group, "artifact")
+    artifact_ref = _write(artifact_path, artifact)
+    ref_field = "source_sha256" if group == "hk_review" else "payload_sha256"
+    receipt_path = _reference_path(audit, group, "receipt")
+    receipt_ref = _write(receipt_path, {**receipt, ref_field: artifact_ref["sha256"]})
+    audit["evidence"][group][DAY].update(artifact=artifact_ref, receipt=receipt_ref)
+
+
+def _reference_path(audit, group, key):
+    return Path(audit["evidence"][group][DAY][key]["path"])
+
+
+def _read_reference(audit, group, key):
+    return json.loads(_reference_path(audit, group, key).read_text())
+
+
+def _load_audit(replay, audit):
+    path = replay.root.parent / "parity-audit.json"
+    return SameSourceReplay.from_audit(audit_path=path, audit_sha256=_write(path, audit)["sha256"],
+                                       publication_id=HEAD, owner_root=replay.root)
+
+
+@pytest.fixture
+def parity(inputs):
+    replay, audit, hk = inputs
+    a = _read_reference(audit, "a_review", "artifact")
+    counts = {"up_count": 459, "down_count": 5093, "flat_count": 22, "market_width": 0.082347,
+              "limit_up_count": 38, "limit_down_count": 69, "amount_yi": 20386.0639}
+    _swap_source(audit, "a_review", {
+        **a, "big_picture": [{**counts, "trade_date": DAY}], "model_review": {
+            "review_date": DAY, "market_summary": counts, "safety": {"SHADOW_ONLY": True, "NO_BUY_GATE": True},
+            "shadow_watch_pool": {"abstain": True, "boundary": "SHADOW_ONLY", "abstain_reason": "WEAK_MARKET_WIDTH"},
+        },
+        "quality_gate": [{"trade_date": DAY, "status": "CANNOT_CONFIRM", "item": "15:00 PIT",
+                          "producer_type": "SOURCE_GATE"}],
+        "next_day_trigger_tree": [
+            {"trade_date": DAY, "direction": direction, "upgrade": "up", "invalidation": "down",
+             "producer_type": "DETERMINISTIC_PYTHON"} for direction in ("stronger", "inline", "weaker")],
+        "close_chain": {"trade_date": DAY, **SAFETY, "schema_version": "v3_5.close_review_chain.v1",
+                        "status": "PARTIAL_REVIEW", "cannot_confirm": ["MISSING"], "nodes": [
+                            {"slot": f"15:{pos:02d}", "task_id": f"step_{pos}", "label": "step", "reason": "reason",
+                             "status": "READY" if pos < 3 else "NOT_MATERIALIZED"} for pos in range(10)]},
+    }, _read_reference(audit, "a_review", "receipt"))
+    chosen = [f"HK.{idx:05d}" for idx in (*range(1, 11), *range(21, 111))]
+    hits = chosen[:10]
+    _swap_source(audit, "hk_review", {
+        **hk, "kpi": {"model_0_2_close_top20_hits": 10, "stage_union_close_top20_hits": None},
+        "models": {"0.2_prob_active": {"evidence_status": "READY", "hit_count": 10, "selected_count": 100,
+                                     "hit_codes": hits, "selected_codes": chosen}},
+        "model_rows": [{"code": code, "trade_date": DAY, "hit_top20": code in hits} for code in chosen],
+        "row_counts": {"model_0_2": 100},
+    }, _read_reference(audit, "hk_review", "receipt"))
+    finance_path = f"research/peripherals/{DAY}/external_finance.json"
+    official = {"trade_date": DAY, "source": "external_finance", "item_count": 1,
+                "write_policy": "read_only", "recommendation_status": "RESEARCH_ONLY", "feed_receipts": [], **SAFETY}
+    finance = _write(replay.root / "data" / finance_path, {
+        **official, "schema_version": "v3_5.research_peripheral.v1", "raw_item_count": 50, "status": "READY",
+        "fetched_at": "2026-12-04T07:09:01Z", "cannot_confirm": [], "overview": [{"id": "approved", "title": "headline"}],
+        "details": [{"id": "approved", "title": "headline", "unapproved_field": "do not disclose"}],
+    })
+    finance_receipt = _write(replay.root / "data/receipts" / finance_path, {
+        **official, "schema_version": "v3_5.research_peripheral_receipt.v1",
+        "payload_sha256": finance["sha256"], "payload_path": finance_path,
+    })
+    audit["evidence"]["external_finance"] = {DAY: {"artifact": finance, "receipt": finance_receipt}}
+
+    stage_id, run_id, role = "STAGE_0925", "run-77e1620d3aad2d9db7af27f7", "A_SHARE_SELECTION_STAGE_0925"
+    relative = f"selection_runs/{DAY}/{role}/{run_id}"
+    directory = replay.root.parent.parent / "com.lexi.v4.local/state/stage/selection" / relative
+    directory.mkdir(parents=True)
+    csv = directory / "artifact.csv"
+    csv.write_text("code,score,rank,status\n" + "".join(f"A.{i:06d},100.0,{i},source\n" for i in range(1, 11)))
+    artifact = {"path": str(csv), "sha256": sha256(csv.read_bytes()).hexdigest()}
+    owner = {"trade_date": DAY, "stage_id": stage_id, "market": "A_SHARE", "run_id": run_id,
+             "algorithm_id": "V3_STAGE_SELECTION_V1", "algorithm_sha256": "a" * 64, "raw_artifact_sha256": "b" * 64,
+             "selection_status": "PARTIAL_WITH_ROWS", **SAFETY}
+    manifest = {
+        **owner, "schema_version": "stage_center.selection.manifest.v1", "owner": "stage_center",
+        "role": role, "artifact_relative": f"{relative}/artifact.csv", "artifact_sha256": artifact["sha256"],
+        "row_count": 10, "selection_envelope": {
+            **owner, "schema_version": "stage_center.selection.v2", "artifact_id": "selection-fixture",
+            "selected_rows": 10, "source_rows": 302, "source_status": "PARTIAL_WITH_ROWS", "cannot_confirm": ["PROXY_ONLY"],
+            "rows": [{"code": f"A.{i:06d}", "rank": i, "score": 100.0, "status": "source", "name": f"样本 {i}",
+                      "trade_status": "WATCH_ONLY", "action_level": "NO_BUY", "formal_eligible": False}
+                     for i in range(1, 11)]},
+    }
+    receipt = {**{key: value for key, value in manifest.items() if key != "selection_envelope"},
+               "schema_version": "stage_center.selection.receipt.v1", "manifest_sha256": canonical(manifest)}
+    audit["evidence"]["a_auction"] = {
+        DAY: {"artifact": artifact, "manifest": _write(directory / "manifest.json", manifest),
+              "receipt": _write(directory / "receipt.json", receipt)},
+    }
+    return _load_audit(replay, audit), audit
+
+
+def test_parity_finance_and_latest_morning_news(parity):
+    replay, _ = parity
+    for mode in ("EXACT", "LATEST"):
+        result = replay.research(_lane() | {"endpoint_mode": mode})
+        finance = result["external_finance"]
+        assert finance["status"] == "READY" and finance["raw_item_count"] == 50 and finance["item_count"] == 1
+        assert finance["overview"] == finance["details"] == [{"id": "approved", "title": "headline"}]
+        assert result["morning_news"]["article_count"] == 3
+        assert "external_finance" in result["same_source_replay"]["sources"]
+    native = {"status": "READY_EMPTY", "raw_item_count": 0}
+    assert replay.research(_lane() | {"external_finance": native})["external_finance"] is native
+
+
+def test_parity_a_market_summary_triggers_chain_gates_and_hk_formal(parity):
+    replay, _ = parity
+    old = _review()
+    a, hk = replay.review(old)["market_reviews"].values()
+    assert a["big_picture"][0]["down_count"] == 5093
+    assert a["model_review"]["market_summary"]["amount_yi"] == 20386.0639
+    assert a["model_review"]["safety"]["SHADOW_ONLY"] and a["model_review"]["shadow_watch_pool"]["abstain"]
+    assert len(a["next_day_trigger_tree"]) == 3
+    assert all(row["recommendation_status"] == "WATCH_ONLY" for row in a["next_day_trigger_tree"])
+    assert a["close_chain"]["status"] == "PARTIAL_REVIEW"
+    assert [row["status"] for row in a["close_chain"]["nodes"]] == ["READY"] * 3 + ["NOT_MATERIALIZED"] * 7
+    assert a["quality_gate"][0]["status"] == "CANNOT_CONFIRM"
+    model = hk["model_selection_review"]
+    assert model["models"]["0.2_prob_active"] == {"evidence_status": "READY", "selected_count": 100, "hit_count": 10}
+    assert model["kpi"] == {"model_0_2_close_top20_hits": 10} and model["row_counts"]["model_0_2"] == 100
+    assert len(model["top20_attribution"]) == 20 and "stage_union" not in model
+    assert hk["post_close_hk100"] == {"existing": True}
+    old["market_reviews"]["A"]["big_picture"] = [{"native": 1}]
+    old["market_reviews"]["A"]["model_review"] = {"market_summary": {"native": 2}}
+    old["market_reviews"]["HK"]["model_selection_review"] = {"models": {"0.2_prob_active": {"native": 3}}}
+    new = replay.review(old)["market_reviews"]
+    assert new["A"]["big_picture"] == [{"native": 1}]
+    assert new["A"]["model_review"]["market_summary"] == {"native": 2}
+    assert new["HK"]["model_selection_review"]["models"]["0.2_prob_active"] == {"native": 3}
+
+
+
+def test_parity_a_native_overview_wins_in_either_representation(parity):
+    replay, _ = parity
+    response = _review()
+    a = response["market_reviews"]["A"]
+    a["big_picture"] = [{"up_count": 777}]
+    a["model_review"] = {"market_summary": {}}
+    projected = replay.review(response)["market_reviews"]["A"]
+    assert projected["big_picture"] == [{"up_count": 777}]
+    assert projected["model_review"]["market_summary"] == {}
+    assert projected["model_review"]["safety"]["SHADOW_ONLY"] is True
+
+    a["big_picture"] = []
+    a["model_review"] = {"market_summary": {"up_count": 888}}
+    projected = replay.review(response)["market_reviews"]["A"]
+    assert projected["big_picture"] == []
+    assert projected["model_review"]["market_summary"] == {"up_count": 888}
+    assert len(projected["next_day_trigger_tree"]) == 3
+
+
+
+def test_parity_hk_formal_does_not_mix_conflicting_native_evidence(parity):
+    replay, _ = parity
+    before = _review()
+    same_day = replay.review(before)["market_reviews"]["HK"]["model_selection_review"]
+    official = same_day["models"]["0.2_prob_active"]
+    attribution = same_day["top20_attribution"]
+    conflict_cases = (
+        {"row_counts": {"model_0_2": 87}},
+        {"top20_attribution": attribution[:1], "row_counts": {"model_0_2": 87}},
+        {"top20_attribution": attribution[:1]},
+        {"models": {"0.2_prob_active": {**official, "selected_count": 87}}},
+        {"kpi": {"model_0_2_close_top20_hits": 11}},
+        {"top20_attribution": [{**attribution[0], "model_0_2_hit": False}, *attribution[1:]]},
+    )
+    for native in conflict_cases:
+        model = {"status": "MODEL_REVIEW_PARTIAL_STAGE_EVIDENCE", "top20_attribution": attribution, **native}
+        before["market_reviews"]["HK"]["model_selection_review"] = model
+        assert replay.review(before)["market_reviews"]["HK"]["model_selection_review"] == model
+
+    existing = {"status": "MODEL_REVIEW_PARTIAL_STAGE_EVIDENCE", "top20_attribution": attribution,
+                "row_counts": {"model_0_2": 100, "close_top20": 20},
+                "models": {"0.2_prob_active": official, "observed_0.2_prob_active": {"selected_count": 77}}}
+    before["market_reviews"]["HK"]["model_selection_review"] = existing
+    result = replay.review(before)["market_reviews"]["HK"]["model_selection_review"]
+    assert result == {**existing, "kpi": {"model_0_2_close_top20_hits": 10}}
+
+
+
+def test_parity_hk_pending_attribution_shares_formal_compatibility_gate(parity):
+    replay, _ = parity
+    before = _review()
+    hk = before["market_reviews"]["HK"]
+    official = replay.review(before)["market_reviews"]["HK"]["model_selection_review"]
+    native = {"status": "CANNOT_CONFIRM", "row_counts": {"model_0_2": 87}, "top20_attribution": [],
+              "kpi": {"model_0_2_close_top20_hits": 3}}
+    hk["model_selection_review"] = native
+    assert replay.review(before)["market_reviews"]["HK"]["model_selection_review"] == native
+    native.update(models=official["models"], row_counts=official["row_counts"], kpi=official["kpi"])
+    result = replay.review(before)["market_reviews"]["HK"]["model_selection_review"]
+    assert result["top20_attribution"] == official["top20_attribution"]
+    assert all(result[key] == native[key] for key in ("models", "row_counts", "kpi"))
+
+
+def _api(tmp_path, replay, *, native_a=None):
+    iso = "2026-12-04"
+    snapshot = SimpleNamespace(publication_id=HEAD, references={f"{iso}/research/1900": "a" * 64})
+    manifests = SimpleNamespace(claimed=lambda: True, active=lambda: snapshot)
+    def resolve(day, *, publication_id=None):
+        if publication_id not in (None, HEAD):
+            raise KeyError(publication_id)
+        owned_stages, sources = native_a or ({}, {})
+        return Publication(HEAD, day, sources, {}, None, None, {},
+                           PublicationState("CANNOT_CONFIRM", False, None, "RESEARCH_ONLY"), (),
+                           owned_stages=owned_stages, owned={"research": {}}, composite_snapshot=snapshot)
+
+    index = SimpleNamespace(reference=False, native=SimpleNamespace(manifests=manifests), resolve=resolve,
+                            clock=lambda: datetime(2026, 12, 5, 12, tzinfo=ZoneInfo("Asia/Shanghai")))
+    config = V4Config.from_env(tmp_path / "parity-state", api_port=18874, enable_native_workflows=True)
+    return TestClient(create_app(config, publication_index=index, default_ui_compat=True, same_source_replay=replay,
+                                 read_only_replay=True))
+
+
+def test_parity_auction_exact_alias_batch_and_latest_route(parity, tmp_path):
+    replay, _ = parity
+    with _api(tmp_path, replay) as client:
+        exact = "/api/v4/workbench/stage?date=20261204&stage=STAGE_0925"
+        results = [client.get(path).json() for path in (exact, exact.replace("/workbench/stage", "/stage-center/selection"))]
+        batch = client.get("/api/v4/workbench/stage-batch?date=20261204&stages=STAGE_0925").json()
+        for stage in (*results, batch["items"][0]["payload"]):
+            assert stage["status"] == "PARTIAL_WITH_ROWS" and stage["selected_a_rows"] == 10
+            assert stage["markets"]["A"]["source_rows"] == 302 and stage["markets"]["HK"]["rows"] == []
+            assert stage["execution_verified"] is stage["natural_verified"] is False
+            assert all(row["trade_status"] == "WATCH_ONLY" and row["formal_eligible"] is False for row in stage["rows"])
+        assert batch["stages"]["STAGE_0925"]["selected_a_rows"] == 10
+        hk_only = client.get(exact + "&market=HK").json()
+        assert hk_only["rows"] == [] and "same_source_replay" not in hk_only
+        lane = client.get("/api/v4/research/lane").json()
+        assert lane["endpoint_mode"] == "LATEST" and lane["selected_date"] == lane["source_date"] == DAY
+        assert lane["morning_news"]["article_count"] == 3 and lane["external_finance"]["item_count"] == 1
+        assert client.post("/api/v4/workbench/stage/ensure").status_code == 405
+
+
+def test_parity_rejects_wrong_owner_even_with_resealed_audit(parity):
+    replay, audit = parity
+    receipt = _read_reference(audit, "a_auction", "receipt")
+    path = _reference_path(audit, "a_auction", "receipt")
+    audit["evidence"]["a_auction"][DAY]["receipt"] = _write(path, {**receipt, "owner": "unexpected_owner"})
+    replay = _load_audit(replay, audit)
+    payload = {"trade_date": DAY, "publication_id": HEAD, "stage_id": "STAGE_0925", "market": "ALL"}
+    assert replay.a_auction_stage(payload) is None
+
+
+def test_parity_rejects_wrong_sha_before_projection(parity):
+    replay, audit = parity
+    path = _reference_path(audit, "external_finance", "artifact")
+    path.write_bytes(path.read_bytes() + b"\n")
+    result = replay.research(_lane())
+    assert result["external_finance"] == {} and result["morning_news"]["article_count"] == 3
+
+
+def test_parity_rejects_wrong_trade_date_without_cross_day_lookup(parity, tmp_path):
+    replay, _ = parity
+    with _api(tmp_path, replay) as client:
+        exact = client.get("/api/v4/research/lane?date=20261207").json()
+        assert exact["research_date"] == "20261207" and exact["morning_news"]["articles"] == []
+        assert exact["external_finance"]["status"] == "CANNOT_CONFIRM"
+        stage = client.get("/api/v4/workbench/stage?date=20261207&stage=STAGE_0925").json()
+        assert stage["selected_a_rows"] == 0 and stage["status"] == "CANNOT_CONFIRM"
+
+
+def test_parity_rejects_wrong_publication(parity, tmp_path):
+    replay, _ = parity
+    with _api(tmp_path, replay) as client:
+        for path in ("/api/v4/workbench/stage?date=20261204&stage=STAGE_0925", "/api/v4/research/lane?date=20261204"):
+            assert client.get(path + "&publication_id=" + "d" * 64).status_code == 404
+
+
+def test_parity_auction_preserves_native_empty_stage(parity, tmp_path):
+    replay, _ = parity
+    groups = {"STAGE_0925": {"A": {"rows": [], "data_completeness": "READY_EMPTY", "gaps": []}}}
+    refs = {"A/STAGE_0925": {"manifest_sha256": "a" * 64, "source_rows": 0}}
+    with _api(tmp_path, replay, native_a=(groups, refs)) as client:
+        exact = client.get("/api/v4/workbench/stage?date=20261204&stage=STAGE_0925&market=A").json()
+        assert exact["status"] == "READY_EMPTY"
+        assert exact["markets"]["A"]["rows"] == [] and exact["markets"]["A"]["source_rows"] == 0
+        assert "same_source_replay" not in exact
