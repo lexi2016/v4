@@ -1,0 +1,66 @@
+{
+  "FIT": 0,
+  "RESEARCH_ONLY": true,
+  "buy_gate_updated": false,
+  "comparison": {
+    "curves": "Five equally funded seats per cohort; H interleaved sleeves by signal date index modulo H; exits credited before reinvesting at the same open. Cash for absent or known one-price-excluded seats and non-routing. Unknown whole-cohort sleeves carry no fabricated mark; observed-path metrics omit unknown cohorts and identify that censoring. NAV uses settled sleeve capital.",
+    "ew": "Equal weight of eligible open quotes in the same common pool on each signal date, paired excess only over dates with both observations.",
+    "execution": "R6 quote proxy: D+1 positive-volume open, all OHLC positive; all-equal raw OHLC entry excluded. D+H+1 positive-volume open exit. Maturity uses index and full sample cut. Costs subtracted from arithmetic gross. Actual fills unknown.",
+    "horizons": [
+      3,
+      4,
+      5,
+      10,
+      20
+    ],
+    "model_v15_commit": "36ad8aaf096b90dd49cebbd82ea37616c0a5f0a8",
+    "round_trip_bps": [
+      0,
+      40,
+      60
+    ],
+    "significance": "One-sided lower confidence bounds via 4,999 40-session circular blocks, seed 132; family-wise 5% with 5 horizons x 2 primary windows, using paired daily mean differences.",
+    "tape_owner_commit": "4d375230bdfe91b96c749fd26c7eca7e4142a68a"
+  },
+  "formula": {
+    "amp20": "Mean of (H-L)/previous close for D-19..D, matching TC rules_r02.day_features.",
+    "amt20": "Arithmetic mean of original amount on D-19..D.",
+    "clv": "Signed (2*C-H-L)/(H-L) for CLV_D and CLV20_mean. H=L gives 0.",
+    "fip20": "sign(ret20) * (count(up)-count(down))/20. Flat days remain in the denominator.",
+    "history": "Strict consecutive exchange sessions. D inclusive for 5/20-day windows. 21 positive closes for ret20/max20/amp20/FIP20.",
+    "max20": "Max of 20 signed simple close-to-close returns. Strict boundary uses exact ratios of decimal-string QFQ prices, as in frozen TC rules_rev1.rev1_features.",
+    "percentile": "(Average ascending 1-based rank - 0.5)/finite count in exact common pool for each factor. No rank for missing observations.",
+    "ret20": "close[D]/close[D-20]-1.",
+    "vol_ratio": "Mean original volume D-4..D divided by mean original volume D-19..D."
+  },
+  "gates": {
+    "amp_max": 0.08,
+    "amp_min": 0.03,
+    "amp_q_min": 0.4,
+    "amt_q_min": 0.25,
+    "close_must_exceed_ma20": true,
+    "clv_d_min": 0.4,
+    "max20_strict_max": 0.095,
+    "ret20_q_max": 0.85,
+    "ret20_strict_min": 0
+  },
+  "industry_pit": "SNAPSHOT_ONLY",
+  "model_tag": "TC_V2_0_FROZEN",
+  "orders_sent": false,
+  "pit_certified": false,
+  "production_allowed": false,
+  "selection": {
+    "fallback": false,
+    "max_per_l1": 1,
+    "max_seats": 5,
+    "missing_l1": "UNKNOWN_IND",
+    "order": "raw_score DESC, ts_code ASC",
+    "rank_in_pool": "1-based across all triggered rows"
+  },
+  "sweep_count": 0,
+  "weights": {
+    "clv20_q": 0.3,
+    "fip20_q": 0.4,
+    "negative_vol_ratio_q": 0.3
+  }
+}
