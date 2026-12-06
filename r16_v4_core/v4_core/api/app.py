@@ -1,6 +1,7 @@
 """Pure V4 modular FastAPI app on port 8873 with 4-domain consolidated routers & cold-start SSE replay."""
 from __future__ import annotations
 
+from functools import lru_cache
 from hashlib import file_digest
 from html.parser import HTMLParser
 import os
@@ -9,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -19,11 +21,13 @@ from v4_core.api.routes_stage import build_stage_router
 from v4_core.api.routes_top200 import build_top200_router
 from v4_core.api.routes_workbench import build_workbench_router
 from v4_core.api.workflows import build_workflow_router
+from v4_core.composite_manifest import PublicationUnavailable, sealed_file_identity
 from v4_core.config import V4Config
 from v4_core.contracts.workflows import ALIASES, SHA256
 from v4_core.read_models.same_source_replay import SameSourceReplay
 from v4_core.storage.db import V4Store
 from v4_core.publication_index import PublicationIndex
+from v4_core.publications import NativePublications
 
 DEFAULT_WORKBENCH_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -62,6 +66,16 @@ class _FrontendEntry(HTMLParser):
             self.scripts.append(attributes["src"])
 
 
+@lru_cache(maxsize=8)
+def _verified_frontend_asset(index, bundle, script_path, digest, index_identity, bundle_identity):
+    entry = _FrontendEntry()
+    entry.feed(index.read_text(encoding="utf-8"))
+    if entry.scripts != [script_path]:
+        return False
+    with bundle.open("rb") as target:
+        return file_digest(target, "sha256").hexdigest() == digest
+
+
 def _frontend_build(dist, facts):
     if (dist is None or not facts or facts.get("status") != "MANIFEST_EXECUTION_FILES_VERIFIED"
             or facts.get("pid") != os.getpid()):
@@ -73,23 +87,19 @@ def _frontend_build(dist, facts):
             or any(not isinstance(v, str) or not SHA256.fullmatch(v) for v in (digest, seal))
             or not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit)):
         return None
-    bundle = dist.absolute() / path.lstrip("/")
-    index = dist.absolute() / "index.html"
-    if bundle.resolve() != bundle or index.resolve() != index:
-        return None
-    entry = _FrontendEntry()
+    root = dist.absolute()
+    bundle = root / path.lstrip("/")
+    index = root / "index.html"
     try:
-        entry.feed(index.read_text(encoding="utf-8"))
-        if entry.scripts != [path]:
+        index_identity = sealed_file_identity(root, index)
+        bundle_identity = sealed_file_identity(root, bundle)
+        if not _verified_frontend_asset(index, bundle, path, digest, index_identity, bundle_identity):
             return None
-        with bundle.open("rb") as target:
-            if file_digest(target, "sha256").hexdigest() != digest:
-                return None
-    except (OSError, UnicodeError):
+    except (OSError, UnicodeError, PublicationUnavailable):
         return None
     identity = {"status": "VERIFIED", "script_path": path, "bundle_sha256": digest,
                 "api_manifest_sha256": seal, "api_release_id": commit[:12]}
-    if facts.get("serving_role") == "LIVE_READONLY_18874":
+    if facts.get("serving_role") in {"ISOLATED_READ_ONLY_ARCHIVE_18874", "LIVE_READONLY_18874"}:
         identity.update({key: facts[key] for key in (
             "serving_role", "process_status", "pid", "process_started_at", "candidate_commit_sha",
             "release_manifest_sha256", "production_switch", "content_projection", "RESEARCH_ONLY",
@@ -148,6 +158,10 @@ def create_app(
     app.state.scheduler_registration = scheduler_registration if default_ui_compat else None
 
     if read_only_replay:
+        if isinstance(index.native, NativePublications):
+            index.native.enable_read_only_cache()
+        app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=4)
+
         @app.middleware("http")
         async def enforce_read_only_replay(request: Request, call_next):
             if request.method not in {"GET", "HEAD"}:

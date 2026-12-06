@@ -296,7 +296,7 @@ def build_research_router(
                        if kind == "research" and slot != STAGE_A_SLOT and (not hourly or slot != "day")
                        and (through is None or d <= through)}, reverse=True)
 
-    def exact_research(day, publication_id):
+    def exact_research(day, publication_id, *, kinds=None):
         if publication_id is not None and day is None:
             raise HTTPException(422, "RESEARCH_EXACT_DATE_REQUIRED")
         if native and publication_index.native.manifests.claimed():
@@ -309,7 +309,7 @@ def build_research_router(
                 dates = available_research_dates(snapshot, through=today)
                 if dates:
                     day, publication_id = dates[0], snapshot.publication_id
-            return workflow_reads(publication_index, day, publication_id)
+            return workflow_reads(publication_index, day, publication_id, kinds=kinds)
         if publication_id is not None:
             raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
         return None
@@ -949,18 +949,98 @@ def build_research_router(
 
     # --- Research articles / dates / day / lane / pdf / clues / us-market / wechat (20) ---
 
+    def bound_article_archive(snapshot, archive_date, limit):
+        native_products = publication_index.native
+        today = shanghai_request_date(publication_index.clock()).isoformat()
+        requested = request_day(archive_date) if archive_date is not None else None
+        available = {}
+        for key in snapshot.references:
+            day, kind, slot = key.split("/")
+            if day <= today and (kind == "preopen" or (kind == "research" and slot in HOURLY_RESEARCH_SLOTS)):
+                available.setdefault(day, []).append((kind, slot))
+        replay_day = same_source_replay.morning_archive_date(snapshot.publication_id) if same_source_replay else None
+        if replay_day and replay_day <= today:
+            available.setdefault(replay_day, [])
+        for day in [requested] if requested is not None else sorted(available, reverse=True):
+            items, bindings, gaps = {}, [], []
+            confirmed_morning = False
+
+            def add_corpus(lane, rows, status, source, missing=()):
+                nonlocal confirmed_morning
+                well_formed = isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
+                ready = status in {"READY", "READY_EMPTY", "MORNING_NEWS_READY"}
+                bindings.append({"lane": lane, "status": status, **source})
+                if not well_formed:
+                    gaps.append("BOUND_ARTICLE_SOURCE_ROWS_INVALID")
+                    return
+                if (status == "READY_EMPTY" and rows) or (status == "PARTIAL_WITH_ROWS" and not rows):
+                    gaps.append("BOUND_ARTICLE_STATUS_ROW_MISMATCH")
+                    return
+                if lane == "morning_news" and ready:
+                    confirmed_morning = True
+                gaps.extend(str(gap) for gap in missing)
+                if not ready and not missing:
+                    gaps.append("BOUND_ARTICLE_SOURCE_INCOMPLETE")
+                for row in rows:
+                    identity = row.get("url") or row.get("source_url") or row.get("article_id")
+                    if isinstance(identity, str) and identity:
+                        items[identity] = row
+                    else:
+                        gaps.append("BOUND_ARTICLE_IDENTITY_UNAVAILABLE")
+
+            for kind, slot in sorted(available.get(day, ())):
+                try:
+                    record = native_products.read_pinned(snapshot, day, kind, slot)
+                except PublicationUnavailable as exc:
+                    raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE") from exc
+                if record is None:
+                    continue
+                payload = record["payload"]
+                provenance = {key: record[key] for key in (
+                    "publication_id", "input_sha256", "execution_mode", "observed_at",
+                )}
+                if kind == "research":
+                    status = payload.get("status")
+                    if payload.get("source_status") == "PARTIAL_WITH_ROWS" and status in {"READY", "READY_EMPTY"}:
+                        status = "PARTIAL_WITH_ROWS" if payload.get("articles") else "PARTIAL"
+                    add_corpus("hourly", payload.get("articles"), status, {**provenance, "slot": slot},
+                               payload.get("cannot_confirm", []))
+                    if market_articles := payload.get("market_articles"):
+                        add_corpus("morning_news", market_articles, status, {**provenance, "slot": slot})
+                elif "morning_news" in payload:
+                    news = payload["morning_news"]
+                    if isinstance(news, list):
+                        add_corpus("morning_news", news, "READY" if news else "READY_EMPTY", provenance)
+            if not confirmed_morning and day == replay_day:
+                if replay := same_source_replay.morning_archive(day, snapshot.publication_id):
+                    add_corpus("morning_news", replay["articles"], replay["status"],
+                               {"source_binding": replay["source_binding"], "execution_mode": "READ_ONLY_ARCHIVE_REPLAY"})
+                else:
+                    gaps.append("BOUND_MORNING_NEWS_REPLAY_UNVERIFIED")
+            if bindings or gaps:
+                ordered = sorted(items.values(), key=lambda row: str(
+                    row.get("published_at") or row.get("fetched_at") or ""), reverse=True)
+                status = ("PARTIAL_WITH_ROWS" if ordered else "CANNOT_CONFIRM") if gaps else (
+                    "READY" if ordered else "READY_EMPTY")
+                return {"archive_date": day, "publication_id": snapshot.publication_id,
+                        "status": status, "items": ordered[:limit],
+                        "count": min(limit, len(ordered)) if ordered or status == "READY_EMPTY" else None,
+                        "available_count": len(ordered) if ordered or status == "READY_EMPTY" else None,
+                        "source_bindings": bindings, "cannot_confirm": list(dict.fromkeys(gaps)),
+                        "RESEARCH_ONLY": True, "write_policy": "read_only", **_NO_SIDE_EFFECTS}
+        return material_gap(snapshot, "BOUND_RESEARCH_ARTICLE_ARCHIVE_UNAVAILABLE", archive_date=requested)
+
     @router.get("/research/articles")
     def get_research_articles(archive_date: str | None = Query(default=None), publication_id: str | None = None):
         if snapshot := snapshot_for_read(publication_id):
-            return material_gap(snapshot, "BOUND_RESEARCH_ARTICLE_ARCHIVE_UNAVAILABLE",
-                                archive_date=request_day(archive_date) if archive_date else None)
+            return bound_article_archive(snapshot, archive_date, 100)
         items = store.query_research_materials(source_type="article", trade_date=archive_date, limit=100)
         return {"archive_date": archive_date, "status": "READY" if items else "EMPTY", "items": items}
 
     @router.get("/research/articles/latest")
     def get_research_articles_latest(publication_id: str | None = None):
         if snapshot := snapshot_for_read(publication_id):
-            return material_gap(snapshot, "BOUND_RESEARCH_ARTICLE_ARCHIVE_UNAVAILABLE", archive_date=None)
+            return bound_article_archive(snapshot, None, 20)
         items = store.query_research_materials(source_type="article", limit=20)
         return {"status": "READY" if items else "EMPTY", "items": items}
 
@@ -1161,7 +1241,9 @@ def build_research_router(
                             "recommendation_status": "RESEARCH_ONLY"}
                 return native_research_lane(workflow_reads(publication_index, dates[0], snapshot.publication_id),
                                             endpoint_mode)
-            return native_research_lane(exact_research(research_date or date, publication_id), endpoint_mode)
+            reads = exact_research(research_date or date, publication_id,
+                                   kinds=frozenset({"research", "preopen", "stage", "pool", "stocks"}))
+            return native_research_lane(reads, endpoint_mode)
         raw_date = research_date or date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
         if not (research_date or date) and publication_index is not None:
             today = publication_index.clock().date().isoformat()

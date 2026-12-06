@@ -574,6 +574,28 @@ def test_hk_history_never_mixes_sqlite_and_composite(exact_app):
             assert client.get(url, params={**pinned, **invalid}).status_code == 422
 
 
+def test_weekend_bare_routes_use_committed_date_without_rewriting_explicit_date(exact_app, monkeypatch):
+    from datetime import datetime
+
+    cfg, native = exact_app
+    workbench(native)
+    app = create_app(config=cfg, default_ui_compat=True)
+    monkeypatch.setattr(app.state.publication_index, "clock",
+                        lambda: datetime.fromisoformat("2026-12-06T12:00:00+08:00"))
+    with TestClient(app) as client:
+        dates = client.get("/api/v1/runs/date-list").json()
+        assert dates["selected_date"] == dates["default_date"] == COMPACT
+        assert dates["system_date"] == "20261206"
+        for path in ("/api/v4/preselection-pools", "/api/v4/workbench/stage",
+                     "/api/v4/workbench/stage-batch", "/api/v4/review"):
+            response = client.get(path)
+            assert response.status_code == 200, (path, response.text)
+            assert response.json()["trade_date"] == COMPACT, path
+            assert client.get(path, params={"date": "20261206"}).json()["trade_date"] == "20261206", path
+        assert client.get(f"{WB}/days").json()["source_date"] == DAY
+        assert client.get(f"{WB}/days/2026-12-06").status_code == 404
+
+
 def test_remaining_material_reads_bind_one_snapshot(exact_app, monkeypatch):
     from datetime import datetime
 
@@ -603,8 +625,8 @@ def test_remaining_material_reads_bind_one_snapshot(exact_app, monkeypatch):
     apps = {
         "/api/v4/baimao/observations": ({"source_date": COMPACT}, "NOT_MATERIALIZED"),
         "/api/v4/baimao/x/latest": ({}, "NOT_MATERIALIZED"),
-        f"{RESEARCH}/articles": ({"archive_date": COMPACT}, "NOT_MATERIALIZED"),
-        f"{RESEARCH}/articles/latest": ({}, "NOT_MATERIALIZED"),
+        f"{RESEARCH}/articles": ({"archive_date": COMPACT}, "READY"),
+        f"{RESEARCH}/articles/latest": ({}, "READY"),
         f"{RESEARCH}/authoritative": ({"archive_date": COMPACT}, "NOT_MATERIALIZED"),
         f"{RESEARCH}/hourly": ({"archive_date": COMPACT, "slot": "1000"}, "READY"),
         f"{RESEARCH}/hourly/latest": ({}, "READY"),
@@ -640,6 +662,9 @@ def test_remaining_material_reads_bind_one_snapshot(exact_app, monkeypatch):
             assert client.get(path, params={"publication_id": "0" * 64}).json()["detail"] == "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE"
         assert old[f"{RESEARCH}/pdf-relations"]["coverage"]["matched_documents"] is None
         assert old[f"{RESEARCH}/us-market"]["source_date"] is None
+        assert old[f"{RESEARCH}/articles"]["items"][0]["title"] == "first material"
+        assert old[f"{RESEARCH}/articles"]["source_bindings"][0]["lane"] == "hourly"
+        assert client.get(f"{RESEARCH}/articles/latest").json()["items"][0]["title"] == "next material"
         assert old[f"{RESEARCH}/hourly"]["items"][0]["title"] == "first material"
         assert client.get(f"{RESEARCH}/hourly/latest").json()["items"][0]["title"] == "next material"
         assert old["/api/v4/manager/research/announcements/body"]["body"] == "original body"

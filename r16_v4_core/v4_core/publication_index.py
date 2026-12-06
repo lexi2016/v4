@@ -11,7 +11,7 @@ from v4_core.contracts.publication import PublicationState, SLICE_STAGE, trade_d
 from v4_core.contracts.research_day import valid_daily_archive
 from v4_core.composite_manifest import CompositeSnapshot
 from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, PRODUCTS, STAGE_CLOCKS, aware_timestamp
-from v4_core.publications import NativePublications
+from v4_core.publications import NativePublications, freeze_json, verified_record_file_sha256
 from v4_core.runner.evidence import EvidenceError
 from v4_core.runner.live_research_owner import (
     ZONE, canonical, owner_read, read_daily_archive_binding, read_hourly_publication, read_json, read_morning_news, safe,
@@ -66,6 +66,7 @@ class PublicationIndex:
         self.research_roots = research_roots
         self.clock = clock or (lambda: datetime.now(ZONE))
         self._seen: OrderedDict[str, Publication] = OrderedDict()
+        self._research_seen = OrderedDict()
         self._lock = RLock()
 
     def owns(self, value) -> bool:
@@ -172,11 +173,17 @@ class PublicationIndex:
                 gaps.append(f"STAGE_MARKET_BINDING_UNVERIFIED:{market}")
         return markets, entries, mode, tuple(gaps)
 
-    def resolve(self, value: str, *, publication_id: str | None = None) -> Publication:
+    def resolve(self, value: str, *, publication_id: str | None = None,
+                kinds: frozenset[str] | None = None, include_bindings: bool = True,
+                snapshot: CompositeSnapshot | None = None,
+                binding_slots: frozenset[tuple[str, str]] = frozenset()) -> Publication:
         day = trade_date(value)
         if not self.reference:
             try:
-                snapshot, records = self.native.snapshot_records(day, publication_id=publication_id)
+                snapshot, records = self.native.snapshot_records(
+                    day, publication_id=publication_id, kinds=kinds, include_bindings=include_bindings,
+                    snapshot=snapshot, binding_slots=binding_slots,
+                )
             except _FAILURE as exc:
                 raise KeyError("PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE") from exc
             return self._resolve_owned(day, records, snapshot)
@@ -250,14 +257,14 @@ class PublicationIndex:
             by_kind[record["kind"]].append(record)
         for kind in sorted(PRODUCTS):
             partitions = by_kind[kind]
-            owned[kind] = {record["slot"]: record for record in partitions}
+            owned[kind] = {record["slot"]: record for record in partitions if "payload" in record}
             for record in partitions:
                 slot = record["slot"]
                 binding = {key: record[key] for key in
                            ("trade_date", "producer", "run_id", "input_sha256", "observed_at", "execution_mode")}
                 binding.update(payload_sha256=record["publication_id"], product_publication_id=record["publication_id"])
                 entries[f"{kind}/{slot}"] = {**binding, "market": "ALL", "lane": kind}
-                if kind != "stage" or slot not in STAGE_CLOCKS:
+                if kind != "stage" or slot not in STAGE_CLOCKS or "payload" not in record:
                     continue
                 stages[slot] = record["payload"]["markets"]
                 for market, group in stages[slot].items():
@@ -267,7 +274,7 @@ class PublicationIndex:
                         "manifest_sha256": record["input_sha256"],
                         "artifact_sha256": record["publication_id"], "gap_reasons": group["gaps"],
                     }
-        research, news = _native_research(owned["research"], day)
+        research, news = self._project_native_research(owned["research"], day)
         if news is None and owned["preopen"]:
             preopen = next(reversed(owned["preopen"].values()))
             articles = preopen["payload"].get("morning_news")
@@ -293,7 +300,7 @@ class PublicationIndex:
             ("stage", "STAGE_PUBLICATION_UNAVAILABLE"), ("research", "RESEARCH_OWNER_PUBLICATION_UNAVAILABLE"),
             ("pool", "NATIVE_PRESELECTION_UNAVAILABLE"), ("manager", "NATIVE_MANAGER_PUBLICATION_UNAVAILABLE"),
             ("review", "NATIVE_REVIEW_PUBLICATION_UNAVAILABLE"),
-        ) if not owned[lane])
+        ) if not by_kind[lane])
         digest = snapshot.publication_id if snapshot else canonical(
             {"schema": "v4.research_publication.v1", "trade_date": day, "index": entries, "gaps": gaps})
         selection = stages.get(SLICE_STAGE, {})
@@ -301,6 +308,20 @@ class PublicationIndex:
         state = PublicationState("PARTIAL" if entries else "CANNOT_CONFIRM", bool(entries), mode,
                                  "WATCH_ONLY" if stages else "RESEARCH_ONLY")
         return Publication(digest, day, entries, selection, research, news, names, state, gaps, stages, owned, snapshot)
+
+    def _project_native_research(self, records, day):
+        inputs = tuple((slot, verified_record_file_sha256(record)) for slot, record in records.items())
+        if not inputs or any(digest is None for _, digest in inputs):
+            return _native_research(records, day)
+        key = (day, inputs)
+        with self._lock:
+            if key not in self._research_seen:
+                self._research_seen[key] = freeze_json(_native_research(records, day))
+                if len(self._research_seen) > 4:
+                    self._research_seen.popitem(last=False)
+            self._research_seen.move_to_end(key)
+            return self._research_seen[key]
+
 
 
 def _research_binding(slot, record):

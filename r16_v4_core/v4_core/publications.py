@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Lock
 
 from v4_core.composite_manifest import (
-    PUBLICATION_KEY, CompositeManifests, CompositeSnapshot, PublicationUnavailable, read_json_file,
+    PUBLICATION_KEY, CompositeManifests, CompositeSnapshot, PublicationUnavailable, read_json_file, sealed_file_identity,
 )
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workflows import EXECUTION_MODES, NATIVE_OWNER, PRODUCTS, SAFE, SHA256, ZONE, aware_timestamp, timestamp
@@ -18,6 +18,61 @@ from v4_core.runner.a_daily_verified_backfill import (
 )
 from v4_core.runner.native_d1 import PREPARED_MODE, STAGE7_CARRY_SCHEMA
 from v4_core.runner.state import json_bytes, publish_json
+
+
+class _FrozenDict(dict):
+    __slots__ = ()
+
+    def _deny(self, *_args, **_kwargs):
+        raise TypeError("Verified publication is immutable")
+
+    __setitem__ = __delitem__ = __ior__ = clear = pop = popitem = setdefault = update = _deny
+
+    def __deepcopy__(self, memo):
+        from copy import deepcopy
+
+        return deepcopy(dict(self), memo)
+
+
+class _FrozenList(list):
+    __slots__ = ()
+
+    def _deny(self, *_args, **_kwargs):
+        raise TypeError("Verified publication is immutable")
+
+    __setitem__ = __delitem__ = __iadd__ = __imul__ = append = clear = extend = insert = pop = remove = reverse = sort = _deny
+
+    def __deepcopy__(self, memo):
+        from copy import deepcopy
+
+        return deepcopy(list(self), memo)
+
+
+def freeze_json(value):
+    """Keep established JSON dict/list contracts while sharing read-only values."""
+    if isinstance(value, (_FrozenDict, _FrozenList)):
+        return value
+    if isinstance(value, dict):
+        return _FrozenDict((key, freeze_json(item)) for key, item in value.items())
+    if isinstance(value, list):
+        return _FrozenList(freeze_json(item) for item in value)
+    if isinstance(value, tuple):
+        return tuple(freeze_json(item) for item in value)
+    return value
+
+
+class _SealedRecord(_FrozenDict):
+    __slots__ = ("file_sha256",)
+
+    def __init__(self, value, file_sha256):
+        super().__init__((key, freeze_json(item)) for key, item in value.items())
+        object.__setattr__(self, "file_sha256", file_sha256)
+
+    __setattr__ = _FrozenDict._deny
+
+
+def verified_record_file_sha256(record) -> str | None:
+    return record.file_sha256 if isinstance(record, _SealedRecord) else None
 
 
 @dataclass
@@ -108,6 +163,14 @@ class NativePublications:
         self.manifests = CompositeManifests(self.root, self.logs)
         self._verified_record_hashes: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._verified_record_hashes_lock = Lock()
+        self._cache_reads = False
+        self._record_cache = OrderedDict()
+        self._projection_cache = OrderedDict()
+        self._record_cache_bytes = 0
+        self._record_lock = Lock()
+
+    def enable_read_only_cache(self):
+        self._cache_reads = True
 
     @staticmethod
     def _scope(day: str, kind: str, slot: str) -> Path:
@@ -182,20 +245,37 @@ class NativePublications:
         head, records = self.snapshot_records(day, publication_id=publication_id)
         return head.publication_id if head else None, records
 
-    def snapshot_records(self, day: str, *, publication_id: str | None = None) -> tuple[CompositeSnapshot | None, list[dict]]:
+    def snapshot_records(
+        self, day: str, *, publication_id: str | None = None, kinds: frozenset[str] | None = None,
+        include_bindings: bool = True, snapshot: CompositeSnapshot | None = None,
+        binding_slots: frozenset[tuple[str, str]] = frozenset(),
+    ) -> tuple[CompositeSnapshot | None, list[dict]]:
         """Read every product for a date through one committed manifest pin."""
         day = trade_date(day)
-        head = self.manifests.resolve(publication_id) if publication_id is not None else self.manifests.active()
+        head = snapshot
+        if head is not None and publication_id is not None and head.publication_id != publication_id:
+            raise PublicationUnavailable("NATIVE_COMPOSITE_PIN_UNAVAILABLE")
+        if head is None:
+            head = self.manifests.resolve(publication_id) if publication_id is not None else self.manifests.active()
         refs = head.references if head else self._legacy_refs(day)
         records = []
+        date_bound = False
         for key, digest in sorted(refs.items()):
             if not key.startswith(day + "/"):
                 continue
-            value = self._read_record(Path("publications") / key, digest)
+            date_bound = True
+            scope = Path("publications") / key
+            kind, slot = scope.parts[2:]
+            if (kind, slot) not in binding_slots and (kinds is None or kind in kinds):
+                value = self._read_record(scope, digest)
+            elif include_bindings:
+                value = self._read_projection(scope, digest, "binding")
+            else:
+                continue
             if value is None:
                 raise PublicationUnavailable("NATIVE_COMPOSITE_PRODUCT_INVALID")
             records.append(value)
-        if publication_id is not None and not records:
+        if publication_id is not None and not date_bound:
             raise PublicationUnavailable("NATIVE_COMPOSITE_DATE_UNBOUND")
         return head, records
 
@@ -208,6 +288,46 @@ class NativePublications:
         if (record := self._read_record(scope, digest)) is None:
             raise PublicationUnavailable("NATIVE_COMPOSITE_PRODUCT_INVALID")
         return record
+
+    def workbench_names(self, snapshot: CompositeSnapshot, day: str) -> dict | None:
+        scope = self._scope(day, "workbench", "daily")
+        digest = snapshot.references.get(scope.relative_to("publications").as_posix())
+        return self._read_projection(scope, digest, "workbench_names") if digest else None
+
+    def _read_projection(self, scope: Path, digest: str, projection: str) -> dict | None:
+        path = self.root / scope / f"{digest}.json"
+        key = (scope, digest, projection)
+        try:
+            identity = sealed_file_identity(self.root, path)
+            if self._cache_reads:
+                with self._record_lock:
+                    cached = self._projection_cache.get(key)
+                    if cached and cached[0] == identity:
+                        self._projection_cache.move_to_end(key)
+                        return cached[1]
+            record = self._read_record(scope, digest, keep_payload=False)
+            if record is None:
+                return None
+            if projection == "binding":
+                value = {field: item for field, item in record.items() if field != "payload"}
+            else:
+                payload = record["payload"]
+                if (payload.get("schema") != "v4.native_workbench_day.v1"
+                        or not isinstance(payload.get("security_names"), dict)):
+                    return None
+                value = {"publication_id": digest, "observation_date": payload.get("observation_date"),
+                         "names": payload["security_names"],
+                         "master_sha256": payload["source_refs"]["security_master"]["sha256"]}
+            if self._cache_reads and identity == sealed_file_identity(self.root, path):
+                with self._record_lock:
+                    self._projection_cache[key] = (identity, freeze_json(value))
+                    self._projection_cache.move_to_end(key)
+                    if len(self._projection_cache) > 256:
+                        self._projection_cache.popitem(last=False)
+                    return self._projection_cache[key][1]
+            return value
+        except (OSError, ValueError):
+            return None
 
     def publish(self, day: str, kind: str, slot: str, payload: dict, *, input_sha256: str,
                 observed_at: str, mode: str, run_id: str, executed_at: str | None = None) -> dict:
@@ -301,12 +421,21 @@ class NativePublications:
                 self._verified_record_hashes.popitem(last=False)
         return True
 
-    def _read_record(self, scope: Path, publication_id: str | None) -> dict | None:
+    def _read_record(self, scope: Path, publication_id: str | None, *, keep_payload: bool = True) -> dict | None:
         _, day, kind, slot = scope.parts
         try:
             if not isinstance(publication_id, str) or not SHA256.fullmatch(publication_id):
                 return None
-            record, file_sha = read_json_file(self.root, scope / f"{publication_id}.json")
+            key = (scope, publication_id)
+            path = self.root / scope / f"{publication_id}.json"
+            identity = sealed_file_identity(self.root, path) if self._cache_reads else None
+            if identity:
+                with self._record_lock:
+                    cached = self._record_cache.get(key)
+                    if cached and cached[0] == identity:
+                        self._record_cache.move_to_end(key)
+                        return cached[1]
+            record, file_sha = read_json_file(self.root, path)
             if (record.get("publication_id") != publication_id
                     or record.get("schema") != "v4.native_publication.v1"
                     or record.get("producer") != NATIVE_OWNER
@@ -316,7 +445,20 @@ class NativePublications:
                 return None
             _publication_instant(record.get("observed_at"), trade_date(day), kind, slot,
                                  record.get("execution_mode"), record.get("payload"), record.get("executed_at"))
-            return record if self._record_hashes_match(record, publication_id, file_sha) else None
+            if not self._record_hashes_match(record, publication_id, file_sha):
+                return None
+            if (not identity or not keep_payload or identity[2] > 16 * 1024**2
+                    or identity != sealed_file_identity(self.root, path)):
+                return record
+            frozen = _SealedRecord(record, file_sha)
+            with self._record_lock:
+                old = self._record_cache.pop(key, None)
+                self._record_cache_bytes += identity[2] - (old[0][2] if old else 0)
+                self._record_cache[key] = (identity, frozen)
+                while len(self._record_cache) > 40 or self._record_cache_bytes > 40 * 1024**2:
+                    _, (evicted, _) = self._record_cache.popitem(last=False)
+                    self._record_cache_bytes -= evicted[2]
+            return frozen
         except (OSError, ValueError, TypeError, AttributeError):
             return None
 

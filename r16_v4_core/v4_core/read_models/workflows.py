@@ -1,6 +1,7 @@
 """Thin, date-bound views over the same native publication."""
 from dataclasses import replace
 from datetime import datetime
+from functools import cached_property
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -56,11 +57,14 @@ def snapshot_for_manager_run(native, head, day, run_id, *, exact=False):
 
 
 class WorkflowReads:
-    def __init__(self, index, day: str, *, publication_id=None):
+    def __init__(self, index, day: str, *, publication_id=None, kinds=None,
+                 include_bindings=True, snapshot=None, binding_slots=frozenset()):
         self.index = index
         self.day = match_trade_date(day)
         self.compact = self.day.replace("-", "")
-        self.publication = index.resolve(self.day, publication_id=publication_id)
+        self.publication = index.resolve(self.day, publication_id=publication_id, kinds=kinds,
+                                         include_bindings=include_bindings, snapshot=snapshot,
+                                         binding_slots=binding_slots)
         self.snapshot = self.publication.composite_snapshot
         self.requested_pin = publication_id
         self.metadata = {**READ_ONLY, "trade_date": self.compact,
@@ -73,6 +77,9 @@ class WorkflowReads:
         key = f"{day}/{kind}/{slot}"
         try:
             if publication_id is None or self.snapshot.references.get(key) == publication_id:
+                if day == self.day:
+                    if record := self.publication.owned.get(kind, {}).get(slot):
+                        return record
                 return native.read_pinned(self.snapshot, day, kind, slot)
         except PublicationUnavailable:
             return None
@@ -138,7 +145,6 @@ class WorkflowReads:
             gaps.extend(f"{STAGE7_POOL}:{gap}" for gap in attached["cannot_confirm"])
         start = offset if offset > 0 else max(0, (page - 1) * limit)
         effective_rows, memberships, pools, pool_pages = {}, [], [], {}
-        name_records = {}
         for lane, data in groups.items():
             market = _POOL_MARKET_ALIASES.get(data["market"])
             status = data.get("status") or ("READY" if data["rows"] else "READY_EMPTY")
@@ -162,17 +168,12 @@ class WorkflowReads:
                     signal = selected.get("signal_date")
                     if signal is not None:
                         prior = match_trade_date(signal)
-                        if prior not in name_records:
-                            candidate = self.read_product(prior, WORKBENCH_KIND, WORKBENCH_SLOT)
-                            body = candidate["payload"] if candidate else {}
-                            name_records[prior] = candidate if (body.get("schema") == "v4.native_workbench_day.v1"
-                                                               and body.get("observation_date") == self.day) else None
-                        names = name_records[prior]
-                        if names and (name := names["payload"]["security_names"].get(code)):
+                        names = self.pool_names.get(prior)
+                        if names and (name := names["names"].get(code)):
                             row.update(name=name, display_name=name, name_evidence={
                                 "signal_date": prior,
                                 "publication_id": names["publication_id"],
-                                "master_sha256": names["payload"]["source_refs"]["security_master"]["sha256"],
+                                "master_sha256": names["master_sha256"],
                             })
                 items.append(row)
                 key = (market, code)
@@ -225,13 +226,14 @@ class WorkflowReads:
             result = "PARTIAL_WITH_ROWS" if incomplete else "READY"
         else:
             result = "CANNOT_CONFIRM" if incomplete else "MATERIALIZED_EMPTY"
+        a_visible = aa[start:start + limit]
         return {
             **self.metadata, "status": result, "data_status": result, "date": self.compact,
             "requested_date": self.compact, "selected_date": self.compact, "pool_count": len(pools), "pools": pools,
             "row_count": len(memberships), "rows": unified, "unified_rows": unified,
             "unified_row_count": len(memberships), "effective_row_count": len(effective_rows),
-            "a_all_pool_rows": aa[start:start + limit], "a_all_pool_row_count": len(aa),
-            "a_source_only_rows": aa[start:start + limit], "a_source_only_row_count": len(aa),
+            "a_all_pool_rows": a_visible, "a_all_pool_row_count": len(aa),
+            "a_source_only_rows": a_visible, "a_source_only_row_count": len(aa),
             "market_totals": {"A": len(aa), "HK": len(effective_rows) - len(aa)},
             "pagination": {**root_page, "arrays": {"unified_rows": root_page,
                            "a_all_pool_rows": a_page, "a_source_only_rows": a_page}, "pools": pool_pages},
@@ -242,6 +244,30 @@ class WorkflowReads:
             "rejected_pools": rejected, "unavailable_pools": unavailable_pools,
             "page": {"page": page, "limit": limit, "offset": start, "total": len(memberships)}, "write_policy": "read_only",
         }
+
+    @cached_property
+    def pool_names(self) -> dict:
+        product = self.publication.owned.get("pool", {}).get("d1")
+        if product is None:
+            return {}
+        pool = product["payload"]["pools"].get("a_share_main_pool", {})
+        signals = {match_trade_date(row["signal_date"]) for row in pool.get("rows", [])
+                   if row.get("signal_date") is not None
+                   and row.get("name") in (None, "", row["symbol"], row["symbol"].split(".", 1)[0])}
+        return {day: self._workbench_names(day) for day in sorted(signals)}
+
+    def _workbench_names(self, day: str) -> dict | None:
+        if self.snapshot is not None:
+            names = self.index.native.workbench_names(self.snapshot, day)
+            return names if names and names["observation_date"] == self.day else None
+        candidate = self.read_product(day, WORKBENCH_KIND, WORKBENCH_SLOT)
+        if candidate is None:
+            return None
+        payload = candidate["payload"]
+        if payload.get("schema") != "v4.native_workbench_day.v1" or payload.get("observation_date") != self.day:
+            return None
+        return {"names": payload["security_names"], "publication_id": candidate["publication_id"],
+                "master_sha256": payload["source_refs"]["security_master"]["sha256"]}
 
     def unavailable_pools(self, *, limit: int, offset: int, page: int) -> dict:
         start = offset if offset > 0 else max(0, (page - 1) * limit)

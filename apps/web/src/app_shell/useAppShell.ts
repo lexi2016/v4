@@ -104,6 +104,12 @@ let userDateIntentVersion = 0;
 let userStageIntentVersion = 0;
 
 const todayDate = computed(() => dateData.value.system_date || dateData.value.navigation_date || dateData.value.default_date || "");
+const usesPublishedDates = computed(() => dateData.value.source_scope === "COMMITTED_PUBLICATION_REFERENCES");
+const defaultTradingDate = computed(() =>
+  usesPublishedDates.value && /^\d{8}$/.test(dateData.value.default_date)
+    ? dateData.value.default_date
+    : todayDate.value,
+);
 const dateOptions = computed(() =>
   [...new Set([
     ...(dateData.value.dates ?? []),
@@ -158,6 +164,7 @@ const selectedDateContext = computed(() => {
   const formattedDate = formatDateInput(selectedDate.value);
   if (selectedDate.value === todayDate.value) return `今日：${formattedDate} · ${fixedDate.value ? "固定日期查询" : "跟随上海当日"}`;
   if (researchActive.value) return `查看研究自然日：${formattedDate}`;
+  if (!fixedDate.value && selectedDate.value === defaultTradingDate.value) return `最近已发布交易日：${formattedDate}`;
   if ((dateData.value.future_target_dates ?? []).includes(selectedDate.value)) {
     const targetLabel = selectedDate.value === nextFutureTargetDate.value
       ? "次日预选池准备（未开盘）"
@@ -346,13 +353,14 @@ function showNavigationStatus(label: string) {
   navigationStatus.value = `${label}入口保留，业务链路仍在迁移，当前不冒充已完成。`;
 }
 function loadAShareTop200() {
+  const tradingDate = resolveTradingEntryDate();
   closeReviewActive.value = false;
   taskStatusActive.value = false;
   researchActive.value = false;
   navigationStatus.value = "";
   sopActive.value = false;
   aTop200Active.value = true;
-  writeNavigationUrl(selectedDate.value, { view: "a-top200", stage: null });
+  bindSelectedDate(tradingDate, { view: "a-top200", stage: null });
 }
 function closeAShareTop200() {
   aTop200Active.value = false;
@@ -372,13 +380,18 @@ function resolveTradingDate(candidate = selectedDate.value) {
   const options = tradingDateOptions.value;
   return [
     candidate,
-    todayDate.value,
+    defaultTradingDate.value,
     dateData.value.navigation_date,
     dateData.value.default_date,
     ...options,
   ].find((date): date is string =>
     typeof date === "string" && (options.includes(date) || isHistoricalTradingDate(date))
   ) ?? "";
+}
+function resolveTradingEntryDate() {
+  return resolveTradingDate(usesPublishedDates.value && researchActive.value && !fixedDate.value
+    ? defaultTradingDate.value
+    : selectedDate.value);
 }
 function resolveResearchDate(candidate = selectedDate.value) {
   const options = researchDateOptions.value;
@@ -389,7 +402,8 @@ function resolveResearchDate(candidate = selectedDate.value) {
 function writeNavigationUrl(date: string, state?: NavigationUrlState) {
   if (!/^\d{8}$/.test(date)) return;
   const url = new URL(window.location.href);
-  if (fixedDate.value || date !== todayDate.value) url.searchParams.set("date", date);
+  const automaticDate = (state?.view === "research" || researchActive.value) ? todayDate.value : defaultTradingDate.value;
+  if (fixedDate.value || date !== automaticDate) url.searchParams.set("date", date);
   else url.searchParams.delete("date");
   if (state && Object.prototype.hasOwnProperty.call(state, "view")) {
     if (state.view !== "sop") sopActive.value = false;
@@ -415,13 +429,14 @@ function bindSelectedDate(date: string, state?: NavigationUrlState) {
   else writeSelectedDateToUrl(date);
 }
 function openSop() {
+  const tradingDate = resolveTradingEntryDate();
   sopActive.value = true;
   taskStatusActive.value = false;
   researchActive.value = false;
   closeReviewActive.value = false;
   aTop200Active.value = false;
   navigationStatus.value = "";
-  bindSelectedDate(resolveTradingDate(), { view: "sop", stage: null });
+  bindSelectedDate(tradingDate, { view: "sop", stage: null });
 }
 function openTaskStatus() {
   sopActive.value = false;
@@ -433,12 +448,16 @@ function openTaskStatus() {
   navigationStatus.value = "";
 }
 function openResearch(openWechat = false) {
+  const fromTrading = !researchActive.value;
+  const candidate = usesPublishedDates.value && fromTrading && !fixedDate.value && !openWechat
+    ? todayDate.value
+    : selectedDate.value;
   taskStatusActive.value = false;
   closeReviewActive.value = false;
   aTop200Active.value = false;
   researchActive.value = true;
   researchArchiveEntry.value = openWechat;
-  bindSelectedDate(resolveResearchDate(), { view: "research", stage: null });
+  bindSelectedDate(resolveResearchDate(candidate), { view: "research", stage: null });
   navigationStatus.value = "";
 }
 function openManagerSelection() {
@@ -449,10 +468,13 @@ function openManagerSelection() {
   window.location.assign(`/manager-selection/${suffix}`);
 }
 function scrollToPool() {
+  const fromResearch = researchActive.value;
+  const tradingDate = resolveTradingEntryDate();
   taskStatusActive.value = false;
   researchActive.value = false;
   aTop200Active.value = false;
-  bindSelectedDate(resolveTradingDate(), { view: null, stage: selectedStage.value });
+  bindSelectedDate(tradingDate, { view: null, stage: selectedStage.value });
+  if (fromResearch) void loadPool(tradingDate);
   document.querySelector("#unifiedPreselectPanel")?.scrollIntoView?.({ behavior: "smooth" });
 }
 
@@ -644,15 +666,17 @@ async function openNextHkTargetPool() {
 }
 
 async function loadStage(stage = selectedStage.value, preserveRunStatus = false, syncUrl = true) {
+  const fromResearch = researchActive.value;
+  const tradingDate = resolveTradingEntryDate();
   void loadFrontendIdentity();
   taskStatusActive.value = false;
   researchActive.value = false;
   closeReviewActive.value = false;
   navigationStatus.value = "";
   selectedStage.value = stage;
-  const tradingDate = resolveTradingDate();
   if (syncUrl) bindSelectedDate(tradingDate, { view: null, stage });
   else if (tradingDate) selectedDate.value = tradingDate;
+  if (fromResearch && syncUrl) void loadPool(tradingDate);
   if (!preserveRunStatus) stageRunStatus.value = "";
   if (!selectedDate.value) {
     stageError.value = "请先选择交易日。";
@@ -710,16 +734,18 @@ async function loadCloseReview(
   refresh = false,
   syncUrl = true,
 ) {
+  const fromResearch = researchActive.value;
+  const tradingDate = resolveTradingEntryDate();
   reviewFocus.value = focus;
   taskStatusActive.value = false;
   researchActive.value = false;
   aTop200Active.value = false;
-  const tradingDate = resolveTradingDate();
   if (syncUrl) {
     const view = focus === "A" ? "a-review" : focus === "research" ? "research-review" : "review";
     bindSelectedDate(tradingDate, { view, stage: null });
   }
   else if (tradingDate) selectedDate.value = tradingDate;
+  if (fromResearch && syncUrl) void loadPool(tradingDate);
   if (!selectedDate.value) return;
   const pin = viewPublicationId.value;
   sopActive.value = false;
@@ -826,6 +852,8 @@ async function applyNavigationFromUrl() {
         || researchOptionsEmpty);
     const resolvedDate = requestedResearchDateAllowed
       ? requestedDate
+      : usesPublishedDates.value
+      ? resolveResearchDate(todayDate.value)
       : researchOptionsEmpty
       ? resolveTradingDate("")
       : resolveResearchDate("");
@@ -843,7 +871,7 @@ async function applyNavigationFromUrl() {
   }
 
   if (requestedView === "a-top200") {
-    selectedDate.value = resolveTradingDate(requestedDate || todayDate.value);
+    selectedDate.value = resolveTradingDate(requestedDate || defaultTradingDate.value);
     loadAShareTop200();
     return;
   }
@@ -924,7 +952,7 @@ async function refreshNavigationDate(force = false) {
     dateData.value = nextPin === undefined
       ? { ...result, research_dates: [...new Set([...(result.research_dates ?? []), ...(dateData.value.research_dates ?? [])])] }
       : result;
-    const date = todayDate.value;
+    const date = researchActive.value ? todayDate.value : defaultTradingDate.value;
     if (!/^\d{8}$/.test(date)) return;
     const changed = selectedDate.value !== date || previousPin !== nextPin;
     selectedDate.value = date;
@@ -971,10 +999,10 @@ onMounted(async () => {
       selectedStage.value = requestedStage;
     }
     if (requestedView === "sop") {
-      selectedDate.value = userSelectedDate || resolveTradingDate(todayDate.value);
+      selectedDate.value = userSelectedDate || resolveTradingDate(defaultTradingDate.value);
       openSop();
     } else if (aTop200Active.value || requestedView === "a-top200") {
-      selectedDate.value = resolveTradingDate(requestedDate || todayDate.value);
+      selectedDate.value = resolveTradingDate(requestedDate || defaultTradingDate.value);
       loadAShareTop200();
     } else if (requestedView === "research") {
       const explicitResearchDate = requestedDate
@@ -990,7 +1018,7 @@ onMounted(async () => {
         && (tradingDateOptions.value.includes(requestedDate) || isHistoricalTradingDate(requestedDate))
         ? requestedDate
         : "";
-      selectedDate.value = userSelectedDate || explicitTradingDate || resolveTradingDate(todayDate.value);
+      selectedDate.value = userSelectedDate || explicitTradingDate || resolveTradingDate(defaultTradingDate.value);
       await Promise.all([loadPool(), loadCloseReview(requestedView === "research-review" ? "research" : requestedView === "a-review" ? "A" : "HK")]);
     } else {
       const explicitTradingDate = requestedDate
@@ -998,7 +1026,7 @@ onMounted(async () => {
         && (tradingDateOptions.value.includes(requestedDate) || isHistoricalTradingDate(requestedDate))
         ? requestedDate
         : "";
-      selectedDate.value = userSelectedDate || explicitTradingDate || resolveTradingDate(todayDate.value);
+      selectedDate.value = userSelectedDate || explicitTradingDate || resolveTradingDate(defaultTradingDate.value);
       if (userSelectedDate || userSelectedStage) {
         bindSelectedDate(selectedDate.value, { view: null, stage: selectedStage.value });
       }

@@ -5,13 +5,16 @@ import csv
 import io
 import json
 import sys
+from collections import OrderedDict
+from threading import Lock
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi.responses import JSONResponse
 from pydantic import StringConstraints
 
 from v4_core.api.default_ui import default_ui_pool_payload
-from v4_core.api.workflows import stock_symbol, workflow_reads
+from v4_core.api.workflows import publication_day, stock_symbol, workflow_reads
 from v4_core.contracts.http_v1 import InvalidStageEnvelope, stage_timeline_summary_v1
 from v4_core.contracts.workflows import SAFE, STAGE_CLOCKS, shanghai_request_date
 from v4_core.api.vertical import publication_reads, request_day
@@ -254,6 +257,9 @@ def _build_stage_payload(
     }
 
 
+_STAGE_READ_KINDS = frozenset({"stage", "observation", "pool", "stocks", "research", "preopen"})
+_STAGE_BINDINGS_ONLY = frozenset({("research", "day")})
+
 def build_stage_router(store: V4Store, publication_index=None, *, native=False, default_ui_compat=False,
                        same_source_replay=None) -> APIRouter:
     router = APIRouter(prefix="/api/v4", tags=["stage-selection"])
@@ -262,6 +268,35 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
     def get_meta_stages():
         return {"stages": list(STAGE_IDS), "definitions": [_stage_definition(stage_id) for stage_id in STAGE_IDS],
                 "count": len(STAGE_IDS), "status": "READY"}
+
+    pool_pages = OrderedDict()
+    pool_pages_lock = Lock()
+
+    def compat_pool_payload(result):
+        if result is None:
+            return None
+        payload = default_ui_pool_payload(result)
+        if result.get("publication_id") and result.get("input_fingerprint"):
+            payload["export_markets"] = [market for market in ("A", "HK") if result["market_totals"][market]]
+        return payload
+
+    def compat_pool_response(reads, limit, offset, page):
+        snapshot = reads.snapshot
+        if snapshot is None:
+            return compat_pool_payload(reads.pools(limit=limit, offset=offset, page=page))
+        names = tuple((day, bound["publication_id"] if bound else None) for day, bound in reads.pool_names.items())
+        key = (snapshot.publication_id, reads.day, names, limit, offset, page)
+        with pool_pages_lock:
+            body = pool_pages.get(key)
+            if body is None:
+                body = JSONResponse(compat_pool_payload(reads.pools(limit=limit, offset=offset, page=page))).body
+                if len(body) <= 3 * 1024**2:
+                    pool_pages[key] = body
+                    if len(pool_pages) > 8:
+                        pool_pages.popitem(last=False)
+            else:
+                pool_pages.move_to_end(key)
+        return Response(body, media_type="application/json")
 
     @router.get("/preselection-pools")
     def get_preselection_pools(
@@ -272,25 +307,21 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
         publication_id: str | None = Query(default=None),
     ):
         composite = native and publication_index.native.manifests.claimed()
-        if date:
+        snapshot = None
+        if composite:
+            req_date, snapshot = publication_day(publication_index, date, publication_id)
+        elif date:
             req_date = date
-        elif composite:
-            req_date = shanghai_request_date().isoformat()
         else:
             dates = store.list_run_dates()
             req_date = normalize_compact_date(dates[0]) if dates else shanghai_request_date().strftime("%Y%m%d")
 
         if native:
-            reads = workflow_reads(publication_index, req_date, publication_id)
-            result = reads.pools(limit=limit, offset=offset, page=page)
+            reads = workflow_reads(publication_index, req_date, publication_id, snapshot=snapshot,
+                                   kinds=frozenset({"pool"}) if composite else None, include_bindings=not composite)
+            result = (compat_pool_response(reads, limit, offset, page) if default_ui_compat
+                      else reads.pools(limit=limit, offset=offset, page=page))
             if result is not None:
-                if default_ui_compat:
-                    payload = default_ui_pool_payload(result)
-                    if result.get("publication_id") and result.get("input_fingerprint"):
-                        payload["export_markets"] = [
-                            market for market in ("A", "HK") if result["market_totals"][market]
-                        ]
-                    return payload
                 return result
         if publication_id is not None or composite:
             raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
@@ -486,10 +517,11 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
         publication_id: str | None = Query(default=None),
     ):
         composite = native and publication_index.native.manifests.claimed()
-        if date is not None:
+        snapshot = None
+        if composite:
+            target_date, snapshot = publication_day(publication_index, date, publication_id)
+        elif date is not None:
             target_date = date
-        elif composite:
-            target_date = shanghai_request_date().isoformat()
         else:
             dates = store.list_run_dates()
             target_date = normalize_compact_date(dates[0]) if dates else shanghai_request_date().strftime("%Y%m%d")
@@ -499,7 +531,9 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
                 raise HTTPException(404, "PUBLICATION_STAGE_SCOPE_MISMATCH")
             if stage is not None and stage not in STAGE_CLOCKS:
                 raise HTTPException(422, "UNKNOWN_STAGE")
-            reads = workflow_reads(publication_index, target_date, publication_id)
+            reads = workflow_reads(publication_index, target_date, publication_id, snapshot=snapshot,
+                                   kinds=_STAGE_READ_KINDS if composite else None,
+                                   binding_slots=_STAGE_BINDINGS_ONLY if composite else frozenset())
             if backfill_run_id is not None:
                 record = reads.publication.owned.get("stage", {}).get(stage)
                 if (not record or record["execution_mode"] != "BACKFILL"
@@ -550,6 +584,9 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
         target_date = date
         if target_date is None and publication_id is not None:
             raise HTTPException(422, "STAGE_BATCH_EXACT_DATE_REQUIRED")
+        snapshot = None
+        if composite:
+            target_date, snapshot = publication_day(publication_index, target_date, publication_id)
         if target_date is None and not composite:
             stored_dates = store.list_run_dates()
             target_date = stored_dates[0] if stored_dates else None
@@ -557,7 +594,9 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
         stage_list = [s.strip() for s in (stages or "").split(",") if s.strip()] or list(STAGE_IDS)
         if any(stage_id not in STAGE_IDS and stage_id not in STAGE_CLOCKS for stage_id in stage_list):
             raise HTTPException(422, "UNKNOWN_STAGE")
-        workflow = workflow_reads(publication_index, target_date, publication_id) if native else None
+        workflow = workflow_reads(publication_index, target_date, publication_id, snapshot=snapshot,
+                                  kinds=_STAGE_READ_KINDS if composite else None,
+                                  binding_slots=_STAGE_BINDINGS_ONLY if composite else frozenset()) if native else None
         reads = publication_reads(publication_index, target_date, publication_id) if not native and (
             publication_id is not None or SLICE_STAGE in stage_list) else None
         if reads and publication_id is not None and any(stage != SLICE_STAGE for stage in stage_list):

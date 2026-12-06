@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 
 from v4_core.api.plan_status import read_plan_status
-from v4_core.api.workflows import stock_symbol, workflow_reads
+from v4_core.api.workflows import publication_day, stock_symbol, workflow_reads
 from v4_core.api.workbench_formula_groups import FORMULA_LABELS, list_formula_days, read_formula_day
 from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.read_models import perfect_pattern, workbench_native
@@ -494,9 +494,21 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         product = pattern_publication(close, observation, binding, revision)
         return perfect_pattern.publication_material(close, observation, product, binding.revision if binding else revision)
 
+    @router.get("/workbench/days")
     @router.get("/workbench/days/{source_date}")
-    def get_workbench_day(source_date: str, revision: str | None = Query(default=None)):
-        binding = composite_binding(source_date, revision)
+    def get_workbench_day(source_date: str | None = None, revision: str | None = Query(default=None)):
+        if source_date is None and native_default and publication_index.native.manifests.claimed():
+            source_date, head = publication_day(publication_index, None, workbench=True)
+            try:
+                binding = workbench_native.bind_workbench(publication_index.native, source_date, revision, head=head)
+            except PublicationUnavailable as exc:
+                raise workbench_revision_unavailable(source_date, revision) from exc
+        else:
+            if source_date is None:
+                dates = [day for day in store.list_workbench_dates()
+                         if _canonical_source_date(day) and day <= shanghai_request_date().isoformat()]
+                source_date = max(dates, default=shanghai_request_date().isoformat())
+            binding = composite_binding(source_date, revision)
         day = workbench_day(source_date, revision, binding)
         if (shared_pattern_root is not None or "authority_panel" in day) and day.get("source_date") and day.get("observation_date"):
             return {**day, "materials": [*day["materials"], pattern_material(day, binding, revision)]}

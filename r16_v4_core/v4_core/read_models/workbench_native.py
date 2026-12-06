@@ -9,7 +9,7 @@ from pathlib import Path
 from v4_core.composite_manifest import CompositeSnapshot, PublicationUnavailable
 from v4_core.contracts.workbench import CONTEXT_SLOT, FORMULA_LABELS, HK_DAILY_SLOT, KIND, SAFETY_FLAGS, SLOT
 from v4_core.contracts.workflows import ZONE
-from v4_core.publications import NativePublications, read_json_file
+from v4_core.publications import NativePublications, read_json_file, verified_record_file_sha256
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workbench_original_chart import (
     chart_checkpoint_path, chart_rows_sha256, drawable_chart_lines, original_chart_marks,
@@ -73,7 +73,7 @@ def day_identity(record, binding=None):
     identity = {"source_date": date, "observation_date": record["payload"]["observation_date"], "generation": revision,
             "revision": revision, "input_sha256": record["input_sha256"],
             "numeric_manifest": {"path": f"v4_core://publications/{date}/{KIND}/{SLOT}/{revision}.json",
-                                 "sha256": sha256(json_bytes(record)).hexdigest()}}
+                                 "sha256": verified_record_file_sha256(record) or sha256(json_bytes(record)).hexdigest()}}
     return {**identity, **binding.identity()} if binding else identity
 
 
@@ -102,11 +102,18 @@ def _read_formula_group_evidence(payload):
     return result
 
 
+def _source_references(record):
+    date, input_sha256 = record["trade_date"], record["input_sha256"]
+    selector = {"path": f"v4_core://admitted/{date}/selector_close",
+                "sha256": record["payload"]["source_refs"]["selector_close"]["sha256"]}
+    snapshot = {"path": f"v4_core://admitted/{date}/{input_sha256}", "sha256": input_sha256}
+    return selector, snapshot
+
+
 def day_view(record, binding=None):
     payload, identity = record["payload"], day_identity(record, binding)
     refs = payload["source_refs"]
-    selector = {"path": f"v4_core://admitted/{identity['source_date']}/selector_close", "sha256": refs["selector_close"]["sha256"]}
-    snapshot = {"path": f"v4_core://admitted/{identity['source_date']}/{record['input_sha256']}", "sha256": record["input_sha256"]}
+    selector, snapshot = _source_references(record)
     evidence = _read_formula_group_evidence(payload)
     ready = {group for group, item in evidence.items() if item["status"] in {"READY", "READY_EMPTY"}}
     counts = {group: item["count"] for group, item in evidence.items()}
@@ -284,7 +291,6 @@ def single_research_view(record, symbol, binding=None):
 
 def native_daily_chart(data_root, record, symbol, limit, binding=None):
     payload = record["payload"]
-    day = day_view(record, binding)
     identity = day_identity(record, binding)
     unavailable = {"status": "CANNOT_CONFIRM", "groups": [],
                    "reason": "WORKBENCH_D35C_COVERAGE_UNATTESTED"}
@@ -315,8 +321,8 @@ def native_daily_chart(data_root, record, symbol, limit, binding=None):
         return result
     display_rows = [{**row, "trade_date": row["trade_date"].replace("-", "")}
                     for row in full_rows[-requested:]]
-    chart_bindings = {"symbol": symbol, "selector": day["source_close_reference"]["selector"],
-                      "snapshot": day["source_close_reference"]["snapshot"],
+    selector, snapshot = _source_references(record)
+    chart_bindings = {"symbol": symbol, "selector": selector, "snapshot": snapshot,
                       "formula_group_sha256": evaluation["sha256"], "price_basis": basis,
                       "volume_basis": "QFQ_EVENT_VOLUME"}
     original = None

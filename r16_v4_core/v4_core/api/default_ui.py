@@ -43,8 +43,13 @@ def default_ui_pool_payload(native: dict) -> dict:
                    ok=bool(native["row_count"]), data_status="READY_WITH_ROWS" if native["data_status"] == "READY"
                    else native["data_status"])
     payload["pools"] = [_pool_group(group, native["trade_date"]) for group in native["pools"]]
+    projected_arrays = {}
     for key in ("rows", "unified_rows", "a_all_pool_rows", "a_source_only_rows"):
-        payload[key] = [_pool_row(row) for row in native[key]]
+        source = native[key]
+        identity = id(source)
+        if identity not in projected_arrays:
+            projected_arrays[identity] = [_pool_row(row) for row in source]
+        payload[key] = projected_arrays[identity]
     pagination = native["pagination"]
     payload["pagination"] = {**pagination, "pools": {
         _pool_id(key): page for key, page in pagination["pools"].items()

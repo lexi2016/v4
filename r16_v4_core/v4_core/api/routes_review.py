@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 
 from v4_core.api.manager_saved import SAVED_SHA, select_archived_manager
-from v4_core.api.workflows import manager_envelope, stock_symbol, workflow_reads
+from v4_core.api.workflows import latest_materialized_day, manager_envelope, publication_day, stock_symbol, workflow_reads
 from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.contracts.http_v1 import review_v1
 from v4_core.contracts.workflows import aware_timestamp, safe_record, shanghai_request_date
@@ -143,13 +143,14 @@ def _runtime_identity(request: Request) -> dict:
     if not isinstance(commit, str) or len(commit) != 40 or any(ch not in "0123456789abcdef" for ch in commit):
         return fallback
     try:
-        started_at = aware_timestamp(facts.get("started_at"))
+        started_at = aware_timestamp(facts.get("process_started_at") or facts.get("started_at"))
     except ValueError:
         return fallback
     if started_at > datetime.now(ZoneInfo("Asia/Shanghai")):
         return fallback
     return {"application": "V4", "status": facts["status"], "release_id": commit[:12], "process_status": "RUNNING",
-            "pid": os.getpid(), "candidate_commit_sha": commit, "started_at": started_at.isoformat()}
+            "pid": os.getpid(), "candidate_commit_sha": commit, "started_at": started_at.isoformat(),
+            **({"serving_role": facts["serving_role"]} if facts.get("serving_role") else {})}
 
 
 def _scheduler_registration(request: Request) -> dict | None:
@@ -191,7 +192,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
                 return {"ok": True, "dates": [date], "default_date": date, "selected_date": date,
                         "publication_id": SAVED_SHA, "source_scope": "VERIFIED_HISTORICAL_MANAGER"}
         timezone = "Asia/Shanghai"
-        today = shanghai_request_date().strftime("%Y%m%d")
+        today = shanghai_request_date(publication_index.clock() if native else None).strftime("%Y%m%d")
         days: dict[str, set[str]] = {key: set() for key in ("run", "market", "stage", "pool", "review", "research")}
         snapshot = None
         if native and publication_index.native.manifests.claimed():
@@ -240,19 +241,21 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         trading_days = days["market"] | set(stage_dates) | days["pool"] | days["review"]
         evidence_days = trading_days | days["research"]
         dates = sorted(evidence_days | days["run"] | days["stage"], reverse=True)
+        latest = latest_materialized_day(snapshot, request_day(today))
+        default_date = latest.replace("-", "") if latest else max((day for day in evidence_days if day <= today), default="")
         return {
             "ok": True,
             "dates": dates,
             "latest_date": dates[0] if dates else None,
             "count": len(dates),
             "status": "AVAILABLE" if evidence_days else "CANNOT_CONFIRM" if dates else "EMPTY",
-            "default_date": max((day for day in evidence_days if day <= today), default=""),
+            "default_date": default_date,
             "system_date": today,
             "navigation_date": today,
             "navigation_timezone": timezone,
             "navigation_policy": "SHANGHAI_CIVIL_DATE_NOT_EXCHANGE_CALENDAR",
             "requested_date": date,
-            "selected_date": date or today,
+            "selected_date": date or default_date or today,
             "stage_navigation_dates": sorted(trading_days, reverse=True),
             "stage_dates": stage_dates,
             "future_target_dates": sorted(day for day in days["pool"] if day > today),
@@ -302,7 +305,9 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
     @router.get("/api/v4/review")
     def get_review(date: str | None = Query(default=None), publication_id: str | None = None):
         if native and publication_index.native.manifests.claimed():
-            reads = workflow_reads(publication_index, date or shanghai_request_date().isoformat(), publication_id)
+            target, snapshot = publication_day(publication_index, date, publication_id)
+            reads = workflow_reads(publication_index, target, publication_id, snapshot=snapshot,
+                                   kinds=frozenset({"stage", "pool", "review", "research", "stocks", "preopen"}))
             report = _review_slot_metrics(reads.review())
             close = reads.publication.owned.get("review", {}).get("close")
             payload = close["payload"] if close else {}

@@ -3,8 +3,11 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import re
+from threading import RLock
 
+from v4_core.composite_manifest import sealed_file_identity
 from v4_core.contracts.workflows import SHA256
+from v4_core.publications import freeze_json
 from v4_core.runner.live_research_owner import SAFETY, canonical, owner_read, read_json, read_morning_news, safe
 from v4_core.runner.main_windows import _read_selection, _stage_symbol
 
@@ -101,6 +104,29 @@ class SameSourceReplay:
     external_finance: dict[str, OwnerRef] = field(default_factory=dict)
     a_auction: dict[str, OwnerRef] = field(default_factory=dict)
 
+    _sources: dict = field(default_factory=dict, init=False, compare=False, repr=False)
+    _source_lock: RLock = field(default_factory=RLock, init=False, compare=False, repr=False)
+
+    def _cached(self, key, refs, loader, *, root=None, extra=()):
+        root = root or self.root
+
+        def fingerprint():
+            return (tuple((name, ref, sealed_file_identity(root, root / ref.path))
+                          for name, ref in sorted(refs.items())),
+                    tuple(sealed_file_identity(root, root / path) for path in extra))
+
+        with self._source_lock:
+            identity = fingerprint()
+            cached = self._sources.get(key)
+            if cached and cached[0] == identity:
+                return cached[1]
+            value = loader()
+            if fingerprint() != identity:
+                raise ValueError("SAME_SOURCE_REPLAY_ARTIFACT_CHANGED_DURING_READ")
+            value = freeze_json(value)
+            self._sources[key] = (identity, value)
+            return value
+
     @classmethod
     def from_audit(cls, *, audit_path: Path, audit_sha256: str, owner_root: Path, publication_id: str):
         audit, actual_sha = read_json(audit_path.parent, audit_path.name)
@@ -144,6 +170,9 @@ class SameSourceReplay:
         return obj
 
     def _a_fields(self) -> dict:
+        return self._cached("a_fields", self.a_review, self._load_a_fields)
+
+    def _load_a_fields(self) -> dict:
         obj = self._review_source(self.a_review, "v3_5.a_share_review.v1", "payload_sha256")
         if obj.get("source_role") != "V3_5_NATIVE_CLOSE_MODEL":
             raise ValueError("SAME_SOURCE_REPLAY_A_SOURCE_ROLE_UNVERIFIED")
@@ -188,6 +217,9 @@ class SameSourceReplay:
         return fields
 
     def _hk_source(self) -> dict:
+        return self._cached("hk_source", self.hk_review, self._load_hk_source)
+
+    def _load_hk_source(self) -> dict:
         obj = self._review_source(self.hk_review, "v3_5.close_review.v1", "source_sha256")
         snapshot = self._load(self.hk_review["source_snapshot"])
         if (obj.get("RESEARCH_ONLY") is not True or obj.get("reference_snapshot") is not False
@@ -286,6 +318,9 @@ class SameSourceReplay:
         return additions
 
     def _finance(self) -> dict:
+        return self._cached("finance", self.external_finance, self._load_finance)
+
+    def _load_finance(self) -> dict:
         refs = self.external_finance
         obj, receipt = self._load(refs["artifact"]), self._load(refs["receipt"])
         if (obj.get("schema_version") != "v3_5.research_peripheral.v1"
@@ -309,6 +344,9 @@ class SameSourceReplay:
                    for kind in ("overview", "details")}, **SAFETY}
 
     def _auction(self) -> tuple[dict, dict]:
+        return self._cached("auction", self.a_auction, self._load_auction, root=_stage_root(self.root))
+
+    def _load_auction(self) -> tuple[dict, dict]:
         root, refs = _stage_root(self.root), self.a_auction
         manifest = self._load(refs["manifest"], root=root)
         receipt = self._load(refs["receipt"], root=root)
@@ -360,6 +398,10 @@ class SameSourceReplay:
         return self._evidence({"A.STAGE_0925": self.a_auction})
 
     def _news(self) -> dict:
+        return self._cached("news", self.morning_news, self._load_news,
+                            extra=(_NEWS_ROOT / "morning_news/latest.json",))
+
+    def _load_news(self) -> dict:
         obj = read_morning_news(self.root / _NEWS_ROOT, "2026-12-04")
         if (not obj or obj.get("trade_date") != _DATE or obj.get("status") != "MORNING_NEWS_READY"
                 or obj.get("write_policy") != "read_only" or obj.get("recommendation_status") != "RESEARCH_ONLY"
@@ -371,6 +413,14 @@ class SameSourceReplay:
                     or _NEWS_ROOT / binding["path"] != ref.path):
                 raise ValueError("SAME_SOURCE_REPLAY_NEWS_PIN_MISMATCH")
         return obj
+
+    def morning_archive_date(self, publication_id: str) -> str | None:
+        if publication_id == self.publication_id and self.morning_news:
+            return f"{_DATE[:4]}-{_DATE[4:6]}-{_DATE[6:]}"
+        return None
+
+    def morning_archive(self, day: str, publication_id: str) -> dict | None:
+        return owner_read(self._news) if day == self.morning_archive_date(publication_id) else None
 
     def _within_scope(self, payload: dict, date_field: str) -> bool:
         return payload.get(date_field) == _DATE and payload.get("publication_id") == self.publication_id
@@ -421,7 +471,8 @@ class SameSourceReplay:
             can_add_rows = not model.get("top20_attribution") and model.get("status") in _PENDING
             can_add_metric = model.get("status") not in ("READY_EMPTY", "NON_TRADING_DAY")
             source = owner_read(self._hk_source) if can_add_rows or can_add_metric else None
-            rows = owner_read(self._hk_attribution, source) if source else None
+            rows = owner_read(self._cached, "hk_attribution", self.hk_review,
+                              lambda: self._hk_attribution(self._hk_source())) if source else None
             metric = owner_read(self._hk_formal, source, rows) if rows and can_add_metric else None
             formal = owner_read(self._hk_formal_additions, model, metric, rows) if rows else None
             if formal:

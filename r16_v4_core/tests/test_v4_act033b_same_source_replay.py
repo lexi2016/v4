@@ -397,7 +397,7 @@ def _api(tmp_path, replay, *, native_a=None):
     iso = "2026-12-04"
     snapshot = SimpleNamespace(publication_id=HEAD, references={f"{iso}/research/1900": "a" * 64})
     manifests = SimpleNamespace(claimed=lambda: True, active=lambda: snapshot)
-    def resolve(day, *, publication_id=None):
+    def resolve(day, *, publication_id=None, **_options):
         if publication_id not in (None, HEAD):
             raise KeyError(publication_id)
         owned_stages, sources = native_a or ({}, {})
@@ -424,6 +424,12 @@ def test_parity_auction_exact_alias_batch_and_latest_route(parity, tmp_path):
             assert stage["execution_verified"] is stage["natural_verified"] is False
             assert all(row["trade_status"] == "WATCH_ONLY" and row["formal_eligible"] is False for row in stage["rows"])
         assert batch["stages"]["STAGE_0925"]["selected_a_rows"] == 10
+        compressed = client.get(exact, headers={"Accept-Encoding": "gzip"})
+        assert compressed.headers["content-encoding"] == "gzip" and compressed.json() == results[0]
+        assert client.get(exact, headers={"Accept-Encoding": "identity"}).json() == results[0]
+        assert replay.morning_archive("2026-12-04", HEAD)["article_count"] == 3
+        assert replay.morning_archive("2026-12-05", HEAD) is None
+        assert replay.morning_archive("2026-12-04", "0" * 64) is None
         hk_only = client.get(exact + "&market=HK").json()
         assert hk_only["rows"] == [] and "same_source_replay" not in hk_only
         lane = client.get("/api/v4/research/lane").json()

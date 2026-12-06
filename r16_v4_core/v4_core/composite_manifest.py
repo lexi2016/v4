@@ -1,9 +1,11 @@
 """Durable, immutable commit roots for native owner publications."""
+from collections import OrderedDict
 from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
+from threading import RLock
 from types import MappingProxyType
 from typing import Callable, Mapping
 
@@ -22,6 +24,14 @@ class PublicationUnavailable(ValueError):
 
 class PublicationConflict(PublicationUnavailable):
     pass
+
+
+def sealed_file_identity(root: Path, path: Path) -> tuple[int, ...]:
+    """Detect replacement, retargeting, or modification of a validated file."""
+    if path.resolve() != path or not path.is_relative_to(root) or not path.is_file():
+        raise PublicationUnavailable("NATIVE_EVIDENCE_PATH_UNAVAILABLE")
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def read_json_file(root: Path, relative: Path) -> tuple[dict, str]:
@@ -64,6 +74,8 @@ class CompositeManifests:
         self.logs = logs
         self.directory = root / "publications" / "composite"
         self.pointer = self.directory / "active.json"
+        self._snapshots = OrderedDict()
+        self._snapshot_lock = RLock()
 
     def claimed(self) -> bool:
         return self.pointer.exists() or self.pointer.is_symlink()
@@ -71,8 +83,15 @@ class CompositeManifests:
     def _load(self, digest: str) -> CompositeSnapshot:
         if not _digest(digest):
             raise PublicationUnavailable("NATIVE_COMPOSITE_PIN_INVALID")
+        path = self.directory / f"{digest}.json"
         try:
-            body, actual = read_json_file(self.root, self.directory / f"{digest}.json")
+            identity = sealed_file_identity(self.root, path)
+            with self._snapshot_lock:
+                cached = self._snapshots.get(digest)
+                if cached and cached[0] == identity:
+                    self._snapshots.move_to_end(digest)
+                    return cached[1]
+            body, actual = read_json_file(self.root, path)
             sequence, parent, refs = body["sequence"], body["parent"], body["references"]
             if (actual != digest or body["schema"] != _SCHEMA
                     or type(sequence) is not int or sequence < 1
@@ -83,7 +102,18 @@ class CompositeManifests:
                 raise PublicationUnavailable("NATIVE_COMPOSITE_MANIFEST_INVALID")
         except (OSError, ValueError, TypeError, KeyError) as exc:
             raise PublicationUnavailable("NATIVE_COMPOSITE_MANIFEST_UNAVAILABLE") from exc
-        return CompositeSnapshot(digest, sequence, parent, MappingProxyType(refs))
+        snapshot = CompositeSnapshot(digest, sequence, parent, MappingProxyType(refs))
+        try:
+            if identity != sealed_file_identity(self.root, path):
+                raise PublicationUnavailable("NATIVE_COMPOSITE_MANIFEST_CHANGED_DURING_READ")
+        except OSError as exc:
+            raise PublicationUnavailable("NATIVE_COMPOSITE_MANIFEST_UNAVAILABLE") from exc
+        with self._snapshot_lock:
+            self._snapshots[digest] = (identity, snapshot)
+            self._snapshots.move_to_end(digest)
+            if len(self._snapshots) > 16:
+                self._snapshots.popitem(last=False)
+        return snapshot
 
     def active(self) -> CompositeSnapshot | None:
         if not self.claimed():

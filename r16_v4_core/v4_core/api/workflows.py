@@ -1,14 +1,38 @@
 """Native workflow and alias entrypoints. No service forwarding."""
 from fastapi import APIRouter, HTTPException, Query
 
-from v4_core.contracts.workflows import STAGE_CLOCKS, WORKFLOWS
+from v4_core.composite_manifest import PublicationUnavailable
+from v4_core.contracts.workflows import STAGE_CLOCKS, WORKFLOWS, shanghai_request_date
 from v4_core.read_models.workflows import WorkflowReads, match_trade_date
 from v4_core.runner.evidence import EvidenceError, symbol as normalize_symbol
 
 
-def workflow_reads(index, day: str | None, publication_id: str | None = None) -> WorkflowReads:
+def latest_materialized_day(snapshot, through: str, *, workbench=False) -> str | None:
+    if snapshot is None:
+        return None
+    eligible = {("workbench", "daily"), ("pool", "d1")}
+    return max((day for key in snapshot.references for day, kind, slot in (key.split("/"),)
+                if day <= through and ((kind, slot) in eligible or (not workbench and kind in {"stage", "review"}))),
+               default=None)
+
+
+def publication_day(index, day, publication_id=None, *, workbench=False):
+    if day is not None:
+        return day, None
+    manifests = index.native.manifests
     try:
-        return WorkflowReads(index, day, publication_id=publication_id)
+        snapshot = manifests.resolve(publication_id) if publication_id is not None else manifests.active()
+    except PublicationUnavailable as exc:
+        raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE") from exc
+    today = shanghai_request_date(index.clock()).isoformat()
+    return latest_materialized_day(snapshot, today, workbench=workbench) or today, snapshot
+
+
+def workflow_reads(index, day: str | None, publication_id: str | None = None, *,
+                   kinds=None, include_bindings=True, snapshot=None, binding_slots=frozenset()) -> WorkflowReads:
+    try:
+        return WorkflowReads(index, day, publication_id=publication_id, kinds=kinds,
+                             include_bindings=include_bindings, snapshot=snapshot, binding_slots=binding_slots)
     except KeyError as exc:
         raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE") from exc
     except ValueError as exc:

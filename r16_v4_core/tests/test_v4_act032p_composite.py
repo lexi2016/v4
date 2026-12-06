@@ -76,6 +76,23 @@ def test_one_commit_publishes_both_products_and_next_day_together(store):
         reader.resolve(NEXT, publication_id=before.publication_id)
 
 
+def test_read_only_owner_cache_is_immutable_and_revalidates_changed_files(store):
+    item = owner(store, "stocks", "exact", "sealed")
+    reader = NativePublications(store.root, store.logs)
+    reader.enable_read_only_cache()
+    snapshot = reader.manifests.active()
+    cached = reader.read_pinned(snapshot, DAY, "stocks", "exact")
+    assert reader.manifests.active() is snapshot
+    assert reader.read_pinned(snapshot, DAY, "stocks", "exact") is cached
+    assert cached == item
+    with pytest.raises(TypeError, match="immutable"):
+        cached["payload"]["rows"].append({"symbol": "000001.SZ"})
+    scope = reader.root / "publications" / DAY / "stocks" / "exact"
+    (scope / f"{item['publication_id']}.json").write_text("{}")
+    with pytest.raises(PublicationUnavailable, match="PRODUCT_INVALID"):
+        reader.read_pinned(snapshot, DAY, "stocks", "exact")
+
+
 def test_read_that_straddles_pointer_replacement_uses_a_single_manifest(store, monkeypatch):
     with store.transaction() as before:
         owner(store, "stocks", "exact", "A0")
