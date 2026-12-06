@@ -7,6 +7,8 @@ import base64
 import hashlib
 import json
 import os
+import re
+import stat
 from contextlib import closing, contextmanager
 from datetime import date, datetime
 from numbers import Integral
@@ -20,6 +22,7 @@ import pyarrow.parquet as physical
 
 MAGIC = b'V4_LOGICAL_PANEL_V1\n'
 SCHEMA = 'v4.original_panel.arrow_blocks.v1'
+BOUNDED_PARTITION_SCHEMA = 'v4.research_panel.pre_open_partitions.v1'
 KEYS = ['ts_code', 'trade_date']
 META = b'a_share_qfq_contract_v1'
 DISPLAY = {
@@ -98,7 +101,7 @@ def _keys(table):
 
 
 class StrictDateBoundaryError(ValueError):
-    """A requested date range cannot be proven from Parquet footers."""
+    """A requested date range cannot be proven by the selected Reader."""
 
 
 def _calendar_day(value):
@@ -149,23 +152,27 @@ def _strict_source(path, expected):
             raise StrictDateBoundaryError('STRICT_SOURCE_CHANGED_DURING_READ')
 
 
-def _strict_footer(path, expected):
+def _read_strict_footer(stream, size):
     # Arrow may prefetch the tail of an ordinary Parquet file, including
     # nearby column chunks. Expose only the length-delimited footer for
     # planning, then use the same metadata to open the admitted payload.
-    with _strict_source(path, expected) as stream:
-        if expected['size'] < 12 or stream.read(4) != b'PAR1':
-            raise StrictDateBoundaryError('STRICT_INVALID_PARQUET_HEADER')
-        stream.seek(-8, 2)
-        trailer = stream.read(8)
-        length = int.from_bytes(trailer[:4], 'little')
-        if trailer[4:] != b'PAR1' or not 0 < length <= expected['size'] - 12:
-            raise StrictDateBoundaryError('STRICT_INVALID_PARQUET_FOOTER')
-        stream.seek(-8 - length, 2)
-        footer = stream.read(length)
-        if len(footer) != length:
-            raise StrictDateBoundaryError('STRICT_TRUNCATED_PARQUET_FOOTER')
+    if size < 12 or stream.read(4) != b'PAR1':
+        raise StrictDateBoundaryError('STRICT_INVALID_PARQUET_HEADER')
+    stream.seek(-8, 2)
+    trailer = stream.read(8)
+    length = int.from_bytes(trailer[:4], 'little')
+    if trailer[4:] != b'PAR1' or not 0 < length <= size - 12:
+        raise StrictDateBoundaryError('STRICT_INVALID_PARQUET_FOOTER')
+    stream.seek(-8 - length, 2)
+    footer = stream.read(length)
+    if len(footer) != length:
+        raise StrictDateBoundaryError('STRICT_TRUNCATED_PARQUET_FOOTER')
     return physical.read_metadata(pa.BufferReader(b'PAR1' + footer + trailer))
+
+
+def _strict_footer(path, expected):
+    with _strict_source(path, expected) as stream:
+        return _read_strict_footer(stream, expected['size'])
 
 
 def _strict_row_groups(metadata, start, as_of, *, expected_type=None):
@@ -478,6 +485,152 @@ def read_strict_pit_table(source, *, as_of_date, start_date=None, columns=None):
     with _strict_source(path, before) as stream:
         with closing(physical.ParquetFile(stream, metadata=footer)) as handle:
             return handle.read_row_groups(groups, columns=columns)
+
+
+def _sha256_text(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+
+def _unique_json_keys(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise StrictDateBoundaryError('BOUNDED_DUPLICATE_MANIFEST_KEY')
+    return value
+
+
+def _partition_path(value, first, last):
+    if not isinstance(value, str) or '\\' in value:
+        raise StrictDateBoundaryError('BOUNDED_UNSAFE_PARTITION_PATH')
+    path = Path(value)
+    if (path.is_absolute() or value != path.as_posix() or '..' in path.parts
+            or path.suffix != '.parquet'):
+        raise StrictDateBoundaryError('BOUNDED_UNSAFE_PARTITION_PATH')
+    date_pattern = r'\d{4}-\d{2}-\d{2}(?:\.\.\d{4}-\d{2}-\d{2})?'
+    tags = [part.removeprefix('trade_date=') for part in path.parts[:-1]
+            if part.startswith('trade_date=')]
+    if re.fullmatch(date_pattern, path.stem):
+        tags.append(path.stem)
+    expected = first.isoformat() if first == last else f'{first.isoformat()}..{last.isoformat()}'
+    if not tags or any(tag != expected for tag in tags):
+        raise StrictDateBoundaryError('BOUNDED_PARTITION_PATH_DATE_MISMATCH')
+    return path
+
+
+@contextmanager
+def _open_bounded_partition(root, path, expected):
+    # Keep the admitted relative path under the manifest's root even if a
+    # directory is replaced between metadata validation and a file open.
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(root, dir_flags)
+    try:
+        for part in path.parts[:-1]:
+            child = os.open(part, dir_flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(path.name, flags, dir_fd=directory)
+        with os.fdopen(fd, 'rb', buffering=0) as stream:
+            source_stat = os.fstat(stream.fileno())
+            if not stat.S_ISREG(source_stat.st_mode) or _file_identity(source_stat) != expected:
+                raise StrictDateBoundaryError('BOUNDED_PARTITION_CHANGED_BEFORE_READ')
+            yield stream
+            if _file_identity(os.fstat(stream.fileno())) != expected:
+                raise StrictDateBoundaryError('BOUNDED_PARTITION_CHANGED_DURING_READ')
+    finally:
+        os.close(directory)
+
+
+def _bounded_manifest(path, expected_sha, identity):
+    with _strict_source(path, stamp(path)) as stream:
+        raw = stream.read()
+    if hashlib.sha256(raw).hexdigest() != expected_sha:
+        raise StrictDateBoundaryError('BOUNDED_MANIFEST_SHA_MISMATCH')
+    try:
+        manifest = json.loads(raw, object_pairs_hook=_unique_json_keys)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise StrictDateBoundaryError('BOUNDED_INVALID_MANIFEST') from exc
+    if not isinstance(manifest, dict) or manifest.get('schema_version') != BOUNDED_PARTITION_SCHEMA:
+        raise StrictDateBoundaryError('BOUNDED_MANIFEST_SCHEMA_REQUIRED')
+    if any(manifest.get(key) != value for key, value in identity.items()):
+        raise StrictDateBoundaryError('BOUNDED_AUTHORITY_MISMATCH')
+    return manifest
+
+
+def _bounded_plan(manifest, lower, upper):
+    partitions = manifest.get('partitions')
+    if not isinstance(partitions, list) or not partitions:
+        raise StrictDateBoundaryError('BOUNDED_PARTITIONS_REQUIRED')
+    seen, allowed = set(), []
+    for item in partitions:
+        if not isinstance(item, dict) or not _sha256_text(item.get('sha256')):
+            raise StrictDateBoundaryError('BOUNDED_INVALID_PARTITION')
+        first = _calendar_day(item.get('min_trade_date'))
+        last = _calendar_day(item.get('max_trade_date'))
+        path = _partition_path(item.get('path'), first, last)
+        if first > last or path in seen:
+            raise StrictDateBoundaryError('BOUNDED_INVALID_PARTITION_RANGE_OR_PATH')
+        seen.add(path)
+        if first > upper or (lower is not None and last < lower):
+            continue
+        if last > upper or (lower is not None and first < lower):
+            raise StrictDateBoundaryError('BOUNDED_MIXED_PARTITION')
+        allowed.append((path, first, last, item['sha256']))
+    if not allowed:
+        raise StrictDateBoundaryError('BOUNDED_NO_ADMITTED_PARTITIONS')
+    return allowed
+
+
+def read_bounded_partition_table(
+    manifest_path, *, max_trade_date, expected_manifest_sha256, expected_generation,
+    expected_run_id, expected_price_basis, start_date=None, columns=None,
+):
+    """Use a separately pinned owner manifest before opening any partition.
+
+    Manifest paths are relative to the manifest directory. A partition path
+    must encode its exact day or inclusive ISO date interval, either as a
+    `trade_date=...` directory or a date-named Parquet file. A legacy logical
+    anchor or a row-group-only date proof is not a partition manifest.
+    """
+    upper = _calendar_day(max_trade_date)
+    lower = _calendar_day(start_date) if start_date is not None else None
+    if lower is not None and lower > upper:
+        raise StrictDateBoundaryError('BOUNDED_INVERTED_DATE_RANGE')
+    identity = dict(generation_id=expected_generation, run_id=expected_run_id,
+                    price_basis=expected_price_basis)
+    if not _sha256_text(expected_manifest_sha256) or any(
+            not isinstance(value, str) or not value.strip() for value in identity.values()):
+        raise StrictDateBoundaryError('BOUNDED_EXPECTED_AUTHORITY_REQUIRED')
+    if expected_price_basis not in ('RAW_VERIFIED', 'QFQ_ASOF'):
+        raise StrictDateBoundaryError('BOUNDED_UNSUPPORTED_PRICE_BASIS')
+    path = Path(manifest_path).absolute()
+    if path.suffix != '.json':
+        raise StrictDateBoundaryError('BOUNDED_JSON_MANIFEST_REQUIRED')
+    manifest = _bounded_manifest(path, expected_manifest_sha256, identity)
+    root = path.parent
+    if (expected_price_basis == 'QFQ_ASOF'
+            and _calendar_day(manifest.get('price_adjustment_asof')) > upper):
+        raise StrictDateBoundaryError('BOUNDED_ADJUSTMENT_AFTER_CUTOFF')
+    allowed = _bounded_plan(manifest, lower, upper)
+    # Validate only the admitted paths. Disjoint future shards are not
+    # resolved, stat'ed, hashed or opened and their existence is irrelevant.
+    bindings = [(*entry, stamp(root / entry[0])) for entry in allowed]
+    planned = []
+    for relative, first, last, sha, expected in bindings:
+        with _open_bounded_partition(root, relative, expected) as stream:
+            footer = _read_strict_footer(stream, expected['size'])
+        groups = _strict_row_groups(footer, first, last)
+        if not groups or len(groups) != footer.num_row_groups:
+            raise StrictDateBoundaryError('BOUNDED_PARTITION_DATES_CONTRADICT_MANIFEST')
+        planned.append((relative, sha, expected, footer, groups))
+    tables = []
+    for relative, sha, expected, footer, groups in planned:
+        with _open_bounded_partition(root, relative, expected) as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != sha:
+                raise StrictDateBoundaryError('BOUNDED_PARTITION_SHA_MISMATCH')
+            stream.seek(0)
+            with closing(physical.ParquetFile(stream, metadata=footer)) as handle:
+                tables.append(handle.read_row_groups(groups, columns=columns))
+    return pa.concat_tables(tables)
 
 
 def dataset(source, **kwargs):

@@ -7,7 +7,7 @@ picked up automatically.
 """
 from __future__ import annotations
 
-from ops.research_panel_logical import read_frame as panel_read_frame
+from ops.research_panel_logical import read_bounded_partition_table, read_frame as panel_read_frame
 
 from contextlib import contextmanager
 import json
@@ -421,6 +421,33 @@ def load_selector_ready(
                          price_adjustment_asof=str(market["asof_date"]) if market.get("asof_date") else None)
     df.attrs["panel_metadata"] = basis
     return df
+
+
+def load_selector_ready_bounded(
+    *, manifest_path, max_trade_date, expected_manifest_sha256, expected_generation,
+    expected_run_id, expected_price_basis, columns=None, start_date=None, ts_codes=None,
+):
+    """Research-only physical date lane, using a caller-pinned owner manifest."""
+    read_columns = None if columns is None else list(dict.fromkeys(["trade_date", "ts_code", *columns]))
+    table = read_bounded_partition_table(
+        manifest_path, max_trade_date=max_trade_date, expected_manifest_sha256=expected_manifest_sha256,
+        expected_generation=expected_generation, expected_run_id=expected_run_id,
+        expected_price_basis=expected_price_basis, columns=read_columns, start_date=start_date,
+    )
+    frame = table.to_pandas()
+    if ts_codes is not None:
+        frame = frame[frame["ts_code"].astype(str).isin(set(map(str, ts_codes)))]
+    frame = frame.reset_index(drop=True)
+    frame.attrs["panel_metadata"] = {
+        "profile_id": "BOUNDED_OWNER_MANIFEST",
+        "manifest_sha256": expected_manifest_sha256,
+        "generation_id": expected_generation,
+        "run_id": expected_run_id,
+        "price_basis": expected_price_basis,
+        "max_trade_date": max_trade_date,
+        "historical_pit_certified": False,
+    }
+    return frame
 
 
 def load_selector_panel(columns: Optional[Sequence[str]] = None, filters=None):
