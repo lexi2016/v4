@@ -6,7 +6,10 @@ readers instead of masquerading as an empty successful panel.
 import base64
 import hashlib
 import json
-from contextlib import contextmanager
+import os
+from contextlib import closing, contextmanager
+from datetime import date, datetime
+from numbers import Integral
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -35,7 +38,10 @@ def stamp(path):
     p = Path(path)
     if not p.is_absolute() or '..' in p.parts or p.resolve() != p or p.is_symlink():
         raise ValueError('LOGICAL_UNSAFE_SOURCE:' + str(p))
-    s = p.stat()
+    return _file_identity(p.stat())
+
+
+def _file_identity(s):
     return dict(device=s.st_dev, inode=s.st_ino, size=s.st_size, mtime_ns=s.st_mtime_ns)
 
 
@@ -91,14 +97,134 @@ def _keys(table):
     return list(zip(table['ts_code'].to_pylist(), table['trade_date'].to_pylist()))
 
 
+class StrictDateBoundaryError(ValueError):
+    """A requested date range cannot be proven from Parquet footers."""
+
+
+def _calendar_day(value):
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, Integral) and not isinstance(value, bool):
+        value = str(value)
+    if isinstance(value, str) and value.isascii():
+        if len(value) == 8 and value.isdecimal():
+            value = f'{value[:4]}-{value[4:6]}-{value[6:]}'
+        if len(value) == 10:
+            try:
+                day = date.fromisoformat(value)
+                if value == day.isoformat():
+                    return day
+            except ValueError:
+                pass
+    raise StrictDateBoundaryError(f'STRICT_INVALID_DATE:{value!r}')
+
+
+def _is_text_date(dtype):
+    return pa.types.is_string(dtype) or pa.types.is_large_string(dtype)
+
+
+def _physical_date(day, dtype, *, compact_text=True):
+    iso = day.isoformat()
+    if pa.types.is_integer(dtype):
+        value = int(iso.replace('-', ''))
+    elif pa.types.is_date(dtype):
+        value = day
+    elif _is_text_date(dtype):
+        value = iso.replace('-', '') if compact_text else iso
+    else:
+        raise StrictDateBoundaryError(f'STRICT_UNSUPPORTED_DATE_TYPE:{dtype}')
+    try:
+        return pa.scalar(value, type=dtype).as_py()
+    except (OverflowError, pa.ArrowException) as exc:
+        raise StrictDateBoundaryError(f'STRICT_DATE_TYPE_MISMATCH:{dtype}:{iso}') from exc
+
+
+@contextmanager
+def _strict_source(path, expected):
+    with Path(path).open('rb', buffering=0) as stream:
+        if _file_identity(os.fstat(stream.fileno())) != expected:
+            raise StrictDateBoundaryError('STRICT_SOURCE_CHANGED_BEFORE_READ')
+        yield stream
+        if _file_identity(os.fstat(stream.fileno())) != expected or stamp(path) != expected:
+            raise StrictDateBoundaryError('STRICT_SOURCE_CHANGED_DURING_READ')
+
+
+def _strict_footer(path, expected):
+    # Arrow may prefetch the tail of an ordinary Parquet file, including
+    # nearby column chunks. Expose only the length-delimited footer for
+    # planning, then use the same metadata to open the admitted payload.
+    with _strict_source(path, expected) as stream:
+        if expected['size'] < 12 or stream.read(4) != b'PAR1':
+            raise StrictDateBoundaryError('STRICT_INVALID_PARQUET_HEADER')
+        stream.seek(-8, 2)
+        trailer = stream.read(8)
+        length = int.from_bytes(trailer[:4], 'little')
+        if trailer[4:] != b'PAR1' or not 0 < length <= expected['size'] - 12:
+            raise StrictDateBoundaryError('STRICT_INVALID_PARQUET_FOOTER')
+        stream.seek(-8 - length, 2)
+        footer = stream.read(length)
+        if len(footer) != length:
+            raise StrictDateBoundaryError('STRICT_TRUNCATED_PARQUET_FOOTER')
+    return physical.read_metadata(pa.BufferReader(b'PAR1' + footer + trailer))
+
+
+def _strict_row_groups(metadata, start, as_of, *, expected_type=None):
+    schema = metadata.schema.to_arrow_schema()
+    column_index = schema.get_field_index('trade_date')
+    if column_index < 0:
+        raise StrictDateBoundaryError('STRICT_MISSING_OR_AMBIGUOUS_TRADE_DATE')
+    dtype = schema.field(column_index).type
+    if expected_type is not None and dtype != expected_type:
+        raise StrictDateBoundaryError(f'STRICT_BLOCK_DATE_TYPE_MISMATCH:{expected_type}:{dtype}')
+    upper = _physical_date(as_of, dtype)
+    lower = _physical_date(start, dtype) if start is not None else None
+    leaves = [
+        index for index in range(metadata.num_columns)
+        if metadata.schema.column(index).path == 'trade_date'
+    ]
+    if len(leaves) != 1:
+        raise StrictDateBoundaryError('STRICT_MISSING_OR_AMBIGUOUS_TRADE_DATE_LEAF')
+    groups = []
+    for index in range(metadata.num_row_groups):
+        group = metadata.row_group(index)
+        if not group.num_rows:
+            continue
+        stats = group.column(leaves[0]).statistics
+        if (stats is None or not stats.has_min_max or not stats.has_null_count
+                or stats.null_count != 0 or stats.num_values != group.num_rows):
+            raise StrictDateBoundaryError(f'STRICT_UNVERIFIED_DATE_STATS:row_group={index}')
+        minimum, maximum = stats.min, stats.max
+        if _is_text_date(dtype):
+            # A textual interval covering more than one year can conceal a mix
+            # of compact and ISO dates. The footer cannot prove such an interval.
+            if (not isinstance(minimum, str) or not isinstance(maximum, str)
+                    or len(minimum) != len(maximum) or minimum[:4] != maximum[:4]):
+                raise StrictDateBoundaryError(f'STRICT_UNVERIFIED_TEXT_DATE_RANGE:row_group={index}')
+            compact = len(minimum) == 8
+            upper = _physical_date(as_of, dtype, compact_text=compact)
+            lower = _physical_date(start, dtype, compact_text=compact) if start is not None else None
+        else:
+            compact = True
+        if (minimum != _physical_date(_calendar_day(minimum), dtype, compact_text=compact)
+                or maximum != _physical_date(_calendar_day(maximum), dtype, compact_text=compact)
+                or minimum > maximum):
+            raise StrictDateBoundaryError(f'STRICT_INVALID_DATE_STATS:row_group={index}')
+        if minimum > upper or (lower is not None and maximum < lower):
+            continue
+        if maximum > upper or (lower is not None and minimum < lower):
+            raise StrictDateBoundaryError(f'STRICT_MIXED_DATE_ROW_GROUP:row_group={index}')
+        groups.append(index)
+    return groups
+
+
 class LogicalFile:
     def __init__(self, path):
         self.path = Path(path)
         self.anchor_stat = stamp(self.path)
-        raw = self.path.read_bytes()
-        if not raw.startswith(MAGIC):
-            raise ValueError('LOGICAL_MAGIC_REQUIRED')
-        self.value = json.loads(raw[len(MAGIC):])
+        with self.path.open('rb', buffering=0) as stream:
+            if stream.read(len(MAGIC)) != MAGIC:
+                raise ValueError('LOGICAL_MAGIC_REQUIRED')
+            self.value = json.loads(stream.read())
         if self.value.get('schema_version') != SCHEMA:
             raise ValueError('LOGICAL_SCHEMA_UNKNOWN')
         self.schema_arrow = pa.ipc.read_schema(pa.BufferReader(base64.b64decode(self.value['arrow_schema'])))
@@ -120,16 +246,21 @@ class LogicalFile:
             raise ValueError('LOGICAL_BLOCK_CHANGED:' + block['path'])
 
     @contextmanager
-    def _file(self,index):
+    def _file(self,index, *, date_footer=None):
         # A request owns this handle. Never cache handles across blocks or
         # close another thread's reader through a shared LRU.
         self._check(self.blocks[index])
-        handle=physical.ParquetFile(self.blocks[index]['path'])
+        block = self.blocks[index]
         try:
-            yield handle
+            if date_footer is None:
+                with closing(physical.ParquetFile(block['path'])) as handle:
+                    yield handle
+            else:
+                with _strict_source(block['path'], block['stat']) as stream:
+                    with closing(physical.ParquetFile(stream, metadata=date_footer)) as handle:
+                        yield handle
         finally:
-            handle.close()
-            self._check(self.blocks[index])
+            self._check(block)
 
     def _row_group_metadata(self,index):
         block,group=self.groups[index]
@@ -203,6 +334,25 @@ class LogicalFile:
         return selected, list(dict.fromkeys(needed))
 
     def read(self, columns=None, filters=None, **kwargs):
+        return self._read(columns, filters)
+
+    def _read_strict(self, columns, start, as_of):
+        date_index = self.schema_arrow.get_field_index('trade_date')
+        if date_index < 0:
+            raise StrictDateBoundaryError('STRICT_MISSING_OR_AMBIGUOUS_LOGICAL_TRADE_DATE')
+        date_type = self.schema_arrow.field(date_index).type
+        row_group_plan = {}
+        # Finish footer checks across the entire logical panel before reading
+        # any block payload, including an earlier otherwise eligible block.
+        for index, block in enumerate(self.blocks):
+            self._check(block)
+            footer = _strict_footer(block['path'], block['stat'])
+            groups = _strict_row_groups(footer, start, as_of, expected_type=date_type)
+            if groups:
+                row_group_plan[index] = (groups, footer)
+        return self._read(columns, None, row_group_plan=row_group_plan)
+
+    def _read(self, columns, filters, *, row_group_plan=None):
         if isinstance(filters,list) and not filters:filters=None
         selected, needed = self._columns(columns, filters)
         key_filters = _key_filters(filters)
@@ -219,10 +369,14 @@ class LogicalFile:
             if requested_symbols is not None and block.get('symbols') is not None and not requested_symbols.intersection(block['symbols']):
                 continue
             self._check(block)
-            group_ids = None
-            if requested_symbols is not None and block.get('key_rows'):
+            group_ids = date_footer = None
+            if row_group_plan is not None:
+                if index not in row_group_plan:
+                    continue
+                group_ids, date_footer = row_group_plan[index]
+            elif requested_symbols is not None and block.get('key_rows'):
                 group_ids = sorted({g for c in requested_symbols for g in block['key_rows'].get(c, [])})
-            with self._file(index) as f:
+            with self._file(index, date_footer=date_footer) as f:
                 table = f.read_row_groups(group_ids, columns=needed) if group_ids is not None else f.read(columns=needed)
             table = self._scope(self._align(table,needed), block)
             if key_expression is not None:
@@ -293,6 +447,37 @@ parquet = _Parquet()
 def read_frame(path, **kwargs):
     if kwargs.get('filters') == []: kwargs['filters'] = None
     return parquet.read_table(path, **kwargs).to_pandas()
+
+
+def read_strict_pit_table(source, *, as_of_date, start_date=None, columns=None):
+    """Read only whole row groups within [start_date, as_of_date], inclusive.
+
+    Omit the start date for a historical prefix. This checks the physical date
+    boundary only. The caller must verify source provenance and PIT eligibility.
+    """
+    as_of = _calendar_day(as_of_date)
+    start = _calendar_day(start_date) if start_date is not None else None
+    if start is not None and start > as_of:
+        raise StrictDateBoundaryError('STRICT_INVERTED_DATE_RANGE')
+    path = Path(source).absolute()
+    before = stamp(path)
+    with _strict_source(path, before) as stream:
+        # Do not sample bytes past the four-byte Parquet signature.
+        prefix = stream.read(4)
+    if prefix == MAGIC[:4]:
+        return LogicalFile(path)._read_strict(columns, start, as_of)
+    if prefix != b'PAR1':
+        raise StrictDateBoundaryError('STRICT_UNKNOWN_FILE_FORMAT')
+    footer = _strict_footer(path, before)
+    groups = _strict_row_groups(footer, start, as_of)
+    if not groups:
+        schema = footer.schema.to_arrow_schema()
+        if columns is not None:
+            schema = pa.schema([schema.field(name) for name in columns], metadata=schema.metadata)
+        return pa.Table.from_batches([], schema=schema)
+    with _strict_source(path, before) as stream:
+        with closing(physical.ParquetFile(stream, metadata=footer)) as handle:
+            return handle.read_row_groups(groups, columns=columns)
 
 
 def dataset(source, **kwargs):
