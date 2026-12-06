@@ -601,8 +601,12 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
             publication_id is not None or SLICE_STAGE in stage_list) else None
         if reads and publication_id is not None and any(stage != SLICE_STAGE for stage in stage_list):
             raise HTTPException(412, "STAGE_BATCH_PIN_DOES_NOT_COVER_REQUESTED_STAGES")
-        results, summaries = [], {}
+        replay_bound = bool(workflow and workflow.snapshot and same_source_replay is not None)
+        results, summaries, projected = [], {}, {}
         for stage_id in stage_list:
+            if replay_bound and stage_id in projected:
+                results.append(projected[stage_id])
+                continue
             bound = bool((workflow and stage_id in STAGE_CLOCKS) or (reads and stage_id == SLICE_STAGE))
             try:
                 if workflow and stage_id in STAGE_CLOCKS:
@@ -634,7 +638,10 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
                 # The legacy timeline never projected display-only execution metadata.
                 summary.pop("execution_evidence", None)
             summaries[stage_id] = summary
-            results.append({"date": target_date, "trade_date": target_date, "stage": stage_id, "payload": payload})
+            item = {"date": target_date, "trade_date": target_date, "stage": stage_id, "payload": payload}
+            if replay_bound and stage_id in STAGE_CLOCKS:
+                projected[stage_id] = item
+            results.append(item)
         states = {summary["status"] for summary in summaries.values()}
         status = "CANNOT_CONFIRM"
         if "PARTIAL" in states or "PARTIAL_WITH_ROWS" in states:
@@ -643,7 +650,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
             status = "OBSERVATION_UNVERIFIED"
         elif states & {"READY", "READY_EMPTY"}:
             status = "PARTIAL" if "CANNOT_CONFIRM" in states else "READY" if "READY" in states else "READY_EMPTY"
-        return {
+        result = {
             "schema_version": "v4.stage_timeline_batch.v1",
             "date": target_date,
             "trade_date": target_date,
@@ -660,6 +667,18 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
             "buy_gate_updated": False,
             "orders_sent": False,
         }
+
+        if replay_bound:
+            # The replay projections usually contain only JSON values. FastAPI
+            # otherwise traverses every market and row alias separately.
+            try:
+                response = JSONResponse(result)
+            except TypeError:
+                return result
+            # Match FastAPI's default exclusion of SQLAlchemy private fields.
+            if b'"_sa' not in response.body:
+                return response
+        return result
 
     @router.post("/workbench/stage/ensure")
     def post_workbench_stage_ensure(

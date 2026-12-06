@@ -438,6 +438,36 @@ def test_parity_auction_exact_alias_batch_and_latest_route(parity, tmp_path):
         assert client.post("/api/v4/workbench/stage/ensure").status_code == 405
 
 
+def test_replay_stage_batch_reuses_duplicate_slots_without_changing_order_or_failure(parity, tmp_path, monkeypatch):
+    from v4_core.read_models.workflows import WorkflowReads
+    from v4_core.runner.evidence import EvidenceError
+
+    replay, _ = parity
+    project = WorkflowReads.stage
+    seen = []
+
+    def instrument(reads, stage, *args, **kwargs):
+        seen.append(stage)
+        if stage == "STAGE_0930_0935":
+            raise EvidenceError("INVALID_STAGE_FIXTURE")
+        return project(reads, stage, *args, **kwargs)
+
+    monkeypatch.setattr(WorkflowReads, "stage", instrument)
+    stages = ["STAGE_0925", "STAGE_0930_0935", "STAGE_0925", "STAGE_0930_0935"]
+    with _api(tmp_path, replay) as client:
+        response = client.get("/api/v4/workbench/stage-batch",
+                              params={"date": DAY, "publication_id": HEAD, "stages": ",".join(stages)})
+        assert response.status_code == 200
+        batch = response.json()
+        assert batch["publication_id"] == HEAD
+        assert batch["stage_ids"] == [item["stage"] for item in batch["items"]] == stages
+        first, invalid, duplicate, invalid_duplicate = batch["items"]
+        assert first == duplicate
+        assert invalid == invalid_duplicate
+        assert invalid["payload"]["execution_evidence"]["cannot_confirm"] == ["STAGE_EVIDENCE_UNAVAILABLE"]
+        assert seen == stages[:2]
+
+
 def test_parity_rejects_wrong_owner_even_with_resealed_audit(parity):
     replay, audit = parity
     receipt = _read_reference(audit, "a_auction", "receipt")

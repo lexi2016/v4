@@ -71,6 +71,50 @@ def test_live_web_plist_is_pinned_and_direct_start_is_denied(tmp_path, bundle_in
     assert b"PLAN_RELEASE_MEMBER_SHA_MISMATCH" in rerender.stderr
 
 
+def test_act032_launcher_keeps_one_worker_default_and_pins_multiprocess_factory(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import uvicorn
+    import v4_core.storage.db as storage
+
+    program = ROOT / "launch" / "serve_act032_read_only.py"
+    launch = runpy.run_path(str(program))
+    main, factory = launch["main"], launch["worker_app"]
+    namespace = main.__globals__
+    manifest = tmp_path / "release_manifest.json"
+    manifest.touch()
+    runs, initializations = [], []
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: runs.append((args, kwargs)))
+    monkeypatch.setattr(storage, "V4Store", lambda path: initializations.append(path))
+    monkeypatch.setitem(namespace, "build_app", lambda path, digest=None: (path, digest))
+    config = SimpleNamespace(db_path=tmp_path / "private/db", ensure_dirs=lambda: None)
+    monkeypatch.setitem(namespace, "_verified_release", lambda path: (config, "commit", "a" * 64))
+
+    argv = [str(program), "--manifest", str(manifest)]
+    monkeypatch.setattr(sys, "argv", argv)
+    main()
+    assert runs[0][0] == ((manifest, None),)
+    assert {key: runs[0][1][key] for key in ("workers", "host", "port")} == {
+        "workers": 1, "host": "127.0.0.1", "port": 18874,
+    }
+    assert not initializations
+
+    monkeypatch.setenv(launch["_WORKER_MANIFEST"], "")
+    monkeypatch.setenv(launch["_WORKER_MANIFEST_SHA"], "")
+    monkeypatch.setattr(sys, "argv", [*argv, "--workers", "2", "--uds", "runtime/test.sock"])
+    main()
+    assert runs[1][0] == ("serve_act032_read_only:worker_app",)
+    assert {key: runs[1][1][key] for key in ("workers", "uds", "factory")} == {
+        "workers": 2, "uds": "runtime/test.sock", "factory": True,
+    }
+    assert initializations == [config.db_path]
+    assert factory() == (manifest, "a" * 64)
+
+    monkeypatch.setattr(sys, "argv", [*argv, "--workers", "3"])
+    with pytest.raises(SystemExit) as rejected:
+        main()
+    assert rejected.value.code == 2 and len(runs) == 2
+
+
 def test_live_web_frontend_facts_require_the_exact_served_bundle(tmp_path):
     asset = tmp_path / "assets" / "plan.js"
     asset.parent.mkdir()

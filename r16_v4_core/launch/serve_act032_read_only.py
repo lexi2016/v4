@@ -1,4 +1,4 @@
-"""Serve the sealed ACT-032 history replay on a private Unix socket."""
+"""Serve the sealed ACT-032 history replay on loopback or a private Unix socket."""
 from __future__ import annotations
 
 import argparse
@@ -6,6 +6,7 @@ from datetime import datetime
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -13,9 +14,7 @@ import socket
 import subprocess
 import sys
 
-from v4_core.api.app import create_app
 from v4_core.config import V4Config
-from v4_core.publication_index import PublicationIndex
 from v4_core.read_models.same_source_replay import SameSourceReplay
 
 
@@ -24,6 +23,8 @@ _SOURCE_FILES = {
     "r16_v4_core/launch/serve_act032_read_only.py",
 }
 _NETWORK_GUARD_INSTALLED = False
+_WORKER_MANIFEST = "V4_ACT032_WORKER_MANIFEST"
+_WORKER_MANIFEST_SHA = "V4_ACT032_WORKER_MANIFEST_SHA256"
 
 
 def _sha256(path: Path) -> str:
@@ -101,9 +102,11 @@ def _verified_frontend(manifest: dict) -> tuple[Path, dict]:
     return root, identity
 
 
-def build_app(manifest_path: Path):
-    _install_network_guard()
+def _verified_release(manifest_path: Path, expected_sha: str | None = None):
     manifest, raw = _read_manifest(manifest_path)
+    release_sha = hashlib.sha256(raw).hexdigest()
+    if expected_sha is not None and release_sha != expected_sha:
+        raise ValueError("ACT032_WORKER_MANIFEST_SHA_MISMATCH")
     commit = manifest.get("candidate_commit", "")
     if not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise ValueError("ACT032_CANDIDATE_COMMIT_INVALID")
@@ -161,13 +164,24 @@ def build_app(manifest_path: Path):
     config = V4Config.from_env(private_root, api_port=18874, enable_native_workflows=True)
     if config.api_host != "127.0.0.1":
         raise ValueError("ACT032_CONFIG_HOST_MUST_BE_LOOPBACK")
+    return config, commit, release_sha, publication_root, frontend_root, identity, replay
+
+
+def build_app(manifest_path: Path, expected_sha: str | None = None):
+    _install_network_guard()
+    from v4_core.api.app import create_app
+    from v4_core.publication_index import PublicationIndex
+
+    config, commit, release_sha, publication_root, frontend_root, identity, replay = _verified_release(
+        manifest_path, expected_sha
+    )
     publication_index = PublicationIndex(publication_root, publication_root.parent / "logs")
     runtime = {
         "status": "MANIFEST_EXECUTION_FILES_VERIFIED",
         "pid": os.getpid(),
         "script_path": identity["frontend_script"],
         "bundle_sha256": identity["frontend_sha256"],
-        "release_manifest_sha256": hashlib.sha256(raw).hexdigest(),
+        "release_manifest_sha256": release_sha,
         "candidate_commit_sha": commit,
         "serving_role": "ISOLATED_READ_ONLY_ARCHIVE_18874",
         "process_status": "RUNNING",
@@ -191,21 +205,50 @@ def build_app(manifest_path: Path):
     )
 
 
+def worker_app():
+    # Uvicorn imports this factory in each spawned child. One verified
+    # manifest digest pins all children to the supervisor's release.
+    from uvicorn.server import STARTUP_FAILURE
+
+    try:
+        return build_app(Path(os.environ[_WORKER_MANIFEST]), os.environ[_WORKER_MANIFEST_SHA])
+    except Exception as exc:
+        logging.getLogger("uvicorn.error").error("ACT032_WORKER_STARTUP_FAILED: %s", exc)
+        raise SystemExit(STARTUP_FAILURE) from exc
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--uds", help="Relative Unix socket path in the isolated run directory")
+    parser.add_argument("--workers", type=int, choices=(1, 2), default=1)
     args = parser.parse_args()
     import uvicorn
 
-    app = build_app(args.manifest)
     if args.uds:
         socket_path = Path(args.uds)
         if socket_path.is_absolute() or ".." in socket_path.parts:
             raise ValueError("ACT032_SOCKET_PATH_MUST_BE_RELATIVE")
-        uvicorn.run(app, uds=args.uds, log_level="warning", access_log=False)
+        listener = {"uds": args.uds}
     else:
-        uvicorn.run(app, host="127.0.0.1", port=18874, log_level="warning", access_log=False)
+        listener = {"host": "127.0.0.1", "port": 18874}
+    options = {**listener, "log_level": "warning", "access_log": False, "workers": args.workers}
+    if args.workers == 1:
+        uvicorn.run(build_app(args.manifest), **options)
+        return
+
+    # Fail on a bad release before binding a listener. Initialize private
+    # SQLite once so two child startups do not both create the WAL database.
+    from v4_core.storage.db import V4Store
+
+    manifest_path = args.manifest.resolve(strict=True)
+    config, _, release_sha, *_ = _verified_release(manifest_path)
+    config.ensure_dirs()
+    V4Store(config.db_path)
+    os.environ[_WORKER_MANIFEST] = str(manifest_path)
+    os.environ[_WORKER_MANIFEST_SHA] = release_sha
+    uvicorn.run("serve_act032_read_only:worker_app", factory=True,
+                app_dir=str(Path(__file__).resolve().parent), **options)
 
 
 if __name__ == "__main__":
