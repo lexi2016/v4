@@ -730,6 +730,9 @@ def test_managed_day_retains_exact_quotes_with_28_independent_chart_or_score_gap
         bars = fragment["bars"]
         if symbol in negative:
             bars[0].update(open="0", low="-1", high="0", close="0")
+            if symbol == STOCK:
+                bars[2].update(open="0", low="-1", high="0", close="0")
+                excluded_dates = {str(bar["trade_date"]) for bar in bars[:3]}
         elif symbol in short:
             bars = bars[-119:]
         elif symbol in missing_close:
@@ -780,7 +783,20 @@ def test_managed_day_retains_exact_quotes_with_28_independent_chart_or_score_gap
             chart = api.get(base + f"/formula-daily-k/{symbol}", params={**params, "limit": 120}).json()
             score = api.get(base + f"/single-research/{symbol}", params=params).json()
             reasons = display["reasons_by_symbol"][symbol]
-            assert chart["rows"] == [] and "original_marks" not in chart
+            assert "original_marks" not in chart
+            if symbol == STOCK:
+                assert chart["status"] == "PARTIAL_TRUNCATED_NON_POSITIVE_QFQ"
+                assert chart["truncation"]["discarded_rows"] == 3
+                assert chart["truncation"]["prefix"] == authority["members"][symbol]
+                assert len(chart["rows"]) == chart["truncation"]["positive_suffix_rows"] == 117
+                assert excluded_dates.isdisjoint(row["trade_date"] for row in chart["rows"])
+                assert all(min(row[key] for key in ("open", "high", "low", "close")) > 0 for row in chart["rows"])
+                assert chart["rows"][-1]["close"] == day["source_close_reference"]["rows"][symbol]["price"]
+                assert chart["d35c_coverage"]["status"] == "CANNOT_CONFIRM"
+                small = api.get(base + f"/formula-daily-k/{symbol}", params={**params, "limit": 3}).json()
+                assert small["rows"] == chart["rows"][-3:]
+            else:
+                assert chart["rows"] == []
             assert chart["cannot_confirm"] == [reasons["daily_k"]]
             assert chart["d35c_coverage"]["reason"] == reasons["original_d35c"]
             assert score["row"] is None and score["reason"] == reasons["five_score"]
@@ -792,3 +808,8 @@ def test_managed_day_retains_exact_quotes_with_28_independent_chart_or_score_gap
         assert chart["status"] == "READY" and len(chart["rows"]) == 120
         assert api.get(base + f"/single-research/{bbi}", params=params).json()["reason"] == "BBI_EQUALITY_UNRESOLVED"
         assert api.get(base + f"/single-research/{PEER}", params=params).json()["status"] == "MATERIALIZED"
+
+        broken = path.parent / (authority["members"][STOCK]["sha256"] + ".json")
+        broken.write_bytes(broken.read_bytes() + b" ")
+        gap = api.get(base + f"/formula-daily-k/{STOCK}", params=params).json()
+        assert gap["status"] == "CANNOT_CONFIRM" and gap["rows"] == []

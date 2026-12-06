@@ -11,6 +11,9 @@ from v4_core.contracts.workbench import CONTEXT_SLOT, FORMULA_LABELS, HK_DAILY_S
 from v4_core.contracts.workflows import ZONE
 from v4_core.publications import NativePublications, read_json_file, verified_record_file_sha256
 from v4_core.runner.state import json_bytes
+from v4_core.runner.workbench_authority import (
+    MANAGED_SCHEMA, read_authority_manifest, read_positive_authority_suffix,
+)
 from v4_core.runner.workbench_original_chart import (
     chart_checkpoint_path, chart_rows_sha256, drawable_chart_lines, original_chart_marks,
     project_chart_marks, read_chart_checkpoint, valid_chart_lines,
@@ -289,6 +292,26 @@ def single_research_view(record, symbol, binding=None):
             "score_row_sha256": sha256(json_bytes(row)).hexdigest()}
 
 
+PARTIAL_POSITIVE_QFQ = "PARTIAL_TRUNCATED_NON_POSITIVE_QFQ"
+
+
+def _truncated_authority_history(data_root, record, symbol):
+    day, payload = record["trade_date"], record["payload"]
+    input_sha = record["input_sha256"]
+    path = Path("native_inputs", day, "staged", f"{input_sha}.json")
+    staged, observed = read_json_file(data_root, path)
+    panel = payload["authority_panel"]
+    bound = {key: panel[key] for key in ("generation", "input_sha256", "sha256")}
+    if (observed != input_sha or staged["schema"] != MANAGED_SCHEMA or staged["authority_panel"] != bound
+            or any(staged[key] != payload[key] for key in (
+                "observation_date", "source_refs", "history_price_basis", "history_volume_basis"
+            ))):
+        raise ValueError("WORKBENCH_TRUNCATED_QFQ_AUTHORITY_UNBOUND")
+    manifest = read_authority_manifest(data_root, day, payload["observation_date"], staged)
+    rows, truncation = read_positive_authority_suffix(data_root, day, manifest, symbol)
+    return rows, {**truncation, "authority_panel": bound}
+
+
 def native_daily_chart(data_root, record, symbol, limit, binding=None):
     payload = record["payload"]
     identity = day_identity(record, binding)
@@ -304,10 +327,26 @@ def native_daily_chart(data_root, record, symbol, limit, binding=None):
     basis = f"QFQ_ASOF_{record['trade_date'].replace('-', '')}"
     digest = payload["history_sha256"].get(symbol)
     evaluation = payload["source_refs"].get("formula_evaluation")
-    if (not evaluation or not digest or payload["history_price_basis"] != basis
+    if (not evaluation or payload["history_price_basis"] != basis
             or ("d35c_coverage" in payload and symbol not in payload["d35c_coverage"]["symbols"])
             or payload["history_volume_basis"] != "QFQ_EVENT_VOLUME"):
         return result
+    if not digest:
+        if not payload.get("authority_panel") or _display_gap(payload, symbol, "daily_k") != "WORKBENCH_QFQ_HISTORICAL_NONPOSITIVE":
+            return result
+        try:
+            suffix, truncation = _truncated_authority_history(data_root, record, symbol)
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            return result
+        requested = max(1, min(120, limit))
+        selector, snapshot = _source_references(record)
+        return {
+            **result, "schema": "V4_WORKBENCH_DAILY_K_V1", "status": PARTIAL_POSITIVE_QFQ,
+            "historical_PIT": False, "selector": selector, "snapshot": snapshot,
+            "formula_group_sha256": evaluation["sha256"], "price_basis": basis,
+            "volume_basis": "QFQ_EVENT_VOLUME", "truncation": truncation,
+            "rows": [{**row, "trade_date": row["trade_date"].replace("-", "")} for row in suffix[-requested:]],
+        }
     display = "display_readiness" in payload
     try:
         history = read_chart_checkpoint(data_root, record["trade_date"], symbol, record["input_sha256"],

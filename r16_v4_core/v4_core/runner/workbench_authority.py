@@ -194,8 +194,8 @@ class HistoricalNonpositivePrices(ValueError):
         self.closing_bar = closing_bar
 
 
-def read_authority_prefix(data_root, day, manifest, symbol):
-    """Read exactly one current-generation canonical prefix and its row receipt."""
+def _read_authority_prefix(data_root, day, manifest, symbol):
+    """Verify the entire canonical prefix before returning its newest nonpositive boundary."""
     ref = manifest["members"].get(symbol)
     if (not isinstance(ref, dict) or set(ref) != {"sha256", "first_date", "rows", "prefix_sha256"}
             or not _sha(ref["sha256"]) or not _sha(ref["prefix_sha256"]) or type(ref["rows"]) is not int
@@ -211,7 +211,7 @@ def read_authority_prefix(data_root, day, manifest, symbol):
         raise ValueError("WORKBENCH_CURRENT_AUTHORITY_PREFIX_IDENTITY_MISMATCH")
     engine_rows, view_rows = [], []
     previous = ""
-    historical_nonpositive = False
+    last_nonpositive = None
     for row in rows:
         if not isinstance(row, dict) or set(row) != PREFIX_FIELDS or type(row["trade_date"]) is not int:
             raise ValueError("WORKBENCH_CURRENT_AUTHORITY_BAR_INVALID")
@@ -232,16 +232,37 @@ def read_authority_prefix(data_root, day, manifest, symbol):
         if min(converted[:4]) <= 0:
             if parsed == day or min(open_, high, low, close) > 0:
                 raise ValueError("WORKBENCH_CURRENT_AUTHORITY_BAR_INVALID")
-            historical_nonpositive = True
+            last_nonpositive = len(view_rows)
         view_rows.append({"trade_date": parsed, **dict(zip((*OHLC, "volume", "amount_cny"), converted))})
     prefix_sha = sha256(json_bytes(engine_rows).removesuffix(b"\n")).hexdigest()
     if prefix_sha != ref["prefix_sha256"] or view_rows[0]["trade_date"] != ref["first_date"]:
         raise ValueError("WORKBENCH_CURRENT_AUTHORITY_FULL_PREFIX_DRIFT")
     if previous != day:
         raise ValueError("WORKBENCH_QFQ_EXACT_CLOSE_BAR_MISSING")
-    if historical_nonpositive:
+    receipt = {k: ref[k] for k in ("first_date", "rows", "prefix_sha256", "sha256")}
+    return engine_rows, view_rows, receipt, last_nonpositive
+
+
+def read_authority_prefix(data_root, day, manifest, symbol):
+    """Read a fully positive canonical prefix for producers and indicator calculations."""
+    engine_rows, view_rows, receipt, last_nonpositive = _read_authority_prefix(data_root, day, manifest, symbol)
+    if last_nonpositive is not None:
         raise HistoricalNonpositivePrices(view_rows[-1])
-    return engine_rows, view_rows, {k: ref[k] for k in ("first_date", "rows", "prefix_sha256", "sha256")}
+    return engine_rows, view_rows, receipt
+
+
+def read_positive_authority_suffix(data_root, day, manifest, symbol):
+    """Read the contiguous positive end of a verified prefix for price-only display."""
+    _, view_rows, receipt, last_nonpositive = _read_authority_prefix(data_root, day, manifest, symbol)
+    if last_nonpositive is None:
+        raise ValueError("WORKBENCH_QFQ_TRUNCATION_BOUNDARY_MISSING")
+    cutoff = last_nonpositive + 1
+    return view_rows[cutoff:], {
+        "prefix": receipt,
+        "discarded_rows": cutoff,
+        "last_nonpositive_date": view_rows[last_nonpositive]["trade_date"],
+        "positive_suffix_rows": len(view_rows) - cutoff,
+    }
 
 
 @lru_cache(maxsize=1)

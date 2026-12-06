@@ -92,6 +92,7 @@ const {
   reviewClassification,
   selectedDate,
   viewPublicationId,
+  researchDefaultLatest,
   goToday,
   selectDate,
   pool,
@@ -363,6 +364,7 @@ const aEmptyStateDetails = computed(() => {
       v-else-if="researchActive"
       :archive-date="selectedDate"
       :publication-id="viewPublicationId"
+      :follow-latest="researchDefaultLatest"
       :initial-feed-filter="researchArchiveEntry ? 'wechat' : 'latest'"
     />
     <AShareTop200Panel v-else-if="aTop200Active" :date="selectedDate" :publication-id="viewPublicationId" @close="closeAShareTop200" @select-date="selectDate" />

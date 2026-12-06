@@ -51,7 +51,7 @@ export function useAppShell() {
   }
 
 
-// A date in a shared deep link is an explicit query; routine navigation follows today.
+// A date in a shared deep link is explicit; automatic committed views follow published dates.
 const fixedDate = ref(/^\d{8}$/.test(new URLSearchParams(window.location.search).get("date") || ""));
 const selectedDate = ref("");
 const dateData = ref<DateResponse>({ default_date: "", stage_dates: [], future_target_dates: [] });
@@ -68,7 +68,7 @@ let firstPoolPage: PoolResponse | null = null;
 watch([selectedDate, viewPublicationId], ([date], [previousDate]) => {
   if (previousDate && date !== previousDate) poolPageOffset.value = 0;
   void loadClosingStatus();
-}, { flush: "sync" });
+});
 const selectedStage = ref(stageDefinitions[0].id);
 const stageWorkbench = ref<StageWorkbench | null>(null);
 const stageLoading = ref(false);
@@ -105,10 +105,23 @@ let userStageIntentVersion = 0;
 
 const todayDate = computed(() => dateData.value.system_date || dateData.value.navigation_date || dateData.value.default_date || "");
 const usesPublishedDates = computed(() => dateData.value.source_scope === "COMMITTED_PUBLICATION_REFERENCES");
-const defaultTradingDate = computed(() =>
-  usesPublishedDates.value && /^\d{8}$/.test(dateData.value.default_date)
-    ? dateData.value.default_date
-    : todayDate.value,
+function latestPublishedDate(dates: (string | undefined)[]) {
+  return dates.filter((date): date is string =>
+    typeof date === "string" && /^\d{8}$/.test(date) && (!todayDate.value || date <= todayDate.value))
+    .sort().at(-1) ?? "";
+}
+const defaultTradingDate = computed(() => {
+  if (!usesPublishedDates.value) return todayDate.value;
+  return /^\d{8}$/.test(dateData.value.default_date) ? dateData.value.default_date : latestPublishedDate([
+    ...(dateData.value.dates ?? []),
+    ...dateData.value.stage_dates,
+    ...(dateData.value.review_dates ?? []),
+  ]);
+});
+const defaultResearchDate = computed(() => usesPublishedDates.value ? defaultTradingDate.value : todayDate.value);
+const researchDefaultLatest = computed(() =>
+  usesPublishedDates.value && !fixedDate.value && Boolean(viewPublicationId.value) &&
+  !(dateData.value.research_dates ?? []).includes(defaultResearchDate.value),
 );
 const dateOptions = computed(() =>
   [...new Set([
@@ -138,6 +151,7 @@ const tradingDateOptions = computed(() =>
 const researchDateOptions = computed(() =>
   [...new Set([
     ...(dateData.value.research_dates ?? []),
+    defaultResearchDate.value,
     todayDate.value,
   ].filter((date): date is string => typeof date === "string" && /^\d{8}$/.test(date)))].sort(),
 );
@@ -389,9 +403,8 @@ function resolveTradingDate(candidate = selectedDate.value) {
   ) ?? "";
 }
 function resolveTradingEntryDate() {
-  return resolveTradingDate(usesPublishedDates.value && researchActive.value && !fixedDate.value
-    ? defaultTradingDate.value
-    : selectedDate.value);
+  if (usesPublishedDates.value && !fixedDate.value) return defaultTradingDate.value;
+  return resolveTradingDate(selectedDate.value);
 }
 function resolveResearchDate(candidate = selectedDate.value) {
   const options = researchDateOptions.value;
@@ -400,11 +413,14 @@ function resolveResearchDate(candidate = selectedDate.value) {
     .find((date): date is string => typeof date === "string" && options.includes(date)) ?? options.at(-1) ?? "";
 }
 function writeNavigationUrl(date: string, state?: NavigationUrlState) {
-  if (!/^\d{8}$/.test(date)) return;
+  const validDate = /^\d{8}$/.test(date);
+  if (!validDate && !state) return;
   const url = new URL(window.location.href);
-  const automaticDate = (state?.view === "research" || researchActive.value) ? todayDate.value : defaultTradingDate.value;
-  if (fixedDate.value || date !== automaticDate) url.searchParams.set("date", date);
-  else url.searchParams.delete("date");
+  const automaticDate = (state?.view === "research" || researchActive.value) ? defaultResearchDate.value : defaultTradingDate.value;
+  if (validDate) {
+    if (fixedDate.value || date !== automaticDate) url.searchParams.set("date", date);
+    else url.searchParams.delete("date");
+  }
   if (state && Object.prototype.hasOwnProperty.call(state, "view")) {
     if (state.view !== "sop") sopActive.value = false;
     if (state.view) url.searchParams.set("view", state.view);
@@ -423,10 +439,9 @@ function writeSelectedDateToUrl(date: string) {
   writeNavigationUrl(date);
 }
 function bindSelectedDate(date: string, state?: NavigationUrlState) {
-  if (!date) return;
-  selectedDate.value = date;
+  if (date) selectedDate.value = date;
   if (state) writeNavigationUrl(date, state);
-  else writeSelectedDateToUrl(date);
+  else if (date) writeSelectedDateToUrl(date);
 }
 function openSop() {
   const tradingDate = resolveTradingEntryDate();
@@ -439,6 +454,8 @@ function openSop() {
   bindSelectedDate(tradingDate, { view: "sop", stage: null });
 }
 function openTaskStatus() {
+  const tradingDate = resolveTradingEntryDate();
+  if (tradingDate) selectedDate.value = tradingDate;
   sopActive.value = false;
   taskStatusActive.value = true;
   researchActive.value = false;
@@ -448,16 +465,14 @@ function openTaskStatus() {
   navigationStatus.value = "";
 }
 function openResearch(openWechat = false) {
-  const fromTrading = !researchActive.value;
-  const candidate = usesPublishedDates.value && fromTrading && !fixedDate.value && !openWechat
-    ? todayDate.value
-    : selectedDate.value;
+  const automatic = usesPublishedDates.value && !fixedDate.value;
+  const candidate = automatic ? defaultResearchDate.value : selectedDate.value;
   taskStatusActive.value = false;
   closeReviewActive.value = false;
   aTop200Active.value = false;
   researchActive.value = true;
   researchArchiveEntry.value = openWechat;
-  bindSelectedDate(resolveResearchDate(candidate), { view: "research", stage: null });
+  bindSelectedDate(automatic ? candidate : resolveResearchDate(candidate), { view: "research", stage: null });
   navigationStatus.value = "";
 }
 function openManagerSelection() {
@@ -830,7 +845,11 @@ async function applyNavigationFromUrl() {
   fixedDate.value = /^\d{8}$/.test(requestedDate);
   const requestedView = params.get("view") || "";
   const requestedStage = params.get("stage") || "";
-  if (requestedView === "sop") { openSop(); return; }
+  if (requestedView === "sop") {
+    selectedDate.value = resolveTradingDate(requestedDate || defaultTradingDate.value);
+    openSop();
+    return;
+  }
   sopActive.value = false;
   aTop200Active.value = false;
   const previousDate = selectedDate.value;
@@ -853,7 +872,7 @@ async function applyNavigationFromUrl() {
     const resolvedDate = requestedResearchDateAllowed
       ? requestedDate
       : usesPublishedDates.value
-      ? resolveResearchDate(todayDate.value)
+      ? defaultResearchDate.value
       : researchOptionsEmpty
       ? resolveTradingDate("")
       : resolveResearchDate("");
@@ -952,7 +971,7 @@ async function refreshNavigationDate(force = false) {
     dateData.value = nextPin === undefined
       ? { ...result, research_dates: [...new Set([...(result.research_dates ?? []), ...(dateData.value.research_dates ?? [])])] }
       : result;
-    const date = researchActive.value ? todayDate.value : defaultTradingDate.value;
+    const date = researchActive.value ? defaultResearchDate.value : defaultTradingDate.value;
     if (!/^\d{8}$/.test(date)) return;
     const changed = selectedDate.value !== date || previousPin !== nextPin;
     selectedDate.value = date;
@@ -965,7 +984,6 @@ function onPageRestore() { void refreshNavigationDate(); }
 
 onMounted(async () => {
   void loadFrontendIdentity();
-  const initialParams = new URLSearchParams(window.location.search);
   const dateIntentAtMount = userDateIntentVersion;
   const stageIntentAtMount = userStageIntentVersion;
   window.addEventListener("popstate", onBrowserHistoryChange);
@@ -986,7 +1004,11 @@ onMounted(async () => {
     } else {
       dateData.value = dateList;
     }
+    const initialParams = new URLSearchParams(window.location.search);
     const requestedDate = initialParams.get("date");
+    if (!/^\d{8}$/.test(requestedDate || "") && userDateIntentVersion === dateIntentAtMount) {
+      fixedDate.value = false;
+    }
     const requestedStage = initialParams.get("stage");
     const requestedView = initialParams.get("view");
     const userSelectedDate = userDateIntentVersion !== dateIntentAtMount
@@ -998,8 +1020,10 @@ onMounted(async () => {
     if (!userSelectedStage && requestedStage && stageDefinitions.some((stage) => stage.id === requestedStage)) {
       selectedStage.value = requestedStage;
     }
-    if (requestedView === "sop") {
-      selectedDate.value = userSelectedDate || resolveTradingDate(defaultTradingDate.value);
+    if (taskStatusActive.value) {
+      selectedDate.value = userSelectedDate || resolveTradingDate(requestedDate || defaultTradingDate.value);
+    } else if (requestedView === "sop") {
+      selectedDate.value = userSelectedDate || resolveTradingDate(requestedDate || defaultTradingDate.value);
       openSop();
     } else if (aTop200Active.value || requestedView === "a-top200") {
       selectedDate.value = resolveTradingDate(requestedDate || defaultTradingDate.value);
@@ -1010,15 +1034,16 @@ onMounted(async () => {
         && (researchDateOptions.value.includes(requestedDate) || researchDateOptions.value.length === 0)
         ? requestedDate
         : "";
-      selectedDate.value = userSelectedDate || explicitResearchDate || resolveResearchDate(todayDate.value);
-      openResearch();
+      selectedDate.value = userSelectedDate || explicitResearchDate ||
+        (usesPublishedDates.value ? defaultResearchDate.value : resolveResearchDate(todayDate.value));
+      openResearch(researchArchiveEntry.value);
     } else if (["review", "a-review", "research-review"].includes(requestedView || "")) {
       const explicitTradingDate = requestedDate
         && /^\d{8}$/.test(requestedDate)
         && (tradingDateOptions.value.includes(requestedDate) || isHistoricalTradingDate(requestedDate))
         ? requestedDate
         : "";
-      selectedDate.value = userSelectedDate || explicitTradingDate || resolveTradingDate(defaultTradingDate.value);
+      selectedDate.value = userSelectedDate || explicitTradingDate || defaultTradingDate.value;
       await Promise.all([loadPool(), loadCloseReview(requestedView === "research-review" ? "research" : requestedView === "a-review" ? "A" : "HK")]);
     } else {
       const explicitTradingDate = requestedDate
@@ -1026,7 +1051,7 @@ onMounted(async () => {
         && (tradingDateOptions.value.includes(requestedDate) || isHistoricalTradingDate(requestedDate))
         ? requestedDate
         : "";
-      selectedDate.value = userSelectedDate || explicitTradingDate || resolveTradingDate(defaultTradingDate.value);
+      selectedDate.value = userSelectedDate || explicitTradingDate || defaultTradingDate.value;
       if (userSelectedDate || userSelectedStage) {
         bindSelectedDate(selectedDate.value, { view: null, stage: selectedStage.value });
       }
@@ -1092,6 +1117,7 @@ onBeforeUnmount(() => {
     reviewClassification,
     selectedDate,
     viewPublicationId,
+    researchDefaultLatest,
     goToday,
     selectDate,
     todayDate,

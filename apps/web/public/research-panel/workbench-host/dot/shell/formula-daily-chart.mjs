@@ -134,6 +134,8 @@ function drawOriginalLines(ctx, lines, start, count, left, right, top, bottom, s
   ctx.restore();
 }
 
+export const PARTIAL_POSITIVE_QFQ = 'PARTIAL_TRUNCATED_NON_POSITIVE_QFQ';
+
 export function validateDailyChart(chart, day, symbol) {
   const rows = chart?.rows;
   const sourceDate = day.source_date.replaceAll('-', '');
@@ -149,6 +151,25 @@ export function validateDailyChart(chart, day, symbol) {
         !priceFields.every(key => Number.isFinite(row[key])) || !Number.isFinite(row.volume) || row.volume < 0 ||
         row.low > Math.min(row.open, row.close) || row.high < Math.max(row.open, row.close))) {
     throw Error('日K来源身份或行情字段不一致');
+  }
+  if (chart.status === PARTIAL_POSITIVE_QFQ) {
+    const boundary = chart.truncation;
+    const prefix = boundary?.prefix;
+    const authority = boundary?.authority_panel;
+    if (!Number.isSafeInteger(prefix?.rows) || !Number.isSafeInteger(boundary?.discarded_rows) ||
+        boundary.discarded_rows <= 0 || !Number.isSafeInteger(boundary.positive_suffix_rows) ||
+        prefix.rows !== boundary.discarded_rows + boundary.positive_suffix_rows ||
+        boundary.positive_suffix_rows < rows.length ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(boundary.last_nonpositive_date ?? '') ||
+        boundary.last_nonpositive_date.replaceAll('-', '') >= rows[0].trade_date ||
+        ![prefix.sha256, prefix.prefix_sha256].every(value => /^[a-f0-9]{64}$/.test(value ?? '')) ||
+        ['sha256', 'generation', 'input_sha256'].some(key =>
+          !/^[a-f0-9]{64}$/.test(authority?.[key] ?? '') || authority[key] !== day.authority_panel?.[key]) ||
+        !chart.cannot_confirm?.includes('WORKBENCH_QFQ_HISTORICAL_NONPOSITIVE') ||
+        chart.d35c_coverage?.status !== 'CANNOT_CONFIRM' || chart.original_marks ||
+        rows.some(row => priceFields.some(key => row[key] <= 0))) {
+      throw Error('截断前复权日K的边界或来源待核');
+    }
   }
   return chart;
 }

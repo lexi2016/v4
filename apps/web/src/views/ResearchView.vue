@@ -21,7 +21,7 @@ import ResearchContextPane from "../components/research/ResearchContextPane.vue"
 import ResearchAppendix from "../components/research/ResearchAppendix.vue";
 import "../styles/v3-research-lane.css";
 
-const props = defineProps<{ archiveDate: string; publicationId?: string | null }>();
+const props = defineProps<{ archiveDate: string; publicationId?: string | null; followLatest?: boolean }>();
 const pin = computed(() => props.publicationId);
 provide(researchPublicationKey, pin);
 
@@ -42,11 +42,17 @@ const repairSopLoading = ref(false);
 const repairSopError = ref("");
 const repairSopResult = ref<SingleStockRepairSopResult | null>(null);
 
-watch([() => props.archiveDate, pin], loadExact, { immediate: true });
+watch([() => props.archiveDate, pin, () => props.followLatest], () => {
+  if (props.followLatest) loadLatest();
+  else loadExact();
+}, { immediate: true });
 
 const actualResearchDate = computed(() => {
   const bound = pin.value === undefined || payload.value?.publication_id === pin.value ? payload.value : null;
-  return bound?.research_date || (loading.value ? "" : props.archiveDate);
+  const laneDate = bound?.research_date;
+  // A date resolved by LATEST is not an exact date selected in this view.
+  if (props.followLatest && laneDate !== props.archiveDate) return "";
+  return laneDate || (loading.value ? "" : props.archiveDate);
 });
 
 const {

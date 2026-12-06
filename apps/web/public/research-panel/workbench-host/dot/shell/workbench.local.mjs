@@ -2,7 +2,7 @@ import {sortHistoryRates,rateLabel,historyRate} from '../../rate-sort.mjs';
 import {loadPerfectPattern} from './perfect-pattern-left.mjs';
 import {requestedEntry,resolveCatalogRequest,entryUrl,preferredCatalogEntry,shanghaiToday} from '../../entry-date.mjs';
 import {matchesClassification} from '../../classification-local.mjs';
-import {renderDailyChart,validateDailyChart} from './formula-daily-chart.mjs';
+import {PARTIAL_POSITIVE_QFQ,renderDailyChart,validateDailyChart} from './formula-daily-chart.mjs';
 import {createFormulaF10Cards,isFormulaF10Completion} from './formula-f10.mjs';
 const candidateSourceNote=s=>`行情日 ${s?.observation_date??'未知'} · 候选来源日 ${day?.source_date??'未绑定'}`;
 function observationCoverageLabel(coverage){
@@ -552,10 +552,11 @@ async function loadInteractive(r,token,{chartOnly=false}={}){clearInteractive();
    // The exact chart evidence may be admitted independently of the selection groups.
    const chartDay=selectorSha?bound:{...bound,formula_groups:{...bound.formula_groups,artifact:{sha256:coverageSha}}};
    const chart=validateDailyChart(value,chartDay,r.symbol);
+   const truncated=chart.status===PARTIAL_POSITIVE_QFQ;
    dailyChartHost.hidden=false;
    clearDailyChart=renderDailyChart(dailyChartHost,chart,visibleCount=>{
     if(current())$('projectionStatus').textContent=`${r.symbol} · ${visibleCount}根 · 截至 ${chart.source_date}`+
-     (chartOnly?'':' · 同组历史统计待核');
+     (truncated?` · ${PARTIAL_POSITIVE_QFQ} · 已截断非正价历史，原公式指标待核`:chartOnly?'':' · 同组历史统计待核');
    });
    const gap=chart.d35c_coverage?.reason;
    if(gap)dailyChartHost.append(Object.assign(node('p',`原主图待核（${gap}）`),{className:'field-note'}));

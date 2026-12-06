@@ -488,15 +488,15 @@ describe("V4 legacy-compatible stage workbench", () => {
     expect(new URLSearchParams(window.location.search).has("date")).toBe(false);
   });
 
-  it("uses destination defaults between an automatic weekend research date and trading views", async () => {
+  it("uses the published default on a weekend across research and trading views", async () => {
     window.history.replaceState({}, "", "/?view=research");
     const pin = "a".repeat(64);
     const fetchMock = vi.fn(async (value: string) => {
       const { pathname, searchParams } = new URL(value, "http://localhost");
       if (pathname === "/api/v1/runs/date-list") return jsonResponse({
         publication_id: pin, source_scope: "COMMITTED_PUBLICATION_REFERENCES",
-        default_date: "20260730", system_date: "20260801", navigation_date: "20260801",
-        stage_dates: ["20260730"], future_target_dates: ["20260803"], research_dates: ["20260730", "20260801"],
+        default_date: "20261204", system_date: "20261206", navigation_date: "20261206",
+        stage_dates: ["20261204"], future_target_dates: ["20261207"], research_dates: ["20261204"],
       });
       const date = searchParams.get("date") || searchParams.get("research_date");
       if (pathname === "/api/v4/research/lane") return jsonResponse({
@@ -504,10 +504,10 @@ describe("V4 legacy-compatible stage workbench", () => {
         endpoint_mode: "EXACT", research_date: date, write_policy: "read_only",
         recommendation_status: "RESEARCH_ONLY", production_allowed: false, buy_gate_updated: false, orders_sent: false,
       });
-      if (pathname.startsWith("/api/v4/workbench/stage") && date === "20260730") {
+      if (pathname.startsWith("/api/v4/workbench/stage") && date === "20261204") {
         return jsonResponse({ ...referenceStage, publication_id: pin });
       }
-      if (pathname === "/api/v4/preselection-pools" && date === "20260730") {
+      if (pathname === "/api/v4/preselection-pools" && date === "20261204") {
         return jsonResponse({ ...blockedPool, publication_id: pin });
       }
       return new Response(null, { status: 404 });
@@ -516,19 +516,83 @@ describe("V4 legacy-compatible stage workbench", () => {
     render(App);
     const currentDate = () => (screen.getByRole("navigation", { name: "功能入口" }).closest("main")
       ?.querySelector('input[type="date"]') as HTMLInputElement).value;
-    await waitFor(() => expect(currentDate()).toBe("2026-08-01"));
+    await waitFor(() => expect(currentDate()).toBe("2026-12-04"));
     await fireEvent.click(screen.getByRole("button", { name: "阶段选股" }));
-    await waitFor(() => expect(currentDate()).toBe("2026-07-30"));
+    await waitFor(() => expect(currentDate()).toBe("2026-12-04"));
     expect(fetchMock.mock.calls.some(([url]) =>
-      url.startsWith("/api/v4/workbench/stage?") && url.includes("date=20260730"))).toBe(true);
+      url.startsWith("/api/v4/workbench/stage?") && url.includes("date=20261204"))).toBe(true);
     expect(fetchMock.mock.calls.some(([url]) =>
       (url.startsWith("/api/v4/workbench/stage?") || url.startsWith("/api/v4/preselection-pools?"))
-      && url.includes("date=20260801"))).toBe(false);
+      && url.includes("date=20261206"))).toBe(false);
     expect(new URLSearchParams(window.location.search).has("date")).toBe(false);
     await fireEvent.click(screen.getByRole("button", { name: "研报决策台" }));
-    await waitFor(() => expect(currentDate()).toBe("2026-08-01"));
+    await waitFor(() => expect(currentDate()).toBe("2026-12-04"));
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) =>
+      url.startsWith("/api/v4/research/lane?") && url.includes("research_date=20261204")).length).toBeGreaterThanOrEqual(2));
+    expect(fetchMock.mock.calls.some(([url]) => url.includes("date=20261206"))).toBe(false);
     expect(new URLSearchParams(window.location.search).get("view")).toBe("research");
     expect(new URLSearchParams(window.location.search).has("date")).toBe(false);
+  });
+
+  it("uses pinned latest without dated follow-up requests when only a Sunday research archive exists", async () => {
+    window.history.replaceState({}, "", "/?view=research");
+    const pin = "a".repeat(64);
+    const fetchMock = vi.fn(async (value: string) => {
+      const { pathname, searchParams } = new URL(value, "http://localhost");
+      if (pathname === "/api/v1/runs/date-list") return jsonResponse({
+        publication_id: pin, source_scope: "COMMITTED_PUBLICATION_REFERENCES", default_date: "20261204",
+        system_date: "20261206", navigation_date: "20261206", stage_dates: ["20261204"],
+        future_target_dates: ["20261207"], research_dates: ["20261206"],
+      });
+      if (pathname === "/api/v4/research/lane" && !searchParams.has("research_date")) return jsonResponse({
+        schema_version: "v3_5.research_lane.v1", publication_id: pin, status: "NOT_MATERIALIZED",
+        endpoint_mode: "LATEST", research_date: "20261206", reason: "NO_RESEARCH_ARCHIVE_LATEST", write_policy: "read_only",
+        recommendation_status: "RESEARCH_ONLY", production_allowed: false, buy_gate_updated: false, orders_sent: false,
+      });
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(App);
+    const input = await screen.findByLabelText("交易日（日历选择）") as HTMLInputElement;
+    await waitFor(() => expect(input.value).toBe("2026-12-04"));
+    expect(await screen.findByText("20261204 研报归档未发布")).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/lane?publication_id=" + pin,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(fetchMock.mock.calls.some(([url]) => url.includes("date=20261206"))).toBe(false);
+  });
+
+  it("waits for the committed date catalogue when changing views during a Sunday boot", async () => {
+    window.history.replaceState({}, "", "/");
+    const dateCatalogue = deferred<ReturnType<typeof jsonResponse>>();
+    const pin = "a".repeat(64);
+    const fetchMock = vi.fn(async (value: string) => {
+      const { pathname, searchParams } = new URL(value, "http://localhost");
+      if (pathname === "/api/v1/runs/date-list") return dateCatalogue.promise;
+      if (pathname === "/api/v4/research/lane" && searchParams.get("research_date") === "20261204") {
+        return jsonResponse({
+          schema_version: "v3_5.research_lane.v1", publication_id: pin, status: "NOT_MATERIALIZED",
+          endpoint_mode: "EXACT", research_date: "20261204", write_policy: "read_only",
+          recommendation_status: "RESEARCH_ONLY", production_allowed: false, buy_gate_updated: false, orders_sent: false,
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(App);
+    const requestedResearchDates = () => fetchMock.mock.calls
+      .map(([url]) => new URL(url, "http://localhost"))
+      .filter(url => url.pathname === "/api/v4/research/lane")
+      .map(url => url.searchParams.get("research_date"));
+    await fireEvent.click(screen.getByRole("button", { name: "研报决策台" }));
+    expect(requestedResearchDates()).toEqual([]);
+    dateCatalogue.resolve(jsonResponse({
+      publication_id: pin, source_scope: "COMMITTED_PUBLICATION_REFERENCES", default_date: "20261204",
+      system_date: "20261206", navigation_date: "20261206", stage_dates: ["20261204"],
+      future_target_dates: ["20261207"], research_dates: ["20261204"],
+    }));
+    await waitFor(() => expect(requestedResearchDates()).toEqual(["20261204"]));
+    expect(screen.getByRole("heading", { level: 1, name: "V4 研报决策台" })).toBeTruthy();
+    expect(fetchMock.mock.calls.some(([url]) => url.includes("date=20261206"))).toBe(false);
   });
 
   it("opens the research desk on the selected exact date without an implicit latest request", async () => {

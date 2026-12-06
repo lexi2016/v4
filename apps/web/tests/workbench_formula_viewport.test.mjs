@@ -1,7 +1,7 @@
 // @vitest-environment node
 import assert from 'node:assert/strict';
 import {afterEach, test, vi} from 'vitest';
-import {renderDailyChart} from '../public/research-panel/workbench-host/dot/shell/formula-daily-chart.mjs';
+import {PARTIAL_POSITIVE_QFQ,renderDailyChart,validateDailyChart} from '../public/research-panel/workbench-host/dot/shell/formula-daily-chart.mjs';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -115,4 +115,35 @@ test('retains D35C anchors and per-date readings across label modes and candle w
   assert.ok(disconnected);
   assert.deepEqual(host.dataset, {});
   assert.deepEqual(host.children, []);
+});
+
+test('accepts only fresh positive bound rows for truncated QFQ display', () => {
+  const digest = 'a'.repeat(64);
+  const ref = {path:'v4_core://fixture',sha256:digest};
+  const authority = {sha256:'b'.repeat(64),generation:'c'.repeat(64),input_sha256:'d'.repeat(64)};
+  const day = {
+    source_date:'2026-12-04', generation:digest, input_sha256:digest, numeric_manifest:ref,
+    source_selector_sha256:digest, source_close_reference:{selector:ref,snapshot:ref},
+    formula_groups:{artifact:{sha256:digest}}, authority_panel:authority,
+  };
+  const chart = {
+    ...day, schema:'V4_WORKBENCH_DAILY_K_V1', symbol:'600060.SH', selector:ref, snapshot:ref,
+    formula_group_sha256:digest, price_basis:'QFQ_ASOF_20261204',volume_basis:'QFQ_EVENT_VOLUME',
+    historical_PIT:false, RESEARCH_ONLY:true, production_allowed:false,buy_gate_updated:false,orders_sent:false,
+    rows:[{trade_date:'20261204',open:27,high:28,low:26,close:27.36,volume:1}],
+    status:PARTIAL_POSITIVE_QFQ,
+    cannot_confirm:['WORKBENCH_QFQ_HISTORICAL_NONPOSITIVE'],
+    d35c_coverage:{status:'CANNOT_CONFIRM'},
+    truncation:{prefix:{rows:3,sha256:digest,prefix_sha256:digest},discarded_rows:2,positive_suffix_rows:1,
+      last_nonpositive_date:'2026-12-03',authority_panel:{...authority}},
+  };
+  assert.equal(validateDailyChart(chart, day, chart.symbol), chart);
+  assert.throws(() => validateDailyChart({...chart, rows:[{...chart.rows[0],low:0}]}, day, chart.symbol));
+  assert.throws(() => validateDailyChart({...chart, original_marks:{}}, day, chart.symbol));
+  assert.throws(() => validateDailyChart({...chart, truncation:{...chart.truncation,discarded_rows:1}}, day, chart.symbol));
+  for (const key of ['sha256', 'generation', 'input_sha256']) {
+    const truncation = {...chart.truncation, authority_panel:{...authority,[key]:'e'.repeat(64)}};
+    assert.throws(() => validateDailyChart({...chart,truncation}, day, chart.symbol));
+  }
+  assert.throws(() => validateDailyChart(chart, {...day,authority_panel:undefined}, chart.symbol));
 });
