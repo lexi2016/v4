@@ -5,6 +5,7 @@ readers instead of masquerading as an empty successful panel.
 """
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -23,6 +24,15 @@ import pyarrow.parquet as physical
 MAGIC = b'V4_LOGICAL_PANEL_V1\n'
 SCHEMA = 'v4.original_panel.arrow_blocks.v1'
 BOUNDED_PARTITION_SCHEMA = 'v4.research_panel.pre_open_partitions.v1'
+AUTHORIZED_PROXY_BASIS = 'OWNER_AUTHORIZED_QFQ_ASOF_20261204_PRAGMATIC_PROXY'
+AUTHORIZED_PROXY_ANCHOR = date(2026, 12, 4)
+AUTHORIZED_PROXY_CUTOFF = date(2024, 12, 31)
+AUTHORIZED_PROXY_AUTHORITY = {
+    'pair_id': 'ca261673ef530969364a981d768e550c688d9694d8dd3e6baf16030248a60353',
+    'pair_manifest_sha256': 'c67348b4aa8aa35e3a81ec52d6aa6df041f5d52eb29635bc39815ae8e4f6f045',
+    'generation_id': 'fedc61d47d5f09e5d2a31c3f469d9fe8dfcd967317c3d96afc4af234f750c2c2',
+    'source_selector_manifest_sha256': 'a1704e0434034570ae56bbaf908e6a927f915a273935abdb6f9350561e00a0dc',
+}
 KEYS = ['ts_code', 'trade_date']
 META = b'a_share_qfq_contract_v1'
 DISPLAY = {
@@ -224,6 +234,69 @@ def _strict_row_groups(metadata, start, as_of, *, expected_type=None):
     return groups
 
 
+def _admitted_column_intervals(footer, allowed_groups, file_size):
+    """Build verified compressed-chunk byte ranges from the admitted Footer."""
+    allowed = set(allowed_groups)
+    ranges = []
+    end_of_data = file_size - 8 - footer.serialized_size
+    for row_number in range(footer.num_row_groups):
+        group = footer.row_group(row_number)
+        for column_number in range(group.num_columns):
+            column = group.column(column_number)
+            start = column.dictionary_page_offset if column.has_dictionary_page else column.data_page_offset
+            end = start + column.total_compressed_size if isinstance(start, int) else None
+            if (not isinstance(start, int) or end is None or not 4 <= start < end <= end_of_data
+                    or column.file_path):
+                raise StrictDateBoundaryError('BOUNDED_UNVERIFIED_COLUMN_OFFSETS')
+            ranges.append((start, end, row_number in allowed))
+    intervals = []
+    previous_end = 0
+    for start, end, admitted in sorted(ranges):
+        if start < previous_end:
+            raise StrictDateBoundaryError('BOUNDED_OVERLAPPING_COLUMN_OFFSETS')
+        previous_end = end
+        if admitted:
+            if intervals and intervals[-1][1] == start:
+                intervals[-1] = (intervals[-1][0], end)
+            else:
+                intervals.append((start, end))
+    return intervals
+
+
+class _AdmittedParquetStream(io.RawIOBase):
+    """Reject any read outside admitted compressed chunks before source I/O."""
+
+    def __init__(self, source, intervals):
+        self.source = source
+        self.intervals = intervals
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.source.tell()
+
+    def seek(self, offset, origin=os.SEEK_SET):
+        return self.source.seek(offset, origin)
+
+    def _check(self, length):
+        start = self.tell()
+        if length != 0 and (length < 0 or not any(
+                stop >= start + length and lower <= start for lower, stop in self.intervals)):
+            raise StrictDateBoundaryError('BOUNDED_READ_OUTSIDE_ADMITTED_CHUNKS')
+
+    def read(self, size=-1):
+        self._check(size)
+        return self.source.read(size)
+
+    def readinto(self, buffer):
+        self._check(len(buffer))
+        return self.source.readinto(buffer)
+
+
 class LogicalFile:
     def __init__(self, path):
         self.path = Path(path)
@@ -253,7 +326,7 @@ class LogicalFile:
             raise ValueError('LOGICAL_BLOCK_CHANGED:' + block['path'])
 
     @contextmanager
-    def _file(self,index, *, date_footer=None):
+    def _file(self,index, *, date_footer=None, admitted_intervals=None):
         # A request owns this handle. Never cache handles across blocks or
         # close another thread's reader through a shared LRU.
         self._check(self.blocks[index])
@@ -264,7 +337,9 @@ class LogicalFile:
                     yield handle
             else:
                 with _strict_source(block['path'], block['stat']) as stream:
-                    with closing(physical.ParquetFile(stream, metadata=date_footer)) as handle:
+                    source = stream if admitted_intervals is None else _AdmittedParquetStream(
+                        stream, admitted_intervals)
+                    with closing(physical.ParquetFile(source, metadata=date_footer, pre_buffer=False)) as handle:
                         yield handle
         finally:
             self._check(block)
@@ -343,7 +418,7 @@ class LogicalFile:
     def read(self, columns=None, filters=None, **kwargs):
         return self._read(columns, filters)
 
-    def _read_strict(self, columns, start, as_of):
+    def _read_strict(self, columns, start, as_of, *, enforce_byte_ranges=False):
         date_index = self.schema_arrow.get_field_index('trade_date')
         if date_index < 0:
             raise StrictDateBoundaryError('STRICT_MISSING_OR_AMBIGUOUS_LOGICAL_TRADE_DATE')
@@ -356,7 +431,9 @@ class LogicalFile:
             footer = _strict_footer(block['path'], block['stat'])
             groups = _strict_row_groups(footer, start, as_of, expected_type=date_type)
             if groups:
-                row_group_plan[index] = (groups, footer)
+                intervals = _admitted_column_intervals(footer, groups, block['stat']['size']) if (
+                    enforce_byte_ranges) else None
+                row_group_plan[index] = (groups, footer, intervals)
         return self._read(columns, None, row_group_plan=row_group_plan)
 
     def _read(self, columns, filters, *, row_group_plan=None):
@@ -376,14 +453,15 @@ class LogicalFile:
             if requested_symbols is not None and block.get('symbols') is not None and not requested_symbols.intersection(block['symbols']):
                 continue
             self._check(block)
-            group_ids = date_footer = None
+            group_ids = date_footer = intervals = None
             if row_group_plan is not None:
                 if index not in row_group_plan:
                     continue
-                group_ids, date_footer = row_group_plan[index]
+                group_ids, date_footer, intervals = row_group_plan[index]
             elif requested_symbols is not None and block.get('key_rows'):
                 group_ids = sorted({g for c in requested_symbols for g in block['key_rows'].get(c, [])})
-            with self._file(index, date_footer=date_footer) as f:
+            file_args = {} if intervals is None else {'admitted_intervals': intervals}
+            with self._file(index, date_footer=date_footer, **file_args) as f:
                 table = f.read_row_groups(group_ids, columns=needed) if group_ids is not None else f.read(columns=needed)
             table = self._scope(self._align(table,needed), block)
             if key_expression is not None:
@@ -511,7 +589,7 @@ def _partition_path(value, first, last):
     if re.fullmatch(date_pattern, path.stem):
         tags.append(path.stem)
     expected = first.isoformat() if first == last else f'{first.isoformat()}..{last.isoformat()}'
-    if not tags or any(tag != expected for tag in tags):
+    if not tags or any(tag.replace('_to_', '..') != expected for tag in tags):
         raise StrictDateBoundaryError('BOUNDED_PARTITION_PATH_DATE_MISMATCH')
     return path
 
@@ -583,6 +661,7 @@ def _bounded_plan(manifest, lower, upper):
 def read_bounded_partition_table(
     manifest_path, *, max_trade_date, expected_manifest_sha256, expected_generation,
     expected_run_id, expected_price_basis, start_date=None, columns=None,
+    expected_authority=None, allow_authorized_proxy_anchor=False, authorized_proxy_basis=None,
 ):
     """Use a separately pinned owner manifest before opening any partition.
 
@@ -607,9 +686,9 @@ def read_bounded_partition_table(
         raise StrictDateBoundaryError('BOUNDED_JSON_MANIFEST_REQUIRED')
     manifest = _bounded_manifest(path, expected_manifest_sha256, identity)
     root = path.parent
-    if (expected_price_basis == 'QFQ_ASOF'
-            and _calendar_day(manifest.get('price_adjustment_asof')) > upper):
-        raise StrictDateBoundaryError('BOUNDED_ADJUSTMENT_AFTER_CUTOFF')
+    proxy_metadata = _proxy_disclosure(
+        manifest, expected_authority, expected_price_basis, upper,
+        allow_authorized_proxy_anchor, authorized_proxy_basis)
     allowed = _bounded_plan(manifest, lower, upper)
     # Validate only the admitted paths. Disjoint future shards are not
     # resolved, stat'ed, hashed or opened and their existence is irrelevant.
@@ -630,7 +709,125 @@ def read_bounded_partition_table(
             stream.seek(0)
             with closing(physical.ParquetFile(stream, metadata=footer)) as handle:
                 tables.append(handle.read_row_groups(groups, columns=columns))
-    return pa.concat_tables(tables)
+    return _attach_proxy_disclosure(pa.concat_tables(tables), proxy_metadata)
+
+
+def _proxy_disclosure(identity, expected_authority, price_basis, upper, enabled, label):
+    if enabled is not True and label is not None:
+        raise StrictDateBoundaryError('BOUNDED_UNSUPPORTED_PRICE_BASIS')
+    anchor = _calendar_day(identity.get('price_adjustment_asof')) if price_basis == 'QFQ_ASOF' else None
+    if enabled is not True:
+        if anchor is not None and anchor > upper:
+            raise StrictDateBoundaryError('BOUNDED_ADJUSTMENT_AFTER_CUTOFF')
+        return {}
+    if label != AUTHORIZED_PROXY_BASIS:
+        raise StrictDateBoundaryError('BOUNDED_UNSUPPORTED_PRICE_BASIS')
+    if (price_basis != 'QFQ_ASOF' or anchor != AUTHORIZED_PROXY_ANCHOR
+            or upper > AUTHORIZED_PROXY_CUTOFF
+            or not isinstance(expected_authority, dict)
+            or any(identity.get(key) != value or expected_authority.get(key) != value
+                   for key, value in AUTHORIZED_PROXY_AUTHORITY.items())):
+        raise StrictDateBoundaryError('BOUNDED_AUTHORIZED_PROXY_AUTHORITY_MISMATCH')
+    return {
+        b'POOL_AND_PRICE_BASIS': label.encode(),
+        b'qfq_anchor_date': anchor.isoformat().encode(),
+        b'pit_certified': b'false',
+        b'historical_st': b'SNAPSHOT_NON_ST_DISCLOSED',
+    }
+
+
+def _attach_proxy_disclosure(table, disclosure):
+    return table.replace_schema_metadata({**(table.schema.metadata or {}), **disclosure}) if disclosure else table
+
+
+def _read_bounded_logical(path, expected_authority, expected_selector_sha, upper, lower,
+                          columns, allow_authorized_proxy_anchor, authorized_proxy_basis,
+                          expected_price_basis):
+    if (not isinstance(expected_authority, dict)
+            or not _sha256_text(expected_authority.get('pair_manifest_sha256'))
+            or not _sha256_text(expected_selector_sha)
+            or not isinstance(expected_authority.get('pair_manifest_path'), (str, Path))):
+        raise StrictDateBoundaryError('BOUNDED_EXPECTED_AUTHORITY_REQUIRED')
+    pair_path = Path(expected_authority['pair_manifest_path']).absolute()
+    if pair_path.suffix != '.json':
+        raise StrictDateBoundaryError('BOUNDED_JSON_MANIFEST_REQUIRED')
+    if allow_authorized_proxy_anchor is True:
+        if (any(expected_authority.get(k) != v for k, v in AUTHORIZED_PROXY_AUTHORITY.items())
+                or pair_path.name != AUTHORIZED_PROXY_AUTHORITY['pair_id'] + '.json'):
+            raise StrictDateBoundaryError('BOUNDED_AUTHORIZED_PROXY_AUTHORITY_MISMATCH')
+    with _strict_source(pair_path, stamp(pair_path)) as source:
+        prefix = source.read(4)
+        if not prefix.lstrip().startswith(b'{'):
+            raise StrictDateBoundaryError('BOUNDED_JSON_MANIFEST_REQUIRED')
+        pair_raw = prefix + source.read()
+    pair_sha = hashlib.sha256(pair_raw).hexdigest()
+    if pair_sha != expected_authority['pair_manifest_sha256']:
+        raise StrictDateBoundaryError('BOUNDED_MANIFEST_SHA_MISMATCH')
+    pair = json.loads(pair_raw, object_pairs_hook=_unique_json_keys)
+    role = pair.get('roles', {}).get('selector', {})
+    profile = pair.get('identity', {})
+    basis = profile.get('market_basis', {}).get('A', {})
+    if (pair.get('schema') != 'v4.immutable_pair.v1'
+            or pair.get('id') != expected_authority.get('pair_id') or role.get('path') != str(path)
+            or role.get('sha256') != expected_selector_sha
+            or expected_selector_sha != expected_authority.get('source_selector_manifest_sha256')
+            or profile.get('generation_id') != expected_authority.get('generation_id')
+            or basis.get('price_basis') not in ('QFQ_ASOF', 'RAW_VERIFIED')
+            or (expected_price_basis is not None and basis.get('price_basis') != expected_price_basis)):
+        raise StrictDateBoundaryError('BOUNDED_AUTHORITY_MISMATCH')
+    declared = dict(pair_id=pair['id'], pair_manifest_sha256=pair_sha,
+                    source_selector_manifest_sha256=role['sha256'], generation_id=profile['generation_id'],
+                    price_adjustment_asof=basis.get('asof_date'))
+    disclosure = _proxy_disclosure(declared, expected_authority, basis['price_basis'], upper,
+                                   allow_authorized_proxy_anchor, authorized_proxy_basis)
+    observed = stamp(path)
+    with _strict_source(path, observed) as source:
+        if source.read(4) != MAGIC[:4] or source.read(len(MAGIC) - 4) != MAGIC[4:]:
+            raise StrictDateBoundaryError('BOUNDED_MANIFEST_SCHEMA_REQUIRED')
+        if hashlib.sha256(MAGIC + source.read()).hexdigest() != expected_selector_sha:
+            raise StrictDateBoundaryError('BOUNDED_MANIFEST_SHA_MISMATCH')
+    logical = LogicalFile(path)
+    if logical.anchor_stat != observed:
+        raise StrictDateBoundaryError('BOUNDED_MANIFEST_CHANGED')
+    root = path.parent.parent
+    if any(not Path(block['path']).is_relative_to(root) for block in logical.blocks):
+        raise StrictDateBoundaryError('BOUNDED_UNSAFE_PARTITION_PATH')
+    result = logical._read_strict(columns, lower, upper, enforce_byte_ranges=True)
+    return _attach_proxy_disclosure(result, disclosure)
+
+
+def read_bounded_table(
+    source, *, max_trade_date, expected_manifest_sha256, expected_authority=None,
+    expected_generation=None, expected_run_id=None, expected_price_basis=None, start_date=None,
+    columns=None, allow_authorized_proxy_anchor=False, authorized_proxy_basis=None,
+):
+    """Dispatch by pinned source format, retaining the existing strict default."""
+    authority = expected_authority or {}
+    if not isinstance(authority, dict):
+        raise StrictDateBoundaryError('BOUNDED_EXPECTED_AUTHORITY_REQUIRED')
+    explicit = dict(generation_id=expected_generation, run_id=expected_run_id,
+                    price_basis=expected_price_basis)
+    if any(value is not None and key in authority and value != authority[key]
+           for key, value in explicit.items()):
+        raise StrictDateBoundaryError('BOUNDED_AUTHORITY_MISMATCH')
+    upper = _calendar_day(max_trade_date)
+    lower = _calendar_day(start_date) if start_date is not None else None
+    if lower is not None and lower > upper:
+        raise StrictDateBoundaryError('BOUNDED_INVERTED_DATE_RANGE')
+    path = Path(source).absolute()
+    if path.suffix != '.json':
+        return _read_bounded_logical(path, authority, expected_manifest_sha256, upper, lower, columns,
+                                     allow_authorized_proxy_anchor, authorized_proxy_basis,
+                                     expected_price_basis or authority.get('price_basis'))
+    return read_bounded_partition_table(
+        path, max_trade_date=upper, expected_manifest_sha256=expected_manifest_sha256,
+        expected_generation=expected_generation or authority.get('generation_id'),
+        expected_run_id=expected_run_id or authority.get('run_id'),
+        expected_price_basis=expected_price_basis or authority.get('price_basis'),
+        start_date=lower, columns=columns, expected_authority=authority,
+        allow_authorized_proxy_anchor=allow_authorized_proxy_anchor,
+        authorized_proxy_basis=authorized_proxy_basis,
+    )
 
 
 def dataset(source, **kwargs):

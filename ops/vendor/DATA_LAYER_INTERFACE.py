@@ -7,7 +7,7 @@ picked up automatically.
 """
 from __future__ import annotations
 
-from ops.research_panel_logical import read_bounded_partition_table, read_frame as panel_read_frame
+from ops.research_panel_logical import read_bounded_table, read_frame as panel_read_frame
 
 from contextlib import contextmanager
 import json
@@ -424,29 +424,37 @@ def load_selector_ready(
 
 
 def load_selector_ready_bounded(
-    *, manifest_path, max_trade_date, expected_manifest_sha256, expected_generation,
-    expected_run_id, expected_price_basis, columns=None, start_date=None, ts_codes=None,
+    *, manifest_path, max_trade_date, expected_manifest_sha256, expected_generation=None,
+    expected_run_id=None, expected_price_basis=None, columns=None, start_date=None, ts_codes=None,
+    expected_authority=None, allow_authorized_proxy_anchor=False, authorized_proxy_basis=None,
 ):
     """Research-only physical date lane, using a caller-pinned owner manifest."""
     read_columns = None if columns is None else list(dict.fromkeys(["trade_date", "ts_code", *columns]))
-    table = read_bounded_partition_table(
+    table = read_bounded_table(
         manifest_path, max_trade_date=max_trade_date, expected_manifest_sha256=expected_manifest_sha256,
         expected_generation=expected_generation, expected_run_id=expected_run_id,
         expected_price_basis=expected_price_basis, columns=read_columns, start_date=start_date,
+        expected_authority=expected_authority, allow_authorized_proxy_anchor=allow_authorized_proxy_anchor,
+        authorized_proxy_basis=authorized_proxy_basis,
     )
     frame = table.to_pandas()
     if ts_codes is not None:
         frame = frame[frame["ts_code"].astype(str).isin(set(map(str, ts_codes)))]
     frame = frame.reset_index(drop=True)
+    authority = expected_authority or {}
     frame.attrs["panel_metadata"] = {
         "profile_id": "BOUNDED_OWNER_MANIFEST",
         "manifest_sha256": expected_manifest_sha256,
-        "generation_id": expected_generation,
-        "run_id": expected_run_id,
-        "price_basis": expected_price_basis,
+        "generation_id": expected_generation or authority.get("generation_id"),
+        "run_id": expected_run_id or authority.get("run_id"),
+        "price_basis": expected_price_basis or authority.get("price_basis"),
         "max_trade_date": max_trade_date,
         "historical_pit_certified": False,
     }
+    for field in ("POOL_AND_PRICE_BASIS", "qfq_anchor_date", "pit_certified", "historical_st"):
+        if field.encode() in (table.schema.metadata or {}):
+            value = table.schema.metadata[field.encode()].decode()
+            frame.attrs["panel_metadata"][field] = False if field == "pit_certified" else value
     return frame
 
 
