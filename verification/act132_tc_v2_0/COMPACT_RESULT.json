@@ -1,0 +1,23 @@
+{
+  "task": "ACT-132",
+  "frozen_engine_git_commit": "fe59534dad0dddf2827c4825757e1b91faae17b1",
+  "sessions": 5082,
+  "aligned_score_keys": 13385077,
+  "stage2_invocations": 1,
+  "post_2021_stage1_rows_read": 0,
+  "strict_structure_violations": 0,
+  "FIT": 0,
+  "RESEARCH_ONLY": true,
+  "orders_sent": false,
+  "pit_certified": false,
+  "production_allowed": false,
+  "buy_gate_updated": false,
+  "output_sha256": {
+    "immutable_score": "d537403e837784f2fc9c9da4251698a16a294d7b5275ba20cc352f46b0690481",
+    "immutable_summary": "3f7e735670adbc2feb071faf53177593dfd68e1b3c0d09a39217ea3680df7877",
+    "corrected_curve": "ed8cb5b38664fbb37f19cdb22f98551c70ec6a6cf3e8114cd346fb65fbd0d2b1"
+  },
+  "postprocess": "Correct 40/60bp monetary curve overflow with wider integer dtype on immutable selected keys. Original signals and summary unchanged. No new full run.",
+  "changed_curve_rows": 180,
+  "reconciled_summary_cells": 555
+}
