@@ -12,20 +12,14 @@ export function isValidDate(value: string): boolean {
   const actual = new Date(Date.UTC(y, m - 1, d));
   return actual.getUTCFullYear() === y && actual.getUTCMonth() === m - 1 && actual.getUTCDate() === d;
 }
-export function todayHongKong(now = new Date()): string {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: "Asia/Hong_Kong", year: "numeric", month: "2-digit", day: "2-digit"
-  }).formatToParts(now);
-  const take = (type: string) => parts.find(x => x.type === type)?.value || "";
-  return take("year") + take("month") + take("day");
-}
-export function parseWorkbenchRoute(search: string, now = new Date()): WorkbenchRoute {
+export function parseWorkbenchRoute(search: string): WorkbenchRoute {
   const params = new URLSearchParams(search);
   // A historical plan_date, when present, is the target trading day rather than a source-date.
-  const date = params.get("plan_date") || params.get("date") || todayHongKong(now);
+  const selector = params.get("plan_date") || params.get("date");
+  const date = selector ?? "";
   const phase = params.get("phase") || "";
   const runId = params.get("run_id") || "";
-  if (!isValidDate(date)) return { date, phase: "", runId: "", error: "目标港股日期无效，须为 YYYYMMDD" };
+  if (selector !== null && !isValidDate(date)) return { date, phase: "", runId: "", error: "目标港股日期无效，须为 YYYYMMDD" };
   if (phase && !PHASES.includes(phase as Phase)) return { date, phase: "", runId: "", error: "计划阶段无效" };
   if (runId.length > 180 || (runId && !/^[A-Za-z0-9_.:-]+$/.test(runId))) {
     return { date, phase: "", runId: "", error: "版本标识无效" };

@@ -269,9 +269,20 @@ dailyChartHost.hidden=true;
 $('interactiveChart').before(dailyChartHost);
 let observationSnapshot=null,visibleObservationSnapshot=null,observationCoverage=null,missingObservationSymbols=new Set,marketContextSnapshot=null,observationRows=new Map,observationToken=0,timeContract=null,lastClockSignature=null,observationLoading=false,lastObservationRead=0;
 let researchCalendarDays=[],entryIntent=null,entryBinding=null;
+let currentSessionCalendar=null;
+const resolveEntry=(intent,entries=researchCalendarDays)=>resolveCatalogRequest(intent,entries,new Date(),currentSessionCalendar);
 const catalogKey=entry=>entry.source_date+(entry.revision?'|'+entry.revision:'');
 const preferredDay=preferredCatalogEntry;
-function syncResearchCalendar(){const current=entryBinding?.entry,input=$('researchCalendar');input.value=current?.observation_date??entryIntent?.observation_date??entryIntent?.source_date??entryIntent?.legacy_date??'';$('researchDateStatus').textContent=current?`观察 ${current.observation_date} · 来源 ${current.source_date} 收盘`:`${input.value} ${entryBinding?.status??'未物化'} · CANNOT_CONFIRM`;}
+function syncResearchCalendar(){
+ const current=entryBinding?.entry,input=$('researchCalendar');
+ input.value=current?.observation_date??entryIntent?.observation_date??entryIntent?.source_date??entryIntent?.legacy_date??'';
+ const dateLabel=current?`观察 ${current.observation_date} · 来源 ${current.source_date} 收盘`:`${input.value} ${entryBinding?.status??'未物化'} · CANNOT_CONFIRM`;
+ const fallback=entryBinding?.fallback;
+ const closure=fallback==='NONTRADING_WEEKEND'?'周末休市':'交易所休市';
+ $('researchDateStatus').textContent=fallback
+  ?`今日 ${entryIntent.observation_date} ${closure} · 最近已物化 · ${dateLabel}`
+  :dateLabel;
+}
 function setResolvedEntry(resolution){
  entryBinding=resolution;entryIntent=resolution.intent;
  const entry=resolution.entry,select=$('date'),key=entry?catalogKey(entry):(entryIntent.observation_date??entryIntent.source_date??entryIntent.legacy_date??'');
@@ -279,14 +290,14 @@ function setResolvedEntry(resolution){
  if(!option){option=node('option',key+(entry?'':' · 未物化 / CANNOT_CONFIRM'));option.value=key;select.append(option)}select.value=key;
  history.replaceState(null,'',entryUrl(location.href,entryIntent));syncResearchCalendar();
 }
-function selectResearchDay(entry,{latest=false}={}){followLatestResearchDay=latest;entryIntent=latest?{mode:'latest'}:{mode:'source',source_date:entry.source_date,observation_date:entry.observation_date};setResolvedEntry(resolveCatalogRequest(entryIntent,researchCalendarDays));return loadDay();}
-$('researchCalendar').onchange=()=>{const value=$('researchCalendar').value;if(!value)return;followLatestResearchDay=false;entryIntent={mode:'observation',observation_date:value};setResolvedEntry(resolveCatalogRequest(entryIntent,researchCalendarDays));return loadDay();};
+function selectResearchDay(entry,{latest=false}={}){followLatestResearchDay=latest;entryIntent=latest?{mode:'latest'}:{mode:'source',source_date:entry.source_date,observation_date:entry.observation_date};setResolvedEntry(resolveEntry(entryIntent));return loadDay();}
+$('researchCalendar').onchange=()=>{const value=$('researchCalendar').value;if(!value)return;followLatestResearchDay=false;entryIntent={mode:'observation',observation_date:value};setResolvedEntry(resolveEntry(entryIntent));return loadDay();};
 $('researchLatest').onclick=()=>{const entry=preferredDay(researchCalendarDays);if(!entry){$('researchDateStatus').textContent='尚无已物化研究日 · CANNOT_CONFIRM';return}return selectResearchDay(entry,{latest:true});};
 const currentButton=node('button','跟随今天');currentButton.type='button';currentButton.id='researchCurrent';$('researchLatest').before(currentButton);
-currentButton.onclick=()=>{followLatestResearchDay=true;entryIntent={mode:'current'};setResolvedEntry(resolveCatalogRequest(entryIntent,researchCalendarDays));return loadDay();};
+currentButton.onclick=()=>{followLatestResearchDay=true;entryIntent={mode:'current'};setResolvedEntry(resolveEntry(entryIntent));return loadDay();};
 function refreshCurrentDay(){
  if(entryIntent?.mode!=='current'||entryIntent.observation_date===shanghaiToday())return;
- entryIntent={mode:'current'};setResolvedEntry(resolveCatalogRequest(entryIntent,researchCalendarDays));loadDay();window.StockPanelHost.refreshSavedSources();
+ entryIntent={mode:'current'};setResolvedEntry(resolveEntry(entryIntent));loadDay();window.StockPanelHost.refreshSavedSources();
 }
 
 function lockR2Attempts(select,entries){const r2=new Map(entries.filter(e=>e.ruleset_id==='ZGE_SKILL_DAILY_CANDIDATES_R2'&&e.revision).map(e=>[e.source_date,e]));for(const entry of entries){if(entry.revision)continue;const option=Array.from(select.options).find(o=>o.value===entry.source_date);if(option)option.disabled=r2.has(entry.source_date);}return r2}
@@ -717,16 +728,16 @@ async function init(onListBound){
   if(!apiBound){renderContext(null,null);$('loadingState').textContent='公共协作视觉壳：尚未绑定可信同源服务；不加载真实研究数据。';return}
   try{entryIntent=requestedEntry(location.search);}catch{$('loadingState').textContent='请求日期无效或冲突 · CANNOT_CONFIRM；未自动选择其他日期。';return;}
   try{timeContract=await loadJson(integrationBase+'/workflow-contract')}catch{}renderContext(timeContract,null);
-  const h=await loadJson(endpoint('history'))??{days:[]};if(!Array.isArray(h.days))throw Error('INVALID_HISTORY_CATALOG');researchCalendarDays=h.days;
+  const h=await loadJson(endpoint('history'))??{days:[]};if(!Array.isArray(h.days))throw Error('INVALID_HISTORY_CATALOG');researchCalendarDays=h.days;currentSessionCalendar=h.current_session_calendar??null;
   $('date').replaceChildren();
   for(const d of h.days){const o=node('option',`${d.source_date}收盘 → ${d.observation_date}观察${d.ruleset_id==='ZGE_SKILL_DAILY_CANDIDATES_R2'?' · Z哥技能R2':''}`);o.value=catalogKey(d);$('date').append(o);}
-  lockR2Attempts($('date'),h.days);setResolvedEntry(resolveCatalogRequest(entryIntent,h.days));await loadDay(onListBound);
+  lockR2Attempts($('date'),h.days);setResolvedEntry(resolveEntry(entryIntent,h.days));await loadDay(onListBound);
  }catch{$('loadingState').textContent='研究目录读取失败，请稍后刷新。'}
  finally{onListBound();}
 }
 
 function railTab(which){$('schedulePanel').hidden=which!=='schedule';$('evidencePanel').hidden=which!=='evidence';for(const [id,value]of [['showSchedule','schedule'],['showEvidence','evidence']]){$(id).classList.toggle('active',which===value);$(id).setAttribute?.('aria-pressed',String(which===value));}}$('showSchedule').onclick=()=>railTab('schedule');$('showEvidence').onclick=()=>railTab('evidence');$('openWorkflow').onclick=()=>{railTab('schedule');document.querySelector('.timetable-group.current')?.scrollIntoView({block:'nearest'});};$('closeWorkflow').onclick=()=>railTab('schedule');for(const button of document.querySelectorAll('[data-stage]'))button.onclick=()=>{railTab('schedule');document.getElementById('schedule-stage-'+button.dataset.stage)?.scrollIntoView({block:'nearest'});};$('refreshObservations').onclick=refreshObservationData;$('stockSort').onchange=()=>applyStockSort($('stockSort').value);for(const b of document.querySelectorAll('[data-stock-sort]'))b.onclick=()=>{const k=b.dataset.stockSort,current=$('stockSort').value;applyStockSort(current===k+'_asc'?k+'_desc':current===k+'_desc'?k+'_asc':k+(k==='name'?'_asc':'_desc'));};
-$('date').onchange=()=>{followLatestResearchDay=false;const entry=researchCalendarDays.find(item=>catalogKey(item)===$('date').value);entryIntent={mode:'source',source_date:entry?.source_date??selection().date,observation_date:entry?.observation_date??null};setResolvedEntry(resolveCatalogRequest(entryIntent,researchCalendarDays));return loadDay();};for(const id of ['query','scope'])$(id).addEventListener('input',()=>{page=0;renderFilters();renderList(true)});$('prevList').onclick=()=>{page--;renderList()};$('nextList').onclick=()=>{page++;renderList()};function move(n){const i=filtered.findIndex(r=>r.symbol===selected?.symbol),r=filtered[i+n];if(r){page=Math.floor((i+n)/pageSize);selectCurrentStock(r)}}$('prevStock').onclick=()=>move(-1);$('nextStock').onclick=()=>move(1);$('focusChart').onclick=()=>{$('chartShell').classList.remove('original');$('chartShell').classList.add('focus')};$('fitChart').onclick=()=>{$('chartShell').classList.remove('original','focus')};$('nativeChart').onclick=()=>{$('chartShell').classList.remove('focus');$('chartShell').classList.add('original')};
+$('date').onchange=()=>{followLatestResearchDay=false;const entry=researchCalendarDays.find(item=>catalogKey(item)===$('date').value);entryIntent={mode:'source',source_date:entry?.source_date??selection().date,observation_date:entry?.observation_date??null};setResolvedEntry(resolveEntry(entryIntent));return loadDay();};for(const id of ['query','scope'])$(id).addEventListener('input',()=>{page=0;renderFilters();renderList(true)});$('prevList').onclick=()=>{page--;renderList()};$('nextList').onclick=()=>{page++;renderList()};function move(n){const i=filtered.findIndex(r=>r.symbol===selected?.symbol),r=filtered[i+n];if(r){page=Math.floor((i+n)/pageSize);selectCurrentStock(r)}}$('prevStock').onclick=()=>move(-1);$('nextStock').onclick=()=>move(1);$('focusChart').onclick=()=>{$('chartShell').classList.remove('original');$('chartShell').classList.add('focus')};$('fitChart').onclick=()=>{$('chartShell').classList.remove('original','focus')};$('nativeChart').onclick=()=>{$('chartShell').classList.remove('focus');$('chartShell').classList.add('original')};
 window.addEventListener('v4-workbench-top200-loaded',event=>{const result=event.detail;if(!sameResearchVersion(result?.identity,day)||!isTop200ForSelection(result,selection().date))return;top200State=result.status;top200Rows=Array.isArray(result.rows)?result.rows:[];top200Reason=result.reason??'';renderFilters();if(group==='top200'){const refreshed=top200Rows.find(row=>row.symbol===selected?.symbol);if(!refreshed)renderList(false);else if(selected?.top200_only)selectTop200Stock(refreshed);else{selected={...selected,top200_rank:refreshed.rank};$('selectedGroup').textContent=`Top200 第 ${refreshed.rank} 名 · ${groupLabels(selected).join(' / ')||'当前公式交付行'}`;const chip=$('groupChips').querySelector('[data-top200-rank="true"]');if(chip)chip.textContent=`Top200 第 ${refreshed.rank} 名`;renderList(false);}}});
 const initialListReady=new Promise(resolve=>{void init(resolve);});
 
@@ -768,10 +779,11 @@ window.StockPanelHost.installCompletion({
    const catalog=await loadJson(integrationBase+'/history');
    if(mine!==catalogSerial||(attempt!==undefined&&attempt!==sourceSerial)||entryIntent!==wantedIntent||$('date').value!==wantedValue||!Array.isArray(catalog?.days))return;
    researchCalendarDays=catalog.days;
+   currentSessionCalendar=catalog.current_session_calendar??null;
    const select=$('date'),existing=new Map(Array.from(select.options).map(option=>[option.value,option]));
    for(const entry of catalog.days){const key=catalogKey(entry);let option=existing.get(key);if(!option){option=node('option',entry.source_date);option.value=key;select.append(option);}option.textContent=`${entry.source_date}收盘 → ${entry.observation_date}观察`;}
    lockR2Attempts(select,catalog.days);
-   const next=resolveCatalogRequest(wantedIntent,catalog.days),key=next.entry?catalogKey(next.entry):null;
+   const next=resolveEntry(wantedIntent,catalog.days),key=next.entry?catalogKey(next.entry):null;
    if(force||key!==wantedValue||!day){
     const retainedView=sameResearchDay(day,next.entry)?{
      source_date:day.source_date,observation_date:day.observation_date,group,page,

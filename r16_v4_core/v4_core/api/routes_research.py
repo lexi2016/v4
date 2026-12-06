@@ -1341,6 +1341,8 @@ def build_research_router(
             raise HTTPException(422, "PDF_RELATIONS_CURSOR_UNAVAILABLE")
         if hints is not None:
             raise HTTPException(422, "PDF_RELATIONS_HINTS_UNAVAILABLE")
+        if day is None:
+            raise HTTPException(422, "PDF_RELATIONS_EXACT_IDENTITY_DATE_REQUIRED")
         snapshot = snapshot_for_read(publication_id)
         sym_list = [stock_symbol(s.strip()) for s in (symbols or "").split(",") if s.strip()]
         if snapshot:
@@ -1350,8 +1352,6 @@ def build_research_router(
                     "data": [], "cursor": None, "hints": hints,
                     "cannot_confirm": ["BOUND_PDF_RELATIONS_ARCHIVE_UNAVAILABLE"],
                     "RESEARCH_ONLY": True, **_NO_SIDE_EFFECTS}
-        if day is None:
-            raise HTTPException(422, "PDF_RELATIONS_EXACT_IDENTITY_DATE_REQUIRED")
         items = store.query_research_materials(source_type="pdf", trade_date=day, limit=None, exact_session=True)
         items = [i for i in items if _evidence_date(i["trade_date"]) == day.replace("-", "")
                  and (not sym_list or i["symbol"] in sym_list)]

@@ -38,7 +38,58 @@ async function mountedCalendar() {
 
 describe("workbench native target-day calendar", () => {
   beforeEach(() => window.history.replaceState(null, "", "?date=20261013&phase=PREOPEN&run_id=old-day-version"));
-  afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+  afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
+
+  it("opens a date-less Sunday on the committed default with its same-catalogue pin", async () => {
+    window.history.replaceState(null, "", "/manager-selection/");
+    vi.setSystemTime(new Date("2026-12-06T08:00:00+08:00"));
+    const pin = "a".repeat(64);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/v1/runs/date-list") return response({
+        default_date: "20261204", dates: ["20261206", "20261204"], system_date: "20261206",
+        source_scope: "COMMITTED_PUBLICATION_REFERENCES", publication_id: pin,
+      });
+      if (url.includes("/days/20261204/recommendations/")) return response({...envelope(day), publication_id: pin});
+      throw new Error("Unexpected business request " + url);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(Workbench);
+    await waitFor(() => expect((screen.getByLabelText("目标港股日") as HTMLInputElement).value).toBe("2026-12-04"));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    const urls = fetchMock.mock.calls.map(([input]) => String(input));
+    expect(urls[0]).toBe("/api/v1/runs/date-list");
+    expect(urls[1]).toContain("/days/20261204/recommendations/");
+    expect(new URL(urls[1], "http://localhost").searchParams.get("publication_id")).toBe(pin);
+    expect(urls.every(url => !url.includes("20261206"))).toBe(true);
+    expect(window.location.search).toBe("");
+  });
+
+  it("keeps a manually selected date when the initial default catalogue completes late", async () => {
+    window.history.replaceState(null, "", "/manager-selection/");
+    let finishCatalogue!: (value: Response) => void;
+    const catalogue = new Promise<Response>(resolve => { finishCatalogue = resolve; });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/v1/runs/date-list") return catalogue;
+      if (url.startsWith("/api/v1/runs/date-list?date=20261207")) return response({ default_date: "20261207" });
+      if (url.includes("/days/20261207/recommendations/")) return response(envelope(day));
+      throw new Error("Unexpected business request " + url + String(init?.signal?.aborted));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(Workbench);
+    const input = screen.getByLabelText("目标港股日") as HTMLInputElement;
+    expect(input.value).toBe("");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await fireEvent.change(input, { target: { value: "2026-12-07" } });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    expect(fetchMock.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    finishCatalogue(response({ default_date: "20261204" }));
+    await catalogue;
+    expect(input.value).toBe("2026-12-07");
+    expect(window.location.search).toBe("?date=20261207");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
 
   it("converts calendar dates to compact request/route dates and releases the prior date's fixed version", async () => {
     const calls = transport(); render(Workbench);

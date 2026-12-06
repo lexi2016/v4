@@ -9,9 +9,9 @@ import re
 from pathlib import Path
 from urllib.parse import urlencode
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from v4_core.api.routes_research import build_research_router
@@ -218,14 +218,6 @@ def create_app(
         handler = default_entries.get(role, root_page) if default_ui_compat else root_page
         for target in (alias, f"{alias}/", f"{alias}/index.html"):
             app.add_api_route(target, handler, methods=["GET"], include_in_schema=False)
-
-    if default_ui_compat and dist_dir:
-        @app.get("/v45/entry-nav.js", include_in_schema=False)
-        def default_entry_script():
-            path = dist_dir / "v45" / "entry-nav.js"
-            if path.resolve() != path.absolute() or not path.is_file():
-                raise HTTPException(404, "V4_DEFAULT_ENTRY_ASSET_UNAVAILABLE")
-            return FileResponse(path, media_type="text/javascript")
 
     @app.get("/manager-selection/", response_class=HTMLResponse)
     @app.get("/manager-selection/index.html", response_class=HTMLResponse)

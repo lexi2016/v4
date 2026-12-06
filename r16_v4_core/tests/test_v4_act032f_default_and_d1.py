@@ -435,8 +435,8 @@ def test_default_ui_retains_native_api_and_refuses_panel_data(tmp_path):
     panel = tmp_path / "panel"
     panel.mkdir()
     dist = tmp_path / "dist"
-    (dist / "v45").mkdir(parents=True)
-    (dist / "v45" / "entry-nav.js").write_text("export const frozen = true;")
+    dist.mkdir()
+    (dist / "index.html").write_text("<h1>Frozen shell</h1>")
     (panel / "workbench.html").write_text("<h1>Original dashboard</h1>")
     (panel / "workbench.js").write_text("let title='dashboard';")
     (panel / "data.json").write_text("{}")
@@ -453,7 +453,13 @@ def test_default_ui_retains_native_api_and_refuses_panel_data(tmp_path):
     assert "Original dashboard" in client.get("/research-panel/workbench.html").text
     assert client.get("/research-panel/workbench.js").status_code == 200
     assert client.get("/research-panel/data.json").status_code == 404
-    assert "export const frozen" in client.get("/v45/entry-nav.js").text
+    retired_script = client.get("/v45/entry-nav.js")
+    assert retired_script.status_code == 404 and retired_script.json() == {"detail": "Not Found"}
+    assert "Frozen shell" in client.get("/v45/selection").text
+    assert client.get("/v45/research", follow_redirects=False).headers["location"] == (
+        "/research-panel/workbench.html?mode=current"
+    )
+    assert client.get("/v45/review", follow_redirects=False).headers["location"] == "/?view=review"
 
 
 @pytest.mark.parametrize(("entry", "formal", "accepted"), [

@@ -596,6 +596,28 @@ def test_weekend_bare_routes_use_committed_date_without_rewriting_explicit_date(
         assert client.get(f"{WB}/days/2026-12-06").status_code == 404
 
 
+def test_workbench_history_reports_only_verified_shanghai_calendar_days(exact_app, monkeypatch):
+    from datetime import datetime
+
+    cfg, native = exact_app
+    app = create_app(config=cfg, default_ui_compat=True)
+    workbench(native)
+    with TestClient(app) as client:
+        for instant, day, status in (
+            ("2026-09-30T16:01:00+00:00", "2026-10-01", "CLOSED"),
+            ("2026-12-06T16:01:00+00:00", "2026-12-07", "OPEN"),
+            ("2027-01-03T16:01:00+00:00", "2027-01-04", None),
+        ):
+            clock = datetime.fromisoformat(instant)
+            monkeypatch.setattr(app.state.publication_index, "clock", lambda: clock)
+            body = client.get(f"{WB}/history")
+            assert body.status_code == 200 and body.json()["days"]
+            assert body.json()["current_session_calendar"] == ({
+                "date": day, "status": status,
+                "calendar_sha256": "9e2638b69e25495478cecb6ed551713178fcb989a63ebb4ecfd59689615f0acb",
+            } if status is not None else None)
+
+
 def test_remaining_material_reads_bind_one_snapshot(exact_app, monkeypatch):
     from datetime import datetime
 
@@ -671,6 +693,10 @@ def test_remaining_material_reads_bind_one_snapshot(exact_app, monkeypatch):
         assert old["/api/v4/manager/research/announcements"]["official_documents"][0]["source_event_id"] == "official-1"
         assert client.get(f"{RESEARCH}/wechat/materials", params={"cursor": "invalid"}).status_code == 422
         assert client.get(f"{RESEARCH}/pdf-relations", params={"identity_date": "bad"}).status_code == 422
+        for query in ({}, {"publication_id": pin}, {"publication_id": "0" * 64}):
+            missing_date = client.get(f"{RESEARCH}/pdf-relations", params=query)
+            assert missing_date.status_code == 422
+            assert missing_date.json() == {"detail": "PDF_RELATIONS_EXACT_IDENTITY_DATE_REQUIRED"}
 
     if os.environ.get("V4_R9_VALIDATE_BROWSER_DTOS"):
         module = Path(__file__).resolve().parents[2] / "apps/web/src/api/wechat_research.ts"

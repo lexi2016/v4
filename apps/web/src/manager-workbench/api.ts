@@ -291,6 +291,16 @@ export function createWorkbenchApi(transport: FetchLike = fetch) {
     return result;
   }
   return {
+    async getDefaultDate(signal?: AbortSignal) {
+      const catalog = await loadPublicationCatalog(transport, signal);
+      const date = catalog.default_date;
+      if (typeof date !== "string" || !isValidDate(date)) {
+        throw new ApiError("数据发布目录没有已确认的默认交易日", 422);
+      }
+      const pin = publicationPin(catalog);
+      if (pin === null) throw new ApiError("默认交易日的发布版本不可确认", 422);
+      return { date, pin };
+    },
     async getPublicationPin(date: string, runId: string, signal?: AbortSignal) {
       exactDate(date);
       if (runId) assertRunId(runId);

@@ -35,6 +35,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
   const panel = ref<Panel>("stocks");
   const viewPublicationId = ref<PublicationPin>();
   const viewPublicationReady = ref(false);
+  let defaultDateController: AbortController | null = null;
   let captureController: AbortController | null = null;
   let capture: Promise<PublicationPin> | null = null;
   let sawComposite = false;
@@ -46,6 +47,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     viewPublicationReady.value = false;
   }
   async function viewPin(signal: AbortSignal): Promise<PublicationPin> {
+    if (!isValidDate(route.value.date)) throw new ApiError("目标交易日尚未确认", 422);
     if (capture === null) {
       const controller = new AbortController();
       captureController = controller;
@@ -133,7 +135,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
   const readMode = computed(() => route.value.runId ? "固定 run_id"
     : laneFilter.value === "US_MAPPING" && usMappingRunPin.value ? "同 run_id 续读"
       : route.value.phase ? "按阶段读最新保存版" : "目标日最新保存版");
-  const valid = computed(() => route.value.error === null);
+  const valid = computed(() => route.value.error === null && isValidDate(route.value.date));
 
   let daySeq = 0, detailSeq = 0, historySeq = 0, reviewSeq = 0, catalogSeq = 0, jobSeq = 0, operationSeq = 0;
   let lastSuccessfulPageContext = "";
@@ -166,6 +168,8 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     usMappingDiagnosticsOffset.value = 0;
   }
   function abortAll(): void {
+    defaultDateController?.abort();
+    defaultDateController = null;
     resetPublication();
     daySeq++; detailSeq++; historySeq++; reviewSeq++; catalogSeq++;
     dayAbort?.abort(); detailAbort?.abort(); historyAbort?.abort(); reviewAbort?.abort(); catalogAbort?.abort();
@@ -208,10 +212,45 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
   function changeVersion(phase: Phase | "", runId = ""): void {
     navigate({ date: route.value.date, phase, runId, error: null });
   }
+  async function loadRoute(): Promise<void> {
+    const pending = route.value;
+    if (pending.error) return;
+    if (isValidDate(pending.date)) {
+      void loadDay();
+      return;
+    }
+    const controller = new AbortController();
+    defaultDateController?.abort();
+    defaultDateController = controller;
+    dayLoading.value = true;
+    dayError.value = "";
+    try {
+      const { date, pin } = await api.getDefaultDate(controller.signal);
+      if (controller.signal.aborted || route.value !== pending) return;
+      if (!pending.runId) {
+        const boundPin = pin === undefined && sawComposite ? null : pin;
+        sawComposite = sawComposite || boundPin !== undefined;
+        viewPublicationId.value = boundPin;
+        viewPublicationReady.value = true;
+        capture = Promise.resolve(boundPin);
+      }
+      route.value = { ...pending, date };
+      void loadDay();
+    } catch (error) {
+      if (!controller.signal.aborted && route.value === pending && !isAbort(error)) {
+        dayError.value = errorMessage(error);
+      }
+    } finally {
+      if (defaultDateController === controller) {
+        defaultDateController = null;
+        if (!valid.value) dayLoading.value = false;
+      }
+    }
+  }
   function onPopState(): void {
     resetPage();
     route.value = parseWorkbenchRoute(window.location.search);
-    if (!route.value.error) void loadDay();
+    void loadRoute();
   }
   function dayQuery(): DayQuery {
     const runId = route.value.runId || (laneFilter.value === "US_MAPPING" ? usMappingRunPin.value : "");
@@ -664,8 +703,8 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
   }
   onMounted(() => {
     window.addEventListener("popstate", onPopState);
-    if (!route.value.error) void loadDay();
-    if (window.location.search.includes("plan_date=")) {
+    void loadRoute();
+    if (isValidDate(route.value.date) && window.location.search.includes("plan_date=")) {
       window.history.replaceState(null, "", window.location.pathname +
         routeSearch(route.value, window.location.search) + window.location.hash);
     }

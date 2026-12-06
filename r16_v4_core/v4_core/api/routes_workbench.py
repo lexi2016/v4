@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+from functools import lru_cache
 import hashlib
 import json
 import os
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -19,6 +21,7 @@ from v4_core.read_models.a_close_review import a_close_intersections
 from v4_core.runner.slots import SIX_SLOT_DEFS
 from v4_core.runner.state import json_bytes
 from v4_core.contracts.publication import trade_date
+from v4_core.contracts.session_calendar import SessionCalendar
 from v4_core.contracts.workflows import shanghai_request_date
 from v4_core.storage.db import V4Store, normalize_symbol
 from v4_core.strategies.indicators import compute_zhixing_lines
@@ -30,6 +33,9 @@ SIX_SLOT_CONTRACT = [
 # The SQLite store exposes one current day per source date. This selector is not a frozen revision.
 SQLITE_CURRENT_REVISION = "sqlite-current"
 _ORIGINAL_HISTORY_PROFILE = "ACTIVE_MA_USER_20261021_V1"
+# Pin the calendar already shipped with this release to avoid treating missing products as closure evidence.
+_WORKBENCH_CALENDAR_PATH = Path(__file__).resolve().parents[3] / "contracts" / "market_calendar_2026.json"
+_WORKBENCH_CALENDAR_SHA256 = "9e2638b69e25495478cecb6ed551713178fcb989a63ebb4ecfd59689615f0acb"
 _SINGLE_STOCK_SOP_PATH = (
     "/Users/lexi/Desktop/学习/因子工厂/research/a_share_local_panel_completion_20261024/SOP_SINGLE_STOCK_REPAIR.md"
 )
@@ -40,6 +46,20 @@ _POSITION25_EXPECTED_SOURCE = {
     "generation": "f3c4ce582565e4fb431766fd51c02233654e7d384240b7279154ea32691d7104",
     "asof": "20261023",
 }
+
+
+@lru_cache(maxsize=1)
+def _workbench_session_calendar() -> SessionCalendar:
+    return SessionCalendar.load(_WORKBENCH_CALENDAR_PATH, _WORKBENCH_CALENDAR_SHA256)
+
+
+def _current_session_calendar(day: str) -> dict | None:
+    try:
+        calendar = _workbench_session_calendar()
+        sessions = [calendar.session(market, day) for market in ("A", "HK")]
+    except (OSError, ValueError):
+        return None
+    return {"date": day, "status": "OPEN" if any(sessions) else "CLOSED", "calendar_sha256": calendar.sha256}
 
 
 def _stable_hash(payload: Any) -> str:
@@ -868,8 +888,10 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                     identity = workbench_native.day_identity(binding.record, binding)
                     days.append({key: identity[key] for key in ("source_date", "observation_date", "revision", "generation")}
                                 | {"observation_date_basis": "PINNED_NATIVE_SESSION_INPUT"})
+                today = shanghai_request_date(publication_index.clock()).isoformat()
                 return {"dates": dates, "rows": [{"source_date": d} for d in dates], "count": len(dates), "days": days,
-                        "composite_publication_id": head.publication_id}
+                        "composite_publication_id": head.publication_id,
+                        "current_session_calendar": _current_session_calendar(today)}
             except PublicationUnavailable as exc:
                 raise workbench_revision_unavailable("history") from exc
         formula_days = list_formula_days(formula_root)
