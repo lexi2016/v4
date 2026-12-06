@@ -54,6 +54,10 @@ type ReviewWithFailure = AShareReview & {
 const failureReview = computed(() => props.review as ReviewWithFailure);
 const firstFailure = computed(() => failureReview.value.first_failed_layer);
 const failureChain = computed<readonly FailureRow[]>(() => failureReview.value.failure_chain ?? []);
+const closeChainNodes = computed(() => props.review.close_chain?.nodes ?? []);
+const unmaterializedCloseChainNodes = computed(() => (
+  closeChainNodes.value.filter((node) => node.status === "NOT_MATERIALIZED").length
+));
 
 function failureValue(row: FailureRow, key: string): string {
   const value = row[key];
@@ -246,13 +250,13 @@ function videoStatus(): string {
           <h3>质量门禁</h3>
           <p v-for="row in review.quality_gate" :key="String(row.item)">{{ richValue(row, "item") }} · {{ richValue(row, "status") }}</p>
         </section>
-        <section v-if="review.close_chain" class="review-row-section"><h3>收盘自动链 · V3 图谱顺序</h3><p>{{ label(review.close_chain.status) }} · 缺失节点 {{ review.close_chain.cannot_confirm?.length ?? 0 }}</p><div class="review-table-wrap"><table><thead><tr><th>时点</th><th>节点</th><th>业务</th><th>状态</th><th>证据/原因</th></tr></thead><tbody><tr v-for="row in review.close_chain.nodes ?? []" :key="String(row.task_id)" data-testid="close-chain-row"><td>{{ row.slot }}</td><td>{{ row.task_id }}</td><td>{{ row.label }}</td><td>{{ label(row.status) }}</td><td>{{ row.reason }}</td></tr></tbody></table></div></section>
+        <section v-if="review.close_chain" class="review-row-section"><h3>收盘自动链 · V3 图谱顺序</h3><p>{{ label(review.close_chain.status) }} · 未物化节点 {{ unmaterializedCloseChainNodes }}/{{ closeChainNodes.length }}</p><div class="review-table-wrap"><table><thead><tr><th>时点</th><th>节点</th><th>业务</th><th>状态</th><th>证据/原因</th></tr></thead><tbody><tr v-for="row in review.close_chain.nodes ?? []" :key="String(row.task_id)" data-testid="close-chain-row"><td>{{ row.slot }}</td><td>{{ row.task_id }}</td><td>{{ row.label }}</td><td>{{ label(row.status) }}</td><td>{{ row.reason }}</td></tr></tbody></table></div></section>
       </details>
     </template>
 
     <template v-else>
       <p v-if="!modelReady" class="review-pending" data-testid="a-model-not-materialized">A股完整复盘研究模型尚未物化：{{ label(model.status || "NOT_MATERIALIZED") }}</p>
-      <section v-if="review.close_chain" class="review-row-section"><h3>收盘自动链 · V3 图谱顺序</h3><p>{{ label(review.close_chain.status) }} · 缺失节点 {{ review.close_chain.cannot_confirm?.length ?? 0 }}</p><div class="review-table-wrap"><table><thead><tr><th>时点</th><th>节点</th><th>业务</th><th>状态</th><th>证据/原因</th></tr></thead><tbody><tr v-for="row in review.close_chain.nodes ?? []" :key="String(row.task_id)" data-testid="close-chain-row"><td>{{ row.slot }}</td><td>{{ row.task_id }}</td><td>{{ row.label }}</td><td>{{ label(row.status) }}</td><td>{{ row.reason }}</td></tr></tbody></table></div></section>
+      <section v-if="review.close_chain" class="review-row-section"><h3>收盘自动链 · V3 图谱顺序</h3><p>{{ label(review.close_chain.status) }} · 未物化节点 {{ unmaterializedCloseChainNodes }}/{{ closeChainNodes.length }}</p><div class="review-table-wrap"><table><thead><tr><th>时点</th><th>节点</th><th>业务</th><th>状态</th><th>证据/原因</th></tr></thead><tbody><tr v-for="row in review.close_chain.nodes ?? []" :key="String(row.task_id)" data-testid="close-chain-row"><td>{{ row.slot }}</td><td>{{ row.task_id }}</td><td>{{ row.label }}</td><td>{{ label(row.status) }}</td><td>{{ row.reason }}</td></tr></tbody></table></div></section>
       <details v-if="modelReady" class="review-model-shell" open data-testid="a-close-model">
         <summary>完整复盘研究模型 · {{ label(model.status) }}</summary>
         <div class="review-metric-grid"><article><span>研究模型</span><strong>{{ model.producer_type }}</strong><small>{{ model.schema_version }}</small></article><article><span>学习假设</span><strong>{{ model.learning_status }}</strong><small>{{ model.model_promotion }}</small></article><article><span>正式泛化</span><strong>{{ model.formal_generalization }}</strong><small>不冒充已推广模型</small></article><article><span>证据截止</span><strong>{{ model.as_of }}</strong><small>{{ model.visibility_stage }}</small></article></div>

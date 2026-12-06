@@ -99,6 +99,21 @@ describe("AshareReviewPanel rich V3 product contract", () => {
     expect(screen.getAllByTestId("close-chain-row")).toHaveLength(2);
   });
 
+  it("counts unmaterialized close-chain nodes from node statuses", () => {
+    const nodes = [
+      ...Array.from({ length: 3 }, (_, index) => ({ task_id: `ready-${index}`, status: "READY" })),
+      ...Array.from({ length: 7 }, (_, index) => ({ task_id: `missing-${index}`, status: "NOT_MATERIALIZED" })),
+    ];
+    render(AshareReviewPanel, { props: { review: {
+      ...richReview,
+      close_chain: { status: "PARTIAL_REVIEW", cannot_confirm: Array(5).fill("UNRELATED_GAP"), nodes },
+    } } });
+
+    const chain = screen.getByText(/PARTIAL_REVIEW/).closest("section");
+    expect(chain?.textContent).toContain("未物化节点 7/10");
+    expect(chain?.textContent).not.toContain("缺失节点 5");
+  });
+
   it.each([
     [{}, [{ up_count: 777 }]],
     [{ up_count: 777 }, [{ up_count: 459 }]],
