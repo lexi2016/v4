@@ -1,0 +1,50 @@
+{
+  "contract_id": "PK10_TC_EXECUTION_DICTIONARY_V1_4_QLIQ25",
+  "canonical_act_id": "ACT-128",
+  "strategy_id": "PK_TC_V1_4_QLIQ25",
+  "source_commit": "99e1c825c5c6ff4b32391263a5bd85d548974c57",
+  "base_dictionary": {
+    "contract_id": "PK10_TC_EXECUTION_DICTIONARY_V1_3_R4R5_SPLIT",
+    "sha256": "89c790dee1cbc8aaed482e503439e57f59f0dc7bba0f84e43b8cc3dfd1db402a",
+    "disposition": "FAIL_PERMANENT_TOMBSTONE",
+    "reuse": "frozen route, eligibility, score and assembly interfaces"
+  },
+  "scope": {
+    "only_change": "replace fixed nominal U_liq with U_qliq25",
+    "rank_population": "current-day common-pool market_fact_valid rows with finite amt20, before the absolute floor",
+    "rank_kernel": "frozen V1.1 ascending empirical midpoint rank, including exact ties",
+    "eligibility": "q_pool(amt20) >= 0.25 AND amt20 >= 30000000",
+    "q_pool_min": 0.25,
+    "amt20_min": 30000000,
+    "t12_factor_population": "qualified U_qliq25, with all frozen V1.3 rank and score functions",
+    "t12_assembly_amount_check": "the redundant numeric floor uses the same 30000000 on already U_qliq25-qualified rows",
+    "t3": "the original remaining common-pool effective seats, excluding previously selected T1/T2 seats",
+    "unchanged": ["BEAR", "RANGE", "R4", "R5", "UNKNOWN", "T1/T2/T3", "M03", "M04", "F4", "tie_breaks", "feature_calculation"],
+    "new_features": 0,
+    "parameter_grid_trials": 0
+  },
+  "diagnostic": {
+    "id": "BASE_QLIQ25_EW",
+    "membership": "exact daily U_qliq25",
+    "weight": "equal",
+    "in_formal_family": false
+  },
+  "execution_referee": {
+    "contract_id": "PK10_EXECUTION_REFEREE_V1_0",
+    "sha256": "fa92bb1b835eefd7fe6d71d158ba4c587a546939d230c87761d26a21e571bcec"
+  },
+  "statistics": {
+    "primary": "HR_H5_40BP",
+    "formal_controls": ["PK_TC_V1_STAGE", "BASE_UNIVERSE_EW", "BASE_ACT117_REF"],
+    "fixed_paired_days": 2394,
+    "bootstrap_requires_gate1_pass": true,
+    "holm_m": 3
+  },
+  "research_constraints": {
+    "date_cutoff": "2024-12-31",
+    "fit": 0,
+    "research_only": true,
+    "orders_sent": false,
+    "production_allowed": false
+  }
+}
