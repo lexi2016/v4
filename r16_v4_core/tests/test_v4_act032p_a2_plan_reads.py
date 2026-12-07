@@ -2,16 +2,17 @@ from datetime import timedelta
 import os
 
 from fastapi.testclient import TestClient
+import pytest
 
 from test_v4_act032f_default_and_d1 import DAY as TARGET, PRIOR, binding
-from test_v4_act032p_d1_chain import at, config, stage_d1
+from test_v4_act032p_d1_chain import admit_d1, at, config, stage_d1
 from test_v4_act032p_session_calendar import pinned_calendar
 from v4_core.api.app import create_app
 from v4_core.contracts.workflows import SAFE
 from v4_core.runner.native_d1 import next_market_session_binding
 from v4_core.runner.plan import plan_for_date
 from v4_core.runner.plan_dispatch import PlanDispatcher
-from v4_core.runner.plan_ledger import PlanLedger
+from v4_core.runner.plan_ledger import PlanConflict, PlanLedger
 from v4_core.runner.plan_native_owner import NativePlanOwners
 from v4_core.runner.workflow_owner import WorkflowOwner
 
@@ -70,6 +71,92 @@ def test_plan_apis_bind_actual_cross_day_prepared_d1_without_legacy_journal(capt
     assert tasks["scheduler_observation"]["receipt_namespace"] == "plan_ledger"
     slot = next(row for row in workflow["rows"] if row["slot_id"] == attempt["display_slot"])
     assert slot["status"] == "PARTIAL" and slot["publication_bound_window_count"] == 1
+
+
+@pytest.mark.parametrize("replace_product", [False, True], ids=["unrelated-head-change", "replacement-rejected"])
+def test_evening_manual_recovery_reuses_exact_prepared_d1_and_retains_natural_failure(
+    capture_home, pinned_calendar, monkeypatch, replace_product,
+):
+    cfg = config(capture_home)
+    owner = WorkflowOwner(cfg)
+    moment = [at(PRIOR, "19:00")]
+    clock = lambda: moment[0]
+    ledger = PlanLedger(cfg.logs_dir / "plan_ledger", origin="NATURAL_ADMITTED_OWNER")
+    key = "fixed:1900:evening"
+    event = next(event for event in plan_for_date(PRIOR) if event.key == key)
+    ledger.register(PRIOR, (event,), at=clock())
+    adapters = NativePlanOwners(cfg, calendar=pinned_calendar, clock=clock, ledger=ledger)
+    dispatch = PlanDispatcher(ledger, clock=clock, release_sha256=RELEASE,
+                              resolve_source=adapters.resolve_source, owners=adapters.tasks)
+
+    assert dispatch.run_due(PRIOR, key)["status"] == "FAILED"
+    before = ledger.read(PRIOR)["events"][key]
+    original, = before["attempts"]
+    assert original["execution_mode"] == "NATURAL" and original["status"] == "FAILED"
+    assert "NATIVE_D1_EXACT_STAGED_SOURCE_UNAVAILABLE" in original["reason"]
+
+    moment[0] = at(PRIOR, "20:34")
+    authority = binding()
+    authority["calendars"] = {
+        "A": {**next_market_session_binding(PRIOR, "A", pinned_calendar), "source_sha256": "8" * 64},
+        "HK": {**next_market_session_binding(PRIOR, "HK_CONNECT", pinned_calendar), "source_sha256": "9" * 64},
+    }
+    admit_d1(owner, TARGET, clock(), authority)
+    prepared = owner.prepare_d1(TARGET, asof=clock(), calendar=pinned_calendar)
+    pin = prepared["composite_publication_id"]
+    assert prepared["status"] == "PARTIAL"
+
+    def reject_producer(*_args, **_kwargs):
+        raise AssertionError("Read-only recovery must not collect or publish D-1 evidence")
+
+    monkeypatch.setattr(WorkflowOwner, "prepare_d1", reject_producer)
+    monkeypatch.setattr("v4_core.runner.plan_native_owner.collect_native_inputs", reject_producer)
+    monkeypatch.setattr("v4_core.runner.plan_native_owner.futu_stage_role", reject_producer)
+
+    with pytest.raises(PlanConflict, match="EVENING_RECOVERY_COMPOSITE_NOT_CURRENT"):
+        adapters.admit_evening_recovery(PRIOR, "0" * 64)
+    assert ledger.read(PRIOR)["events"][key] == before
+    proof = adapters.admit_evening_recovery(PRIOR, pin)
+    assert proof["source_sha256"] == prepared["owner_source_sha256"]
+    assert proof["product_publication_id"] == prepared["publication_id"]
+    assert ledger.read(PRIOR)["events"][key]["pending_recovery"]["product_publication_id"] == prepared["publication_id"]
+    if replace_product:
+        snapshot = owner.publications.manifests.active()
+        product = owner.publications.read_pinned(snapshot, TARGET, "pool", "d1")
+        changed = {**product["payload"], "cannot_confirm": [*product["payload"]["cannot_confirm"], "CHANGED_GAP"]}
+        replacement = owner.publications.publish(TARGET, "pool", "d1", changed, input_sha256=product["input_sha256"],
+                                                 observed_at=product["observed_at"], mode=product["execution_mode"],
+                                                 run_id=product["run_id"])
+        assert replacement["publication_id"] != product["publication_id"]
+    else:
+        owner.publications.publish(PRIOR, "research", "1700", {"articles": []}, input_sha256="3" * 64,
+                                   observed_at=at(PRIOR, "17:00").isoformat(), mode="NATURAL", run_id="unrelated")
+    current_pin = owner.publications.manifests.active().publication_id
+    assert current_pin != pin
+    outcome = dispatch.run_due(PRIOR, key)
+    after = ledger.read(PRIOR)["events"][key]
+    assert after["attempts"][0] == original
+    recovered = after["attempts"][1]
+    assert recovered["execution_mode"] == "RECOVERY"
+    assert owner.publications.manifests.active().publication_id == current_pin
+    if replace_product:
+        assert outcome["status"] == recovered["status"] == "FAILED"
+        assert recovered["reason"] == "EVENING_RECOVERY_ADMITTED_SOURCE_CHANGED" and not recovered["refs"]
+        return
+    assert outcome["status"] == recovered["status"] == "PARTIAL"
+    assert recovered["reason"] == "EVENING_RECOVERY_REUSED_PREPARED_D1"
+    prepared_ref = f"native:pool/d1:{TARGET}:{prepared['publication_id']}"
+    assert recovered["refs"] == [prepared_ref, f"native:composite:{current_pin}"]
+    with pytest.raises(PlanConflict, match="EVENING_RECOVERY_ORIGINAL_FAILURE_UNBOUND"):
+        adapters.admit_evening_recovery(PRIOR, pin)
+
+    with TestClient(_app(cfg)) as client:
+        _, tasks = _statuses(client, PRIOR, current_pin)
+    latest_attempt = next(row for row in tasks["task_runs"] if row["event_key"] == key)
+    assert latest_attempt["execution_mode"] == "RECOVERY" and latest_attempt["status"] == "PARTIAL"
+    assert latest_attempt["native_publication_evidence"] == [{
+        "ref": prepared_ref, "role": "PREPARED_D1", "trade_date": TARGET,
+    }]
 
 
 def test_plan_same_pin_projects_read_only_observer_and_rejects_wrong_producer_role(capture_home, pinned_calendar):

@@ -78,15 +78,19 @@ class RecoveryInput:
     source_sha256: str
     available_at: datetime
     staging_pin: str | None = None
+    product_publication_id: str | None = None
 
     def record(self) -> dict:
         if (not SHA256.fullmatch(self.source_sha256)
-                or (self.staging_pin is not None and not SHA256.fullmatch(self.staging_pin))):
+                or (self.staging_pin is not None and not SHA256.fullmatch(self.staging_pin))
+                or (self.product_publication_id is not None and not SHA256.fullmatch(self.product_publication_id))):
             raise PlanConflict("PLAN_RECOVERY_SOURCE_SHA_INVALID")
         record = {"execution_date": trade_date(self.execution_date), "event_key": self.event_key,
                   "source_sha256": self.source_sha256, "available_at": beijing_time(self.available_at).isoformat()}
         if self.staging_pin is not None:
             record["staging_pin"] = self.staging_pin
+        if self.product_publication_id is not None:
+            record["product_publication_id"] = self.product_publication_id
         return record
 
 

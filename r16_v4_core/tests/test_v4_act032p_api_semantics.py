@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from test_v4_act032p_composite import DAY, NEXT, exact_app, workbench
 from test_v4_act032p_research_review_contract import _publish_manager
+from test_v4_act032p_session_calendar import pinned_calendar
 from test_v4_r9_consolidation import KEPT_92_ROUTES
 from v4_core.api.app import create_app
 from v4_core.read_models.review_evidence import hk_close_cache_evidence
@@ -572,6 +573,71 @@ def test_hk_history_never_mixes_sqlite_and_composite(exact_app):
         assert client.get(url, params={**query, "publication_id": ""}).status_code == 404
         for invalid in ({"start": NEXT}, {"symbol": "600001.SH"}, {"fields": "xyz"}, {"mode": "any"}):
             assert client.get(url, params={**pinned, **invalid}).status_code == 422
+
+
+def test_announcement_flash_defaults_to_committed_trading_day_without_rewriting_exact_date(exact_app, monkeypatch):
+    from datetime import datetime
+
+    monkeypatch.delenv("V4_NATIVE_SESSION_CALENDAR", raising=False)
+    monkeypatch.delenv("V4_NATIVE_SESSION_CALENDAR_SHA256", raising=False)
+    cfg, native = exact_app
+    workbench(native, day="2026-12-04", observation="2026-12-07")
+    app = create_app(config=cfg, default_ui_compat=True)
+    monkeypatch.setattr(app.state.publication_index, "clock",
+                        lambda: datetime.fromisoformat("2026-12-06T12:00:00+08:00"))
+    path = f"{MANAGER}/announcement-flash"
+    with TestClient(app) as client:
+        unverified = client.get(path)
+        assert unverified.status_code == 422
+        assert unverified.json()["detail"] == "ANNOUNCEMENT_DEFAULT_TRADE_DATE_UNAVAILABLE"
+    native.publish(DAY, "hk", "1730", {"source_date": DAY, "target_date": NEXT, "status": "READY",
+                   "market": "HK_CONNECT"}, input_sha256="a" * 64, observed_at=f"{DAY}T17:30:00+08:00",
+                   mode="NATURAL", run_id="hk-close")
+    pin = native.manifests.active().publication_id
+    with TestClient(app) as client:
+        default = client.get(path)
+        assert default.status_code == 200
+        assert default.json()["target_date"] == DAY
+        assert default.json()["publication_id"] == pin
+        assert default.json() == client.get(path, params={"target_date": COMPACT, "publication_id": pin}).json()
+        exact = client.get(path, params={"target_date": "20261206"})
+        assert exact.status_code == 200 and exact.json()["target_date"] == "2026-12-06"
+        for invalid in ("", "20261299", "2026-12-6"):
+            assert client.get(path, params={"target_date": invalid}).status_code == 422
+        assert client.get(path, params={"publication_id": pin}).status_code == 422
+        assert client.get(path, params={"target_date": DAY, "publication_id": "0" * 64}).status_code == 404
+        assert client.get(path, params={"target_date": "20261206", "publication_id": pin}).status_code == 404
+
+
+def test_announcement_flash_defaults_to_calendar_session_even_if_prior_day_has_articles(
+    exact_app, monkeypatch, pinned_calendar,
+):
+    from datetime import datetime
+
+    cfg, native = exact_app
+    native.publish(DAY, "announcements", "exact", {
+        "provider": "HKEX_OFFICIAL_TITLE_SEARCH", "directory_sha256": "a" * 64, "status": "READY",
+        "publication_cutoff_at": f"{DAY}T10:00:00+08:00", "directory_rows": 1, "pdf_candidates": 1,
+        "body_count": 1, "cannot_confirm": {}, "documents": [{
+            "event_id": "official-1", "stock_symbols": ["00001.HK"], "body_text": "原件正文",
+            "title": "首日原件", "issuer_name": "上市公司", "source_url": "https://www.hkexnews.hk/listedco/example.pdf",
+            "published_at": f"{DAY}T08:00:00+08:00", "retrieved_at": f"{DAY}T09:00:00+08:00",
+            "document_sha256": "d" * 64, "body_sha256": "e" * 64,
+        }],
+    }, input_sha256="b" * 64, observed_at=f"{DAY}T10:00:00+08:00", mode="NATURAL", run_id="first-day-news")
+    workbench(native, day=NEXT, observation="2026-12-03")
+    pin = native.manifests.active().publication_id
+    app = create_app(config=cfg, default_ui_compat=True)
+    monkeypatch.setattr(app.state.publication_index, "clock", lambda: datetime.fromisoformat(f"{NEXT}T17:30:00+08:00"))
+    monkeypatch.setattr("v4_core.api.routes_research.SessionCalendar.from_runtime", lambda: pinned_calendar)
+    with TestClient(app) as client:
+        path = f"{MANAGER}/announcement-flash"
+        earlier = client.get(path, params={"target_date": DAY, "publication_id": pin}).json()
+        assert earlier["data"]["daily_delivery"]["articles"][0]["title"] == "首日原件"
+        default = client.get(path)
+        assert default.status_code == 200
+        assert default.json()["target_date"] == NEXT and default.json()["state"] == "CANNOT_CONFIRM"
+        assert default.json() == client.get(path, params={"target_date": NEXT, "publication_id": pin}).json()
 
 
 def test_weekend_bare_routes_use_committed_date_without_rewriting_explicit_date(exact_app, monkeypatch):

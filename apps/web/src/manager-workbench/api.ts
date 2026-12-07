@@ -424,7 +424,7 @@ export function createWorkbenchApi(transport: FetchLike = fetch) {
     },
     async getAnnouncementFlash(targetDate?: string, signal?: AbortSignal, pin?: PublicationPin) {
       const params = new URLSearchParams();
-      if (targetDate) { exactDate(targetDate); params.set("target_date", targetDate); }
+      if (targetDate !== undefined) { exactDate(targetDate); params.set("target_date", targetDate); }
       const suffix = params.toString();
       return readPinned<AnnouncementFlashData>(
         "/announcement-flash" + (suffix ? "?" + suffix : ""), signal, pin);

@@ -26,7 +26,7 @@ from v4_core.contracts.research_day import (
     COUNTS as DAILY_COUNTS, EXCLUSIONS as DAILY_EXCLUSIONS, PASS_SIGNAL as DAILY_PASS, SCHEMA as DAILY_SCHEMA,
     SLOTS as DAILY_SLOTS, WORKFLOW as DAILY_WORKFLOW,
 )
-from v4_core.contracts.session_calendar import US_CALENDAR_URL, US_ZONE
+from v4_core.contracts.session_calendar import SessionCalendar, US_CALENDAR_URL, US_ZONE
 from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, shanghai_request_date, timestamp
 from v4_core.decoupled.wechat_archive import ArchiveError
 from v4_core.strategies.manager_us.common import membership
@@ -423,12 +423,51 @@ def build_research_router(
 
     # --- Announcement flash control (5 kept; recover-cached-product pruned per blueprint) ---
 
+    def default_announcement_flash_date(snapshot):
+        today = shanghai_request_date(publication_index.clock()).isoformat()
+        try:
+            calendar = SessionCalendar.from_runtime()
+            session = calendar.session("HK_CONNECT", today) or calendar.previous_session("HK_CONNECT", today)
+        except (OSError, ValueError):
+            if snapshot is not None:
+                products = publication_index.native
+                market_roles = {("hk", "1730"), ("hk", "1800"), ("workbench", "hk-daily"), ("pool", "d1")}
+                for key in sorted(snapshot.references, reverse=True):
+                    day, kind, slot = key.split("/")
+                    if day > today or (kind, slot) not in market_roles:
+                        continue
+                    try:
+                        record = products.read_pinned(snapshot, day, kind, slot)
+                    except PublicationUnavailable:
+                        continue
+                    if record is None:
+                        continue
+                    body = record["payload"]
+                    if (kind == "hk" and body.get("status") == "READY" and body.get("market") == "HK_CONNECT"
+                            and body.get("source_date") == day):
+                        return day
+                    if kind == "workbench":
+                        connect = body.get("date_context", {}).get("HK_CONNECT", {})
+                        if connect.get("observation_session") == day:
+                            return day
+                    if kind == "pool":
+                        lane = body.get("pools", {}).get("hk_connect_pool", {})
+                        binding = lane.get("source_binding", {})
+                        if (lane.get("status") in {"READY", "READY_EMPTY"} and lane.get("market") == "HK"
+                                and body.get("target_date") == day and SHA256.fullmatch(str(binding.get("calendar_sha256", "")))):
+                            return day
+            raise HTTPException(422, "ANNOUNCEMENT_DEFAULT_TRADE_DATE_UNAVAILABLE")
+        else:
+            return session.date
+
     @router.get("/manager-workbench/announcement-flash")
     def get_announcement_flash(target_date: str | None = Query(default=None), publication_id: str | None = None):
         if publication_id is not None and target_date is None:
             raise HTTPException(422, "ANNOUNCEMENT_EXACT_DATE_REQUIRED")
         if native:
-            read = workflow_reads(publication_index, target_date, publication_id)
+            snapshot = snapshot_for_read(None) if target_date is None else None
+            day = request_day(target_date) if target_date is not None else default_announcement_flash_date(snapshot)
+            read = workflow_reads(publication_index, day, publication_id, snapshot=snapshot)
             facts = read.announcements()
             screened = read.announcement_screen()
             articles = screened.get("articles", [])

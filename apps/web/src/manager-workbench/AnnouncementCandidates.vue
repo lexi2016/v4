@@ -168,7 +168,8 @@ function isCurrentCapture(article: AnnouncementArticle, captureSha: string | nul
       && origin.source_product_sha256 === captureSha));
 }
 function requestDate(): string | undefined {
-  return mode.value === "history" ? historyTargetDate.value || undefined : undefined;
+  if (mode.value === "history") return historyTargetDate.value || undefined;
+  return props.publicationId ? props.targetDate : undefined;
 }
 function stopTimer(): void {
   if (timer !== null) clearTimeout(timer);

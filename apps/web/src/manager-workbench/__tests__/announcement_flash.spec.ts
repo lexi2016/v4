@@ -209,6 +209,33 @@ describe("announcement candidate workbench", () => {
     expect(screen.getByText("研究候选，只供人工复核；不进入正式计划或 BUY 门禁，也不发送订单。")).toBeTruthy();
   });
 
+  it("opens announcement flash at the manager default with the exact native companion pin", async () => {
+    window.history.replaceState(null, "", "/manager-selection/");
+    const managerPin = "a".repeat(64);
+    const nativePin = "b".repeat(64);
+    const exactFlash = `/api/v4/manager-workbench/announcement-flash?target_date=20261016&publication_id=${nativePin}`;
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url === "/api/v1/runs/date-list?manager_owner=true") {
+        return response({ default_date: "20261016", publication_id: managerPin,
+          native_companion_publication_id: nativePin, source_scope: "VERIFIED_CURRENT_OWNER_MANAGER" });
+      }
+      if (url.includes("/days/20261016/recommendations/")) {
+        return response({ ...envelope({ snapshot: null, stocks: [], counts: null }), publication_id: managerPin });
+      }
+      if (url === exactFlash) return response({ ...envelope(announcementResult([], "c".repeat(64)), "PARTIAL"),
+        publication_id: nativePin });
+      return response({ detail: "ANNOUNCEMENT_EXACT_DATE_REQUIRED" }, 422);
+    }));
+
+    render(Workbench);
+    await waitFor(() => expect(calls.some(url => url.includes("/days/20261016/recommendations/"))).toBe(true));
+    await fireEvent.click(screen.getByRole("tab", { name: "公告选股" }));
+    await waitFor(() => expect(calls.filter(url => url.includes("/announcement-flash"))).toEqual([exactFlash]));
+  });
+
   it("keeps history selection tab-local and refreshes only the latest view on focus or day change", async () => {
     const captureSha = "e".repeat(64);
     const latest = announcementResult([], captureSha);
