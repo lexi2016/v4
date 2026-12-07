@@ -110,6 +110,8 @@ const {
   intradayQuoteFallback,
   navigationStatus,
   taskStatusActive,
+  fixedDate,
+  todayDate,
   sopActive,
   openSop,
   researchActive,
@@ -378,6 +380,8 @@ const aEmptyStateDetails = computed(() => {
     <TaskStatusView
       v-else-if="taskStatusActive"
       :date="selectedDate"
+      :follow-today="!fixedDate"
+      :today-date="todayDate"
       :stage-summary="stageSummary"
       :current-stage-id="selectedStage"
     />

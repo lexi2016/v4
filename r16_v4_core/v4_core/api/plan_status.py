@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import re
 
+from v4_core.api.native_business_date import dated_directories
 from v4_core.composite_manifest import PublicationUnavailable, read_json_file, sealed_file_identity
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workbench import CONTEXT_SLOT
@@ -308,15 +309,16 @@ def _attempt_row(native, head, event, day, release, snapshots, now, events):
     }
 
 
-def read_isolated_owner_plan_source(index, day: str) -> tuple[Path, str] | None:
+def read_isolated_owner_plan_source(index, day: str | None = None) -> tuple[Path, str] | None:
     """Resolve the owner seal adjacent to the already bound publication volume."""
     home = index.data.parent
     if index.logs != home / "logs" or home.name != "home":
         return None
     release_root = home.parent / "runtime_source"
-    ledger = index.logs / "plan_ledger" / day / "plan.json"
     try:
-        sealed_file_identity(home, ledger)
+        if day is not None:
+            ledger = index.logs / "plan_ledger" / day / "plan.json"
+            sealed_file_identity(home, ledger)
         manifest, seal = read_json_file(release_root, Path("release_manifest.json"))
     except (OSError, ValueError):
         return None
@@ -331,12 +333,51 @@ def read_isolated_owner_plan_source(index, day: str) -> tuple[Path, str] | None:
     return index.logs, seal
 
 
-def read_plan_status(logs: Path, day: str, native, head, release: str | None) -> dict:
+def _recorded_attempts(events, day, release, now):
+    """Expose the signed producer's recorded attempts separately from business attestation."""
+    rows = []
+    for key, event in events.items():
+        if event["spec"]["execution_date"] != day or event["spec"]["key"] != key:
+            raise ValueError("PLAN_RECORDED_ATTEMPT_DATE_OR_EVENT_MISMATCH")
+        for attempt in event["attempts"]:
+            attempt_id = attempt["attempt_id"]
+            attempt_release = attempt["release_sha256"]
+            result = attempt["status"]
+            mode = attempt["execution_mode"]
+            if not (_ATTEMPT_ID.fullmatch(attempt_id) and SHA256.fullmatch(attempt_release)
+                    and result in _ATTEMPT_STATES and mode in _ATTEMPT_MODES):
+                raise ValueError("PLAN_RECORDED_ATTEMPT_IDENTITY_INVALID")
+            started = aware_timestamp(attempt["started_at"])
+            finished = None if result == "RUNNING" else aware_timestamp(attempt["completed_at"])
+            if finished is not None and finished < started:
+                raise ValueError("PLAN_RECORDED_ATTEMPT_CLOCK_INVALID")
+            if started > now or (finished is not None and finished > now):
+                continue
+            reason = attempt.get("reason")
+            reason_code = reason if isinstance(reason, str) and re.fullmatch(r"[A-Z0-9_:-]{1,160}", reason) else None
+            rows.append({"execution_date": day, "event_key": key, "attempt_id": attempt_id,
+                         "declared_status": result, "execution_mode": mode, "started_at": started.isoformat(),
+                         "completed_at": finished.isoformat() if finished else None,
+                         "release_manifest_sha256": attempt_release, "declared_reason": reason_code,
+                         "release_scope": "SAME_OWNER_RELEASE" if attempt_release == release else "RECORDED_UNATTESTED_RELEASE"})
+    return sorted(rows, key=lambda row: (row["started_at"], row["event_key"], row["attempt_id"]))
+
+
+def read_plan_status(logs: Path, day: str, native, head, release: str | None, *, asof=None) -> dict:
     ledger = PlanLedger(logs / "plan_ledger", origin="NATURAL_ADMITTED_OWNER")
-    now = datetime.now(ZONE)
+    now = asof if asof is not None else datetime.now(ZONE)
     snapshots = {head.publication_id: head} if head is not None else {}
+    path = ledger._path(day)
+    version = None
+    raw_attempts = None
     try:
+        identity = sealed_file_identity(ledger.root, path)
         events = ledger.read(day)["events"]
+        _, digest = read_json_file(ledger.root, path.relative_to(ledger.root))
+        if sealed_file_identity(ledger.root, path) != identity:
+            raise ValueError("PLAN_LEDGER_VERSION_CHANGED")
+        raw_attempts = _recorded_attempts(events, day, release, now)
+        version = digest
         ledger_status = "PLAN_LEDGER_READ"
     except (OSError, ValueError, KeyError, TypeError):
         events = {}
@@ -405,7 +446,42 @@ def read_plan_status(logs: Path, day: str, native, head, release: str | None) ->
             "execution_ref": newest.get("execution_ref") if newest else None,
             "finished_at": (newest or latest or {}).get("finished_at"), "detail": {},
         }
-    return {"status": ledger_status, "ledger_present": ledger_status == "PLAN_LEDGER_READ" or ledger._path(day).exists(),
-            "registrations": registrations, "slots": slots,
+    return {"status": ledger_status, "ledger_present": ledger_status == "PLAN_LEDGER_READ" or path.exists(),
+            "registrations": registrations, "slots": slots, "recorded_attempts": raw_attempts,
+            "execution_date": day, "owner_release_sha256": release, "ledger_sha256": version,
             "task_runs": [row for row in registrations if row.get("attempt_id")],
             "recorded_window_count": sum(row["receipt_path"] is not None for row in registrations)}
+
+
+def plan_readback(plan):
+    attempts = plan["recorded_attempts"]
+    return {
+        "execution_date": plan["execution_date"],
+        "status": plan["status"] if attempts is not None else "CANNOT_CONFIRM",
+        "source": "NATIVE_PLAN_LEDGER",
+        "owner_release_sha256": plan["owner_release_sha256"],
+        "ledger_sha256": plan["ledger_sha256"],
+        "recorded_attempt_count": len(attempts) if attempts is not None else None,
+        "recorded_attempts": attempts,
+        "task_runs": plan["task_runs"],
+    }
+
+
+def read_latest_completed_plan(logs, through, native, head, release, *, asof, today_plan):
+    root = logs / "plan_ledger"
+    try:
+        for day in dated_directories(root, through):
+            try:
+                (root / day / "plan.json").lstat()
+            except FileNotFoundError:
+                continue
+            plan = today_plan if day == through else read_plan_status(logs, day, native, head, release, asof=asof)
+            attempts = plan["recorded_attempts"]
+            # A corrupt or unreadable newer file makes "latest" unknown.
+            if attempts is None:
+                return None, "CANNOT_CONFIRM"
+            if any(item["completed_at"] is not None for item in attempts):
+                return plan_readback(plan), "READY"
+    except (OSError, RuntimeError):
+        return None, "CANNOT_CONFIRM"
+    return None, "NO_COMPLETED_NATIVE_PLAN_FOUND"

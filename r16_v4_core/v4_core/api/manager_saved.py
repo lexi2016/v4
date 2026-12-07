@@ -5,12 +5,14 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+from datetime import date
 
 from fastapi import HTTPException
 
+from v4_core.api.native_business_date import dated_directories, owner_now
 from v4_core.api.workflows import manager_envelope
 from v4_core.composite_manifest import read_json_file
-from v4_core.contracts.workflows import SHA256, ZONE, aware_timestamp
+from v4_core.contracts.workflows import SHA256, aware_timestamp
 
 
 SAVED_DATE = "20261204"
@@ -156,18 +158,58 @@ def _owner_pointer_matches(root: Path, day: str, phase: str, indexed: dict) -> b
     return pointer == {key: indexed[key] for key in ("run_id", "product_sha256", "generated_at")}
 
 
+def _owner_root(replay) -> Path:
+    return replay.root.parent.parent / "com.lexi.v4.local/state/manager_workbench/manager_workbench"
+
+
+def latest_native_manager_day(snapshot, through: str) -> str | None:
+    references = snapshot.references if snapshot else {}
+    return max((day for key in references for raw, kind, _ in (key.split("/"),)
+                if kind == "manager" and (day := raw.replace("-", "")) <= through), default=None)
+
+
+def select_latest_owner_manager(index, replay, phase: str | None = None):
+    """Discover the last actual manager product for an unpinned default view."""
+    if replay is None:
+        return None
+    today = owner_now(index).strftime("%Y%m%d")
+    try:
+        current = index.native.manifests.active()
+    except (OSError, ValueError):
+        return None
+    latest_native = latest_native_manager_day(current, today)
+    try:
+        days = tuple(dated_directories(_owner_root(replay) / "catalog", today, compact=True))
+    except (OSError, RuntimeError):
+        return None
+    for day in days:
+        if latest_native and day <= latest_native:
+            return None
+        selected = select_current_owner_manager(index, replay, day, phase, None, None)
+        if selected is not None:
+            saved = selected[0]
+            if saved["stocks"] or any(lane.get("state") in {"READY", "READY_EMPTY"} or lane.get("rows")
+                                      for lane in saved["lanes"]):
+                return selected
+    return None
+
+
 def select_current_owner_manager(index, replay, day: str, phase: str | None,
                                  run_id: str | None, publication_id: str | None):
-    """Discover a current owner product or read its immutable same-date identity."""
+    """Read an actual owner product for the exact date and optional immutable identity."""
     if (replay is None or not isinstance(day, str) or re.fullmatch(r"\d{8}", day) is None
             or (phase is not None and phase not in _OWNER_PHASES) or publication_id == SAVED_SHA):
         return None
-    now = index.clock().astimezone(ZONE)
-    if publication_id is None and (day != now.strftime("%Y%m%d") or active_manager_present(index, day)):
+    now = owner_now(index)
+    try:
+        calendar_day = date.fromisoformat(day)
+    except ValueError:
+        return None
+    if calendar_day > now.date() or (publication_id is None and active_manager_present(index, day)):
         return None
     if publication_id is not None and not SHA256.fullmatch(publication_id):
         return None
-    root = replay.root.parent.parent / "com.lexi.v4.local/state/manager_workbench/manager_workbench"
+    root = _owner_root(replay)
     try:
         catalog = _owner_catalog(root, day, now)
     except (OSError, ValueError):

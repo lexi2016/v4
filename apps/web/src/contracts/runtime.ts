@@ -58,10 +58,35 @@ export type TaskRegistrationStatus = {
   disposition: "USER_APPROVED_DISABLED_CANNOT_CONFIRM";
 };
 
+export type RecordedPlanAttempt = {
+  execution_date: string;
+  event_key: string;
+  attempt_id: string;
+  declared_status: string;
+  execution_mode: string;
+  started_at: string;
+  completed_at: string | null;
+  release_manifest_sha256: string;
+  release_scope: "SAME_OWNER_RELEASE" | "RECORDED_UNATTESTED_RELEASE";
+};
+
+export type NativePlanReadback = {
+  execution_date: string;
+  status: string;
+  source: "NATIVE_PLAN_LEDGER";
+  owner_release_sha256: string | null;
+  ledger_sha256: string | null;
+  recorded_attempt_count: number | null;
+  recorded_attempts: RecordedPlanAttempt[] | null;
+};
+
 export type TaskStatusResponse = {
-  scheduler_observation?: { status: string; receipt_count: number; process_status: string; logical_row_evidence: string;
+  scheduler_observation?: { status: string; receipt_count: number | null; process_status: string; logical_row_evidence: string;
     message: string; last_receipt_status?: string; last_finished_at?: string; receipt_namespace?: string };
   business_date?: string;
+  native_plan?: NativePlanReadback;
+  latest_completed_native_plan?: NativePlanReadback | null;
+  latest_completed_native_plan_status?: string;
   publication_id?: string;
   close_products?: { hk100?: HkCloseCacheEvidence };
   timeline_nodes?: TaskTimelineNode[];

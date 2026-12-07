@@ -239,6 +239,24 @@ def test_manager_owner_product_pin_survives_head_and_pointer_rotation(tmp_path):
     assert select_current_owner_manager(index, replay, day, None, latest_run, first_pin) is None
     assert select_current_owner_manager(index, replay, day, None, None, OLD) is None
     assert select_current_owner_manager(index, replay, "20261204", None, None, first_pin) is None
+    index.clock = lambda: datetime(2026, 12, 8, 0, 1, tzinfo=owner.ZONE)
+    # The next-session pointer directory alone must not become today's actual plan.
+    (root / "catalog" / "20261208" / "NEXT_DAY").mkdir(parents=True)
+    from v4_core.api.routes_review import build_review_router
+
+    app.include_router(build_review_router(SimpleNamespace(), index, native=True, same_source_replay=replay))
+    with TestClient(app) as client:
+        explicit = client.get(f"/api/v4/manager-workbench/days/{day}").json()
+        assert explicit["date"] == day and explicit["publication_id"] == intraday_pin
+        assert explicit["data"]["versions"]
+        history = client.get("/api/v4/manager-workbench/history").json()
+        assert history["date"] == day and history["data"]["versions"]
+        exact_history = client.get("/api/v4/manager-workbench/history", params={"date": day}).json()
+        assert exact_history == history
+        current = client.get("/api/v1/runs/date-list", params={"manager_owner": "true"}).json()
+        assert current["default_date"] == day and current["publication_id"] == intraday_pin
+        pinned = client.get("/api/v4/manager-workbench/history", params={"date": day, "publication_id": intraday_pin})
+        assert pinned.status_code == 200 and pinned.json() == history
     catalog = root / "catalog" / day / "PREOPEN" / f"{opening_run}.json"
     corrupt = json.loads(catalog.read_text())
     write(catalog, {**corrupt, "input_sha256": "e" * 64})
@@ -338,3 +356,75 @@ def test_hk_owner_close_never_overwrites_native_status_without_model(app_and_own
     hk = result.json()["market_reviews"]["HK"]
     assert hk["status"] == status and hk["close_summary"] == {"verified": True}
     assert "model_selection_review" not in hk and sources.calls == []
+
+
+def test_native_task_date_scope_separates_today_recent_raw_empty_and_failed_source(tmp_path):
+    from hashlib import sha256
+    import json
+
+    from fastapi import FastAPI
+    from v4_core.api.routes_review import build_review_router
+    from v4_core.composite_manifest import PublicationUnavailable
+    from v4_core.contracts.workflows import SAFE
+    from v4_core.runner.plan import plan_for_date
+    from v4_core.runner.plan_ledger import PlanLedger
+
+    home = tmp_path / "home"
+    logs = home / "logs"
+    manifest = tmp_path / "runtime_source" / "release_manifest.json"
+    manifest.parent.mkdir()
+    manifest.write_text(json.dumps({"schema": "v4.plan_candidate_bundle.v1",
+                                    "track": "r21_isolated_readonly_18874",
+                                    "production_switch": "NO_GO", "RESEARCH_ONLY": True, **SAFE}))
+    release = sha256(manifest.read_bytes()).hexdigest()
+    ledger = PlanLedger(logs / "plan_ledger", origin="NATURAL_ADMITTED_OWNER")
+    today, historic = "2026-12-08", DAY
+    current_clock = datetime(2026, 12, 8, 0, 1, tzinfo=owner.ZONE)
+    historic_event = next(x for x in plan_for_date(historic) if x.key == "fixed:1900:evening")
+    ledger.register(historic, (historic_event,), at=historic_event.scheduled_for)
+    attempt = ledger.claim(historic, historic_event.key, at=historic_event.scheduled_for, release_sha256=release)
+    ledger.complete(historic, historic_event.key, attempt["attempt_id"], at=historic_event.scheduled_for,
+                    status="FAILED", reason="FIXTURE_SOURCE_NOT_AVAILABLE")
+
+    current_event = next(x for x in plan_for_date(today) if x.key == "fixed:1900:evening")
+    ledger.register(today, (current_event,), at=current_clock)
+    head = SimpleNamespace(publication_id=HEAD)
+    def snapshot_records(day, **_):
+        if day not in {historic, today}:
+            raise PublicationUnavailable("NATIVE_COMPOSITE_DATE_UNBOUND")
+        return head, {}
+    native = SimpleNamespace(manifests=SimpleNamespace(claimed=lambda: True, active=lambda: head,
+                                                       resolve=lambda _: head),
+                             snapshot_records=snapshot_records, read_pinned=lambda *_: None)
+    index = SimpleNamespace(data=home / "data", logs=logs, native=native, clock=lambda: current_clock)
+    app = FastAPI()
+    app.state.config = V4Config.from_env(tmp_path / "web", api_port=18874)
+    app.include_router(build_review_router(SimpleNamespace(), index, native=True,
+                                           same_source_replay=SimpleNamespace(root=tmp_path / "owner")))
+    url = "/api/v4/tasks/status"
+    with TestClient(app) as client:
+        pinned = client.get(url, params={"date": historic, "publication_id": HEAD})
+        assert pinned.status_code == 200
+        historical = pinned.json()
+        assert historical["business_date"] == historic and historical["publication_id"] == HEAD
+        assert historical["native_plan"]["execution_date"] == historic
+        assert historical["native_plan"]["recorded_attempt_count"] == 1
+        assert historical["native_plan"]["recorded_attempts"][0]["declared_status"] == "FAILED"
+        assert historical["native_plan"]["ledger_sha256"] == sha256(ledger._path(historic).read_bytes()).hexdigest()
+        assert client.get(url, params={"date": "2026-12-06", "publication_id": HEAD}).status_code == 404
+
+        default = client.get(url).json()
+        assert default["business_date"] == today and default["plan_date_scope"] == "TODAY"
+        assert default["native_plan"]["recorded_attempt_count"] == 0
+        assert default["native_plan"]["recorded_attempts"] == []
+        assert default["latest_completed_native_plan"] == historical["native_plan"]
+        waiting = next(row for row in default["groups"]["logical"] if row["workload_id"] == current_event.key)
+        assert waiting["status"] == "SCHEDULED" and waiting["declared_plan_state"] == "NOT_DUE"
+
+        ledger._path(today).write_text("{")
+        failed = client.get(url).json()
+        assert failed["native_plan"]["status"] == "CANNOT_CONFIRM"
+        assert failed["native_plan"]["recorded_attempt_count"] is None
+        assert failed["scheduler_observation"]["receipt_count"] is None
+        assert failed["latest_completed_native_plan_status"] == "CANNOT_CONFIRM"
+        assert failed["latest_completed_native_plan"] is None

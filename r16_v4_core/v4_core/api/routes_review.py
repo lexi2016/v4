@@ -11,7 +11,11 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 
 from v4_core.read_models.scheduler_registration import SchedulerRegistration
-from v4_core.api.manager_saved import SAVED_SHA, select_archived_manager, select_current_owner_manager
+from v4_core.api.manager_saved import (
+    SAVED_SHA, latest_native_manager_day, select_archived_manager,
+    select_current_owner_manager, select_latest_owner_manager,
+)
+from v4_core.api.native_business_date import owner_now
 from v4_core.api.workflows import latest_materialized_day, manager_envelope, publication_day, stock_symbol, workflow_reads
 from v4_core.runner.a_share_intraday_quote_fallback import read_a_stage_fallback_selection, read_intraday_quote_fallback_receipt
 from v4_core.composite_manifest import PublicationUnavailable
@@ -23,7 +27,9 @@ from v4_core.runner.live_research_owner import owner_read
 from v4_core.read_models.workflows import read_sop, schedule_registrations, snapshot_for_manager_run
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.api.routes_workbench import SIX_SLOT_CONTRACT
-from v4_core.api.plan_status import read_isolated_owner_plan_source, read_plan_status
+from v4_core.api.plan_status import (
+    plan_readback, read_isolated_owner_plan_source, read_latest_completed_plan, read_plan_status,
+)
 from v4_core.storage.db import V4Store, normalize_iso_date
 
 
@@ -197,11 +203,14 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         if manager_phase is not None and not manager_owner and manager_run_id is None:
             raise HTTPException(422, "MANAGER_BOOTSTRAP_PHASE_OUTSIDE_MANAGER_SCOPE")
         if native and (manager_owner or manager_run_id is not None):
-            manager_day = date or shanghai_request_date(publication_index.clock()).strftime("%Y%m%d")
-            if current := select_current_owner_manager(
-                publication_index, same_source_replay, manager_day, manager_phase, manager_run_id or None, publication_id,
-            ):
-                _, _, pin = current
+            current = (select_current_owner_manager(
+                publication_index, same_source_replay, date, manager_phase, manager_run_id or None, publication_id,
+            ) if date is not None else select_latest_owner_manager(
+                publication_index, same_source_replay, manager_phase,
+            ) if publication_id is None else None)
+            if current:
+                saved, _, pin = current
+                manager_day = saved["context"]["target_date"]
                 try:
                     companion = publication_index.native.manifests.active()
                 except (OSError, ValueError):
@@ -274,6 +283,8 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         dates = sorted(evidence_days | days["run"] | days["stage"], reverse=True)
         latest = latest_materialized_day(snapshot, request_day(today))
         default_date = latest.replace("-", "") if latest else max((day for day in evidence_days if day <= today), default="")
+        if manager_owner and not date and publication_id is None:
+            default_date = latest_native_manager_day(snapshot, today) or today
         return {
             "ok": True,
             "dates": dates,
@@ -510,8 +521,9 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         if publication_id is not None and not composite:
             raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
         needs_cross_day_proof = False
+        plan_now = owner_now(publication_index) if native else None
         if composite:
-            target_date = date or shanghai_request_date().isoformat()
+            target_date = date or plan_now.date().isoformat()
             publications = publication_index.native
             try:
                 if publication_id is not None:
@@ -530,7 +542,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         else:
             target_date = date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().isoformat())
             bound = None
-        iso_date = normalize_iso_date(target_date)
+        iso_date = request_day(target_date) if native else normalize_iso_date(target_date)
         if native:
             from v4_core.runner.preopen_board_gate import read_gate
 
@@ -542,14 +554,22 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             preopen = None
         plan = None
         owner_plan = None
+        date_readback = {}
         if native:
             logs = request.app.state.config.logs_dir
             seal = facts.get("release_manifest_sha256")
-            if LiveOwnerView.open(publication_index, same_source_replay, bound, iso_date, publication_id, True):
-                owner_plan = read_isolated_owner_plan_source(publication_index, iso_date)
+            if bound and same_source_replay is not None and iso_date <= plan_now.date().isoformat():
+                owner_plan = read_isolated_owner_plan_source(publication_index)
                 if owner_plan is not None:
                     logs, seal = owner_plan
-            plan = read_plan_status(logs, iso_date, publication_index.native, bound, seal)
+            plan = read_plan_status(logs, iso_date, publication_index.native, bound, seal, asof=plan_now)
+            date_readback = {"plan_date_scope": "EXACT" if date is not None else "TODAY",
+                             "native_plan": plan_readback(plan)}
+            if date is None:
+                recent, status = read_latest_completed_plan(
+                    logs, iso_date, publication_index.native, bound, seal, asof=plan_now, today_plan=plan,
+                )
+                date_readback.update(latest_completed_native_plan=recent, latest_completed_native_plan_status=status)
         if needs_cross_day_proof and not any(
             evidence["role"] == "PREPARED_D1"
             for attempt in plan["task_runs"] if attempt["result_code"] in {"DONE", "PARTIAL"}
@@ -657,6 +677,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             },
             "slots": timeline_nodes,
             "task_runs": runs,
+            **date_readback,
             "preopen_board_gate": preopen,
             "market_evidence": {
                 "A": {"status": "READY" if a_bars else "CANNOT_CONFIRM" if bound else "EMPTY",
@@ -667,8 +688,10 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             "scheduler_observation": {
                 "status": "VERIFIED" if host_verified else "CANNOT_CONFIRM",
                 "mode": "v4_core_single_root_6_slots",
-                "receipt_count": (len(plan["task_runs"]) if owner_plan is not None else plan["recorded_window_count"])
-                if plan_observation else historical_count if native else len(recorded),
+                "receipt_count": (
+                    None if plan["recorded_attempts"] is None
+                    else len(plan["task_runs"]) if owner_plan is not None else plan["recorded_window_count"]
+                ) if plan_observation else historical_count if native else len(recorded),
                 "owner_plan_ledger_event_count": plan["recorded_window_count"] if owner_plan is not None else None,
                 "process_status": identity["process_status"],
                 "logical_row_evidence": plan["status"] if plan_observation else

@@ -8,6 +8,8 @@ import StageSummaryPanel, { type StageSummary } from "../components/review/Stage
 
 type TaskStatusViewProps = {
   date: string;
+  followToday?: boolean;
+  todayDate?: string;
   stageSummary?: StageSummary | null;
   currentStageId?: string | null;
   phaseStatus?: string;
@@ -59,14 +61,14 @@ async function refresh() {
   controller = new AbortController();
   payload.value = null;
   error.value = "";
-  if (!/^\d{8}$/.test(props.date)) {
+  if (!props.followToday && !/^\d{8}$/.test(props.date)) {
     loading.value = false;
     error.value = "任务状态缺少有效交易日。";
     return;
   }
   loading.value = true;
   try {
-    const result = await loadTaskStatus(props.date, controller.signal);
+    const result = await loadTaskStatus(props.followToday ? undefined : props.date, controller.signal);
     if (version === requestVersion) payload.value = result;
   } catch (caught) {
     if (version === requestVersion && !(caught instanceof DOMException && caught.name === "AbortError")) {
@@ -77,7 +79,7 @@ async function refresh() {
   }
 }
 
-watch(() => props.date, refresh, { immediate: true });
+watch(() => props.followToday ? `TODAY:${props.todayDate || props.date}` : props.date, refresh, { immediate: true });
 onBeforeUnmount(() => controller?.abort());
 </script>
 
@@ -85,7 +87,7 @@ onBeforeUnmount(() => controller?.abort());
   <section class="task-status-view" aria-label="任务状态">
     <div class="section-heading">
       <div><span class="eyebrow">RUNTIME GOVERNANCE</span><h2>任务状态</h2></div>
-      <p>{{ date }} · catalog 与同日 receipt</p>
+      <p>{{ followToday ? payload?.business_date || "今日计划" : date }} · catalog 与同日 receipt</p>
     </div>
     <StageSummaryPanel
       :summary="stageSummary"
@@ -105,6 +107,26 @@ onBeforeUnmount(() => controller?.abort());
     <p v-if="loading" class="task-message" role="status">正在读取任务状态。</p>
     <p v-else-if="error" class="task-message task-error" role="alert">{{ error }}</p>
     <template v-else-if="payload">
+      <section v-if="payload.native_plan" class="task-evidence-warning" aria-label="原生计划与最近完成日">
+        <p>{{ followToday ? "今日计划" : "指定日期" }} {{ payload.native_plan.execution_date }} ·
+          尝试 {{ payload.native_plan.recorded_attempt_count ?? "CANNOT_CONFIRM" }}</p>
+        <p v-if="followToday">最近完成日 {{ payload.latest_completed_native_plan?.execution_date
+          ?? (payload.latest_completed_native_plan_status === "NO_COMPLETED_NATIVE_PLAN_FOUND" ? "尚无已完成尝试" : "CANNOT_CONFIRM") }} ·
+          尝试 {{ payload.latest_completed_native_plan?.recorded_attempt_count ?? "待核" }}</p>
+        <details v-for="plan in [payload.native_plan, ...(followToday && payload.latest_completed_native_plan
+          && payload.latest_completed_native_plan.execution_date !== payload.native_plan.execution_date
+          ? [payload.latest_completed_native_plan] : [])]" :key="plan.execution_date">
+          <summary>{{ plan.execution_date }} 原生尝试明细</summary>
+          <p v-if="plan.recorded_attempts === null">CANNOT_CONFIRM · 未读取到可校验的原生计划。</p>
+          <p v-else-if="!plan.recorded_attempts.length">此日期已核验，原生尝试 0 条。</p>
+          <ul v-else>
+            <li v-for="attempt in plan.recorded_attempts" :key="attempt.attempt_id">
+              {{ attempt.event_key }} · {{ attempt.declared_status }} · {{ attempt.execution_mode }} ·
+              {{ attempt.started_at }}{{ attempt.release_scope === "RECORDED_UNATTESTED_RELEASE" ? " · 旧发布记录，未验签" : "" }}
+            </li>
+          </ul>
+        </details>
+      </section>
       <div class="task-counts">
         <article><span>逻辑任务</span><strong>{{ payload.logical_workload_count }}</strong></article>
         <article><span>已配置 owner</span><strong>{{ payload.active_owner_count }}</strong></article>
@@ -114,7 +136,8 @@ onBeforeUnmount(() => controller?.abort());
       </div>
       <section class="task-evidence-warning" aria-label="实际调度证据">
         <strong>{{ payload.scheduler_observation?.status || "CANNOT_CONFIRM" }}</strong>
-        <p>同日回执：{{ payload.scheduler_observation?.receipt_count ?? "未核验" }} · 当前进程存活：{{ payload.scheduler_observation?.process_status || "CANNOT_CONFIRM" }}</p>
+        <p>同日回执：{{ payload.native_plan && payload.native_plan.recorded_attempt_count === null
+          ? "CANNOT_CONFIRM" : payload.scheduler_observation?.receipt_count ?? "未核验" }} · 当前进程存活：{{ payload.scheduler_observation?.process_status || "CANNOT_CONFIRM" }}</p>
         <p>{{ payload.scheduler_observation?.message || "仅有配置/声明，不构成部署或进程运行证明。" }}</p>
         <p>任务行证据：{{ payload.scheduler_observation?.logical_row_evidence || "DECLARED_ONLY" }} · {{ payload.scheduler_observation?.receipt_namespace || "缺回执根" }}</p>
       </section>

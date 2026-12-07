@@ -14,10 +14,12 @@ from fastapi import APIRouter, Body, HTTPException, Query
 from starlette.responses import JSONResponse, Response
 
 from v4_core.api.manager_saved import (
-    archived_manager_response, select_archived_manager, select_current_owner_manager,
+    archived_manager_response, latest_native_manager_day, select_archived_manager,
+    select_current_owner_manager, select_latest_owner_manager,
 )
 from v4_core.api.mapping_catalog import native_mapping_catalog
 from v4_core.api.wechat_stage_a import STAGE_A_SLOT, open_stage_a_archive
+from v4_core.api.native_business_date import owner_now
 from v4_core.api.workflows import manager_envelope, stock_symbol, workflow_reads
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.composite_manifest import PublicationUnavailable
@@ -695,6 +697,16 @@ def build_research_router(
                 saved = select_archived_manager(publication_index, day, None, None, publication_id)
                 if saved is not None:
                     return archived_manager_response(saved, history=True)
+            else:
+                if current := select_latest_owner_manager(publication_index, same_source_replay):
+                    saved, versions, pin = current
+                    return archived_manager_response(saved, history=True, owner_versions=versions, current_pin=pin)
+                if publication_index.native.manifests.claimed():
+                    try:
+                        head = publication_index.native.manifests.active()
+                    except PublicationUnavailable:
+                        head = None
+                    date = latest_native_manager_day(head, owner_now(publication_index).strftime("%Y%m%d"))
             item = workflow_reads(publication_index, date, publication_id).manager()
             versions = [
                 {**version, "origin": "NEW", "target_date": item["date"], "recorded_at": version["observed_at"]}

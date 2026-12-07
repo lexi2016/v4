@@ -60,6 +60,21 @@ describe("TaskStatusView", () => {
     expect(screen.queryByText("正在读取任务状态")).toBeNull();
   });
 
+  it("keeps automatic today's plan separate from previous execution evidence", async () => {
+    const fetcher = vi.fn(async () => ({ ok: true, json: async () => ({
+      ...fixture, business_date: "2026-12-08",
+      native_plan: { execution_date: "2026-12-08", recorded_attempt_count: 0, recorded_attempts: [] },
+      latest_completed_native_plan: { execution_date: "2026-12-07", recorded_attempt_count: 1,
+        recorded_attempts: [{ attempt_id: "old-attempt", event_key: "old-owner-event", declared_status: "PARTIAL",
+          execution_mode: "NATURAL", started_at: "2026-12-07T19:00:00+08:00", release_scope: "SAME_OWNER_RELEASE" }] },
+    }) }));
+    vi.stubGlobal("fetch", fetcher);
+    render(TaskStatusView, { props: { date: "20261207", followToday: true } });
+    expect(await screen.findByText(/今日计划 2026-12-08 · 尝试 0/)).toBeTruthy();
+    expect(screen.getByText(/最近完成日 2026-12-07 · 尝试 1/)).toBeTruthy();
+    expect(fetcher).toHaveBeenCalledWith("/api/v4/tasks/status", expect.anything());
+  });
+
   it("ends loading and shows a visible error on request failure", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false })));
 
