@@ -15,7 +15,10 @@ from tempfile import NamedTemporaryFile
 
 from .v5_event_calendar import BJT, FIXED_FLAGS, calendar_items, is_sealed, receipt_bound, source_link, visible_time
 
-PRICE_FIELDS = ("ret_20d", "dist_ma60_pct", "close_vs_ma20", "turnover_5d", "mv_yi")
+from .v5_xiaoniu_observation import direct_observations
+
+POSITION_FIELDS = ("ret_20d", "dist_ma60_pct")
+PRICE_FIELDS = (*POSITION_FIELDS, "close_vs_ma20", "turnover_5d", "mv_yi")
 HARD_TYPES = frozenset({
     "MAJOR_CONTRACT", "RESTRUCTURING_APPROVAL", "MAJOR_RESTRUCTURING_APPROVAL",
     "RESTRUCTURE_APPROVAL", "REORG_APPROVED", "RESUMPTION", "TRADING_RESUMPTION", "CLINICAL_MILESTONE",
@@ -47,6 +50,7 @@ CSV_FIELDS = (
     "record_type", "target_date", "research_as_of_bjt", "ts_code", "name", "label", "status",
     "position_pool", "topic_pool", *PRICE_FIELDS, "quote_asof", "quote_basis", "quote_source_locator", "quote_source_sha256",
     "reason", "event_ids", "event_start_date", "directions", "beneficiaries", "eligible_beneficiaries",
+    "position_status", "quote_fallback_reason", "mention_count", "topic_ids",
     "observed_pct", "source_urls", "visible_times_bjt", "source_locators", "source_sha256s", *FIXED_FLAGS,
 )
 
@@ -102,6 +106,10 @@ def price_projection(row, quote_date, authority):
     return {**fields, **metadata}, status
 
 
+def position_ready(position):
+    return all(finite_number(position.get(field)) is not None for field in POSITION_FIELDS)
+
+
 def summarize(evidence):
     return [f"{type_of(x)} {x.get('summary') or ''}".strip() for x in evidence]
 
@@ -144,22 +152,23 @@ def classify(candidate, position, quote_status, hard_items, risks, opening_windo
     ret, distance = position.get("ret_20d"), position.get("dist_ma60_pct")
     quality_risk = [x for x in hard if str(x.get("acquisition_quality", "")).upper() in {"LOSS", "HIGH_PREMIUM"}]
     quality_risk += [x for x in risks if type_of(x) in ACQUISITION_BAD]
-    position_high = [name for name, field in (("ret_20d", ret), ("dist_ma60_pct", distance)) if field is not None and field >= 25]
+    ready = quote_status in {"COMPLETE_V4_PROJECTION", "PARTIAL_V4_PROJECTION"} and position_ready(position)
+    position_high = [name for name in POSITION_FIELDS if ready and position[name] >= 25]
     if hard and (position_high or quality_risk):
         return "REALIZATION_WARNING", summarize(hard) + [f"{x} >= 25%" for x in position_high] + summarize(quality_risk)
     if ambiguous_risk or rejected or candidate.get("risk_coverage") != "COMPLETE":
         return "CANNOT_CONFIRM", ["风险来源、可见时间或事件字段待核"] + summarize(hard + reduction)
     if reduction:
-        if candidate.get("topic_pool") is True and ret is not None and ret < 25:
+        if candidate.get("topic_pool") is True and ready and max(ret, distance) < 25:
             return "YELLOW_REDUCTION", summarize(reduction)
-        return "WATCH" if ret is not None else "CANNOT_CONFIRM", summarize(reduction) + ["题材池位置未通过黄牌条件"]
+        return "WATCH" if ready else "CANNOT_CONFIRM", summarize(reduction) + ["题材池位置未通过黄牌条件"]
     if hard:
-        if quote_status != "COMPLETE_V4_PROJECTION":
-            return "CANNOT_CONFIRM", summarize(hard) + [quote_status]
+        if not ready:
+            return "CANNOT_CONFIRM", summarize(hard) + [quote_status, "缺少 ret_20d 或 dist_ma60_pct"]
         if any(x.get("is_acquisition") is True and str(x.get("acquisition_quality", "")).upper() != "CLEAR" for x in hard):
             return "CANNOT_CONFIRM", summarize(hard) + ["收购标的损益或溢价未核实"]
         return "IGNITION_SIGNAL", summarize(hard)
-    return "WATCH" if quote_status == "COMPLETE_V4_PROJECTION" else "CANNOT_CONFIRM", ["一手硬催化待核"]
+    return "WATCH" if ready else "CANNOT_CONFIRM", ["一手硬催化待核"]
 
 
 def evidence_fields(rows):
@@ -185,13 +194,17 @@ def build_card(payload):
         raise ValueError("sealed date is out of scope")
     if not quote_date < target or quote_date > as_of.date():
         raise ValueError("quote date must precede target and be available at research as-of")
+    fallback_reason = payload.get("quote_fallback_reason", "")
+    if not isinstance(fallback_reason, str):
+        raise ValueError("invalid quote fallback reason")
     trading_days = payload.get("trading_days") or []
     if trading_days:
         calendar = [date.fromisoformat(x) for x in trading_days]
         if any(is_sealed(day) for day in calendar):
             raise ValueError("sealed calendar rows are out of scope")
         eligible = [day for day in calendar if day < target]
-        if target not in calendar or not eligible or max(eligible) != quote_date:
+        if (target not in calendar or quote_date not in eligible
+                or (max(eligible) != quote_date and not fallback_reason.strip())):
             raise ValueError("target/quote date conflict with admitted exchange calendar")
     limit = min(as_of, datetime.combine(target, time(9, 15), BJT) - timedelta(microseconds=1))
     events = calendar_items(payload.get("events", []), target, limit,
@@ -214,7 +227,7 @@ def build_card(payload):
         label, reasons = classify(candidate, projected, quote_status, hard, risks, opening, rejected_hard + rejected_risk)
         low_preview = [x for x in relevant if x["window"] == "ADVANCE_WATCH_WINDOW"] if (
             projected.get("ret_20d") is not None and projected["ret_20d"] < 15
-            and quote_status == "COMPLETE_V4_PROJECTION" and label in {"WATCH", "IGNITION_SIGNAL"}
+            and position_ready(projected) and label in {"WATCH", "IGNITION_SIGNAL"}
         ) else []
         if label == "WATCH" and low_preview:
             label = "ADVANCE_WATCH_WINDOW"
@@ -226,6 +239,7 @@ def build_card(payload):
             "record_type": "SECURITY", "ts_code": code, "name": candidate.get("name", ""),
             "position_pool": candidate.get("position_pool"), "topic_pool": candidate.get("topic_pool"),
             **projected, "label": label, "status": quote_status, "reason": reasons,
+            "position_status": "READY" if position_ready(projected) else "MISSING_OR_UNVERIFIED",
             "event_ids": [x["event_id"] for x in relevant], **evidence_fields(hard + risks + opening + low_preview),
         }
         stock_rows.append(row)
@@ -252,8 +266,31 @@ def build_card(payload):
                 "reason": raw_reasons, "observed_pct": finite_number(row.get("pct")) if bound else None,
                 **(evidence_fields([row]) if bound else {}),
             })
-    metadata = {"target_date": target.isoformat(), "research_as_of_bjt": as_of.isoformat(), **FIXED_FLAGS}
-    return [{**metadata, **row} for row in stock_rows + calendar_rows + diagnostic_rows]
+    observation_rows = []
+    if payload.get("xiaoniu_topics"):
+        for code, name, mentions in direct_observations(
+            payload["xiaoniu_topics"], payload.get("xiaoniu_security_master", []), limit
+        ):
+            projected, quote_status = price_projection(quotes.get(code), quote_date.isoformat(), payload.get("quote_authority"))
+            observation_rows.append({
+                "record_type": "XIAONIU_DIRECT_WATCH", "ts_code": code, "name": name,
+                "label": "SELLSIDE_LOCATOR_ONLY", "status": quote_status,
+                "position_status": "READY" if position_ready(projected) else "MISSING_OR_UNVERIFIED",
+                "mention_count": len(mentions), "topic_ids": [x["topic_id"] for x in mentions],
+                "reason": ["小牛组内明确点名，仅供检索定位。来源类型未逐条核实"],
+                **projected, **evidence_fields(mentions),
+            })
+    observation_rows.sort(key=lambda r: (
+        -r["mention_count"],
+        r["position_status"] != "READY",
+        max(r["ret_20d"], r["dist_ma60_pct"]) if r["position_status"] == "READY" else 0,
+        r["ts_code"],
+    ))
+    metadata = {
+        "target_date": target.isoformat(), "research_as_of_bjt": as_of.isoformat(),
+        "quote_fallback_reason": fallback_reason, **FIXED_FLAGS,
+    }
+    return [{**metadata, **row} for row in stock_rows + calendar_rows + diagnostic_rows + observation_rows]
 
 
 def clean_csv_value(value):
@@ -279,9 +316,13 @@ def markdown(card, payload):
     stale = quote_status["STALE_OR_UNVERIFIED_V4_PROJECTION"]
     missing = quote_status["MISSING_V4_PROJECTION"]
     market_line = f"目标行情日期 {payload['quote_date']}。V4 同日权威投影完整 {complete} 股、部分 {partial} 股、过期或未核 {stale} 股、缺失 {missing} 股。"
+    ready = sum(r.get("position_status") == "READY" for r in stock_rows)
+    market_line += f"位置字段齐全 {ready} 股。"
+    if payload.get("quote_fallback_reason"):
+        market_line += f" 暂用 {payload['quote_date']} 日线。{md_text(payload['quote_fallback_reason'])}"
     if not (complete or partial):
         market_line += "未取得同日权威行情。"
-    lines = [f"# V5-121 {target} 盘前研究作战表", "", f"研究截止 {as_of}。{market_line}", "",
+    lines = [f"# {md_text(payload.get('card_version') or 'V5-121')} {target} 盘前研究作战表", "", f"研究截止 {as_of}。{market_line}", "",
              "`RESEARCH_ONLY=true / FIT=0 / orders_sent=false / production_allowed=false / buy_gate_updated=false`", ""]
     counts = Counter(row["label"] for row in stock_rows)
     lines += [f"候选 {len(stock_rows)} 只。" + "；".join(f"{label} {counts.get(key, 0)}" for key, label in SECTIONS.items()), ""]
@@ -298,13 +339,18 @@ def markdown(card, payload):
             lines.append(f"- {row['ts_code']} {md_text(row['name'])}。{reasons} {links}".rstrip())
         if rows:
             lines.append("")
-    for record_type, title in (("CALENDAR_EVENT", "产业大会与政策日历"), ("COMMODITY", "隔夜商品"), ("L4", "L4 小牛共振"), ("SPECIAL_CHECK", "专项排查")):
+    for record_type, title in (("CALENDAR_EVENT", "产业大会与政策日历"), ("COMMODITY", "隔夜商品"), ("L4", "L4 小牛共振"), ("XIAONIU_DIRECT_WATCH", "小牛直接点名观察栏"), ("SPECIAL_CHECK", "专项排查")):
         lines += [f"## {title}", ""]
         rows = [row for row in card if row["record_type"] == record_type]
         if not rows:
             lines += ["待核，当前输入未提供可列示资料。", ""]
         for row in rows:
             parts = [row.get("event_start_date"), row.get("ts_code"), row["name"], SECTIONS.get(row["label"], row["label"]), *(row.get("reason") or [])]
+            if record_type == "XIAONIU_DIRECT_WATCH":
+                parts.append(f"点名 {row['mention_count']} 篇")
+                for field in POSITION_FIELDS:
+                    value = row.get(field)
+                    parts.append(f"{field} {value:+.2f}%" if value is not None else f"{field} 待核")
             if row.get("directions"):
                 parts.append("受益方向 " + "、".join(row["directions"]))
             if row.get("eligible_beneficiaries"):
