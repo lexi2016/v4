@@ -7,6 +7,7 @@ import importlib
 import json
 import os
 import sys
+from collections.abc import Callable
 from functools import wraps
 from hashlib import sha256
 from pathlib import Path
@@ -25,6 +26,7 @@ GENERATION = "aa6bbfe698847ed17bce8cc2396f879cbce49fa9a483268dce74f25bb33e58f7"
 REVISION = "00f39957201813109be0988b1a029da63e6e619d9768bba02180f6bde7889412"
 INPUT_SHA256 = "4e2009341fee913bf9c2e946a18a800729fd34a89edc630c9d3fa07a3869b590"
 PRODUCT_SHA256 = "fc6079a0af205984d3a0f1b8ad1aef545a4b9728c993b897856c9fd250fc5b5f"
+LEGACY_OWNER_GENERATION = "7a20cf5e2065fdb16c44275017a1d3b7a07850a52fe7d25b6d6d79a36a8b9c79"
 _ROUTE_PREFIX = "/api/v4/research/workbench"
 _WORKBENCH_DAY = "/days/{source_date}"
 _NATIVE_DAY_ROUTES = frozenset({
@@ -80,7 +82,9 @@ def _load_native_package(path: Path) -> None:
         raise ValueError("WORKBENCH_NATIVE_READER_RELEASE_CONFLICT")
 
 
-def create_exact_workbench_router(release_path: Path, release_sha256: str) -> APIRouter:
+def create_exact_workbench_router(
+    release_path: Path, release_sha256: str, *, read_history: Callable[[], dict] | None = None,
+) -> APIRouter:
     release = _read_release(release_path, release_sha256)
     _load_native_package(release_path.parent)
     from v4_core.api.routes_sse import CompositeEventFeed, EventBus
@@ -93,7 +97,8 @@ def create_exact_workbench_router(release_path: Path, release_sha256: str) -> AP
     inputs = release["inputs"]
     root = Path(inputs["publication_root"])
     index = PublicationIndex(root, root.parent / "logs")
-    owner = WorkbenchOwnerEvidence(inputs["workbench_owner_evidence"],
+    owner_evidence = inputs["workbench_owner_evidence"]
+    owner = WorkbenchOwnerEvidence(owner_evidence,
                                    release_path.parent / release["private_state_root"])
     feed = CompositeEventFeed(index.native)
 
@@ -154,6 +159,40 @@ def create_exact_workbench_router(release_path: Path, release_sha256: str) -> AP
             router.add_api_route(path, endpoint, methods=["GET"],
                                  response_class=route.response_class)
 
+    if read_history is not None:
+        owner_manifest = owner_evidence["days"][SOURCE_DATE]["numeric_manifest"]
+
+        def history():
+            result = read_history()
+            days = []
+            exact_gap = None
+            for entry in result["days"]:
+                if (entry["source_date"] == SOURCE_DATE and entry["observation_date"] == OBSERVATION_DATE
+                        and entry.get("revision") == LEGACY_OWNER_GENERATION
+                        and entry.get("numeric_manifest") == owner_manifest):
+                    try:
+                        binding = exact_identity()
+                    except HTTPException as error:
+                        if error.status_code != 409 or error.detail != "WORKBENCH_NATIVE_EXACT_BINDING_UNAVAILABLE":
+                            raise
+                        exact_gap = f"{SOURCE_DATE}:{error.detail}"
+                        continue
+                    identity = day_identity(binding.record)
+                    entry = {
+                        **entry,
+                        "revision": identity["generation"],
+                        "numeric_manifest": identity["numeric_manifest"],
+                        "legacy_owner_revision": entry["revision"],
+                        "legacy_owner_numeric_manifest": entry["numeric_manifest"],
+                    }
+                days.append(entry)
+            if exact_gap:
+                return {**result, "days": days,
+                        "cannot_confirm": [*(result.get("cannot_confirm") or []), exact_gap]}
+            return {**result, "days": days}
+
+        router.add_api_route("/history", history, methods=["GET"], route_class_override=APIRoute)
+
     @router.get(_WORKBENCH_DAY + "/events")
     def events(request: Request, source_date: str, once: bool = False):
         exact_identity()
@@ -175,11 +214,11 @@ def create_exact_workbench_router(release_path: Path, release_sha256: str) -> AP
     return router
 
 
-def configured_exact_workbench_router() -> APIRouter | None:
+def configured_exact_workbench_router(*, read_history: Callable[[], dict] | None = None) -> APIRouter | None:
     path = os.environ.get("V4_8873_REPAIR_NATIVE_RELEASE")
     digest = os.environ.get("V4_8873_REPAIR_NATIVE_RELEASE_SHA256")
     if not (path or digest):
         return None
     if not (path and digest):
         raise ValueError("WORKBENCH_NATIVE_READ_RELEASE_INCOMPLETE")
-    return create_exact_workbench_router(Path(path), digest)
+    return create_exact_workbench_router(Path(path), digest, read_history=read_history)
