@@ -119,8 +119,11 @@ const defaultTradingDate = computed(() => {
   ]);
 });
 const defaultResearchDate = computed(() => usesPublishedDates.value ? defaultTradingDate.value : todayDate.value);
+const ownerLiveToday = computed(() => window.location.port === "18874" &&
+  usesPublishedDates.value && !fixedDate.value && selectedDate.value === todayDate.value,
+);
 const researchDefaultLatest = computed(() =>
-  usesPublishedDates.value && !fixedDate.value && Boolean(viewPublicationId.value) &&
+  !ownerLiveToday.value && usesPublishedDates.value && !fixedDate.value && Boolean(viewPublicationId.value) &&
   !(dateData.value.research_dates ?? []).includes(defaultResearchDate.value),
 );
 const dateOptions = computed(() =>
@@ -612,6 +615,7 @@ async function loadStageTimeline(
       stageDefinitions.map((stage) => stage.id),
       controller.signal,
       pin,
+      ownerLiveToday.value,
     );
     if (version === stageTimelineRequestVersion && date === selectedDate.value && pin === viewPublicationId.value) {
       const next: Record<string, StageTimelineSnapshot> = { ...initialSnapshots };
@@ -711,7 +715,7 @@ async function loadStage(stage = selectedStage.value, preserveRunStatus = false,
   stageWorkbench.value = null;
   setStageTimelineSnapshot(stage, { date: requestedDate, loading: true });
   try {
-    const payload = await loadStageSnapshot(requestedDate, stage, controller.signal, pin);
+    const payload = await loadStageSnapshot(requestedDate, stage, controller.signal, pin, ownerLiveToday.value);
     if (version === stageRequestVersion && requestedDate === selectedDate.value && pin === viewPublicationId.value) {
       stageWorkbench.value = payload;
       setStageTimelineSnapshot(stage, { date: requestedDate, loading: false, payload });
@@ -1118,6 +1122,7 @@ onBeforeUnmount(() => {
     selectedDate,
     viewPublicationId,
     researchDefaultLatest,
+    ownerLiveToday,
     goToday,
     selectDate,
     todayDate,

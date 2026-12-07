@@ -21,7 +21,7 @@ import ResearchContextPane from "../components/research/ResearchContextPane.vue"
 import ResearchAppendix from "../components/research/ResearchAppendix.vue";
 import "../styles/v3-research-lane.css";
 
-const props = defineProps<{ archiveDate: string; publicationId?: string | null; followLatest?: boolean }>();
+const props = defineProps<{ archiveDate: string; publicationId?: string | null; followLatest?: boolean; ownerLive?: boolean }>();
 const pin = computed(() => props.publicationId);
 provide(researchPublicationKey, pin);
 
@@ -42,7 +42,7 @@ const repairSopLoading = ref(false);
 const repairSopError = ref("");
 const repairSopResult = ref<SingleStockRepairSopResult | null>(null);
 
-watch([() => props.archiveDate, pin, () => props.followLatest], () => {
+watch([() => props.archiveDate, pin, () => props.followLatest, () => props.ownerLive], () => {
   if (props.followLatest) loadLatest();
   else loadExact();
 }, { immediate: true });
@@ -137,7 +137,7 @@ async function loadLane(expectedDate?: string) {
   error.value = "";
   payload.value = null;
   try {
-    const result = await Promise.race([loadResearchLaneForView(expectedDate, pin.value, request.signal), deadline]);
+    const result = await Promise.race([loadResearchLaneForView(expectedDate, pin.value, request.signal, props.ownerLive), deadline]);
     validateResearchDate(result, expectedDate);
     if (version === requestVersion) payload.value = result;
   } catch (reason) {

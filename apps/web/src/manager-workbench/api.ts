@@ -284,6 +284,25 @@ async function request<T>(
   }
   return envelope as Envelope<T>;
 }
+function managerViewPins(catalog: Parameters<typeof publicationPin>[0] & {
+  native_companion_publication_id?: unknown;
+}) {
+  const pin = publicationPin(catalog);
+  const nativePin = catalog.source_scope === "VERIFIED_CURRENT_OWNER_MANAGER"
+    ? publicationPin({ publication_id: catalog.native_companion_publication_id,
+      source_scope: "COMMITTED_PUBLICATION_REFERENCES" })
+    : pin;
+  return { pin, nativePin };
+}
+
+function managerCatalogTransport(transport: FetchLike, phase: Phase | "", defaultView = false): FetchLike {
+  const params = new URLSearchParams();
+  if (defaultView) params.set("manager_owner", "true");
+  if (phase) params.set("manager_phase", phase);
+  if (!params.size) return transport;
+  return (path, options) => transport(`${path}${String(path).includes("?") ? "&" : "?"}${params}`, options);
+}
+
 export function createWorkbenchApi(transport: FetchLike = fetch) {
   async function readPinned<T>(path: string, signal: AbortSignal | undefined, pin: PublicationPin) {
     const result = await request<T>(transport, pinnedUrl(path, pin), { signal });
@@ -291,20 +310,20 @@ export function createWorkbenchApi(transport: FetchLike = fetch) {
     return result;
   }
   return {
-    async getDefaultDate(signal?: AbortSignal) {
-      const catalog = await loadPublicationCatalog(transport, signal);
+    async getDefaultDate(signal?: AbortSignal, phase: Phase | "" = "") {
+      const catalog = await loadPublicationCatalog(managerCatalogTransport(transport, phase, true), signal);
       const date = catalog.default_date;
       if (typeof date !== "string" || !isValidDate(date)) {
         throw new ApiError("数据发布目录没有已确认的默认交易日", 422);
       }
-      const pin = publicationPin(catalog);
-      if (pin === null) throw new ApiError("默认交易日的发布版本不可确认", 422);
-      return { date, pin };
+      const pins = managerViewPins(catalog);
+      if (pins.pin === null) throw new ApiError("默认交易日的发布版本不可确认", 422);
+      return { date, ...pins };
     },
-    async getPublicationPin(date: string, runId: string, signal?: AbortSignal) {
+    async getViewPins(date: string, runId: string, signal?: AbortSignal, phase: Phase | "" = "") {
       exactDate(date);
       if (runId) assertRunId(runId);
-      return publicationPin(await loadPublicationCatalog(transport, signal, { date, runId }));
+      return managerViewPins(await loadPublicationCatalog(managerCatalogTransport(transport, phase), signal, { date, runId }));
     },
     async getRecommendations(query: DayQuery, signal?: AbortSignal, pin?: PublicationPin) {
       exactDate(query.date);

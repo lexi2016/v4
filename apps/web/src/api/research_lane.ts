@@ -231,6 +231,7 @@ export type ResearchLaneErrorKind =
 export type ResearchLaneRequestOptions = Readonly<{
   signal?: AbortSignal;
   publicationId?: string | null;
+  ownerLive?: boolean;
 }>;
 
 export class ResearchLaneRequestError extends Error {
@@ -1007,6 +1008,7 @@ async function requestJson(
 ): Promise<unknown> {
   const pin = options?.publicationId;
   if (pin === null) throw new ResearchLaneRequestError("INVALID_RESPONSE", "数据发布版本 CANNOT_CONFIRM");
+  if (options?.ownerLive) url += url.includes("?") ? "&owner_live=true" : "?owner_live=true";
   if (pin !== undefined) url += `${url.includes("?") ? "&" : "?"}publication_id=${encodeURIComponent(pin)}`;
   let response: Response;
   try {
@@ -1094,12 +1096,13 @@ export function loadResearchLaneForView(
   researchDate: string | undefined,
   publicationId: string | null | undefined,
   signal: AbortSignal,
+  ownerLive = false,
 ): Promise<ResearchLane> {
   if (publicationId === undefined) {
     const query = researchDate ? `?research_date=${encodeURIComponent(researchDate)}` : "";
     return loadLegacy(`/api/v4/research/lane${query}`, signal);
   }
-  const options = { publicationId, signal };
+  const options = { publicationId, signal, ownerLive };
   return researchDate ? loadResearchLane(researchDate, options) : loadResearchLaneLatest(options);
 }
 

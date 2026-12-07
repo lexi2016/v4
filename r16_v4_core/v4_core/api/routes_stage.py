@@ -19,6 +19,8 @@ from v4_core.contracts.http_v1 import InvalidStageEnvelope, stage_timeline_summa
 from v4_core.contracts.workflows import SAFE, STAGE_CLOCKS, shanghai_request_date
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.publication_index import SLICE_STAGE
+from v4_core.read_models.live_owner_view import LiveOwnerView
+from v4_core.runner.a_share_intraday_quote_fallback import read_intraday_quote_fallback_receipt
 from v4_core.runner.cache_lanes import STAGE7_ID, read_stage7
 from v4_core.runner.evidence import EvidenceError
 from v4_core.runner.schedule import MAIN_STAGES
@@ -515,6 +517,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
         backfill_run_id: str | None = Query(default=None),
         source_date: str | None = Query(default=None),
         publication_id: str | None = Query(default=None),
+        owner_live: bool = False,
     ):
         composite = native and publication_index.native.manifests.claimed()
         snapshot = None
@@ -539,10 +542,14 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
                 if (not record or record["execution_mode"] != "BACKFILL"
                         or backfill_run_id not in {record["run_id"], record["publication_id"]}):
                     raise HTTPException(404, "PUBLICATION_STAGE_BACKFILL_UNAVAILABLE")
-            result = reads.stage(stage, market.upper() if market else None, limit,
+            market = market.upper() if market else None
+            result = reads.stage(stage, market, limit,
                                  same_source_replay=same_source_replay if backfill_run_id is None else None)
             if backfill_run_id is not None:
                 result["backfill_run_id"] = backfill_run_id
+            elif owner_view := LiveOwnerView.open(publication_index, same_source_replay, reads.snapshot,
+                                                  reads.day, publication_id, owner_live):
+                result = owner_view.stage(reads, result, market, limit)
             return result
         if stage == SLICE_STAGE and not backfill_run_id and (
             source_date is None or request_day(source_date) == request_day(target_date)
@@ -579,6 +586,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
         date: str | None = Query(default=None),
         stages: str | None = Query(default=None),
         publication_id: str | None = None,
+        owner_live: bool = False,
     ):
         composite = native and publication_index.native.manifests.claimed()
         target_date = date
@@ -602,7 +610,9 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
         if reads and publication_id is not None and any(stage != SLICE_STAGE for stage in stage_list):
             raise HTTPException(412, "STAGE_BATCH_PIN_DOES_NOT_COVER_REQUESTED_STAGES")
         replay_bound = bool(workflow and workflow.snapshot and same_source_replay is not None)
-        results, summaries, projected = [], {}, {}
+        owner_view = LiveOwnerView.open(publication_index, same_source_replay, workflow.snapshot,
+                                        workflow.day, publication_id, owner_live) if replay_bound else None
+        results, summaries, projected, owner_generations = [], {}, {}, {}
         for stage_id in stage_list:
             if replay_bound and stage_id in projected:
                 results.append(projected[stage_id])
@@ -611,6 +621,8 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
             try:
                 if workflow and stage_id in STAGE_CLOCKS:
                     payload = workflow.stage(stage_id, same_source_replay=same_source_replay)
+                    if owner_view is not None:
+                        payload = owner_view.stage(workflow, payload, None, 50)
                 elif reads and stage_id == SLICE_STAGE:
                     payload = reads.stage(None, 50)
                 else:
@@ -637,6 +649,9 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
             if not bound:
                 # The legacy timeline never projected display-only execution metadata.
                 summary.pop("execution_evidence", None)
+            if generation := payload.get("owner_live_generation"):
+                summary["owner_live_generation"] = generation
+                owner_generations[stage_id] = generation
             summaries[stage_id] = summary
             item = {"date": target_date, "trade_date": target_date, "stage": stage_id, "payload": payload}
             if replay_bound and stage_id in STAGE_CLOCKS:
@@ -657,6 +672,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
             "stage_ids": stage_list,
             **({"publication_id": workflow.metadata["publication_id"]} if workflow and workflow.snapshot else {}),
             "stages": summaries,
+            **(owner_view.metadata(stage_generations=owner_generations) if owner_generations else {}),
             "items": results,
             "status": status,
             "execution_verified": False,
@@ -873,5 +889,28 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
                 "generated_at": None, "cutoff_at": None,
                 "core": [], "conditional": [], "KEEP": [], "ADD": [], "REMOVE": [], "qualification_refs": [],
                 "safety": {"RESEARCH_ONLY": True, "WATCH_ONLY": True, **SAFE}}
+
+    @router.get("/workbench/intraday-quote-fallback")
+    def get_intraday_quote_fallback(date: str | None = Query(default=None)):
+        day = request_day(date) if date is not None else shanghai_request_date(publication_index.clock()).isoformat() if publication_index is not None else shanghai_request_date().isoformat()
+        native_data = (
+            getattr(publication_index, "data", None)
+            or getattr(getattr(publication_index, "native", None), "root", None)
+            or getattr(getattr(publication_index, "native", None), "data", None)
+        )
+        if native and native_data is not None:
+            receipt = read_intraday_quote_fallback_receipt(native_data, day)
+            if receipt is not None:
+                return receipt
+        return {
+            "schema_version": "v4.a_share_intraday_quote_fallback.v1",
+            "trade_date": day,
+            "status": "CANNOT_CONFIRM",
+            "fetched_count": 0,
+            "futu_history_calls": 0,
+            "cannot_confirm": ["A_SHARE_INTRADAY_FALLBACK_RECEIPT_UNAVAILABLE"],
+            "RESEARCH_ONLY": True,
+            **SAFE,
+        }
 
     return router

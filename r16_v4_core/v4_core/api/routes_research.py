@@ -13,7 +13,9 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Body, HTTPException, Query
 from starlette.responses import JSONResponse, Response
 
-from v4_core.api.manager_saved import archived_manager_response, select_archived_manager
+from v4_core.api.manager_saved import (
+    archived_manager_response, select_archived_manager, select_current_owner_manager,
+)
 from v4_core.api.mapping_catalog import native_mapping_catalog
 from v4_core.api.wechat_stage_a import STAGE_A_SLOT, open_stage_a_archive
 from v4_core.api.workflows import manager_envelope, stock_symbol, workflow_reads
@@ -28,7 +30,9 @@ from v4_core.contracts.session_calendar import US_CALENDAR_URL, US_ZONE
 from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, shanghai_request_date, timestamp
 from v4_core.decoupled.wechat_archive import ArchiveError
 from v4_core.strategies.manager_us.common import membership
+from v4_core.read_models.live_owner_view import LiveOwnerView
 from v4_core.read_models.research_projections import CARD_LIMIT, machine_cards_v1, string_list, unavailable_stock_clues_v1
+from v4_core.runner.pdf_partial_enqueue import read_pdf_partial_enqueue_summary
 from v4_core.runner.state import json_bytes
 from v4_core.storage.db import V4Store, normalize_compact_date, normalize_iso_date, normalize_symbol
 
@@ -333,10 +337,21 @@ def build_research_router(
                 "items": [], "count": None, "cannot_confirm": [reason],
                 "RESEARCH_ONLY": True, "write_policy": "read_only", **_NO_SIDE_EFFECTS, **view}
 
-    def native_research_lane(reads, endpoint_mode):
+    def native_research_lane(reads, endpoint_mode, *, owner_view=None, owner_inputs=None):
         payload = reads.research(endpoint_mode, same_source_replay=same_source_replay)
+        if owner_view is not None:
+            payload = owner_view.research(reads, payload, endpoint_mode, inputs=owner_inputs)
         if same_source_replay is not None and endpoint_mode == "LATEST":
             payload = {**payload, "selected_date": reads.compact, "source_date": payload["research_date"]}
+        native_data = (
+            getattr(publication_index, "data", None)
+            or getattr(getattr(publication_index, "native", None), "root", None)
+            or getattr(getattr(publication_index, "native", None), "data", None)
+        )
+        if native and native_data is not None:
+            pdf_summary = read_pdf_partial_enqueue_summary(native_data, reads.day)
+            if pdf_summary is not None:
+                payload = {**payload, "pdf_partial_enqueue": pdf_summary}
         try:
             response = JSONResponse(payload)
         except TypeError:
@@ -366,6 +381,28 @@ def build_research_router(
             value = {**value, "query": {**value["query"], "date": date}}
         return JSONResponse({**value, "publication_id": snapshot.publication_id,
                             "archive_scope": "BOUND_ORIGINAL_RECORDS"}, headers=_WECHAT_HEADERS)
+
+    @router.get("/research/pdf-queue")
+    def get_research_pdf_queue(date: str | None = Query(default=None)):
+        day = request_day(date) if date is not None else shanghai_request_date(publication_index.clock()).isoformat() if publication_index is not None else shanghai_request_date().isoformat()
+        native_data = (
+            getattr(publication_index, "data", None)
+            or getattr(getattr(publication_index, "native", None), "root", None)
+            or getattr(getattr(publication_index, "native", None), "data", None)
+        )
+        if native and native_data is not None:
+            summary = read_pdf_partial_enqueue_summary(native_data, day)
+            if summary is not None:
+                return summary
+        return {
+            "schema_version": "v4.pdf_partial_enqueue_receipt.v1",
+            "trade_date": day,
+            "status": "CANNOT_CONFIRM",
+            "total_unique_enqueued_documents": 0,
+            "cannot_confirm": ["PDF_PARTIAL_ENQUEUE_RECEIPT_UNAVAILABLE"],
+            "RESEARCH_ONLY": True,
+            **_NO_SIDE_EFFECTS,
+        }
 
     # --- Baimao observations (2) ---
 
@@ -484,8 +521,16 @@ def build_research_router(
         publication_id: str | None = None,
     ):
         if native:
-            saved = select_archived_manager(publication_index, request_day(date).replace("-", ""),
-                                            phase, run_id, publication_id)
+            day = request_day(date).replace("-", "")
+            if current := select_current_owner_manager(
+                publication_index, same_source_replay, day, phase, run_id, publication_id,
+            ):
+                saved, versions, pin = current
+                return archived_manager_response(
+                    saved, lane=lane.upper() if lane else None, offset=offset, limit=limit, decision=decision,
+                    q=q, owner_versions=versions, current_pin=pin,
+                )
+            saved = select_archived_manager(publication_index, day, phase, run_id, publication_id)
             if saved is not None:
                 return archived_manager_response(saved, lane=lane.upper() if lane else None,
                                                  offset=offset, limit=limit, decision=decision, q=q)
@@ -530,8 +575,18 @@ def build_research_router(
         if native:
             if lane.upper() not in {"US_MAPPING", "OVERSOLD"}:
                 raise HTTPException(422, "INVALID_MANAGER_RECOMMENDATION_LANE")
-            saved = select_archived_manager(publication_index, request_day(date).replace("-", ""),
-                                            phase, run_id, publication_id)
+            day = request_day(date).replace("-", "")
+            if current := select_current_owner_manager(
+                publication_index, same_source_replay, day, phase, run_id, publication_id,
+            ):
+                if view not in (None, "compact") or symbol is not None:
+                    raise HTTPException(409, "MANAGER_OWNER_SELECTION_IDENTITY_UNAVAILABLE")
+                saved, versions, pin = current
+                return archived_manager_response(
+                    saved, lane=lane.upper(), recommendations=True, offset=offset, limit=limit, decision=decision,
+                    q=q, owner_versions=versions, current_pin=pin,
+                )
+            saved = select_archived_manager(publication_index, day, phase, run_id, publication_id)
             if saved is not None:
                 if view not in (None, "compact") or symbol is not None:
                     raise HTTPException(409, "HISTORICAL_MANAGER_SELECTION_IDENTITY_UNAVAILABLE")
@@ -585,8 +640,13 @@ def build_research_router(
             raise HTTPException(422, "MANAGER_EXACT_DATE_REQUIRED")
         if native:
             if date is not None:
-                saved = select_archived_manager(publication_index, request_day(date).replace("-", ""),
-                                                None, None, publication_id)
+                day = request_day(date).replace("-", "")
+                if current := select_current_owner_manager(
+                    publication_index, same_source_replay, day, None, None, publication_id,
+                ):
+                    saved, versions, pin = current
+                    return archived_manager_response(saved, history=True, owner_versions=versions, current_pin=pin)
+                saved = select_archived_manager(publication_index, day, None, None, publication_id)
                 if saved is not None:
                     return archived_manager_response(saved, history=True)
             item = workflow_reads(publication_index, date, publication_id).manager()
@@ -949,7 +1009,7 @@ def build_research_router(
 
     # --- Research articles / dates / day / lane / pdf / clues / us-market / wechat (20) ---
 
-    def bound_article_archive(snapshot, archive_date, limit):
+    def bound_article_archive(snapshot, archive_date, limit, *, publication_id, owner_live):
         native_products = publication_index.native
         today = shanghai_request_date(publication_index.clock()).isoformat()
         requested = request_day(archive_date) if archive_date is not None else None
@@ -961,9 +1021,15 @@ def build_research_router(
         replay_day = same_source_replay.morning_archive_date(snapshot.publication_id) if same_source_replay else None
         if replay_day and replay_day <= today:
             available.setdefault(replay_day, [])
+        owner_view = LiveOwnerView.open(publication_index, same_source_replay, snapshot,
+                                        requested or today, publication_id, owner_live)
+        if owner_view is not None:
+            available.setdefault(today, [])
         for day in [requested] if requested is not None else sorted(available, reverse=True):
             items, bindings, gaps = {}, [], []
             confirmed_morning = False
+            bound_hourly = False
+            owner_metadata = {}
 
             def add_corpus(lane, rows, status, source, missing=()):
                 nonlocal confirmed_morning
@@ -1000,6 +1066,7 @@ def build_research_router(
                     "publication_id", "input_sha256", "execution_mode", "observed_at",
                 )}
                 if kind == "research":
+                    bound_hourly = True
                     status = payload.get("status")
                     if payload.get("source_status") == "PARTIAL_WITH_ROWS" and status in {"READY", "READY_EMPTY"}:
                         status = "PARTIAL_WITH_ROWS" if payload.get("articles") else "PARTIAL"
@@ -1011,6 +1078,18 @@ def build_research_router(
                     news = payload["morning_news"]
                     if isinstance(news, list):
                         add_corpus("morning_news", news, "READY" if news else "READY_EMPTY", provenance)
+            if owner_view is not None and day == today:
+                research, news = owner_view.research_inputs(hourly=not bound_hourly, morning=not confirmed_morning)
+                if research is not None:
+                    payload, binding, _, hourly_gaps = research
+                    add_corpus("hourly", payload["articles"], payload["status"],
+                               {"source_binding": binding, "execution_mode": "OWNER_LIVE_HOURLY"}, hourly_gaps)
+                if news is not None:
+                    add_corpus("morning_news", news["articles"], news["status"],
+                               {"source_binding": news["source_binding"], "execution_mode": "OWNER_LIVE_MORNING"})
+                sources = owner_view.research_sources(research, news)
+                if sources:
+                    owner_metadata = owner_view.metadata(**sources)
             if not confirmed_morning and day == replay_day:
                 if replay := same_source_replay.morning_archive(day, snapshot.publication_id):
                     add_corpus("morning_news", replay["articles"], replay["status"],
@@ -1027,20 +1106,23 @@ def build_research_router(
                         "count": min(limit, len(ordered)) if ordered or status == "READY_EMPTY" else None,
                         "available_count": len(ordered) if ordered or status == "READY_EMPTY" else None,
                         "source_bindings": bindings, "cannot_confirm": list(dict.fromkeys(gaps)),
-                        "RESEARCH_ONLY": True, "write_policy": "read_only", **_NO_SIDE_EFFECTS}
+                        **owner_metadata, "RESEARCH_ONLY": True, "write_policy": "read_only", **_NO_SIDE_EFFECTS}
         return material_gap(snapshot, "BOUND_RESEARCH_ARTICLE_ARCHIVE_UNAVAILABLE", archive_date=requested)
 
     @router.get("/research/articles")
-    def get_research_articles(archive_date: str | None = Query(default=None), publication_id: str | None = None):
+    def get_research_articles(archive_date: str | None = Query(default=None), publication_id: str | None = None,
+                              owner_live: bool = False):
         if snapshot := snapshot_for_read(publication_id):
-            return bound_article_archive(snapshot, archive_date, 100)
+            return bound_article_archive(snapshot, archive_date, 100, publication_id=publication_id,
+                                         owner_live=owner_live)
         items = store.query_research_materials(source_type="article", trade_date=archive_date, limit=100)
         return {"archive_date": archive_date, "status": "READY" if items else "EMPTY", "items": items}
 
     @router.get("/research/articles/latest")
-    def get_research_articles_latest(publication_id: str | None = None):
+    def get_research_articles_latest(publication_id: str | None = None, owner_live: bool = False):
         if snapshot := snapshot_for_read(publication_id):
-            return bound_article_archive(snapshot, None, 20)
+            return bound_article_archive(snapshot, None, 20, publication_id=publication_id,
+                                         owner_live=owner_live)
         items = store.query_research_materials(source_type="article", limit=20)
         return {"status": "READY" if items else "EMPTY", "items": items}
 
@@ -1228,9 +1310,22 @@ def build_research_router(
         research_date: str | None = Query(default=None),
         date: str | None = Query(default=None),
         publication_id: str | None = Query(default=None),
+        owner_live: bool = False,
     ):
         endpoint_mode = "EXACT" if (research_date or date) else "LATEST"
         if native and publication_index.native.manifests.claimed():
+            if endpoint_mode == "LATEST" and same_source_replay is not None and (publication_id is None or owner_live):
+                today = shanghai_request_date(publication_index.clock()).isoformat()
+                snapshot = snapshot_for_read(publication_id)
+                if owner_view := LiveOwnerView.open(publication_index, same_source_replay, snapshot,
+                                                    today, publication_id, owner_live):
+                    reads = workflow_reads(publication_index, today, snapshot=snapshot,
+                                           kinds=frozenset({"research", "preopen", "stage", "pool", "stocks"}))
+                    owner_inputs = owner_view.research_inputs(hourly=reads.publication.research is None,
+                                                             morning=reads.publication.morning_news is None)
+                    if any(owner_inputs) or reads.publication.research is not None:
+                        return native_research_lane(reads, endpoint_mode, owner_view=owner_view,
+                                                    owner_inputs=owner_inputs)
             if endpoint_mode == "LATEST" and publication_id is not None:
                 snapshot = snapshot_for_read(publication_id)
                 dates = available_research_dates(snapshot, through=None)
@@ -1243,7 +1338,9 @@ def build_research_router(
                                             endpoint_mode)
             reads = exact_research(research_date or date, publication_id,
                                    kinds=frozenset({"research", "preopen", "stage", "pool", "stocks"}))
-            return native_research_lane(reads, endpoint_mode)
+            owner_view = LiveOwnerView.open(publication_index, same_source_replay, reads.snapshot,
+                                            reads.day, publication_id, owner_live)
+            return native_research_lane(reads, endpoint_mode, owner_view=owner_view)
         raw_date = research_date or date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
         if not (research_date or date) and publication_index is not None:
             today = publication_index.clock().date().isoformat()

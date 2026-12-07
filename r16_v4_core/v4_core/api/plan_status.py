@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import re
 
-from v4_core.composite_manifest import PublicationUnavailable
+from v4_core.composite_manifest import PublicationUnavailable, read_json_file, sealed_file_identity
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workbench import CONTEXT_SLOT
 from v4_core.contracts.workflows import SHA256, ZONE, aware_timestamp, timestamp
@@ -306,6 +306,29 @@ def _attempt_row(native, head, event, day, release, snapshots, now, events):
         "business_evidence_status": "NATIVE_PUBLICATION_BOUND" if bound else "CANNOT_CONFIRM",
         "reason": "PLAN_PUBLICATION_REF_NOT_BOUND_TO_READ_PIN" if state == "CANNOT_CONFIRM" else None,
     }
+
+
+def read_isolated_owner_plan_source(index, day: str) -> tuple[Path, str] | None:
+    """Resolve the owner seal adjacent to the already bound publication volume."""
+    home = index.data.parent
+    if index.logs != home / "logs" or home.name != "home":
+        return None
+    release_root = home.parent / "runtime_source"
+    ledger = index.logs / "plan_ledger" / day / "plan.json"
+    try:
+        sealed_file_identity(home, ledger)
+        manifest, seal = read_json_file(release_root, Path("release_manifest.json"))
+    except (OSError, ValueError):
+        return None
+    if (
+        manifest.get("schema") != "v4.plan_candidate_bundle.v1"
+        or manifest.get("track") != "r21_isolated_readonly_18874"
+        or manifest.get("production_switch") != "NO_GO"
+        or manifest.get("RESEARCH_ONLY") is not True
+        or any(manifest.get(key) is not False for key in ("production_allowed", "buy_gate_updated", "orders_sent"))
+    ):
+        return None
+    return index.logs, seal
 
 
 def read_plan_status(logs: Path, day: str, native, head, release: str | None) -> dict:

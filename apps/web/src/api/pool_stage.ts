@@ -481,11 +481,11 @@ export function projectSummaryPoolPage(first: PoolResponse | null, page: PoolRes
   };
 }
 
-export async function loadStageSnapshot(date: string, stageId: string, signal?: AbortSignal, pin?: PublicationPin): Promise<StageWorkbench> {
+export async function loadStageSnapshot(date: string, stageId: string, signal?: AbortSignal, pin?: PublicationPin, ownerLive = false): Promise<StageWorkbench> {
   if (!/^\d{8}$/.test(date)) throw new Error("阶段工作台请求日期格式错误。");
   if (!/^[A-Z0-9_]+$/.test(stageId)) throw new Error("阶段工作台请求 stage_id 格式错误。");
   const url = `/api/v4/workbench/stage?date=${encodeURIComponent(date)}&stage=${encodeURIComponent(stageId)}&limit=${STAGE_PAGE_SIZE}`;
-  const payload = await requestJson(pinnedUrl(url, pin), signal, STAGE_READ_TIMEOUT_MS);
+  const payload = await requestJson(pinnedUrl(ownerLive ? url + "&owner_live=true" : url, pin), signal, STAGE_READ_TIMEOUT_MS);
   assertPublicationPin(payload, pin);
   return validateStageResponse(payload, date, stageId);
 }
@@ -513,11 +513,12 @@ export async function loadStageTimelineBatch(
   stages: string[],
   signal?: AbortSignal,
   pin?: PublicationPin,
+  ownerLive = false,
 ): Promise<Record<string, StageTimelinePayload>> {
   if (!/^\d{8}$/.test(date)) throw new Error("阶段时间轴请求日期格式错误。");
   if (!stages.length) return {};
   const url = `/api/v4/workbench/stage-batch?date=${encodeURIComponent(date)}&stages=${encodeURIComponent(stages.join(","))}`;
-  const payload = await requestJson(pinnedUrl(url, pin), signal, STAGE_TIMELINE_BATCH_TIMEOUT_MS);
+  const payload = await requestJson(pinnedUrl(ownerLive ? url + "&owner_live=true" : url, pin), signal, STAGE_TIMELINE_BATCH_TIMEOUT_MS);
   assertPublicationPin(payload, pin);
   if (!isRecord(payload)) invalid("阶段时间轴", "响应不是对象");
   if (payload.schema_version !== "v4.stage_timeline_batch.v1") invalid("阶段时间轴", "schema_version 不受支持");

@@ -382,7 +382,7 @@ function revisionAssessments(value: unknown): [string, unknown][] {
     </nav>
 
     <AnnouncementCandidates v-if="vm.panel === 'announcements'" :target-date="vm.route.date"
-      :publication-id="vm.viewPublicationId" :publication-ready="vm.viewPublicationReady" />
+      :publication-id="vm.viewNativePublicationId" :publication-ready="vm.viewPublicationReady" />
 
     <section v-if="vm.panel === 'stocks'" class="mwb-panel" aria-label="今日研究名单">
       <div class="mwb-heading">
@@ -920,7 +920,10 @@ function revisionAssessments(value: unknown): [string, unknown][] {
               </td>
               <td><button type="button" class="mwb-detail-link"
                 :aria-label="'查看 ' + stockTitle(stock) + ' 详情'"
-                @click="vm.openStock(stock)">查看详情</button></td>
+                :disabled="!!stock.detail_unavailable_reason"
+                @click="vm.openStock(stock)">查看详情</button>
+                <small v-if="stock.detail_unavailable_reason">该保存版本未绑定原生个股详情。</small>
+              </td>
             </tr>
           </tbody>
         </table>

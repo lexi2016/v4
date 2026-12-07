@@ -34,6 +34,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
   const route = ref<WorkbenchRoute>(parseWorkbenchRoute(window.location.search));
   const panel = ref<Panel>("stocks");
   const viewPublicationId = ref<PublicationPin>();
+  const viewNativePublicationId = ref<PublicationPin>();
   const viewPublicationReady = ref(false);
   let defaultDateController: AbortController | null = null;
   let captureController: AbortController | null = null;
@@ -51,17 +52,19 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     if (capture === null) {
       const controller = new AbortController();
       captureController = controller;
-      const { date, runId } = route.value;
-      capture = api.getPublicationPin(date, runId || "", controller.signal).then((pin) => {
+      const { date, runId, phase } = route.value;
+      capture = api.getViewPins(date, runId || "", controller.signal, phase).then(({ pin, nativePin }) => {
         if (controller.signal.aborted) throw new DOMException("发布版本读取已取消", "AbortError");
         if (pin === undefined && sawComposite) pin = null;
         sawComposite = sawComposite || pin !== undefined;
         viewPublicationId.value = pin;
+        viewNativePublicationId.value = nativePin === undefined && sawComposite ? null : nativePin;
         viewPublicationReady.value = true;
         return pin;
       }, (error) => {
         if (!controller.signal.aborted) {
           viewPublicationId.value = null;
+          viewNativePublicationId.value = null;
           viewPublicationReady.value = true;
         }
         throw error;
@@ -70,6 +73,10 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     const pin = await capture;
     if (signal.aborted) throw new DOMException("页面读取已取消", "AbortError");
     return pin;
+  }
+  async function nativeViewPin(signal: AbortSignal): Promise<PublicationPin> {
+    await viewPin(signal);
+    return viewNativePublicationId.value;
   }
   const singleDayVersion = ref<{
     run_id: string; phase: Phase; cutoff: string | null; sourceSession: string | null;
@@ -225,12 +232,13 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     dayLoading.value = true;
     dayError.value = "";
     try {
-      const { date, pin } = await api.getDefaultDate(controller.signal);
+      const { date, pin, nativePin } = await api.getDefaultDate(controller.signal, pending.phase);
       if (controller.signal.aborted || route.value !== pending) return;
       if (!pending.runId) {
         const boundPin = pin === undefined && sawComposite ? null : pin;
         sawComposite = sawComposite || boundPin !== undefined;
         viewPublicationId.value = boundPin;
+        viewNativePublicationId.value = nativePin === undefined && sawComposite ? null : nativePin;
         viewPublicationReady.value = true;
         capture = Promise.resolve(boundPin);
       }
@@ -275,8 +283,9 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
       for (const version of candidates) {
         if (seq !== daySeq || signal.aborted) return;
         try {
+          const versionPin = version.publication_id ?? pin;
           const candidate = await api.getRecommendations({ date: query.date, phase: version.phase,
-            run_id: version.run_id, lane: "US_MAPPING", offset: 0, limit: 1 }, signal, pin);
+            run_id: version.run_id, lane: "US_MAPPING", offset: 0, limit: 1 }, signal, versionPin);
           if (seq !== daySeq || signal.aborted) return;
           const snap = candidate.data?.snapshot;
           const summary = candidate.data?.us_mapping_summary?.factor_summary?.single_day_mapping;
@@ -425,7 +434,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     catalogAbort?.abort(); const ctrl = new AbortController(); catalogAbort = ctrl;
     catalogOffset.value = offset; catalog.value = null; catalogError.value = ""; catalogLoading.value = true;
     try {
-      const result = await api.getUsMappingCatalog(query, offset, catalogLimit, ctrl.signal, catalogResearchUse.value, await viewPin(ctrl.signal));
+      const result = await api.getUsMappingCatalog(query, offset, catalogLimit, ctrl.signal, catalogResearchUse.value, await nativeViewPin(ctrl.signal));
       if (seq !== catalogSeq || ctrl.signal.aborted) return;
       if (!result.data || result.data.catalog_state !== "STRUCTURE_VALID_ONLY" ||
           result.data.query !== query || result.data.offset !== offset ||
@@ -457,7 +466,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     const ctrl = new AbortController(); catalogRelationAborts.set(rid, ctrl);
     catalogRelationDetails.value[rid] = { loading: true, error: "", data: null };
     try {
-      const result = await api.getUsMappingCatalog(rid, 0, 1, ctrl.signal, "", await viewPin(ctrl.signal));
+      const result = await api.getUsMappingCatalog(rid, 0, 1, ctrl.signal, "", await nativeViewPin(ctrl.signal));
       if (seq !== catalogSeq || ctrl.signal.aborted || catalogRelationAborts.get(rid) !== ctrl) return;
       const data = result.data;
       const rows = data?.items.flatMap(item => item.relations) || [];
@@ -496,6 +505,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
     void loadCatalog(next);
   }
   async function openStock(stock: StockDecision): Promise<void> {
+    if (stock.detail_unavailable_reason) return;
     clearUSMappingDiagnostics();
     panel.value = "detail";
     detail.value = null; detailError.value = ""; detailSymbol.value = stock.symbol;
@@ -712,7 +722,7 @@ export function useWorkbench(api: WorkbenchApi = createWorkbenchApi()) {
   onBeforeUnmount(() => { operationSeq++; window.removeEventListener("popstate", onPopState); abortAll(); });
 
   return {
-    route, panel, viewPublicationId, viewPublicationReady, selectDate, singleDayVersion, singleDayVersionLoading, singleDayVersionError,
+    route, panel, viewPublicationId, viewNativePublicationId, viewPublicationReady, selectDate, singleDayVersion, singleDayVersionLoading, singleDayVersionError,
     usMappingDiagnostics, usMappingDiagnosticsSymbol, usMappingDiagnosticsLoading,
     usMappingDiagnosticsError, usMappingDiagnosticsOffset, toggleUSMappingDiagnostics,
     pageUSMappingDiagnostics,

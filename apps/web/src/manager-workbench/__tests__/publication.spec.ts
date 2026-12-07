@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/vue";
 import { defineComponent } from "vue";
+import { createWorkbenchApi } from "../api";
 import { useWorkbench } from "../useWorkbench";
 
 const oldPin = "a".repeat(64);
@@ -90,4 +91,51 @@ it("pins a 32-character saved run to the exact saved publication from the catalo
   expect(dataUrl.pathname).toContain("/days/20261204/recommendations/");
   expect(dataUrl.searchParams.get("run_id")).toBe(runId);
   expect(dataUrl.searchParams.get("publication_id")).toBe(oldPin);
+});
+
+it("bootstraps the manager owner product and keeps its pin through pagination and history", async () => {
+  const paths: string[] = [];
+  let currentManagerProduct = oldPin;
+  const transport = vi.fn(async (input: RequestInfo | URL) => {
+    const path = String(input);
+    paths.push(path);
+    const url = new URL(path, window.location.origin);
+    if (url.pathname === catalogPath) {
+      expect(url.searchParams.get("manager_owner")).toBe("true");
+      return json({ default_date: "20261207", publication_id: currentManagerProduct,
+        source_scope: "VERIFIED_CURRENT_OWNER_MANAGER" });
+    }
+    return business(url.searchParams.get("publication_id") || currentManagerProduct);
+  });
+  const api = createWorkbenchApi(transport);
+  const { date, pin } = await api.getDefaultDate();
+  expect(date).toBe("20261207");
+  expect(pin).toBe(oldPin);
+  const query = { date, lane: "US_MAPPING" as const, offset: 0, limit: 50 };
+  await api.getRecommendations(query, undefined, pin);
+  currentManagerProduct = newPin;
+  await api.getRecommendations({ ...query, offset: 50 }, undefined, pin);
+  await api.getHistory(date, undefined, pin);
+  expect(paths.slice(1).map((url) => new URL(url, window.location.origin).searchParams.get("publication_id")))
+    .toEqual([oldPin, oldPin, oldPin]);
+});
+
+it("keeps native-only panels on the companion pin after manager bootstrap", async () => {
+  const calls: URL[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), window.location.origin);
+    calls.push(url);
+    if (url.pathname === catalogPath) {
+      return json({ default_date: "20261207", publication_id: oldPin, native_companion_publication_id: newPin,
+        source_scope: "VERIFIED_CURRENT_OWNER_MANAGER" });
+    }
+    return business(url.searchParams.get("publication_id") || "");
+  }));
+  const view = mount("/manager-selection/");
+  await waitFor(() => expect(screen.getByTestId("day").textContent).toBe(oldPin));
+  expect(view.viewNativePublicationId.value).toBe(newPin);
+  await view.loadCatalog();
+  expect(calls.find(url => url.pathname.endsWith("/mapping-catalog"))?.searchParams.get("publication_id")).toBe(newPin);
+  expect(calls.find(url => url.pathname.endsWith("/recommendations/US_MAPPING"))?.searchParams.get("publication_id"))
+    .toBe(oldPin);
 });

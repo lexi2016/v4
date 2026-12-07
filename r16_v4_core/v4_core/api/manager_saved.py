@@ -9,6 +9,8 @@ import re
 from fastapi import HTTPException
 
 from v4_core.api.workflows import manager_envelope
+from v4_core.composite_manifest import read_json_file
+from v4_core.contracts.workflows import SHA256, ZONE, aware_timestamp
 
 
 SAVED_DATE = "20261204"
@@ -19,6 +21,9 @@ SAVED_PRODUCT_SHA = "c13502c68cb5a1538147895f4e16a367a014a0d490c790c6ef516081345
 SAVED_BYTES = 1_404_933
 SAVED_RELATIVE = Path("manager_saved") / SAVED_DATE / SAVED_PHASE / f"{SAVED_RUN}.json"
 _ORIGIN = "HISTORICAL_SAVED"
+_OWNER_PHASES = ("PREOPEN", "INTRADAY")
+_OWNER_SNAPSHOT_LIMIT = 2 * 1024 * 1024
+_OWNER_CATALOG_LIMIT = 64
 _VISIBLE_STOCK_FIELDS = (
     "market", "symbol", "name", "decision", "lane_decisions", "reasons",
     "conditions", "invalidation_conditions", "risks", "evidence_ids",
@@ -90,6 +95,127 @@ def select_archived_manager(index, day: str, phase: str | None, run_id: str | No
     return None
 
 
+def _read_owner_snapshot(root: Path, day: str, phase: str, indexed: dict, now):
+    run = indexed["run_id"]
+    if not isinstance(run, str) or re.fullmatch(r"[0-9a-f]{32}", run) is None:
+        return None
+    relative = Path("snapshots") / f"{run}.json"
+    if (root / relative).stat().st_size > _OWNER_SNAPSHOT_LIMIT:
+        return None
+    body, file_sha = read_json_file(root, relative)
+    product = body.pop("product_sha256")
+    canonical = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    context = body["context"]
+    if (
+        body.get("schema_version") != "v4.manager_workbench.v1"
+        or body.get("run_id") != run
+        or indexed != {"run_id": run, "product_sha256": product, "generated_at": body["generated_at"],
+                       "input_sha256": body["input_sha256"]}
+        or not isinstance(body["input_sha256"], str) or not SHA256.fullmatch(body["input_sha256"])
+        or sha256((canonical + "\n").encode()).hexdigest() != product
+        or context["target_date"] != day or context["phase"] != phase or context["market"] != "HK_CONNECT"
+        or not aware_timestamp(context["cutoff"]) <= aware_timestamp(body["generated_at"])
+            <= aware_timestamp(body["available_at"]) <= now
+        or body["RESEARCH_ONLY"] is not True
+        or any(body[key] is not False for key in ("production_allowed", "buy_gate_updated", "orders_sent"))
+    ):
+        return None
+    return {**body, "product_sha256": product, "source_sha256": file_sha}
+
+
+def _owner_catalog(root: Path, day: str, now) -> list[tuple[str, dict]]:
+    entries = []
+    checked = 0
+    for phase in _OWNER_PHASES:
+        folder = root / "catalog" / day / phase
+        if not folder.is_dir() or folder.resolve() != folder:
+            continue
+        for path in folder.iterdir():
+            if path.suffix != ".json" or re.fullmatch(r"[0-9a-f]{32}", path.stem) is None:
+                continue
+            checked += 1
+            if checked > _OWNER_CATALOG_LIMIT:
+                raise ValueError("MANAGER_OWNER_CATALOG_LIMIT")
+            try:
+                indexed, _ = read_json_file(root, path.relative_to(root))
+                if (indexed.get("run_id") == path.stem and SHA256.fullmatch(indexed.get("product_sha256", ""))
+                        and aware_timestamp(indexed["generated_at"]) <= now):
+                    entries.append((phase, indexed))
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+    return sorted(entries, key=lambda entry: (
+        aware_timestamp(entry[1]["generated_at"]), entry[1]["run_id"],
+    ), reverse=True)
+
+
+def _owner_pointer_matches(root: Path, day: str, phase: str, indexed: dict) -> bool:
+    try:
+        pointer, _ = read_json_file(root, Path("pointers") / day / f"{phase}.json")
+    except (OSError, ValueError):
+        return False
+    return pointer == {key: indexed[key] for key in ("run_id", "product_sha256", "generated_at")}
+
+
+def select_current_owner_manager(index, replay, day: str, phase: str | None,
+                                 run_id: str | None, publication_id: str | None):
+    """Discover a current owner product or read its immutable same-date identity."""
+    if (replay is None or not isinstance(day, str) or re.fullmatch(r"\d{8}", day) is None
+            or (phase is not None and phase not in _OWNER_PHASES) or publication_id == SAVED_SHA):
+        return None
+    now = index.clock().astimezone(ZONE)
+    if publication_id is None and (day != now.strftime("%Y%m%d") or active_manager_present(index, day)):
+        return None
+    if publication_id is not None and not SHA256.fullmatch(publication_id):
+        return None
+    root = replay.root.parent.parent / "com.lexi.v4.local/state/manager_workbench/manager_workbench"
+    try:
+        catalog = _owner_catalog(root, day, now)
+    except (OSError, ValueError):
+        return None
+    selected = None
+    for kind, indexed in catalog:
+        if (phase is not None and phase != kind) or (run_id is not None and indexed["run_id"] != run_id):
+            continue
+        if publication_id is not None:
+            if indexed["product_sha256"] != publication_id:
+                continue
+        elif run_id is None and not _owner_pointer_matches(root, day, kind, indexed):
+            continue
+        try:
+            selected = _read_owner_snapshot(root, day, kind, indexed, now)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        if selected is not None:
+            break
+    if selected is None:
+        return None
+    # Freeze discovered versions at the selected immutable product's availability time.
+    cutoff = aware_timestamp(selected["available_at"])
+    versions = []
+    for kind, indexed in catalog:
+        if aware_timestamp(indexed["generated_at"]) > cutoff:
+            continue
+        try:
+            saved = (selected if selected["run_id"] == indexed["run_id"]
+                     else _read_owner_snapshot(root, day, kind, indexed, cutoff))
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        if saved is not None:
+            versions.append(_current_version(saved))
+    return selected, versions, selected["product_sha256"]
+
+
+def _current_version(saved: dict) -> dict:
+    return {
+        "origin": "NEW", "run_id": saved["run_id"], "phase": saved["context"]["phase"],
+        "target_date": saved["context"]["target_date"], "recorded_at": saved["generated_at"],
+        "generated_at": saved["generated_at"], "observed_at": saved["available_at"],
+        "available_at": saved["available_at"], "product_sha256": saved["product_sha256"],
+        "source_sha256": saved["source_sha256"], "publication_id": saved["product_sha256"],
+        "execution_mode": "OWNER_NATURAL_READ_ONLY",
+    }
+
+
 def _gaps(values: list[str]) -> list[dict]:
     return [{"code": value} for value in values]
 
@@ -107,9 +233,15 @@ def _version(saved: dict) -> dict:
 
 def archived_manager_response(saved: dict, *, lane: str | None = None, recommendations: bool = False,
                               history: bool = False, offset: int = 0, limit: int = 100,
-                              decision: str | None = None, q: str | None = None) -> dict:
-    version = _version(saved)
-    item = {**version, "publication_id": SAVED_SHA, "date": SAVED_DATE, "status": "PARTIAL"}
+                              decision: str | None = None, q: str | None = None,
+                              owner_versions: list[dict] | None = None, current_pin: str | None = None) -> dict:
+    current = owner_versions is not None
+    version = _current_version(saved) if current else _version(saved)
+    versions = owner_versions if current else [version]
+    date = version["target_date"]
+    item = {**version, "publication_id": current_pin if current else SAVED_SHA, "date": date, "status": "PARTIAL"}
+    if history and current:
+        return manager_envelope(item, {"date": date, "versions": versions}, status="READY")
     if history:
         entry = {"origin": "LEGACY", "target_date": SAVED_DATE, "phase": SAVED_PHASE,
                  "recorded_at": version["recorded_at"], "original_run_id": SAVED_RUN,
@@ -118,7 +250,12 @@ def archived_manager_response(saved: dict, *, lane: str | None = None, recommend
         return manager_envelope(item, {"date": SAVED_DATE, "versions": [entry]}, status="READY")
     lanes = {group["lane"]: group for group in saved["lanes"]}
     group = lanes.get(lane)
-    counts_by_lane = {key: _counts(value["rows"]) for key, value in lanes.items()}
+    counts_by_lane = {
+        key: ({counter: None for counter in _COUNTERS}
+              if current and value["state"] in {"NOT_RUN", "INPUT_MISSING", "CANNOT_CONFIRM"}
+              else _counts(value["rows"]))
+        for key, value in lanes.items()
+    }
     context = {key: saved["context"][key] for key in (
         "market", "target_date", "phase", "cutoff", "trigger", "source_sessions", "rules_version",
     )}
@@ -137,16 +274,19 @@ def archived_manager_response(saved: dict, *, lane: str | None = None, recommend
                 or (allowed is not None and row["decision"] not in allowed)
                 or (term and not any(term in (row[field] or "").casefold() for field in ("symbol", "name")))):
             continue
-        rows.append({**{key: row[key] for key in _VISIBLE_STOCK_FIELDS}, "display_only": True})
+        visible_row = {**{key: row[key] for key in _VISIBLE_STOCK_FIELDS}, "display_only": True}
+        if current:
+            visible_row["detail_unavailable_reason"] = "MANAGER_OWNER_NATIVE_STOCK_DETAIL_UNBOUND"
+        rows.append(visible_row)
     visible = rows[offset:offset + limit]
-    status = group["state"] if recommendations else "PARTIAL"
+    status = group["state"] if recommendations and group else "CANNOT_CONFIRM" if recommendations else "PARTIAL"
     gaps = group["gaps"] if group else saved["gaps"]
     data = {
-        "snapshot": snapshot, "versions": [version], "stocks": visible,
+        "snapshot": snapshot, "versions": versions, "stocks": visible,
         "counts": counts_by_lane.get(lane) if recommendations else saved["counts"],
         "recommendation_counts": counts_by_lane, "lane_state": status, "gaps": _gaps(gaps),
         "pagination": {"total": len(rows), "offset": offset, "limit": limit, "returned": len(visible)},
         "display_projection": {"display_only": True, "snapshot_hash_basis": "ORIGINAL_SAVED_SNAPSHOT"},
-        "legacy": True, "selection_identity": None, "evaluation_complete": None,
+        "legacy": not current, "selection_identity": None, "evaluation_complete": None,
     }
     return {**manager_envelope({**item, "status": status, "cannot_confirm": gaps}, data), **data}
