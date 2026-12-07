@@ -62,6 +62,7 @@ CATCHUP_EXACT_PRIORITY_SLOTS = frozenset(CATCHUP_HOURLY_SLOTS) | frozenset({"170
 # dependency ordering is preserved by the dedicated branch below.
 CATCHUP_FIXED_SLOTS = (
     "0830",
+    "0833",
     "0840",
     "0901",
     "0915",

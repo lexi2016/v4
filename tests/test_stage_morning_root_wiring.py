@@ -23,11 +23,6 @@ from stage_center.runner import (
 
 APP_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = APP_ROOT / "stage_center_tick_config.json"
-R6_CONFIG_PATH = Path(
-    "/Users/lexi/Desktop/学习/agents调试/v4_migration_execution_20260924/"
-    "stage/r6/builds/20260925-v4-stage-source-r6/release-final-r2/app/"
-    "stage_center_tick_config.json"
-)
 PRODUCER_ROOT = Path(
     "/Users/lexi/Library/Application Support/com.lexi.v35.local/state/"
     "workspace/v3_shared_data/.runtime/data"
@@ -40,6 +35,18 @@ KNOWN_20260924_PAYLOAD_SHA = "a65b4a4d2745d121384da898960acb5778124772dffabeb101
 def _write_json(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+
+
+@pytest.fixture
+def legacy_config_without_morning_root(tmp_path: Path) -> Path:
+    payload = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    payload.pop("v4_morning_news_root")
+    for key in run_stage_center_tick.ALL_ROOTS:
+        if key in payload:
+            payload[key] = str(tmp_path / key)
+    path = tmp_path / "stage_center_tick_legacy.json"
+    _write_json(path, payload)
+    return path
 
 
 def _write_exact_date_artifact(
@@ -242,11 +249,12 @@ def test_20260924_authoritative_readback_uses_configured_root_without_promoting_
 
 def test_legacy_node_config_without_morning_root_only_blocks_a_research_lane(
     monkeypatch: pytest.MonkeyPatch,
+    legacy_config_without_morning_root: Path,
 ) -> None:
-    payload = json.loads(R6_CONFIG_PATH.read_text(encoding="utf-8"))
+    payload = json.loads(legacy_config_without_morning_root.read_text(encoding="utf-8"))
     assert "v4_morning_news_root" not in payload
 
-    config = _load_config(R6_CONFIG_PATH)
+    config = _load_config(legacy_config_without_morning_root)
     stage_runner = _build_runner(config)
     assert stage_runner.config.v4_morning_news_root is None
 
@@ -347,8 +355,9 @@ def test_standalone_tick_wrapper_passes_configured_morning_root(
 def test_standalone_tick_wrapper_accepts_legacy_config_for_nonresearch_lane(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    legacy_config_without_morning_root: Path,
 ) -> None:
-    legacy_payload = json.loads(R6_CONFIG_PATH.read_text(encoding="utf-8"))
+    legacy_payload = json.loads(legacy_config_without_morning_root.read_text(encoding="utf-8"))
     assert "v4_morning_news_root" not in legacy_payload
     seen: dict[str, object] = {}
 
@@ -377,7 +386,7 @@ def test_standalone_tick_wrapper_accepts_legacy_config_for_nonresearch_lane(
     exit_code = run_stage_center_tick.main(
         [
             "--config",
-            str(R6_CONFIG_PATH),
+            str(legacy_config_without_morning_root),
             "--stage-id",
             "STAGE_0925",
             "--trade-date",

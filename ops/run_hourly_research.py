@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import inspect
 import json
+import os
 import platform
 import re
 from datetime import datetime
@@ -33,6 +34,7 @@ from infrastructure.owned_io import SafeRoot
 from infrastructure.research_store import HourlyResearchStore, ResearchArchiveStore
 from infrastructure.research_source_evidence import read_zsxq_slot_evidence
 from domains.research_source_validation import (
+    MORNING_AGGREGATE_TIME_BASIS,
     collector_source_cutoff,
     runner_manual_empty_time_shape,
     runner_source_cutoff,
@@ -372,7 +374,9 @@ def run_hourly_research_file(
         if source is None
         else Path(source)
     )
-    raw = source_path.read_bytes()
+    with source_path.open("rb") as handle:
+        raw = handle.read()
+        source_mtime = os.fstat(handle.fileno()).st_mtime
     source_sha = hashlib.sha256(raw).hexdigest()
     if expected_source_sha256 is not None and (
         re.fullmatch(r"[0-9a-f]{64}", expected_source_sha256) is None
@@ -384,6 +388,16 @@ def run_hourly_research_file(
         raise ValueError("hourly research source must be an object")
     stage_cutoff = runner_source_cutoff(request.business_date, request.slot)
     source_manifest = source_payload.get("source_manifest")
+    morning_ready_at = None
+    if (isinstance(source_manifest, dict)
+            and source_manifest.get("publication_time_basis") == MORNING_AGGREGATE_TIME_BASIS):
+        actual_mtime = datetime.fromtimestamp(source_mtime, tz=stage_cutoff.tzinfo)
+        physical_deadline = stage_cutoff.replace(hour=9, minute=15, second=0, microsecond=0)
+        if actual_mtime.date() != physical_deadline.date() or actual_mtime >= physical_deadline:
+            raise ValueError("MORNING_AGGREGATE_PHYSICAL_PUBLICATION_OUTSIDE_STAGE_WINDOW")
+        declared = strict_source_receipt_time(source_manifest.get("available_at"))
+        if declared is not None:
+            morning_ready_at = max(declared, actual_mtime)
     source_pit_cutoff = (
         str(source_manifest.get("pit_cutoff") or "")
         if isinstance(source_manifest, dict)
@@ -448,6 +462,7 @@ def run_hourly_research_file(
         cutoff=stage_cutoff,
         allow_late_observations=verified_late_recovery,
         allow_manual_materialization=manual_empty_time_allowed,
+        validating_logical_archive_slot=True,
     )
     store = HourlyResearchStore(data_root)
     transformer_identity_sha = _research_transformer_identity_sha256()
@@ -615,10 +630,12 @@ def run_hourly_research_file(
             else ""
         ),
         "available_at": (
-            str((source_payload.get("source_manifest") or {}).get("available_at") or "")
-            if verified_manual_empty
-            else ""
+            morning_ready_at.isoformat(timespec="microseconds") if morning_ready_at is not None
+            else str((source_payload.get("source_manifest") or {}).get("available_at") or "")
+            if verified_manual_empty else ""
         ),
+        **({"availability_time_basis": "MAX_AGGREGATE_INPUT_MTIME_AND_DECLARED_CLOCK"}
+           if morning_ready_at is not None else {}),
         "natural_execution_verified": False,
         "hourly_artifact_status": runtime_evidence["runtime_status"],
         **(

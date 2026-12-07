@@ -896,7 +896,8 @@
       "enabled": true,
       "market_scope": "CROSS_MARKET",
       "non_trading_day_slots": [
-        "0830"
+        "0830",
+        "0833"
       ],
       "owner_id": "v35_dispatcher.zsxq_0830",
       "run_policy": "NATURAL_DAY",
@@ -909,7 +910,8 @@
       "session_requirement": "DAY_ELIGIBILITY_ONLY",
       "signal_date_role": "BUSINESS_DATE",
       "slots": [
-        "0830"
+        "0830",
+        "0833"
       ],
       "target_date_role": "BUSINESS_DATE",
       "workload_id": "zsxq_0830"

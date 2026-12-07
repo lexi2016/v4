@@ -23,10 +23,12 @@ from zoneinfo import ZoneInfo
 
 from domains.research_hourly import build_research_lane_snapshot
 from domains.research_source_validation import (
+    MORNING_AGGREGATE_TIME_BASIS,
     collector_source_cutoff,
     strict_source_receipt_time,
 )
 from infrastructure.owned_path import resolve_owned_path
+from infrastructure.shared_morning_news_reader import SharedMorningNewsReader
 from infrastructure.research_source_evidence import (
     ZsxqSlotEvidence,
     read_zsxq_slot_evidence,
@@ -157,6 +159,9 @@ def _canonical_identity(value: Any, path: tuple[str, ...] = ()) -> Any:
             for key, item in value.items()
             if key not in _VOLATILE_IDENTITY_KEYS
             and not (key == "published_at" and path == ("source_manifest",))
+            and not (key == "available_at" and path == ("source_manifest",)
+                     and value.get("publication_time_basis") == MORNING_AGGREGATE_TIME_BASIS)
+            and not (key == "bound_as_of" and path == ("morning_news", "source_binding"))
         }
     if isinstance(value, list):
         return [_canonical_identity(item, path) for item in value]
@@ -369,9 +374,41 @@ def _zsxq_rows(
     return rows, boundary
 
 
+def bind_morning_news(
+    snapshot: dict[str, Any], *, shared_root: Path, business_date: str, slot: str, observed_at: datetime
+) -> dict[str, Any]:
+    """Bind the ready original to the hourly aggregate on its own observation clock."""
+    _verify_morning_aggregate_window(business_date, slot, observed_at)
+    payload = SharedMorningNewsReader(shared_root).read(business_date, as_of=observed_at)
+    if payload is None:
+        raise ValueError("MORNING_NEWS_EXACT_DATE_MISSING")
+    projection = {
+        "status": payload["status"],
+        "articles": payload["articles"],
+        "articles_count": payload["article_count"],
+        "stock_mentions": payload["stock_mentions"],
+        "mention_count": payload["mention_count"],
+        "source_binding": payload["source_binding"],
+        "cannot_confirm_items": payload.get("cannot_confirm", []),
+        **({"candidate_registry_status": payload["candidate_registry_status"]}
+           if "candidate_registry_status" in payload else {}),
+    }
+    snapshot["morning_news"].update(projection)
+    return projection
+
+
+def _verify_morning_aggregate_window(business_date: str, slot: str, clock: datetime) -> None:
+    start = datetime.strptime(business_date + ("0833" if slot == "0830" else "0900"), "%Y%m%d%H%M")
+    start = start.replace(tzinfo=_SHANGHAI)
+    if not start <= clock < start.replace(hour=9, minute=15):
+        raise ValueError("MORNING_AGGREGATE_PUBLICATION_OUTSIDE_STAGE_WINDOW")
+
+
 def build_hourly_research_input(
     *, data_root: Path, business_date: str, slot: str,
     manual_recovery: bool = False,
+    morning_news_root: Path | None = None,
+    morning_aggregate: bool = False,
 ) -> dict[str, Any]:
     if slot not in _SLOTS:
         raise ValueError("hourly research slot must be 0830 or 0700 through 2300")
@@ -403,19 +440,50 @@ def build_hourly_research_input(
         for row in rows
     }
     snapshot = build_research_lane_snapshot(business_date, rows, stock_master)
-    materialized_at = datetime.now(_SHANGHAI)
-    generated_at = (
-        materialized_at
-        if manual_empty_proof
-        else min(materialized_at, _cutoff(business_date, slot))
+    observed_at = datetime.now(_SHANGHAI)
+    aggregate = slot in {"0830", "0900"} and (morning_aggregate or morning_news_root is not None)
+    materialized_at = observed_at
+    if aggregate:
+        _verify_morning_aggregate_window(business_date, slot, observed_at)
+        try:
+            if morning_news_root is None:
+                raise ValueError("MORNING_NEWS_ROOT_UNCONFIGURED")
+            bind_morning_news(snapshot, shared_root=morning_news_root, business_date=business_date,
+                              slot=slot, observed_at=observed_at)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            detail = f"MORNING_NEWS_BIND_FAILED:{error}"
+            snapshot["morning_news"].update(
+                status="CANNOT_CONFIRM", articles=[], articles_count=0,
+                stock_mentions=[], mention_count=0, cannot_confirm_items=[detail],
+            )
+            gaps.append(detail)
+        materialized_at = datetime.now(_SHANGHAI)
+        _verify_morning_aggregate_window(business_date, slot, materialized_at)
+    morning_binding = snapshot["morning_news"].get("source_binding")
+    generated_at = materialized_at if manual_empty_proof or aggregate else min(
+        materialized_at, _cutoff(business_date, slot),
     )
+    generated_text = generated_at.isoformat(timespec="microseconds" if aggregate else "seconds")
     snapshot["source_manifest"].update(
         {
-            "generated_at": generated_at.isoformat(timespec="seconds"),
-            "published_at": generated_at.isoformat(timespec="seconds"),
+            "generated_at": generated_text,
+            "published_at": generated_text,
             "hourly_slot": slot,
             "producer": "ops.collect_hourly_research_input",
             "producer_oracle_sha256": "850fffdf16b7c0127852cbe9cc374aed353e8d7cb1c2ba73d2eff880c95d022e",
+            **(
+                {
+                    "trade_date": business_date,
+                    "publication_time_basis": MORNING_AGGREGATE_TIME_BASIS,
+                    "available_at": generated_text,
+                    "pit_cutoff": _cutoff(business_date, slot).isoformat(timespec="seconds"),
+                    "source_cutoff": _cutoff(business_date, slot).isoformat(timespec="seconds"),
+                    "morning_news_status": snapshot["morning_news"]["status"],
+                    **({"morning_news_payload_sha256": morning_binding["payload_sha256"]}
+                       if morning_binding else {}),
+                }
+                if aggregate else {}
+            ),
             **(
                 {
                     "trade_date": business_date,
@@ -472,8 +540,8 @@ def build_hourly_research_input(
         "row_count": len(rows),
     }
     snapshot["slot"] = slot
-    if manual_empty_proof:
-        snapshot["pit_cutoff"] = str(status["source_cutoff"])
+    if manual_empty_proof or aggregate:
+        snapshot["pit_cutoff"] = snapshot["source_manifest"]["pit_cutoff"]
     if manual_recovery and not manual_empty_proof:
         return {
             "schema_version": "v3_5.hourly_research_input_run.v1",
@@ -510,6 +578,17 @@ def build_hourly_research_input(
     )
     published_path = _atomic_json(destination, snapshot)
     source_path = published_path.relative_to(Path(data_root)).as_posix()
+    attached_morning_receipt = {}
+    if aggregate:
+        admitted = _read_json(published_path)
+        admitted_morning = admitted["morning_news"]
+        attached_morning_receipt.update(
+            morning_news_status=admitted_morning["status"],
+            morning_news_articles_count=admitted_morning["articles_count"],
+            morning_news_source_binding=admitted_morning.get("source_binding"),
+            morning_news_cannot_confirm_items=admitted_morning.get("cannot_confirm_items", []),
+            available_at=admitted["source_manifest"]["available_at"],
+        )
     return {
         "schema_version": "v3_5.hourly_research_input_run.v1",
         "status": "READY_WITH_RESEARCH_POOL" if rows else "READY_EMPTY",
@@ -518,6 +597,7 @@ def build_hourly_research_input(
         "row_count": len(rows),
         "source_path": source_path,
         "source_sha256": hashlib.sha256(published_path.read_bytes()).hexdigest(),
+        **attached_morning_receipt,
         "recovery": published_path != destination,
         "capture_origin": "ORIGINAL_SLOT",
         "execution_origin": "MANUAL_RECOVERY" if manual_empty_proof else "ORIGINAL_SLOT",
@@ -547,12 +627,16 @@ def main() -> int:
     parser.add_argument("--date", required=True)
     parser.add_argument("--slot", required=True)
     parser.add_argument("--manual-recovery", action="store_true")
+    parser.add_argument("--morning-news-root", type=Path)
+    parser.add_argument("--morning-aggregate", action="store_true")
     args = parser.parse_args()
     result = build_hourly_research_input(
         data_root=args.data_root,
         business_date=args.date,
         slot=args.slot,
         manual_recovery=args.manual_recovery,
+        morning_news_root=args.morning_news_root,
+        morning_aggregate=args.morning_aggregate,
     )
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0 if result.get("status") in {

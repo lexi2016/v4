@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -140,12 +141,23 @@ def materialize_stock_mentions(
         title = str(article.get("title") or "").strip()
         source_url = str(article.get("url") or "").strip()
         category = str(article.get("category") or "").strip()
+        tags = article.get("author_tags")
+        tag_codes = {
+            _clean_code(tag.get("ts_code"))
+            for tag in tags
+            if isinstance(tag, Mapping)
+        } if isinstance(tags, list) else set()
+        tag_codes.discard("")
         for candidate in candidates:
             stock_name = str(candidate["stock_name"])
-            if stock_name not in body:
+            body_match = stock_name in body
+            tag_match = candidate["stock_code"] in tag_codes
+            if not body_match and not tag_match:
                 continue
-            logic_excerpt = str(candidate.get("logic_excerpt") or "").strip() or _body_logic_excerpt(
-                body, stock_name
+            match_label = "正文股票名匹配" if body_match else "作者证券标签"
+            logic_excerpt = (
+                str(candidate.get("logic_excerpt") or "").strip() or _body_logic_excerpt(body, stock_name)
+                if body_match else match_label
             )
             theme = str(candidate.get("theme") or category).strip()
             preselect_hit = str(candidate.get("preselect_hit") or "N").upper()
@@ -169,16 +181,17 @@ def materialize_stock_mentions(
                 "stock_name": stock_name,
                 "stock_code": str(candidate.get("stock_code") or ""),
                 "theme": theme,
-                "event": str(candidate.get("event") or f"{title} 正文股票名匹配：{stock_name}"),
+                "event": str(candidate.get("event") or f"{title} {match_label}：{stock_name}"),
                 "logic_excerpt": logic_excerpt,
-                "trigger_basis": str(candidate.get("trigger_basis") or "正文股票名匹配"),
+                "trigger_basis": str(candidate.get("trigger_basis") or match_label) if body_match else match_label,
                 "preselect_hit": preselect_hit,
                 "formal_pool_hit": formal_pool_hit,
                 "research_hit_status": research_hit_status,
-                "intersection_summary": " / ".join(intersection) or "仅新闻正文触发",
+                "intersection_summary": " / ".join(intersection) or ("仅新闻正文触发" if body_match else "仅作者证券标签"),
                 "source_title": title,
                 "source_url": source_url,
-                "source_type": str(candidate.get("source_type") or "正文股票名匹配"),
+                "source_type": str(candidate.get("source_type") or match_label) if body_match else match_label,
+                **({"author_tag_match": True} if tag_match else {}),
                 "news_quality_score": _news_score(
                     {
                         "preselect_hit": preselect_hit,
@@ -198,7 +211,7 @@ def materialize_stock_mentions(
                     "theme": theme,
                 },
                 logic_excerpt,
-            )
+            ) if body_match else 0
             mention.update(
                 {
                     "research_quality_score": research_score,
@@ -376,6 +389,7 @@ def publish_morning_news(root: Path | str, payload: Mapping[str, Any]) -> dict[s
             "manifest_sha256": sha256_json(manifest),
             "receipt_relative": receipt_relative,
             "status": payload["status"],
+            "published_at": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
         }
         store._write_json(resolve_under(root, receipt_relative), receipt)
         entry = {

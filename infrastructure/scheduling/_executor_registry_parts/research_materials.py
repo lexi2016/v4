@@ -59,12 +59,26 @@ def _FixedExecutorRegistry__hourly_research_materials_body(_v4_scope, /, self, r
             peripherals["workload_id"] = "hourly_research"
             peripherals["modules"] = modules
             raise _v4_global(_v4_scope, 'WorkloadExecutionError')(peripherals)
+    morning_arguments = []
+    if request.slot == "0900":
+        from contracts.runtime_tasks import MarketScope, RunPolicy, SessionRequirement
+        from domains.runtime_policy import evaluate_run_policy
+
+        a_share_day = evaluate_run_policy(
+            RunPolicy.A_SHARE_TRADE_DAY, request.business_date, request.slot,
+            market_scope=MarketScope.A_SHARE, session_requirement=SessionRequirement.DAY_ELIGIBILITY_ONLY,
+        ).eligible
+        if a_share_day:
+            morning_arguments.append("--morning-aggregate")
+            if self.shared_data_root is not None:
+                morning_arguments.extend(["--morning-news-root", self.shared_data_root.as_posix()])
     collected = self._run(
         "ops.collect_hourly_research_input",
         [
             "--data-root", _v4_global(_v4_scope, 'str')(self.data_root),
             "--date", request.business_date,
             "--slot", request.slot,
+            *morning_arguments,
         ],
     )
     try:
@@ -140,6 +154,9 @@ def _FixedExecutorRegistry__hourly_research_materials_body(_v4_scope, /, self, r
                 if "point-in-time safe" in detail or "HOURLY_SOURCE_PIT" in detail or "HOURLY_SOURCE_MANIFEST_PIT_MISMATCH" in detail
                 else "HOURLY_SOURCE_PROVENANCE_INVALID")
     result["modules"] = modules
+    if "morning_news_status" in collected_payload:
+        result["morning_news_status"] = collected_payload["morning_news_status"]
+        result["morning_news_cannot_confirm_items"] = collected_payload.get("morning_news_cannot_confirm_items", [])
     if degraded_inputs is not None:
         result["degraded_inputs"] = degraded_inputs
     if zsxq_degraded_input is not None:

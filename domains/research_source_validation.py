@@ -1,12 +1,14 @@
 """Pure timestamp and point-in-time checks for hourly research sources."""
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
+MORNING_AGGREGATE_TIME_BASIS = "ACTUAL_MORNING_AGGREGATE_COMPANION_BOUND"
 _TIMELINE_TIME_FIELDS = (
     "event_time",
     "source_published_at",
@@ -115,6 +117,81 @@ def runner_manual_empty_time_shape(
     )
 
 
+def _morning_aggregate_publication(
+    source: Mapping[str, Any], *, trade_date: str, slot: str,
+    stage_cutoff: datetime | None = None,
+) -> datetime | None:
+    """Validate the aggregate clock independently of its optional companion."""
+    manifest = source["source_manifest"]
+    if manifest.get("publication_time_basis") != MORNING_AGGREGATE_TIME_BASIS:
+        return None
+    if slot not in {"0830", "0900"} or manifest.get("producer") != "ops.collect_hourly_research_input":
+        raise ValueError("MORNING_AGGREGATE_PUBLICATION_IDENTITY")
+    published = strict_source_receipt_time(manifest.get("published_at"))
+    if (
+        published is None or published.strftime("%Y%m%d") != trade_date
+        or any(published != strict_source_receipt_time(manifest.get(field))
+               for field in ("generated_at", "available_at"))
+        or any(strict_source_receipt_time(manifest.get(field)) != collector_source_cutoff(trade_date, slot)
+               for field in ("pit_cutoff", "source_cutoff"))
+    ):
+        raise ValueError("MORNING_AGGREGATE_PUBLICATION_CLOCK")
+    first = datetime.strptime(
+        trade_date + ("0833" if slot == "0830" else slot), "%Y%m%d%H%M"
+    ).replace(tzinfo=_SHANGHAI)
+    last = first.replace(hour=9, minute=15)
+    if not first <= published < last or (stage_cutoff is not None and published > stage_cutoff):
+        raise ValueError("MORNING_AGGREGATE_PUBLICATION_OUTSIDE_STAGE_WINDOW")
+
+    morning = source.get("morning_news")
+    if not isinstance(morning, Mapping):
+        raise ValueError("MORNING_AGGREGATE_COMPANION_MISSING")
+    if manifest.get("morning_news_status") == "CANNOT_CONFIRM":
+        reasons = morning.get("cannot_confirm_items")
+        if (
+            morning.get("status") != "CANNOT_CONFIRM"
+            or morning.get("articles_count") != 0 or morning.get("articles") != []
+            or morning.get("mention_count") != 0 or morning.get("stock_mentions") != []
+            or "source_binding" in morning or "morning_news_payload_sha256" in manifest
+            or not isinstance(reasons, list) or not reasons
+            or any(not isinstance(reason, str) or not reason.startswith("MORNING_NEWS_BIND_FAILED:")
+                   for reason in reasons)
+        ):
+            raise ValueError("MORNING_AGGREGATE_DEGRADED_COMPANION_INVALID")
+        return published
+    if (
+        manifest.get("morning_news_status") not in {None, "MORNING_NEWS_READY"}
+        or morning.get("status") != "MORNING_NEWS_READY"
+    ):
+        raise ValueError("MORNING_AGGREGATE_COMPANION_MISSING")
+    binding = morning.get("source_binding")
+    if not isinstance(binding, Mapping) or any(
+        re.fullmatch(r"[0-9a-f]{64}", str(binding.get(key) or "")) is None
+        for key in ("payload_sha256", "manifest_sha256")
+    ):
+        raise ValueError("MORNING_AGGREGATE_COMPANION_IDENTITY")
+    if manifest.get("morning_news_payload_sha256") != binding["payload_sha256"]:
+        raise ValueError("MORNING_AGGREGATE_COMPANION_IDENTITY")
+    articles = morning.get("articles")
+    if (
+        not isinstance(articles, list) or morning.get("articles_count") != len(articles)
+        or any(not isinstance(row, Mapping) or row.get("body_status") != "ARTICLE_BODY_READ" for row in articles)
+        or not {"开盘必读", "盘前纪要", "盘前解读"}.issubset({row.get("category") for row in articles})
+    ):
+        raise ValueError("MORNING_AGGREGATE_COMPANION_INCOMPLETE")
+    available = strict_source_receipt_time(binding.get("available_at"))
+    bound = strict_source_receipt_time(binding.get("bound_as_of"))
+    if (
+        available is None or bound is None or not available < bound <= published
+        or any(value.strftime("%Y%m%d") != trade_date for value in (available, bound))
+    ):
+        raise ValueError("MORNING_AGGREGATE_PUBLICATION_CLOCK")
+    article_captures = [strict_source_receipt_time(row.get("fetched_at")) for row in articles]
+    if any(c is None or c.strftime("%Y%m%d") != trade_date or c > available for c in article_captures):
+        raise ValueError("MORNING_AGGREGATE_COMPANION_CAPTURE_CLOCK")
+    return published
+
+
 def validate_runner_point_in_time_source(
     source: dict[str, Any],
     *,
@@ -128,6 +205,7 @@ def validate_runner_point_in_time_source(
     if not isinstance(manifest, dict) or manifest.get("hourly_slot") != slot:
         raise ValueError("hourly research source slot is missing or mismatched")
     cutoff = runner_source_cutoff(business_date, slot)
+    morning_publication = _morning_aggregate_publication(source, trade_date=business_date, slot=slot)
     manifest_times = [
         (field, manifest[field])
         for field in ("generated_at", "published_at")
@@ -161,6 +239,7 @@ def validate_runner_point_in_time_source(
         if (
             runner_timestamp(value, f"source_manifest.{field}") > cutoff
             and not manual_materialization
+            and morning_publication is None
         ):
             raise ValueError("hourly research source is not point-in-time safe")
     for collection, fields in (
@@ -182,6 +261,7 @@ def validate_runner_point_in_time_source(
                     parsed > cutoff
                     and not (
                         allow_late_observation_times
+                        and morning_publication is None
                         and field in _LATE_RECOVERY_OBSERVATION_FIELDS
                     )
                 ):
@@ -199,6 +279,7 @@ def validate_hourly_stage_source(
     allow_late_observations: bool = False,
     allow_manual_materialization: bool = False,
     manifest_pit_cutoff: datetime | None = None,
+    validating_logical_archive_slot: bool = False,
 ) -> None:
     """Validate stage input and the times omitted by archive projection.
 
@@ -245,11 +326,16 @@ def validate_hourly_stage_source(
                 and manifest.get("generated_at") == materialized
                 and manifest.get("published_at") == materialized
             )
+    morning_publication = _morning_aggregate_publication(
+        source, trade_date=trade_date, slot=slot,
+        stage_cutoff=None if validating_logical_archive_slot else cutoff,
+    )
+    row_cutoff = min(cutoff, runner_source_cutoff(trade_date, slot)) if morning_publication is not None else cutoff
     for name in ("generated_at", "published_at"):
         if manifest.get(name) not in (None, ""):
             value = legacy_source_time(manifest[name])
             if value.strftime("%Y%m%d") != trade_date or (
-                value > cutoff and not manual_materialization
+                value > cutoff and not manual_materialization and morning_publication is None
             ):
                 raise ValueError("HOURLY_SOURCE_MANIFEST_PIT_MISMATCH")
     for name in ("raw_items", "research_items", "stock_research_timeline", "stock_research_daily"):
@@ -270,8 +356,9 @@ def validate_hourly_stage_source(
                 for field in _HOURLY_SOURCE_TIMES:
                     if value.get(field) in (None, ""):
                         continue
-                    if legacy_source_time(value[field]) > cutoff and not (
+                    if legacy_source_time(value[field]) > row_cutoff and not (
                         allow_late_observations
+                        and morning_publication is None
                         and field in _HOURLY_OBSERVATION_TIMES
                     ):
                         raise ValueError(

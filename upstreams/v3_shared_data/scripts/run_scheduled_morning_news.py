@@ -15,7 +15,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from shared_data.market_calendar import evaluate_a_share_trade_date
-from shared_data.morning_news import publish_morning_news, read_morning_news
+from shared_data.morning_news import materialize_stock_mentions, publish_morning_news, read_morning_news
 from shared_data.public_morning_news import (
     collect_public_morning_news,
     load_shared_candidate_registry,
@@ -54,16 +54,20 @@ def run(root: Path, trade_date: str) -> dict[str, Any]:
                 status = "FAILED"
             else:
                 try:
-                    candidate_registry = load_shared_candidate_registry(root, trade_date)
-                    if candidate_registry:
-                        payload = collect_public_morning_news(
-                            trade_date,
-                            candidate_registry=candidate_registry,
-                        )
-                    else:
-                        payload = collect_public_morning_news(trade_date)
+                    registry = load_shared_candidate_registry(root, trade_date)
+                    registry_status = {key: value for key, value in registry.items() if key != "rows"}
+                    payload = collect_public_morning_news(
+                        trade_date, candidate_registry=registry["rows"] or None,
+                    )
+                    if registry["status"] != "VERIFIED_PRIOR_SESSION_MASTER_MANIFEST_MATCH":
+                        payload["cannot_confirm"].append("STOCK_MENTIONS_CANDIDATE_REGISTRY_INCOMPLETE")
+                    payload["candidate_registry_status"] = registry_status
                     published = publish_morning_news(root, payload)
-                    capture = {"ok": True, **published}
+                    capture = {
+                        "ok": True, **published,
+                        "article_count": payload["article_count"], "mention_count": payload["mention_count"],
+                        "candidate_registry_status": registry_status,
+                    }
                     ok = True
                     status = str(payload["status"])
                 except (OSError, ValueError) as collect_error:
@@ -71,11 +75,24 @@ def run(root: Path, trade_date: str) -> dict[str, Any]:
                     ok = False
                     status = "NOT_READY_RETRY_ALLOWED"
         else:
+            mention_count = existing["mention_count"]
+            projection = None
+            registry_status = existing.get("candidate_registry_status")
+            if not mention_count or registry_status is None:
+                registry = load_shared_candidate_registry(root, trade_date)
+                registry_status = {key: value for key, value in registry.items() if key != "rows"}
+                if not mention_count and registry["rows"]:
+                    projected = materialize_stock_mentions(existing["articles"], registry["rows"])
+                    mention_count = len(projected)
+                    projection = "RECOMPUTED_FROM_IMMUTABLE_ARTICLES"
             capture = {
                 "ok": True,
                 "already_exists": True,
                 "article_count": existing["article_count"],
-                "mention_count": existing["mention_count"],
+                "mention_count": mention_count,
+                "stored_mention_count": existing["mention_count"],
+                "candidate_registry_status": registry_status,
+                **({"mention_projection": projection} if projection else {}),
             }
             ok = True
             status = str(existing["status"])
@@ -90,6 +107,11 @@ def run(root: Path, trade_date: str) -> dict[str, Any]:
         **_SAFETY,
     }
     path = root / "morning_news" / "scheduler" / trade_date / "receipt.json"
+    if capture is not None and capture.get("already_exists") is True:
+        # The current evaluation may project new metadata, but the date's
+        # original scheduling witness and global latest pointer stay immutable.
+        return {**receipt, "receipt_path": str(path) if path.is_file() else None,
+                "historical_receipt_preserved": True}
     _write(path, receipt)
     _write(root / "morning_news" / "scheduler" / "latest.json", receipt)
     return {**receipt, "receipt_path": str(path)}

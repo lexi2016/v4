@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -14,6 +15,64 @@ from infrastructure.isolated_package_loader import load_isolated_package_module
 
 _RESOLVED_REGISTRY_MARKER = "STOCK_MENTIONS_RESOLVED_BY_EACH_CONSUMER_CANDIDATE_REGISTRY"
 _SHARED_IMPORT_LOCK = threading.RLock()
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
+_REQUIRED_CATEGORIES = {"开盘必读", "盘前纪要", "盘前解读"}
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def _capture_clock(value: Any) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError) as error:
+        raise ValueError("MORNING_NEWS_CAPTURE_CLOCK_UNVERIFIED") from error
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("MORNING_NEWS_CAPTURE_CLOCK_UNVERIFIED")
+    return parsed.astimezone(timezone.utc)
+
+
+def verify_morning_news_availability(
+    payload: Mapping[str, Any], receipt: Mapping[str, Any], *,
+    evidence_paths: tuple[Path, Path, Path], as_of: datetime,
+) -> datetime:
+    """Return the strict PIT clock using the owner's payload, manifest and receipt."""
+    if as_of.tzinfo is None or as_of.utcoffset() is None:
+        raise ValueError("MORNING_NEWS_BOUNDARY_CLOCK_UNVERIFIED")
+    articles = payload.get("articles")
+    if (
+        payload.get("status") != "MORNING_NEWS_READY"
+        or not isinstance(articles, list)
+        or any(not isinstance(row, Mapping) for row in articles)
+        or not _REQUIRED_CATEGORIES.issubset({row.get("category") for row in articles})
+    ):
+        raise ValueError("MORNING_NEWS_REQUIRED_ARTICLES_NOT_READY")
+    hashes = payload.get("source_hashes")
+    if not isinstance(hashes, Mapping) or any(
+        row.get("body_status") != "ARTICLE_BODY_READ"
+        or row.get("capture_time_source") != "SUCCESSFUL_ARTICLE_RESPONSE_BODY_READ"
+        or not _SHA256.fullmatch(str(row.get("capture_time_evidence_sha256") or ""))
+        or hashes.get(row.get("url")) != row.get("capture_time_evidence_sha256")
+        for row in articles
+    ):
+        raise ValueError("MORNING_NEWS_CAPTURE_CLOCK_UNVERIFIED")
+
+    payload_mtime, manifest_mtime, receipt_mtime = (
+        datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc) for path in evidence_paths
+    )
+    publisher_clock = (
+        _capture_clock(receipt["published_at"]) if "published_at" in receipt else receipt_mtime
+    )
+    captures = [_capture_clock(row.get("fetched_at")) for row in articles]
+    ready_at = max(publisher_clock, payload_mtime, manifest_mtime, receipt_mtime)
+    if any(
+        value.astimezone(_SHANGHAI).strftime("%Y%m%d") != payload["trade_date"]
+        for value in (ready_at, publisher_clock, *captures)
+    ):
+        raise ValueError("MORNING_NEWS_CAPTURE_DATE_MISMATCH")
+    if max(captures) > min(publisher_clock, payload_mtime):
+        raise ValueError("MORNING_NEWS_CAPTURE_AFTER_PUBLICATION")
+    if ready_at >= as_of:
+        raise ValueError("MORNING_NEWS_NOT_AVAILABLE_AT_BOUNDARY")
+    return ready_at
 
 
 class SharedMorningNewsReader:
@@ -87,7 +146,7 @@ class SharedMorningNewsReader:
     def _shared_contract(
         self,
     ) -> tuple[
-        Callable[[Path | str, str], list[dict[str, Any]]],
+        Callable[[Path | str, str], dict[str, Any]],
         Callable[[Any, Any], list[dict[str, Any]]],
     ] | None:
         """Load the shared producer functions without reimplementing them."""
@@ -96,6 +155,7 @@ class SharedMorningNewsReader:
         configured = str(os.environ.get("V3_SHARED_DATA_SOURCE_ROOT") or "").strip()
         if configured:
             roots.append(Path(configured).resolve())
+        roots.append(Path(__file__).resolve().parents[1] / "upstreams" / "v3_shared_data")
         anchors = [self.root, *self.root.parents, Path.cwd(), *Path.cwd().parents]
         for anchor in anchors:
             roots.extend((anchor, anchor.parent / "v3_shared_data"))
@@ -159,7 +219,7 @@ class SharedMorningNewsReader:
             {
                 str(item).strip()
                 for item in raw_items
-                if str(item).strip() and str(item).strip() != _RESOLVED_REGISTRY_MARKER
+                if str(item).strip() and str(item).strip() not in {_RESOLVED_REGISTRY_MARKER, "STOCK_MENTIONS_CANDIDATE_REGISTRY_MISSING"}
             }
         )
         if remaining:
@@ -171,7 +231,28 @@ class SharedMorningNewsReader:
         projected["stock_mentions_materialization"] = "SHARED_CANDIDATE_CONTRACT_BODY_MATCH"
         return projected
 
-    def read(self, trade_date: str) -> dict[str, Any] | None:
+    @staticmethod
+    def _bind_availability(
+        payload: dict[str, Any], receipt: Mapping[str, Any], evidence_paths: tuple[Path, Path, Path],
+        payload_sha: str, as_of: datetime,
+    ) -> dict[str, Any]:
+        available_at = verify_morning_news_availability(
+            payload, receipt, evidence_paths=evidence_paths, as_of=as_of,
+        )
+        return {
+            **payload,
+            "source_binding": {
+                "payload_sha256": payload_sha,
+                "manifest_sha256": receipt["manifest_sha256"],
+                "available_at": available_at.isoformat(timespec="microseconds"),
+                "bound_as_of": as_of.isoformat(timespec="microseconds"),
+                "publication_time_basis": "MAX_OWNER_ARTIFACT_MTIMES_AND_PUBLISHER_CLOCK",
+            },
+        }
+
+    def read(
+        self, trade_date: str, *, as_of: datetime | None = None, resolve_mentions: bool = True
+    ) -> dict[str, Any] | None:
         trade_date = _date(trade_date)
         latest_path = self._resolve("morning_news/latest.json")
         if not latest_path.is_file():
@@ -187,9 +268,12 @@ class SharedMorningNewsReader:
             return None
         if not isinstance(entry, Mapping):
             raise ValueError("shared morning-news latest entry invalid")
-        payload = self._read(self._resolve(str(entry.get("payload_relative") or "")))
-        manifest = self._read(self._resolve(str(entry.get("manifest_relative") or "")))
-        receipt = self._read(self._resolve(str(entry.get("receipt_relative") or "")))
+        payload_path = self._resolve(str(entry.get("payload_relative") or ""))
+        manifest_path = self._resolve(str(entry.get("manifest_relative") or ""))
+        receipt_path = self._resolve(str(entry.get("receipt_relative") or ""))
+        payload = self._read(payload_path)
+        manifest = self._read(manifest_path)
+        receipt = self._read(receipt_path)
         articles = payload.get("articles")
         mentions = payload.get("stock_mentions")
         payload_sha = _sha256(payload)
@@ -210,7 +294,11 @@ class SharedMorningNewsReader:
             )
         ):
             raise ValueError("shared morning-news evidence failed verification")
-        if mentions:
+        if as_of is not None:
+            payload = self._bind_availability(
+                payload, receipt, (payload_path, manifest_path, receipt_path), payload_sha, as_of,
+            )
+        if mentions or not resolve_mentions:
             return payload
 
         contract = self._shared_contract()
@@ -220,11 +308,33 @@ class SharedMorningNewsReader:
             )
         load_registry, materialize = contract
         try:
-            registry = load_registry(self.root, trade_date)
-        except (OSError, TypeError, ValueError):
+            registry_result = load_registry(self.root, trade_date)
+            registry = registry_result["rows"]
+            public_status = {key: value for key, value in registry_result.items() if key != "rows"}
+            payload = {**payload, "candidate_registry_status": public_status}
+            if registry_result["status"] != "VERIFIED_PRIOR_SESSION_MASTER_MANIFEST_MATCH":
+                reason = "STOCK_MENTIONS_CANDIDATE_REGISTRY_INCOMPLETE"
+                if not registry:
+                    payload = self._cannot_confirm_projection(payload, reason)
+                    return self._cannot_confirm_projection(
+                        payload, "STOCK_MENTIONS_CANDIDATE_REGISTRY_MISSING"
+                    )
+                payload = self._cannot_confirm_projection(payload, reason)
+        except (KeyError, OSError, TypeError, ValueError):
             return self._cannot_confirm_projection(
                 payload, "CANNOT_CONFIRM_SHARED_CANDIDATE_REGISTRY_INVALID"
             )
+        if as_of is not None:
+            # The current same-day pool may have arrived after this historic
+            # boundary. Only exact prior-session identities are admissible
+            # when rebuilding mentions from an immutable original.
+            registry = [
+                {"stock_code": row["stock_code"], "stock_name": row["stock_name"]}
+                for row in registry
+                if row.get("identity_signal_date")
+                and row["identity_signal_date"] < trade_date
+                and row.get("identity_artifact_sha256")
+            ]
         if not registry:
             return self._cannot_confirm_projection(
                 payload, "STOCK_MENTIONS_CANDIDATE_REGISTRY_MISSING"
@@ -240,4 +350,4 @@ class SharedMorningNewsReader:
         return self._resolved_projection(payload, derived)
 
 
-__all__ = ["SharedMorningNewsReader"]
+__all__ = ["SharedMorningNewsReader", "verify_morning_news_availability"]

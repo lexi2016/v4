@@ -405,3 +405,94 @@ def test_body_shorter_than_300_is_not_readable_and_fails_closed() -> None:
 
     with pytest.raises(MorningNewsNotReady, match="2/3|missing required"):
         collect_public_morning_news("20260824", fetcher=mapping.__getitem__)
+
+
+def test_tiny_signed_security_master_is_prior_session_identity_but_partial(tmp_path: Path) -> None:
+    from pyarrow import table
+    from pyarrow.parquet import write_table
+    from shared_data.a_share_security_master import publish_a_share_security_master
+    from shared_data.public_morning_news import load_shared_candidate_registry
+
+    path = tmp_path / "source_projection.parquet"
+    write_table(table({
+        "trade_date": ["20261204", "20261204", "20261207"],
+        "ts_code": ["000555.SZ", "603232.SH", "000555.SZ"],
+        "name": ["神州信息", "格尔软件", "不允许当日名称"],
+    }), path)
+    for signal_date in ("20261204", "20261207"):
+        publish_a_share_security_master(tmp_path, signal_date=signal_date, selector_path=path)
+    result = load_shared_candidate_registry(tmp_path, "20261207")
+    assert result["signal_date"] == "20261204"
+    assert result["trade_date"] == "20261207"
+    assert result["status"] == "VERIFIED_PRIOR_SESSION_MASTER_PARTIAL"
+    assert result["expected_count"] == result["actual_count"] == 2
+    assert result["missing_count"] == 0
+    assert result["full_market_census_attested"] is False
+    assert result["missing_reasons"] == ["BELOW_BROAD_A_SHARE_CANDIDATE_FLOOR"]
+    results = result["rows"]
+    assert [(row["stock_code"], row["stock_name"]) for row in results] == [
+        ("000555", "神州信息"), ("603232", "格尔软件")
+    ]
+    assert all(row["identity_signal_date"] == "20261204" for row in results)
+    assert all("formal_pool_hit" not in row for row in results)
+
+
+def test_author_stock_tag_from_article_hydration_is_persisted_and_traced() -> None:
+    from shared_data.morning_news import materialize_stock_mentions
+    from shared_data.public_morning_news import _article_from_candidate, _search_title
+
+    article_id = "example1"
+    title = _search_title("开盘必读", "20260824")
+    html = _article_html(title, "2026-08-24 07:00:00", "注释和正文" * 70, article_id)
+    html = html.replace("},commendPage:", ',stock_list:[{name:"格尔软件",code:"sh603232"}]},commendPage:')
+    parsed = _article_from_candidate({"id": article_id, "title": title}, "20260824",
+                                     lambda _: html, {}, set(), lambda: datetime.now(timezone.utc))
+    assert parsed is not None
+    assert parsed["author_tags"] == [{"stock_name": "格尔软件", "ts_code": "603232.SH"}]
+    mentions = materialize_stock_mentions([parsed], [{"stock_code": "603232", "stock_name": "格尔软件"}])
+    assert len(mentions) == 1
+    assert mentions[0]["trigger_basis"] == "作者证券标签"
+    assert mentions[0]["formal_pool_hit"] == "N"
+    assert mentions[0]["research_quality_score"] == 0
+
+
+def test_authority_missing_does_not_consult_same_day_small_pool(tmp_path, monkeypatch) -> None:
+    from shared_data import public_morning_news as public
+    monkeypatch.delenv("V3_SHARED_A_SHARE_SECURITY_MASTER_ROOT", raising=False)
+
+    def forbidden_pool(*args):
+        pytest.fail("unverified prior-session authority must not load legacy small pool")
+
+    monkeypatch.setattr(public, "_load_pool_candidate_registry", forbidden_pool)
+    result = public.load_shared_candidate_registry(tmp_path, "20261207")
+    assert result["status"] == "PRIOR_SESSION_MASTER_UNAVAILABLE"
+    assert result["signal_date"] == "20261204"
+    assert result["actual_count"] == 0 and result["expected_count"] is None
+    assert result["missing_reasons"] == ["EXACT_PRIOR_A_SHARE_SECURITY_MASTER_MISSING_OR_INVALID"]
+    assert result["full_market_census_attested"] is False and result["rows"] == []
+
+
+def test_scheduled_capture_and_historical_retries_preserve_original_receipts(tmp_path, monkeypatch) -> None:
+    from scripts import run_scheduled_morning_news as scheduled
+
+    mapping, _ = _fixture_fetcher()
+    monkeypatch.delenv("V3_SHARED_A_SHARE_SECURITY_MASTER_ROOT", raising=False)
+    monkeypatch.setattr(scheduled, "collect_public_morning_news", lambda day, *, candidate_registry:
+                        collect_public_morning_news(day, fetcher=mapping.__getitem__, candidate_registry=candidate_registry))
+    first = scheduled.run(tmp_path, "20260824")
+    assert first["ok"] and not first["capture"]["already_exists"]
+    assert first["capture"]["candidate_registry_status"]["status"] == "PRIOR_SESSION_MASTER_UNAVAILABLE"
+    original = read_morning_news(tmp_path, "20260824")
+    assert "STOCK_MENTIONS_CANDIDATE_REGISTRY_INCOMPLETE" in original["cannot_confirm"]
+    frozen = {path: (path.read_bytes(), path.stat().st_mtime_ns)
+              for path in (tmp_path / "morning_news").rglob("*.json")}
+
+    def forbidden_collect(*args, **kwargs):
+        pytest.fail("historical re-read must not recapture frozen articles")
+
+    monkeypatch.setattr(scheduled, "collect_public_morning_news", forbidden_collect)
+    reread = scheduled.run(tmp_path, "20260824")
+    assert reread["ok"] and reread["historical_receipt_preserved"]
+    assert reread["capture"]["already_exists"] and reread["capture"]["stored_mention_count"] == 0
+    assert {path: (path.read_bytes(), path.stat().st_mtime_ns)
+            for path in (tmp_path / "morning_news").rglob("*.json")} == frozen
