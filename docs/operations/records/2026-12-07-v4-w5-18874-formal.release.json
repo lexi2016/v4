@@ -1,0 +1,36 @@
+{
+  "schema": "v4.18874.portable_release_manifest.v1",
+  "tag": "v4-w5-readonly-20261207-404dfde9d266",
+  "source_commit": "404dfde9d266ddd7dd7137e2c1ced46def11ff16",
+  "runtime_manifest_sha256": "e47f76c2ee57cf214871dea4eda6a85fb1be2c2f75c4fcd2fb8130dfb28b7ab8",
+  "previous_runtime_manifest_sha256": "f226e6508719bdadd192061492d9df1336a2a9fa14885a140c7423bd9d19161e",
+  "frontend_identity_sha256": "25a30050ab1772ac52f1e90033179ed600d6acd5927ca3b0b5bac7801f88b5b2",
+  "frontend_sha256": "5245efa85261a027d638446ce52edad89f316894afab16f1a035d1f277e5ae3d",
+  "rollbacks": {
+    "e84b849104c3": {
+      "source_commit": "e84b849104c3ffea36db77bcdae55657185372b0",
+      "runtime_manifest_sha256": "58e6463b74d8198db369f92e87e5af6a0e2003846b0a31da9ee115d0671c5bea",
+      "launch_plist_sha256": "e47e50aca1db6f34f1041933dc872bb3189249e0279590675694ba8365d49be1",
+      "identity_sha256": "d3592eccd0fff50d2898948b268ac194646f16ab90a2ba7d1ba55b2c48c31669",
+      "frontend_sha256": "1e298cd59583592baf67f5517da803e7e2033200128c282e76472a345e2edbef",
+      "static_file_count": 57,
+      "static_bytes": 2871082
+    },
+    "3917810c925b": {
+      "source_commit": "3917810c925b5e107098d627cb62a72bc48ed333",
+      "runtime_manifest_sha256": "5e13a4edec45aa710144f2673db0546e024c0cb434771c26af23eecbc4d84963",
+      "launch_plist_sha256": "14bcca6d66a78b38d76ab9c7112c9bf1545386d43b6e699147caab185b2d1565",
+      "identity_sha256": "6f189525269b4797551e18afed4cab6b0bc8b7e2930e1f30551e569ed19ae19d",
+      "frontend_sha256": "dbbba6f865b9362466b3ebab8cb454510d33ec5934c8dfd1fa379e82e32d8c74",
+      "static_file_count": 51,
+      "static_bytes": 1904908
+    }
+  },
+  "port": 18874,
+  "workers": 1,
+  "production_switch": "NO_GO",
+  "RESEARCH_ONLY": true,
+  "production_allowed": false,
+  "buy_gate_updated": false,
+  "orders_sent": false
+}
