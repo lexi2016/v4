@@ -1,0 +1,895 @@
+--- a/contracts/runtime_workloads.json
++++ b/contracts/runtime_workloads.json
+@@ -898,7 +898,8 @@
+       "enabled": true,
+       "market_scope": "CROSS_MARKET",
+       "non_trading_day_slots": [
+-        "0830"
++        "0830",
++        "0833"
+       ],
+       "owner_id": "v35_dispatcher.zsxq_0830",
+       "run_policy": "NATURAL_DAY",
+@@ -911,7 +912,8 @@
+       "session_requirement": "DAY_ELIGIBILITY_ONLY",
+       "signal_date_role": "BUSINESS_DATE",
+       "slots": [
+-        "0830"
++        "0830",
++        "0833"
+       ],
+       "target_date_role": "BUSINESS_DATE",
+       "workload_id": "zsxq_0830"
+--- a/domains/research_source_validation.py
++++ b/domains/research_source_validation.py
+@@ -1,5 +1,7 @@
+ """Pure timestamp and point-in-time checks for hourly research sources."""
+ from __future__ import annotations
++
++import re
+ 
+ from datetime import datetime
+ from typing import Any, Mapping
+@@ -115,6 +117,103 @@
+     )
+ 
+ 
++MORNING_AGGREGATE_TIME_BASIS = "ACTUAL_MORNING_AGGREGATE_COMPANION_BOUND"
++
++
++def _morning_aggregate_publication(
++    source: Mapping[str, Any], *, trade_date: str, slot: str,
++    stage_cutoff: datetime | None = None,
++) -> datetime | None:
++    """Validate the aggregate clock independently of its optional companion."""
++    manifest = source["source_manifest"]
++    if manifest.get("publication_time_basis") != MORNING_AGGREGATE_TIME_BASIS:
++        return None
++    if slot not in {"0830", "0900"} or manifest.get("producer") != "ops.collect_hourly_research_input":
++        raise ValueError("MORNING_AGGREGATE_PUBLICATION_IDENTITY")
++    published = strict_source_receipt_time(manifest.get("published_at"))
++    if (
++        published is None or published.strftime("%Y%m%d") != trade_date
++        or any(published != strict_source_receipt_time(manifest.get(field))
++               for field in ("generated_at", "available_at"))
++        or any(strict_source_receipt_time(manifest.get(field)) != collector_source_cutoff(trade_date, slot)
++               for field in ("pit_cutoff", "source_cutoff"))
++    ):
++        raise ValueError("MORNING_AGGREGATE_PUBLICATION_CLOCK")
++    first = datetime.strptime(
++        trade_date + ("0833" if slot == "0830" else slot), "%Y%m%d%H%M"
++    ).replace(tzinfo=_SHANGHAI)
++    last = first.replace(hour=9, minute=15)
++    if not first <= published < last or (stage_cutoff is not None and published > stage_cutoff):
++        raise ValueError("MORNING_AGGREGATE_PUBLICATION_OUTSIDE_STAGE_WINDOW")
++
++    morning = source.get("morning_news")
++    if not isinstance(morning, Mapping):
++        raise ValueError("MORNING_AGGREGATE_COMPANION_MISSING")
++    if manifest.get("morning_news_status") == "CANNOT_CONFIRM":
++        reasons = morning.get("cannot_confirm_items")
++        if (
++            morning.get("status") != "CANNOT_CONFIRM"
++            or morning.get("articles_count") != 0 or morning.get("articles") != []
++            or morning.get("mention_count") != 0 or morning.get("stock_mentions") != []
++            or "source_binding" in morning or "morning_news_payload_sha256" in manifest
++            or not isinstance(reasons, list) or not reasons
++            or any(not isinstance(reason, str) or not reason.startswith("MORNING_NEWS_BIND_FAILED:")
++                   for reason in reasons)
++        ):
++            raise ValueError("MORNING_AGGREGATE_DEGRADED_COMPANION_INVALID")
++        return published
++    if (
++        manifest.get("morning_news_status") not in {None, "MORNING_NEWS_READY"}
++        or morning.get("status") != "MORNING_NEWS_READY"
++    ):
++        raise ValueError("MORNING_AGGREGATE_COMPANION_MISSING")
++    binding = morning.get("source_binding")
++    if not isinstance(binding, Mapping) or any(
++        re.fullmatch(r"[0-9a-f]{64}", str(binding.get(key) or "")) is None
++        for key in ("payload_sha256", "manifest_sha256")
++    ):
++        raise ValueError("MORNING_AGGREGATE_COMPANION_IDENTITY")
++    if manifest.get("morning_news_payload_sha256") != binding["payload_sha256"]:
++        raise ValueError("MORNING_AGGREGATE_COMPANION_IDENTITY")
++    articles = morning.get("articles")
++    if (
++        not isinstance(articles, list) or morning.get("articles_count") != len(articles)
++        or any(not isinstance(row, Mapping) or row.get("body_status") != "ARTICLE_BODY_READ" for row in articles)
++        or not {"开盘必读", "盘前纪要", "盘前解读"}.issubset({row.get("category") for row in articles})
++    ):
++        raise ValueError("MORNING_AGGREGATE_COMPANION_INCOMPLETE")
++    available = strict_source_receipt_time(binding.get("available_at"))
++    bound = strict_source_receipt_time(binding.get("bound_as_of"))
++    if (
++        available is None or bound is None or not available < bound <= published
++        or any(value.strftime("%Y%m%d") != trade_date for value in (available, bound))
++    ):
++        raise ValueError("MORNING_AGGREGATE_PUBLICATION_CLOCK")
++    article_captures = [strict_source_receipt_time(row.get("fetched_at")) for row in articles]
++    if any(c is None or c.strftime("%Y%m%d") != trade_date or c > available for c in article_captures):
++        raise ValueError("MORNING_AGGREGATE_COMPANION_CAPTURE_CLOCK")
++    return published
++
++
++def _morning_partial_observation_bound(
++    manifest: Mapping[str, Any], attested_at: datetime | None,
++) -> datetime | None:
++    """Keep only the active V4's already-attested partial observation lane."""
++    if manifest.get("zsxq_source_completeness") != "PARTIAL" or attested_at is None:
++        return None
++    completed = strict_source_receipt_time(manifest.get("zsxq_source_completed_at"))
++    fetched = strict_source_receipt_time(manifest.get("zsxq_fetched_at"))
++    if (
++        completed is None or fetched is None or not fetched <= completed <= attested_at
++        or completed.strftime("%Y%m%d") != manifest.get("trade_date")
++        or manifest.get("capture_origin") != "ORIGINAL_SLOT"
++        or any(re.fullmatch(r"[0-9a-f]{64}", str(manifest.get(name) or "")) is None
++               for name in ("zsxq_status_sha256", "zsxq_summary_sha256", "zsxq_fetch_result_sha256"))
++    ):
++        raise ValueError("MORNING_AGGREGATE_PARTIAL_OBSERVATION_PROVENANCE")
++    return completed
++
++
+ def validate_runner_point_in_time_source(
+     source: dict[str, Any],
+     *,
+@@ -129,6 +228,11 @@
+     if not isinstance(manifest, dict) or manifest.get("hourly_slot") != slot:
+         raise ValueError("hourly research source slot is missing or mismatched")
+     cutoff = runner_source_cutoff(business_date, slot)
++    morning_publication = _morning_aggregate_publication(source, trade_date=business_date, slot=slot)
++    partial_observation_bound = (
++        _morning_partial_observation_bound(manifest, publication_available_at)
++        if morning_publication is not None else None
++    )
+     manifest_times = [
+         (field, manifest[field])
+         for field in ("generated_at", "published_at")
+@@ -164,7 +268,7 @@
+             raise ValueError("hourly research publication date invalid")
+     for field, value in manifest_times:
+         if (
+-            runner_timestamp(value, f"source_manifest.{field}") > (publication_available_at or cutoff)
++            runner_timestamp(value, f"source_manifest.{field}") > (publication_available_at or morning_publication or cutoff)
+             and not manual_materialization
+         ):
+             raise ValueError("hourly research source is not point-in-time safe")
+@@ -184,11 +288,15 @@
+                     continue
+                 parsed = runner_timestamp(value, f"{collection}[{index}].{field}")
+                 bound = (publication_available_at if publication_available_at is not None
++                         and (morning_publication is None or partial_observation_bound is not None)
+                          and field in _LATE_RECOVERY_OBSERVATION_FIELDS else cutoff)
++                if partial_observation_bound is not None and field in _LATE_RECOVERY_OBSERVATION_FIELDS:
++                    bound = partial_observation_bound
+                 if (
+                     parsed > bound
+                     and not (
+                         allow_late_observation_times
++                        and morning_publication is None
+                         and field in _LATE_RECOVERY_OBSERVATION_FIELDS
+                     )
+                 ):
+@@ -206,6 +314,7 @@
+     allow_late_observations: bool = False,
+     allow_manual_materialization: bool = False,
+     manifest_pit_cutoff: datetime | None = None,
++    morning_partial_attested_at: datetime | None = None,
+ ) -> None:
+     """Validate stage input and the times omitted by archive projection.
+ 
+@@ -252,6 +361,14 @@
+                 and manifest.get("generated_at") == materialized
+                 and manifest.get("published_at") == materialized
+             )
++    morning_publication = _morning_aggregate_publication(
++        source, trade_date=trade_date, slot=slot, stage_cutoff=cutoff,
++    )
++    row_cutoff = min(collector_source_cutoff(trade_date, slot), cutoff) if morning_publication else cutoff
++    partial_observation_bound = (
++        _morning_partial_observation_bound(manifest, morning_partial_attested_at)
++        if morning_publication is not None else None
++    )
+     for name in ("generated_at", "published_at"):
+         if manifest.get(name) not in (None, ""):
+             value = legacy_source_time(manifest[name])
+@@ -277,8 +394,11 @@
+                 for field in _HOURLY_SOURCE_TIMES:
+                     if value.get(field) in (None, ""):
+                         continue
+-                    if legacy_source_time(value[field]) > cutoff and not (
++                    bound = (partial_observation_bound if partial_observation_bound is not None
++                             and field in _HOURLY_OBSERVATION_TIMES else row_cutoff)
++                    if legacy_source_time(value[field]) > bound and not (
+                         allow_late_observations
++                        and morning_publication is None
+                         and field in _HOURLY_OBSERVATION_TIMES
+                     ):
+                         raise ValueError(
+--- a/infrastructure/scheduling/executor_registry_research.py
++++ b/infrastructure/scheduling/executor_registry_research.py
+@@ -296,6 +296,10 @@
+             if manager_dependency is not None:
+                 peripherals["manager_close_dependency"] = manager_dependency
+             raise WorkloadExecutionError(peripherals)
++    morning_args, morning_env = [], None
++    if request.slot == "0900" and not repair_arguments:
++        from infrastructure.scheduling.executor_registry_research import _morning_lane_collect_binding
++        morning_args, morning_env = _morning_lane_collect_binding(self, request)
+     collected = self._run(
+         "ops.collect_hourly_research_input",
+         [
+@@ -303,7 +307,8 @@
+             "--date", request.business_date,
+             "--slot", request.slot,
+         ]
+-        + repair_arguments,
++        + repair_arguments + morning_args,
++        **({"env": morning_env} if morning_env is not None else {}),
+     )
+     try:
+         collected_payload = json.loads(str(collected.get("stdout") or "{}"))
+@@ -489,6 +494,9 @@
+         _zsxq_pdf_post_success,
+     )
+     result = _refresh_opening_research_pool(self, request, result)
++    if "morning_news_status" in collected_payload:
++        result["morning_news_status"] = collected_payload["morning_news_status"]
++        result["morning_news_cannot_confirm_items"] = collected_payload.get("morning_news_cannot_confirm_items", [])
+     return _zsxq_pdf_post_success(self, request, result)
+ 
+ def _us_market_digest(
+@@ -598,39 +606,77 @@
+     )
+     return result
+ 
++def _morning_lane_environment(business_date: str) -> tuple[Path, dict[str, str]]:
++    package = Path(__file__).resolve().parents[2] / "v5_morning_shared"
++    env = os.environ.copy()
++    env["V3_SHARED_DATA_SOURCE_ROOT"] = str(package)
++    if business_date == "20261208" and not env.get("V3_SHARED_A_SHARE_SECURITY_MASTER_ROOT"):
++        env["V3_SHARED_A_SHARE_SECURITY_MASTER_ROOT"] = str(package / "identity")
++    return package, env
++
++
++def _morning_lane_collect_binding(self, request: DispatchRequest) -> tuple[list[str], dict[str, str] | None]:
++    from contracts.runtime_tasks import MarketScope, RunPolicy, SessionRequirement
++    from domains.runtime_policy import evaluate_run_policy
++
++    if not evaluate_run_policy(
++        RunPolicy.A_SHARE_TRADE_DAY, request.business_date, request.slot,
++        market_scope=MarketScope.A_SHARE, session_requirement=SessionRequirement.DAY_ELIGIBILITY_ONLY,
++    ).eligible:
++        return [], None
++    _, env = _morning_lane_environment(request.business_date)
++    args = ["--morning-aggregate"]
++    if self.shared_data_root is not None:
++        args.extend(["--morning-news-root", str(self.shared_data_root)])
++    return args, env
++
++
+ def _zsxq_0830(self, request: DispatchRequest) -> dict[str, Any]:
+     modules = [
+         "ops.run_zsxq_hourly_delta",
+         "ops.collect_hourly_research_input",
+         "ops.run_hourly_research",
+     ]
+-    fetched = self._run(
+-        modules[0],
+-        [
+-            "--data-root", str(self.data_root),
+-            "--date", request.business_date,
+-            "--slot", request.slot,
+-        ],
+-    )
+-    if fetched["status"] == "SUCCEEDED":
+-        try:
+-            decoded = json.loads(str(fetched.get("stdout") or "{}"))
+-        except json.JSONDecodeError:
+-            decoded = {}
+-        if decoded.get("status") not in {"READY", "READY_EMPTY", "PARTIAL"}:
+-            fetched["status"] = "FAILED"
+-            fetched["reason"] = "ZSXQ 08:30 did not produce a verified status"
+-    if fetched["status"] != "SUCCEEDED":
+-        fetched["workload_id"] = "zsxq_0830"
+-        fetched["modules"] = modules
+-        raise WorkloadExecutionError(fetched)
++    dispatch_slot = request.slot
++    if dispatch_slot == "0830":
++        fetched = self._run(
++            modules[0],
++            [
++                "--data-root", str(self.data_root),
++                "--date", request.business_date,
++                "--slot", "0830",
++            ],
++        )
++        if fetched["status"] == "SUCCEEDED":
++            try:
++                decoded = json.loads(str(fetched.get("stdout") or "{}"))
++            except json.JSONDecodeError:
++                decoded = {}
++            if decoded.get("status") not in {"READY", "READY_EMPTY", "PARTIAL"}:
++                fetched["status"] = "FAILED"
++                fetched["reason"] = "ZSXQ 08:30 did not produce a verified status"
++        fetched.update(dispatch_phase="FETCH_0830")
++        if fetched["status"] != "SUCCEEDED":
++            fetched["workload_id"] = "zsxq_0830"
++            fetched["modules"] = modules
++            raise WorkloadExecutionError(fetched)
++        fetched.update(workload_id="zsxq_0830", modules=[modules[0]])
++        return fetched
++    if dispatch_slot != "0833":
++        raise ValueError("morning aggregate requires scheduled 08:33 dispatch")
++    from dataclasses import replace
++    request = replace(request, slot="0830")
++    from infrastructure.scheduling.executor_registry_research import _morning_lane_collect_binding
++    morning_args, morning_env = _morning_lane_collect_binding(self, request)
+     collected = self._run(
+         modules[1],
+         [
+             "--data-root", str(self.data_root),
+             "--date", request.business_date,
+             "--slot", request.slot,
++            *morning_args,
+         ],
++        **({"env": morning_env} if morning_env is not None else {}),
+     )
+     try:
+         collected_payload = json.loads(str(collected.get("stdout") or "{}"))
+@@ -671,7 +717,12 @@
+             raise WorkloadExecutionError(result)
+         result["source_status"] = "PARTIAL"
+         result["hourly_artifact_status"] = "PARTIAL_WITH_ROWS"
+-    result["modules"] = modules
++    result["modules"] = modules[1:]
++    result["dispatch_phase"] = "AGGREGATE_0833"
++    result["aggregate_source_slot"] = "0830"
++    if "morning_news_status" in collected_payload:
++        result["morning_news_status"] = collected_payload["morning_news_status"]
++        result["morning_news_cannot_confirm_items"] = collected_payload.get("morning_news_cannot_confirm_items", [])
+     from infrastructure.scheduling.executor_registry_research import (
+         _refresh_opening_research_pool,
+         _zsxq_pdf_post_success,
+@@ -682,7 +733,7 @@
+ def _morning_news_0830(self, request: DispatchRequest) -> dict[str, Any]:
+     module = "scripts.run_scheduled_morning_news"
+     modules = [module]
+-    if self.shared_data_root is None or self.shared_package_root is None:
++    if self.shared_data_root is None:
+         raise WorkloadExecutionError(
+             self._failure_result(
+                 "morning_news_0830",
+@@ -690,7 +741,9 @@
+                 "shared data root and shared package root are required",
+             )
+         )
+-    entry = self.shared_package_root / "scripts" / "run_scheduled_morning_news.py"
++    from infrastructure.scheduling.executor_registry_research import _morning_lane_environment
++    package, environment = _morning_lane_environment(request.business_date)
++    entry = package / "scripts" / "run_scheduled_morning_news.py"
+     if not entry.is_file():
+         raise WorkloadExecutionError(
+             self._failure_result(
+@@ -699,12 +752,11 @@
+                 "fixed shared morning-news entry is missing",
+             )
+         )
+-    environment = os.environ.copy()
+     environment["V3_SHARED_DATA_STORE_ROOT"] = str(self.shared_data_root)
+     result = self._run(
+         module,
+         ["--trade-date", request.business_date],
+-        cwd=self.shared_package_root,
++        cwd=package,
+         env=environment,
+     )
+     result["modules"] = modules
+--- a/infrastructure/shared_morning_news_reader.py
++++ b/infrastructure/shared_morning_news_reader.py
+@@ -3,7 +3,10 @@
+ 
+ import json
+ import os
++import re
+ import threading
++from datetime import datetime, timezone
++from zoneinfo import ZoneInfo
+ from pathlib import Path
+ from typing import Any, Callable, Mapping
+ 
+@@ -12,6 +15,64 @@
+ 
+ _RESOLVED_REGISTRY_MARKER = "STOCK_MENTIONS_RESOLVED_BY_EACH_CONSUMER_CANDIDATE_REGISTRY"
+ _SHARED_IMPORT_LOCK = threading.RLock()
++_SHANGHAI = ZoneInfo("Asia/Shanghai")
++_REQUIRED_CATEGORIES = {"开盘必读", "盘前纪要", "盘前解读"}
++_SHA256 = re.compile(r"[0-9a-f]{64}")
++
++
++def _capture_clock(value: Any) -> datetime:
++    try:
++        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
++    except (TypeError, ValueError) as error:
++        raise ValueError("MORNING_NEWS_CAPTURE_CLOCK_UNVERIFIED") from error
++    if parsed.tzinfo is None or parsed.utcoffset() is None:
++        raise ValueError("MORNING_NEWS_CAPTURE_CLOCK_UNVERIFIED")
++    return parsed.astimezone(timezone.utc)
++
++
++def verify_morning_news_availability(
++    payload: Mapping[str, Any], receipt: Mapping[str, Any], *,
++    evidence_paths: tuple[Path, Path, Path], as_of: datetime,
++) -> datetime:
++    """Return the strict PIT clock using the owner's payload, manifest and receipt."""
++    if as_of.tzinfo is None or as_of.utcoffset() is None:
++        raise ValueError("MORNING_NEWS_BOUNDARY_CLOCK_UNVERIFIED")
++    articles = payload.get("articles")
++    if (
++        payload.get("status") != "MORNING_NEWS_READY"
++        or not isinstance(articles, list)
++        or any(not isinstance(row, Mapping) for row in articles)
++        or not _REQUIRED_CATEGORIES.issubset({row.get("category") for row in articles})
++    ):
++        raise ValueError("MORNING_NEWS_REQUIRED_ARTICLES_NOT_READY")
++    hashes = payload.get("source_hashes")
++    if not isinstance(hashes, Mapping) or any(
++        row.get("body_status") != "ARTICLE_BODY_READ"
++        or row.get("capture_time_source") != "SUCCESSFUL_ARTICLE_RESPONSE_BODY_READ"
++        or not _SHA256.fullmatch(str(row.get("capture_time_evidence_sha256") or ""))
++        or hashes.get(row.get("url")) != row.get("capture_time_evidence_sha256")
++        for row in articles
++    ):
++        raise ValueError("MORNING_NEWS_CAPTURE_CLOCK_UNVERIFIED")
++
++    payload_mtime, manifest_mtime, receipt_mtime = (
++        datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc) for path in evidence_paths
++    )
++    publisher_clock = (
++        _capture_clock(receipt["published_at"]) if "published_at" in receipt else receipt_mtime
++    )
++    captures = [_capture_clock(row.get("fetched_at")) for row in articles]
++    ready_at = max(publisher_clock, payload_mtime, manifest_mtime, receipt_mtime)
++    if any(
++        value.astimezone(_SHANGHAI).strftime("%Y%m%d") != payload["trade_date"]
++        for value in (ready_at, publisher_clock, *captures)
++    ):
++        raise ValueError("MORNING_NEWS_CAPTURE_DATE_MISMATCH")
++    if max(captures) > min(publisher_clock, payload_mtime):
++        raise ValueError("MORNING_NEWS_CAPTURE_AFTER_PUBLICATION")
++    if ready_at >= as_of:
++        raise ValueError("MORNING_NEWS_NOT_AVAILABLE_AT_BOUNDARY")
++    return ready_at
+ 
+ 
+ class SharedMorningNewsReader:
+@@ -23,6 +84,57 @@
+         if candidate != self.root and self.root not in candidate.parents:
+             raise ValueError("shared morning-news path escapes root")
+         return candidate
++
++    def link_candidates(
++        self, trade_date: str, candidates: list[dict[str, Any]], *, cutoff: str
++    ) -> dict[str, Any]:
++        """Read-only body links using the existing verified producer/parser.
++
++        Candidate identities come from a verified consumer artifact. Membership
++        bonuses are deliberately absent; this is supplemental evidence, never
++        a replacement for the immutable stage score or a PIT attestation.
++        """
++        payload = self.read(trade_date)
++        if payload is None:
++            raise ValueError("MORNING_NEWS_EXACT_DATE_MISSING")
++        contract = self._shared_contract()
++        if contract is None:
++            raise ValueError("SHARED_MORNING_NEWS_PARSER_UNAVAILABLE")
++        boundary = datetime.strptime(trade_date + cutoff, "%Y%m%d%H:%M:%S").replace(
++            tzinfo=ZoneInfo("Asia/Shanghai")
++        )
++        articles = []
++        excluded = []
++        for article in payload["articles"]:
++            try:
++                published = datetime.fromisoformat(str(article.get("published_at") or ""))
++                if published.tzinfo is None:
++                    published = published.replace(tzinfo=boundary.tzinfo)
++                if published.astimezone(boundary.tzinfo).strftime("%Y%m%d") != trade_date or published > boundary:
++                    excluded.append("ARTICLE_OUTSIDE_STAGE_WINDOW")
++                    continue
++            except (TypeError, ValueError):
++                excluded.append("ARTICLE_PUBLICATION_TIME_MISSING")
++                continue
++            articles.append(article)
++        # No inferred preselect/formal/research intersection flags.
++        identities = [{"stock_code": row["stock_code"], "stock_name": row["stock_name"]}
++                      for row in candidates]
++        mentions = contract[1](articles, identities)
++        allowed = {(a.get("url"), a.get("title")): a for a in articles}
++        for mention in mentions:
++            article = allowed.get((mention.get("source_url"), mention.get("source_title")), {})
++            mention["published_at"] = article.get("published_at")
++        return {
++            "mentions": mentions, "article_count": len(articles),
++            "excluded_reasons": sorted(set(excluded)),
++            "articles_sha256": _sha256(payload["articles"]),
++            "candidate_identity_sha256": _sha256(identities),
++            "source_input_sha256": payload.get("source_input_sha256"),
++            "trade_date": trade_date, "cutoff": cutoff,
++            "mode": "READ_ONLY_SUPPLEMENT_NOT_IN_ORIGINAL_STAGE_SCORE",
++            "pit_capture_verified": False,
++        }
+ 
+     @staticmethod
+     def _read(path: Path) -> dict[str, Any]:
+@@ -34,7 +146,7 @@
+     def _shared_contract(
+         self,
+     ) -> tuple[
+-        Callable[[Path | str, str], list[dict[str, Any]]],
++        Callable[[Path | str, str], dict[str, Any]],
+         Callable[[Any, Any], list[dict[str, Any]]],
+     ] | None:
+         """Load the shared producer functions without reimplementing them."""
+@@ -43,6 +155,7 @@
+         configured = str(os.environ.get("V3_SHARED_DATA_SOURCE_ROOT") or "").strip()
+         if configured:
+             roots.append(Path(configured).resolve())
++        roots.append(Path(__file__).resolve().parents[1] / "upstreams" / "v3_shared_data")
+         anchors = [self.root, *self.root.parents, Path.cwd(), *Path.cwd().parents]
+         for anchor in anchors:
+             roots.extend((anchor, anchor.parent / "v3_shared_data"))
+@@ -106,7 +219,7 @@
+             {
+                 str(item).strip()
+                 for item in raw_items
+-                if str(item).strip() and str(item).strip() != _RESOLVED_REGISTRY_MARKER
++                if str(item).strip() and str(item).strip() not in {_RESOLVED_REGISTRY_MARKER, "STOCK_MENTIONS_CANDIDATE_REGISTRY_MISSING"}
+             }
+         )
+         if remaining:
+@@ -118,7 +231,28 @@
+         projected["stock_mentions_materialization"] = "SHARED_CANDIDATE_CONTRACT_BODY_MATCH"
+         return projected
+ 
+-    def read(self, trade_date: str) -> dict[str, Any] | None:
++    @staticmethod
++    def _bind_availability(
++        payload: dict[str, Any], receipt: Mapping[str, Any], evidence_paths: tuple[Path, Path, Path],
++        payload_sha: str, as_of: datetime,
++    ) -> dict[str, Any]:
++        available_at = verify_morning_news_availability(
++            payload, receipt, evidence_paths=evidence_paths, as_of=as_of,
++        )
++        return {
++            **payload,
++            "source_binding": {
++                "payload_sha256": payload_sha,
++                "manifest_sha256": receipt["manifest_sha256"],
++                "available_at": available_at.isoformat(timespec="microseconds"),
++                "bound_as_of": as_of.isoformat(timespec="microseconds"),
++                "publication_time_basis": "MAX_OWNER_ARTIFACT_MTIMES_AND_PUBLISHER_CLOCK",
++            },
++        }
++
++    def read(
++        self, trade_date: str, *, as_of: datetime | None = None, resolve_mentions: bool = True
++    ) -> dict[str, Any] | None:
+         trade_date = _date(trade_date)
+         latest_path = self._resolve("morning_news/latest.json")
+         if not latest_path.is_file():
+@@ -134,9 +268,12 @@
+             return None
+         if not isinstance(entry, Mapping):
+             raise ValueError("shared morning-news latest entry invalid")
+-        payload = self._read(self._resolve(str(entry.get("payload_relative") or "")))
+-        manifest = self._read(self._resolve(str(entry.get("manifest_relative") or "")))
+-        receipt = self._read(self._resolve(str(entry.get("receipt_relative") or "")))
++        payload_path = self._resolve(str(entry.get("payload_relative") or ""))
++        manifest_path = self._resolve(str(entry.get("manifest_relative") or ""))
++        receipt_path = self._resolve(str(entry.get("receipt_relative") or ""))
++        payload = self._read(payload_path)
++        manifest = self._read(manifest_path)
++        receipt = self._read(receipt_path)
+         articles = payload.get("articles")
+         mentions = payload.get("stock_mentions")
+         payload_sha = _sha256(payload)
+@@ -157,7 +294,11 @@
+             )
+         ):
+             raise ValueError("shared morning-news evidence failed verification")
+-        if mentions:
++        if as_of is not None:
++            payload = self._bind_availability(
++                payload, receipt, (payload_path, manifest_path, receipt_path), payload_sha, as_of,
++            )
++        if mentions or not resolve_mentions:
+             return payload
+ 
+         contract = self._shared_contract()
+@@ -167,11 +308,33 @@
+             )
+         load_registry, materialize = contract
+         try:
+-            registry = load_registry(self.root, trade_date)
+-        except (OSError, TypeError, ValueError):
++            registry_result = load_registry(self.root, trade_date)
++            registry = registry_result["rows"]
++            public_status = {key: value for key, value in registry_result.items() if key != "rows"}
++            payload = {**payload, "candidate_registry_status": public_status}
++            if registry_result["status"] != "VERIFIED_PRIOR_SESSION_MASTER_MANIFEST_MATCH":
++                reason = "STOCK_MENTIONS_CANDIDATE_REGISTRY_INCOMPLETE"
++                if not registry:
++                    payload = self._cannot_confirm_projection(payload, reason)
++                    return self._cannot_confirm_projection(
++                        payload, "STOCK_MENTIONS_CANDIDATE_REGISTRY_MISSING"
++                    )
++                payload = self._cannot_confirm_projection(payload, reason)
++        except (KeyError, OSError, TypeError, ValueError):
+             return self._cannot_confirm_projection(
+                 payload, "CANNOT_CONFIRM_SHARED_CANDIDATE_REGISTRY_INVALID"
+             )
++        if as_of is not None:
++            # The current same-day pool may have arrived after this historic
++            # boundary. Only exact prior-session identities are admissible
++            # when rebuilding mentions from an immutable original.
++            registry = [
++                {"stock_code": row["stock_code"], "stock_name": row["stock_name"]}
++                for row in registry
++                if row.get("identity_signal_date")
++                and row["identity_signal_date"] < trade_date
++                and row.get("identity_artifact_sha256")
++            ]
+         if not registry:
+             return self._cannot_confirm_projection(
+                 payload, "STOCK_MENTIONS_CANDIDATE_REGISTRY_MISSING"
+@@ -187,4 +350,4 @@
+         return self._resolved_projection(payload, derived)
+ 
+ 
+-__all__ = ["SharedMorningNewsReader"]
++__all__ = ["SharedMorningNewsReader", "verify_morning_news_availability"]
+--- a/ops/collect_hourly_research_input.py
++++ b/ops/collect_hourly_research_input.py
+@@ -26,7 +26,9 @@
+ 
+ import domains.research_hourly as research_hourly_domain_module
+ from domains.research_hourly import build_research_lane_snapshot
++from infrastructure.shared_morning_news_reader import SharedMorningNewsReader
+ from domains.research_source_validation import (
++    MORNING_AGGREGATE_TIME_BASIS,
+     collector_source_cutoff,
+     strict_source_receipt_time,
+ )
+@@ -719,6 +721,36 @@
+     return rows, boundary
+ 
+ 
++def bind_morning_news(
++    snapshot: dict[str, Any], *, shared_root: Path, business_date: str, slot: str, observed_at: datetime
++) -> dict[str, Any]:
++    """Bind the ready original to the hourly aggregate on its own observation clock."""
++    _verify_morning_aggregate_window(business_date, slot, observed_at)
++    payload = SharedMorningNewsReader(shared_root).read(business_date, as_of=observed_at)
++    if payload is None:
++        raise ValueError("MORNING_NEWS_EXACT_DATE_MISSING")
++    projection = {
++        "status": payload["status"],
++        "articles": payload["articles"],
++        "articles_count": payload["article_count"],
++        "stock_mentions": payload["stock_mentions"],
++        "mention_count": payload["mention_count"],
++        "source_binding": payload["source_binding"],
++        "cannot_confirm_items": payload.get("cannot_confirm", []),
++        **({"candidate_registry_status": payload["candidate_registry_status"]}
++           if "candidate_registry_status" in payload else {}),
++    }
++    snapshot["morning_news"].update(projection)
++    return projection
++
++
++def _verify_morning_aggregate_window(business_date: str, slot: str, clock: datetime) -> None:
++    start = datetime.strptime(business_date + ("0833" if slot == "0830" else "0900"), "%Y%m%d%H%M")
++    start = start.replace(tzinfo=_SHANGHAI)
++    if not start <= clock < start.replace(hour=9, minute=15):
++        raise ValueError("MORNING_AGGREGATE_PUBLICATION_OUTSIDE_STAGE_WINDOW")
++
++
+ def build_hourly_research_input(
+     *,
+     data_root: Path,
+@@ -726,6 +758,8 @@
+     slot: str,
+     repair_expected_old_input_sha256: str | None = None,
+     manual_recovery: bool = False,
++    morning_news_root: Path | None = None,
++    morning_aggregate: bool = False,
+ ) -> dict[str, Any]:
+     if slot not in _SLOTS:
+         raise ValueError("hourly research slot must be 0830 or 0700 through 2300")
+@@ -771,8 +805,29 @@
+     cutoff = _cutoff(business_date, slot)
+     repair_requested = repair_expected_old_input_sha256 is not None
+     late_recovery = "ZSXQ_RECOVERY_FETCHED_AFTER_SLOT" in gaps
+-    now = datetime.now(_SHANGHAI)
+-    recovery_observation = late_recovery or repair_requested or manual_empty_proof or now > cutoff
++    observed_at = datetime.now(_SHANGHAI)
++    aggregate = slot in {"0830", "0900"} and morning_aggregate
++    now = observed_at
++    if aggregate:
++        _verify_morning_aggregate_window(business_date, slot, observed_at)
++        try:
++            if morning_news_root is None:
++                raise ValueError("MORNING_NEWS_ROOT_UNCONFIGURED")
++            bind_morning_news(
++                snapshot, shared_root=morning_news_root, business_date=business_date,
++                slot=slot, observed_at=observed_at,
++            )
++        except (OSError, ValueError, KeyError, TypeError) as error:
++            detail = f"MORNING_NEWS_BIND_FAILED:{error}"
++            snapshot["morning_news"].update(
++                status="CANNOT_CONFIRM", articles=[], articles_count=0,
++                stock_mentions=[], mention_count=0, cannot_confirm_items=[detail],
++            )
++            gaps.append(detail)
++        now = datetime.now(_SHANGHAI)
++        _verify_morning_aggregate_window(business_date, slot, now)
++    morning_binding = snapshot["morning_news"].get("source_binding")
++    recovery_observation = late_recovery or repair_requested or manual_empty_proof or (now > cutoff and not aggregate)
+     # A late replay keeps the actual collection time.  Clamping it to the
+     # historical slot would fabricate a natural in-slot execution receipt.
+     generated_at = now
+@@ -785,6 +840,17 @@
+             "pit_cutoff": cutoff.isoformat(timespec="seconds"),
+             "producer": "ops.collect_hourly_research_input",
+             "publication_clock_contract": "ACTUAL_COMPLETION_V1",
++            **(
++                {
++                    "publication_time_basis": MORNING_AGGREGATE_TIME_BASIS,
++                    "available_at": generated_at.isoformat(timespec="microseconds"),
++                    "source_cutoff": cutoff.isoformat(timespec="seconds"),
++                    "morning_news_status": snapshot["morning_news"]["status"],
++                    **({"morning_news_payload_sha256": morning_binding["payload_sha256"]}
++                       if morning_binding else {}),
++                }
++                if aggregate else {}
++            ),
+             "producer_oracle_sha256": "850fffdf16b7c0127852cbe9cc374aed353e8d7cb1c2ba73d2eff880c95d022e",
+             "collector_identity_sha256": _collector_identity_sha256(),
+             "research_hourly_domain_identity_sha256": _research_hourly_domain_identity_sha256(),
+@@ -897,6 +963,10 @@
+             "collector_identity_sha256": source_manifest["collector_identity_sha256"],
+             "research_hourly_domain_identity_sha256": source_manifest["research_hourly_domain_identity_sha256"],
+             "cannot_confirm": reasons,
++            **({
++                "morning_news_status": snapshot["morning_news"]["status"],
++                "morning_news_cannot_confirm_items": snapshot["morning_news"].get("cannot_confirm_items", []),
++            } if aggregate else {}),
+             "manager_publication": {"status": "INPUT_MISSING", "reason": "EXACT_WITNESS_NOT_PUBLISHED"},
+             "recovery": False, "natural_execution_verified": False,
+             "production_allowed": False, "buy_gate_updated": False, "orders_sent": False,
+@@ -949,6 +1019,10 @@
+         "row_count": len(rows),
+         "source_status": "PARTIAL" if status.get("status") == "PARTIAL" else status.get("status", "CANNOT_CONFIRM"),
+         "source_path": source_path,
++        **({
++            "morning_news_status": snapshot["morning_news"]["status"],
++            "morning_news_cannot_confirm_items": snapshot["morning_news"].get("cannot_confirm_items", []),
++        } if aggregate else {}),
+         "manager_publication": manager_publication,
+         "source_sha256": hashlib.sha256(published_path.read_bytes()).hexdigest(),
+         "recovery": published_path != destination,
+@@ -984,6 +1058,8 @@
+     parser.add_argument("--slot", required=True)
+     parser.add_argument("--repair-expected-old-input-sha256")
+     parser.add_argument("--manual-recovery", action="store_true")
++    parser.add_argument("--morning-news-root", type=Path)
++    parser.add_argument("--morning-aggregate", action="store_true")
+     args = parser.parse_args()
+     result = build_hourly_research_input(
+         data_root=args.data_root,
+@@ -991,6 +1067,8 @@
+         slot=args.slot,
+         repair_expected_old_input_sha256=args.repair_expected_old_input_sha256,
+         manual_recovery=args.manual_recovery,
++        morning_news_root=args.morning_news_root,
++        morning_aggregate=args.morning_aggregate,
+     )
+     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+     return 0 if result.get("status") in {
+--- a/ops/run_hourly_research.py
++++ b/ops/run_hourly_research.py
+@@ -4,6 +4,7 @@
+ import argparse
+ import hashlib
+ import inspect
++import os
+ import json
+ import platform
+ import re
+@@ -29,6 +30,7 @@
+ import domains.research_source_validation as research_source_validation_module
+ from infrastructure.research_source_evidence import read_zsxq_slot_evidence
+ from domains.research_source_validation import (
++    MORNING_AGGREGATE_TIME_BASIS,
+     collector_source_cutoff,
+     runner_manual_empty_time_shape,
+     runner_source_cutoff,
+@@ -507,11 +509,25 @@
+         if source is None
+         else Path(source)
+     )
+-    raw = source_path.read_bytes()
++    with source_path.open("rb") as handle:
++        raw = handle.read()
++        source_mtime = os.fstat(handle.fileno()).st_mtime
+     source_sha = hashlib.sha256(raw).hexdigest()
+     source_payload = json.loads(raw.decode("utf-8-sig"))
+     if not isinstance(source_payload, dict):
+         raise ValueError("hourly research source must be an object")
++    stage_cutoff = runner_source_cutoff(request.business_date, request.slot)
++    source_manifest = source_payload.get("source_manifest")
++    morning_ready_at = None
++    if (isinstance(source_manifest, dict)
++            and source_manifest.get("publication_time_basis") == MORNING_AGGREGATE_TIME_BASIS):
++        actual_mtime = datetime.fromtimestamp(source_mtime, tz=stage_cutoff.tzinfo)
++        physical_deadline = stage_cutoff.replace(hour=9, minute=15, second=0, microsecond=0)
++        if actual_mtime.date() != physical_deadline.date() or actual_mtime >= physical_deadline:
++            raise ValueError("MORNING_AGGREGATE_PHYSICAL_PUBLICATION_OUTSIDE_STAGE_WINDOW")
++        declared = strict_source_receipt_time(source_manifest.get("available_at"))
++        if declared is not None:
++            morning_ready_at = max(declared, actual_mtime)
+     try:
+         source_identity = source_path.resolve().relative_to(data_root.resolve()).as_posix()
+     except ValueError:
+@@ -633,10 +649,17 @@
+         )
+         if input_publication['artifact_sha256'] != source_sha:
+             raise ValueError('HOURLY_PUBLICATION_SOURCE_SHA_MISMATCH')
++        attested_at = aware(input_publication['available_at'])
++        if morning_ready_at is not None:
++            physical_deadline = stage_cutoff.replace(hour=9, minute=15, second=0, microsecond=0)
++            if attested_at >= physical_deadline:
++                raise ValueError("MORNING_AGGREGATE_ATTESTATION_OUTSIDE_STAGE_WINDOW")
++            morning_ready_at = max(morning_ready_at, attested_at)
+         validate_hourly_stage_source(
+             source_payload, trade_date=request.business_date, slot=request.slot,
+-            cutoff=aware(input_publication['available_at']),
++            cutoff=attested_at,
+             manifest_pit_cutoff=collector_source_cutoff(request.business_date, request.slot),
++            morning_partial_attested_at=attested_at,
+         )
+     _validate_point_in_time_source(
+         source_payload,
+@@ -1022,7 +1045,9 @@
+             "receipt_path": "",
+             "payload_sha256": "",
+             "latest_updated": False,
+-            "production_allowed": False,
++            **({"morning_aggregate_available_at": morning_ready_at.isoformat(timespec="microseconds")}
++           if morning_ready_at is not None else {}),
++        "production_allowed": False,
+             "buy_gate_updated": False,
+             "orders_sent": False,
+         }),
+--- a/ops/run_scheduled_slot.py
++++ b/ops/run_scheduled_slot.py
+@@ -46,7 +46,7 @@
+     # The US feed has one fixed slot for each DST offset.  The executor
+     # resolves the active one through America/New_York and treats the other as
+     # a bounded no-op.
+-    "0415", "0515", "0700", "0800", "0830", "0840", "0900", "0901", "0915", "0925", "0930", "0935", "0940",
++    "0415", "0515", "0700", "0800", "0830", "0833", "0840", "0900", "0901", "0915", "0925", "0930", "0935", "0940",
+     "0945", "1000", "1030", "1100", "1130", "1200", "1300", "1315",
+     "1400", "1500", "1530", "1540", "1555", "1600", "1605", "1608", "1610", "1640", "1700", "1710", "1720",
+     "1730", "1800", "1900", "2000", "2001", "2030", "2040", "2050",
+--- a/ops/run_v4_macos_scheduler_due.py
++++ b/ops/run_v4_macos_scheduler_due.py
+@@ -27,6 +27,7 @@
+     "0415",
+     "0515",
+     "0830",
++    "0833",
+     "0840",
+     "0901",
+     "0915",
