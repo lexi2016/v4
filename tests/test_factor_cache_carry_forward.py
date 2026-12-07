@@ -248,6 +248,7 @@ def test_existing_same_day_gate_remains_strict_and_builder_explicit(case, monkey
     for name in ("_json", "_source", "canonical_sha", "sha"):
         setattr(stub, name, getattr(fc, name))
     stub._write = lambda *args: None
+    stub.publish_adjustment_snapshot = fc._json
     stub.CODE = re.compile(r"\d{6}\.(SH|SZ|BJ)")
     stub.legacy_preservation = lambda _: {}
     stub.input_path = lambda data: data / "inputs" / "snapshot.json"
@@ -320,3 +321,109 @@ def test_planner_retains_nonrequested_market99_and_blocks_requested_collision(ca
     cfg["current_detector"] = detector(root / "collision99", 20261029, [row(), dict(unknown, code="000001")], monkeypatch)
     with pytest.raises(fc.QfqGateError, match="UNKNOWN_MARKET_WANTED_COLLISION"):
         plan(case)
+
+
+def approved_offline_scope(root, monkeypatch, codes, cash=None, older=None):
+    from ops.research_panel_qfq_offline import FLAGS, SCOPE_SCHEMA
+
+    scope = put(root / "offline.json", dict(schema=SCOPE_SCHEMA, target_date=20261029,
+                prior_date=20261028, refresh_codes=sorted(codes), cash_dividends=cash or {},
+                older_prior_metadata=older or {}, **FLAGS))
+    monkeypatch.setenv("V4_A_QFQ_OFFLINE_TARGET", "20261029")
+    monkeypatch.setenv("V4_A_QFQ_OFFLINE_SCOPE_PATH", scope["path"])
+    monkeypatch.setenv("V4_A_QFQ_OFFLINE_SCOPE_SHA256", scope["sha256"])
+    return scope
+
+
+def test_offline_scope_retains_past_proof_and_applies_only_exact_cash(case, monkeypatch):
+    from ops.research_panel_qfq_offline import OFFLINE_CASH
+
+    root, cfg = case
+    quiet, cash, other = CODES
+    filtered = [row(quiet), row(quiet, date=20261028, category=5),
+                row(quiet, date=20261030), row(cash, date=20261029, value=0.5714)]
+    cfg["current_detector"] = detector(root / "offline_d29", 20261029, filtered, monkeypatch)
+    notice = root / "official_issuer_cash.pdf"
+    notice.write_bytes(b"synthetic receipt for category 1 cash only")
+    scope = approved_offline_scope(root, monkeypatch, (quiet, cash), {
+        cash: dict(cash_per_10="0.5714", ex_date=20261029, notice=ref(notice))})
+    cfgref = put(root / "offline_cfg.json", cfg)
+    kwargs = dict(cache_root=root / "offline_cache", target=20261029, config_ref=cfgref,
+                  client_factory=no_client, with_plan=True)
+    out, result = fc.collect_research_metadata(CODES, **kwargs)
+    assert out["offline_scope"] == scope
+    assert out["refresh_required_codes"] == []
+    assert out["provider_call_count"] == 0
+    assert out["counts"] == {fc.RESEARCH_CARRY_LABEL: 2, OFFLINE_CASH: 1}
+    assert "offline_scope" not in out["symbols"][other]
+    assert out["symbols"][quiet]["original_provider_receipt"]["asof_date"] == 20261028
+    assert fc.research_carry_events(out["symbols"][quiet], quiet, 20261029, 20200101, plan=result)[0] == []
+    assert fc.research_carry_events(out["symbols"][cash], cash, 20261029, 20200101, plan=result)[0] == [
+        dict(ex_date=20261029, a=1.0, b=-0.05714, volume_a=1.0)
+    ]
+    restarted, _ = fc.collect_research_metadata(CODES, **kwargs)
+    assert restarted["reused_completed_proof"] is True
+    assert restarted["symbols"] == out["symbols"]
+
+
+@pytest.mark.parametrize("approved_value,route_reason", [
+    ("0.5", "OFFICIAL_EFFECTIVE_WINDOW_UNBOUND"),
+    ("1.0", "OFFICIAL_EFFECTIVE_PAST_ROWS_CHANGED"),
+])
+def test_offline_excludes_only_unproved_symbols(case, monkeypatch, approved_value, route_reason):
+    from ops.research_panel_qfq_offline import OFFLINE_UNBOUND
+
+    root, cfg = case
+    case_code = CODES[0]
+    change = row() if approved_value == "0.5" else row(value=2)
+    cfg["current_detector"] = detector(root / "offline_d29", 20261029, [change, row(date=20261029)], monkeypatch)
+    notice = root / "issuer_cash.pdf"
+    notice.write_bytes(b"synthetic issuer notice")
+    approved_offline_scope(root, monkeypatch, [case_code], {
+        case_code: dict(cash_per_10=approved_value, ex_date=20261029, notice=ref(notice))})
+    out = fc.collect_research_metadata(CODES, cache_root=root / "offline_cache", target=20261029,
+                                       config_ref=put(root / "cfg2.json", cfg), client_factory=no_client)
+    assert out["symbols"][case_code]["status"] == OFFLINE_UNBOUND
+    assert out["symbols"][case_code]["reason"] == route_reason
+    assert out["counts"] == {fc.RESEARCH_CARRY_LABEL: 2, OFFLINE_UNBOUND: 1}
+    assert out["provider_call_count"] == 0
+
+
+def test_offline_scope_cannot_broaden_or_dispatch(case, monkeypatch):
+    root, cfg = case
+    cfg["current_detector"] = detector(root / "offline_d29", 20261029, [row(), row(date=20261029)], monkeypatch)
+    approved_offline_scope(root, monkeypatch, [CODES[1]])
+    monkeypatch.setattr(fc, "_collect_metadata_owned", no_client)
+    with pytest.raises(fc.QfqGateError, match="OUTSIDE_AUTHORIZED_SCOPE"):
+        fc.collect_research_metadata(CODES, cache_root=root / "offline_cache", target=20261029,
+                                     config_ref=put(root / "cfg3.json", cfg), client_factory=no_client)
+
+
+@pytest.mark.parametrize("kind,reason", [
+    ("notice", "OFFICIAL_EFFECTIVE_WINDOW_UNBOUND"),
+    ("older", "OFFLINE_OLDER_FACTOR_PROOF_UNBOUND"),
+])
+def test_corrupt_individual_offline_proof_quarantines_only_its_ticker(case, monkeypatch, kind, reason):
+    from ops.research_panel_qfq_offline import OFFLINE_UNBOUND
+
+    root, cfg = case
+    affected = CODES[0]
+    proof = put(root / "proof.json", dict(bound_content=True))
+    Path(proof["path"]).write_text("corrupt bytes")
+    if kind == "notice":
+        cfg["current_detector"] = detector(root / "cash_d29", 20261029, [row(), row(date=20261029)], monkeypatch)
+        cash = {affected: dict(cash_per_10="1.0", ex_date=20261029, notice=proof)}
+        older = {}
+    else:
+        prior = json.loads(Path(cfg["previous_metadata"]["path"]).read_text())
+        del prior["symbols"][affected]
+        cfg["previous_metadata"] = put(root / "previous_incomplete.json", prior)
+        cash = {}
+        older = {affected: proof}
+    approved_offline_scope(root, monkeypatch, [affected], cash, older)
+    out = fc.collect_research_metadata(CODES, cache_root=root / "offline_cache", target=20261029,
+                                       config_ref=put(root / "isolated_proof_cfg.json", cfg), client_factory=no_client)
+    assert out["status"] == "READY_RESEARCH_CACHE"
+    assert out["symbols"][affected]["reason"] == reason
+    assert out["counts"] == {fc.RESEARCH_CARRY_LABEL: 2, OFFLINE_UNBOUND: 1}
+    assert out["invocation_provider_call_count"] == 0

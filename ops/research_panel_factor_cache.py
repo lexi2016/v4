@@ -554,7 +554,8 @@ def _provider_original(item: dict, code: str) -> dict:
     return item
 
 
-def research_cache_plan(codes: list[str], *, target: int, config_ref: dict) -> dict:
+def research_cache_plan(codes: list[str], *, target: int, config_ref: dict,
+                        offline_scope_ref: dict | None = None) -> dict:
     """Bound explicit research-only opt-in. No provider/default writes or I/O."""
     from ops.research_panel_tdx_adjustment_inputs import load_event_detector, event_invalidation
     config = json.loads(_source(config_ref, owner="research carry configuration").read_text())
@@ -578,6 +579,11 @@ def research_cache_plan(codes: list[str], *, target: int, config_ref: dict) -> d
     after = load_event_detector(config["current_detector"], target, wanted_codes=tuple(codes))
     if previous.get("schema") == RESEARCH_CARRY_SCHEMA and previous.get("detector_binding") != before["binding"]:
         raise QfqGateError("CACHE_PARENT_DETECTOR_CONFLICT")
+    offline = None
+    if offline_scope_ref is not None:
+        from ops.research_panel_qfq_offline import OfflineScope, OFFLINE_CASH, OFFLINE_UNBOUND
+        offline = OfflineScope(offline_scope_ref, config, start, target)
+    offline_refresh_codes = set()
     exceptional = set()
     for exception in exceptions:
         _source(exception["evidence"], owner="observed provider-only exception")
@@ -633,9 +639,22 @@ def research_cache_plan(codes: list[str], *, target: int, config_ref: dict) -> d
                 reasons.append("CACHED_PROVIDER_EVENT_EFFECTIVE_WINDOW")
         except (KeyError, ValueError, TypeError, OSError, QfqGateError):
             reasons.append("CACHE_MISSING_OR_INVALID")
+        resolved = None
         if reasons:
-            plans[code] = dict(route="REFRESH_REQUIRED", reasons=sorted(set(reasons)))
-            continue
+            if offline is None:
+                plans[code] = dict(route="REFRESH_REQUIRED", reasons=sorted(set(reasons)))
+                continue
+            offline_refresh_codes.add(code)
+            resolved, missing = offline.decision(code, reasons, original, identity)
+            if resolved is None:
+                plans[code] = dict(route=OFFLINE_UNBOUND, receipt=dict(
+                    status=OFFLINE_UNBOUND, ts_code=code, target_date=target,
+                    reason=missing, regular_refresh_reasons=sorted(set(reasons)),
+                    configuration=config_ref, offline_scope=offline_scope_ref,
+                    provider_queried_for_this_record=False, historical_PIT=False,
+                    RESEARCH_ONLY=True, production_allowed=False, buy_gate_updated=False, orders_sent=False))
+                continue
+            original = resolved["original"]
         receipt = dict(schema=RESEARCH_CARRY_SCHEMA, status=RESEARCH_CARRY_LABEL, label=RESEARCH_CARRY_LABEL,
             ts_code=code, target_date=target, original_provider_receipt=original,
             original_capture_date=original["capture_date"], original_asof_date=original["asof_date"],
@@ -651,8 +670,25 @@ def research_cache_plan(codes: list[str], *, target: int, config_ref: dict) -> d
             provider_queried_for_this_record=False, provider_revision_coverage="CANNOT_CONFIRM",
             provider_revision_scope_limit=config["provider_only_exception_scope"], historical_PIT=False,
             RESEARCH_ONLY=True, production_allowed=False, buy_gate_updated=False, orders_sent=False)
-        plans[code] = dict(route=RESEARCH_CARRY_LABEL, receipt=receipt)
-    return dict(symbols=plans, detector_binding=after["binding"], configuration=config_ref)
+        if resolved is not None:
+            receipt["offline_scope"] = offline_scope_ref
+            receipt["regular_refresh_reasons"] = sorted(set(reasons))
+            receipt["prior_valid_through"] = resolved["prior_date"]
+            receipt["verification"].update(decision_basis="BOUNDED_OFFLINE_OFFICIAL_EFFECTIVE_PRICE_ROWS",
+                                           changed_rows=before["index"].get(code) != after["index"].get(code),
+                                           effective_events_in_window=resolved["event"] is not None)
+            if resolved["previous_ref"] is not None:
+                receipt["parent_metadata"] = resolved["previous_ref"]
+            if resolved["event"] is not None:
+                receipt.update(status=OFFLINE_CASH, label=OFFLINE_CASH, official_cash_event=resolved["event"],
+                               official_cash_notice=offline.dividends[code]["notice"])
+        plans[code] = dict(route=receipt["status"], receipt=receipt)
+    result = dict(symbols=plans, detector_binding=after["binding"], configuration=config_ref)
+    if offline is not None:
+        if offline_refresh_codes != offline.codes:
+            raise QfqGateError("OFFLINE_REFRESH_IDENTITY_SET_DRIFT")
+        result.update(offline_scope=offline_scope_ref, offline_refresh_codes=sorted(offline_refresh_codes))
+    return result
 
 
 def _same_asof_metadata_records(ref: dict, codes: list[str], target: int, config_ref: dict) -> tuple[dict, dict]:
@@ -761,6 +797,10 @@ def collect_research_metadata(codes: list[str], *, cache_root: Path, target: int
     Uses the existing owner lock. Default collect_metadata and _fresh are
     unchanged. An invalid full detector stops before any provider dispatch.
     """
+    from ops.research_panel_qfq_offline import configured_scope, OFFLINE_CASH, OFFLINE_UNBOUND
+    offline_scope_ref = configured_scope(target)
+    if offline_scope_ref is not None and same_asof_metadata_ref is not None:
+        raise QfqGateError("OFFLINE_RESEARCH_CONFLICTS_WITH_SAME_ASOF_MODE")
     cache_root.mkdir(parents=True, exist_ok=True)
     with (cache_root / ".futu_rehab_owner.lock").open("a+b") as handle:
         try:
@@ -768,8 +808,10 @@ def collect_research_metadata(codes: list[str], *, cache_root: Path, target: int
         except BlockingIOError as exc:
             raise QfqGateError("FACTOR_METADATA_OWNER_ALREADY_ACTIVE") from exc
         try:
-            plan = research_cache_plan(codes, target=target, config_ref=config_ref)
-            destination = cache_root / "research_carry" / str(target) / (canonical_sha(config_ref) + ".json")
+            plan = research_cache_plan(codes, target=target, config_ref=config_ref, offline_scope_ref=offline_scope_ref)
+            cache_identity = (dict(configuration=config_ref, offline_scope=offline_scope_ref)
+                              if offline_scope_ref is not None else config_ref)
+            destination = cache_root / "research_carry" / str(target) / (canonical_sha(cache_identity) + ".json")
             plan_sha = canonical_sha(plan)
             same_rows, same_provenance = (_same_asof_metadata_records(same_asof_metadata_ref, codes, target, config_ref)
                 if same_asof_metadata_ref is not None else ({}, None))
@@ -791,6 +833,8 @@ def collect_research_metadata(codes: list[str], *, cache_root: Path, target: int
                     return (result, plan) if with_plan else result
             refresh = [c for c, p in plan["symbols"].items() if p["route"] == "REFRESH_REQUIRED" and c not in same_rows]
             # No detector error is caught here and no full-list fallback exists.
+            if offline_scope_ref is not None and refresh:
+                raise QfqGateError("OFFLINE_RESEARCH_PROVIDER_DISPATCH_FORBIDDEN")
             actual = _collect_metadata_owned(refresh, cache_root=cache_root, target=target, **options) if refresh else {}
             symbols = {}
             for code, item in plan["symbols"].items():
@@ -798,7 +842,10 @@ def collect_research_metadata(codes: list[str], *, cache_root: Path, target: int
                     else dict(actual["symbols"][code]) if item["route"] == "REFRESH_REQUIRED"
                     else dict(item["receipt"], checked_at=_now()))
             counts = {s: sum(r["status"] == s for r in symbols.values()) for s in sorted({r["status"] for r in symbols.values()})}
-            ready = all(r["status"] in ("OK", "EMPTY", RESEARCH_CARRY_LABEL, "SOP_SKIPPED", "UNSUPPORTED_MARKET") for r in symbols.values())
+            accepted = {"OK", "EMPTY", RESEARCH_CARRY_LABEL, "SOP_SKIPPED", "UNSUPPORTED_MARKET"}
+            if offline_scope_ref is not None:
+                accepted.update((OFFLINE_CASH, OFFLINE_UNBOUND))
+            ready = all(row["status"] in accepted for row in symbols.values())
             output = dict(schema=RESEARCH_CARRY_SCHEMA, asof_date=target, symbols=symbols,
                 status="READY_RESEARCH_CACHE" if ready else "FAILED", requested_codes=sorted(set(codes)),
                 requested_count=len(set(codes)), counts=counts, refresh_required_codes=refresh,
@@ -812,6 +859,8 @@ def collect_research_metadata(codes: list[str], *, cache_root: Path, target: int
                 RESEARCH_ONLY=True, production_allowed=False, buy_gate_updated=False, orders_sent=False)
             if same_provenance is not None:
                 output["same_asof_metadata_reuse"] = same_provenance
+            if offline_scope_ref is not None:
+                output.update(offline_scope=offline_scope_ref, offline_refresh_codes=plan["offline_refresh_codes"])
             _json(destination, output)
             return (output, plan) if with_plan else output
         finally:
@@ -821,9 +870,14 @@ def collect_research_metadata(codes: list[str], *, cache_root: Path, target: int
 def research_carry_events(receipt: dict, code: str, target: int, start: int, *, plan: dict) -> tuple[list[dict], str]:
     """Explicit builder seam, revalidated against the bound read-only plan."""
     expected = plan["symbols"].get(code, {}).get("receipt")
+    from ops.research_panel_qfq_offline import OFFLINE_CASH, offline_events
     if (expected is None or {k: v for k, v in receipt.items() if k != "checked_at"} != expected
-            or receipt.get("status") != RESEARCH_CARRY_LABEL or receipt.get("target_date") != target):
+            or receipt.get("status") not in (RESEARCH_CARRY_LABEL, OFFLINE_CASH)
+            or receipt.get("target_date") != target):
         raise QfqGateError("CACHE_BUILDER_CARRY_PROOF_CONFLICT:" + code)
+    if receipt.get("offline_scope") is not None:
+        method = receipt["status"]
+        return offline_events(receipt, code, target, start), method + "; provider_revision_coverage=CANNOT_CONFIRM; historical_PIT=false"
     original = _provider_original(receipt["original_provider_receipt"], code)
     response = json.loads(Path(original["response"]["path"]).read_text())
     return _event_rows(response["rows"], target, start), RESEARCH_CARRY_LABEL + "; provider_revision_coverage=CANNOT_CONFIRM; historical_PIT=false"

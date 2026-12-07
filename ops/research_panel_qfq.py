@@ -539,6 +539,63 @@ def _research_cache_semantics(snapshot: dict, target: int) -> str:
         if provenance != expected_provenance or any(metadata["symbols"].get(code) != row for code, row in rows.items()):
             raise QfqGateError("SAME_ASOF_METADATA_TYPED_RECORD_DRIFT")
     source_hashes = {r["sha256"] for r in snapshot["source_files"]}
+    offline_scope = metadata.get("offline_scope")
+    offline_codes = set()
+    if offline_scope is not None:
+        from ops.research_panel_factor_cache import research_cache_plan, _sync_prequery_rows
+        from ops import research_panel_qfq_offline
+        from ops.research_panel_qfq_offline import OFFLINE_CASH, OFFLINE_UNBOUND, offline_events
+        implementation_ref = snapshot.get("offline_factor_implementation")
+        implementation = Path(research_panel_qfq_offline.__file__).resolve()
+        if (not implementation_ref or implementation_ref not in snapshot["source_files"]
+                or sha(implementation) != implementation_ref.get("sha256")
+                or sha(_source(implementation_ref, owner="offline factor implementation")) != sha(implementation)):
+            raise QfqGateError("OFFLINE_DAILY_IMPLEMENTATION_UNBOUND")
+        if (snapshot.get("offline_factor_scope") != offline_scope or offline_scope["sha256"] not in source_hashes
+                or metadata.get("provider_call_count") != 0 or metadata.get("invocation_provider_call_count") != 0
+                or metadata.get("refresh_required_codes") != []):
+            raise QfqGateError("OFFLINE_DAILY_BINDING_UNBOUND")
+        offline_codes = set(metadata["offline_refresh_codes"])
+        plan = research_cache_plan(sorted(offline_codes), target=target, config_ref=config_ref, offline_scope_ref=offline_scope)
+        exclusions = set()
+        for code in offline_codes:
+            receipt = metadata["symbols"].get(code, {})
+            if {k: v for k, v in receipt.items() if k != "checked_at"} != plan["symbols"][code]["receipt"]:
+                raise QfqGateError("OFFLINE_DAILY_RECORD_DRIFT:" + code)
+            quarantine = snapshot.get("quarantine_symbols", {}).get(code)
+            symbol = snapshot["symbols"].get(code)
+            if receipt["status"] == OFFLINE_UNBOUND:
+                if symbol is not None or not quarantine or quarantine.get("reason") != OFFLINE_UNBOUND or quarantine.get("factor_evidence") != receipt:
+                    raise QfqGateError("OFFLINE_DAILY_QUARANTINE_DRIFT:" + code)
+                if quarantine.get("factor_only") is True:
+                    exclusions.add(code)
+            elif symbol is None:
+                if not quarantine or code not in snapshot.get("original_quarantine_eligible", {}):
+                    raise QfqGateError("OFFLINE_DAILY_FACTOR_RESULT_MISSING:" + code)
+            elif (symbol["source_method"] != receipt["status"]
+                    or symbol["events"] != offline_events(receipt, code, target, symbol["compute_start_date"])):
+                raise QfqGateError("OFFLINE_DAILY_EVENT_DRIFT:" + code)
+        expected_exclusions = {code for code, row in snapshot.get("quarantine_symbols", {}).items() if row.get("factor_only") is True}
+        sync_ref = config["prequery_sync_ref"]
+        raw = json.loads(_source(sync_ref, owner="offline original sync census").read_bytes())
+        raw_floor = raw.get("accepted_target_date_file_count")
+        if (type(raw_floor) is not int or raw_floor <= len(exclusions)
+                or exclusions != expected_exclusions
+                or sorted(exclusions) != snapshot.get("offline_factor_excluded_target_codes")
+                or raw_floor != snapshot.get("original_raw_accepted_target_date_floor")
+                or raw_floor - len(exclusions) != snapshot.get("accepted_target_date_floor")):
+            raise QfqGateError("OFFLINE_DAILY_COVERAGE_FLOOR_DRIFT")
+        sync_rows = _sync_prequery_rows(sync_ref, target)
+        for code in exclusions:
+            raw_row = sync_rows.get(code, {})
+            proof = snapshot["quarantine_symbols"][code].get("accepted_raw", {})
+            if ((raw_row.get("classification"), raw_row.get("quarantine"), raw_row.get("target_date_ready"),
+                    raw_row.get("last_date_after")) != ("ACCEPTED", False, True, target)
+                    or proof != dict(path=raw_row.get("path"), sha256=raw_row.get("source_sha256_after"))
+                    or proof["sha256"] not in source_hashes):
+                raise QfqGateError("OFFLINE_DAILY_ORIGINAL_RAW_DRIFT:" + code)
+    elif snapshot.get("offline_factor_scope") is not None:
+        raise QfqGateError("OFFLINE_DAILY_SCOPE_MISSING")
     semantic = {}
     for code, item in snapshot["symbols"].items():
         receipt = metadata.get("symbols", {}).get(code, {})
@@ -551,6 +608,10 @@ def _research_cache_semantics(snapshot: dict, target: int) -> str:
                     or receipt.get("historical_PIT") is not False):
                 raise QfqGateError("RESEARCH_CACHE_SYMBOL_PROOF_UNBOUND:" + code)
             ref = receipt["original_provider_response"]
+        elif code in offline_codes and item.get("source_method") == OFFLINE_CASH:
+            ref = receipt["original_provider_response"]
+            if receipt["official_cash_notice"]["sha256"] not in source_hashes:
+                raise QfqGateError("OFFLINE_DAILY_NOTICE_NOT_IN_INPUT:" + code)
         elif receipt.get("status") in {"OK", "EMPTY"}:
             ref = receipt["response"]
         elif receipt.get("status") == "UNSUPPORTED_MARKET" and item.get("source_method") == "TDX_OFFICIAL_TERMS_BOUND_CONVERSION":
@@ -583,6 +644,8 @@ def _release_tuple_bound() -> bool:
         "ops/research_panel_adjustment_inputs.py", "ops/research_panel_tdx_adjustment_inputs.py",
         "ops/research_panel_daily_source.py", "ops/research_panel_logical.py", "ops/research_panel_delta.py", "contracts/a_share_generation_compatibility.json",
         "contracts/a_share_daily_source_policy.json"]
+    if (root / "ops/research_panel_qfq_offline.py").is_file():
+        paths.append("ops/research_panel_qfq_offline.py")
     return all(inventory.get(p) == sha(root / p) for p in paths)
 
 
@@ -664,6 +727,11 @@ def load_snapshot(path: Path, target: int) -> dict:
         raise QfqGateError("LEGACY_PRESERVATION_OUTSIDE_EXACT_NON_TARGET_POLICY")
     for code, item in value.get("quarantine_symbols", {}).items():
         status = item.get("original_status", {})
+        if (value.get("schema") == "a_share_qfq_adjustment_input_research_cache_v1"
+                and value.get("offline_factor_scope") is not None and item.get("factor_only") is True):
+            # Typed validation above verifies exact original raw acceptance
+            # and a separate source-bound, symbol-level factor exclusion.
+            continue
         if (not CODE.fullmatch(code) or not item.get("reason") or status.get("classification") != "QUARANTINED"
                 or status.get("quarantine") is not True or status.get("target_date_ready") is not False):
             raise QfqGateError(f"QUARANTINE_OUTSIDE_ORIGINAL_SOURCE_POLICY:{code}")

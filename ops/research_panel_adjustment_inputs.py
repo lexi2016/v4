@@ -476,13 +476,41 @@ def prepare_snapshot(*, tdx_root: Path, data_root: Path, target: int, driver,
     for code, binding in bindings.items():
         if binding.get("raw_binding_error"):
             quarantine[code] = dict(reason=binding["raw_binding_error"], original_status=eligible[code])
+    from ops.research_panel_qfq_offline import OFFLINE_CASH, OFFLINE_UNBOUND
+    offline_scope = metadata.get("offline_scope")
+    factor_excluded_ready = set()
+    if offline_scope is not None:
+        from ops.research_panel_factor_cache import _sync_prequery_rows
+        from ops import research_panel_qfq_offline
+        offline_sync = _sync_prequery_rows(sync_ref, target)
+        implementation = Path(research_panel_qfq_offline.__file__).resolve()
+        implementation_ref = dict(path=str(implementation), sha256=sha(implementation))
+        for ref in (offline_scope, implementation_ref):
+            sources[ref["path"]] = ref
     for code, binding in bindings.items():
         receipt = metadata["symbols"][code]
         if code in quarantine:
             continue
         response_scope = None
         factor_refs = []
-        if receipt["status"] == "RESEARCH_CACHE_CARRY_FORWARD":
+        if receipt["status"] == OFFLINE_UNBOUND and offline_scope is not None:
+            row = offline_sync.get(code, {})
+            if code in eligible:
+                quarantine[code] = dict(reason=OFFLINE_UNBOUND, original_status=eligible[code], factor_evidence=receipt)
+            elif (row.get("classification"), row.get("quarantine"), row.get("target_date_ready"),
+                    row.get("last_date_after")) == ("ACCEPTED", False, True, target):
+                # Preserve the original raw acceptance. The research view
+                # excludes this symbol only from the factor-covered scope.
+                fact = dict(path=row["path"], sha256=row["source_sha256_after"])
+                _source(fact, owner="factor gap original accepted raw bar")
+                sources[fact["path"]] = fact
+                factor_excluded_ready.add(code)
+                quarantine[code] = dict(reason=OFFLINE_UNBOUND, factor_only=True,
+                                        accepted_raw=fact, factor_evidence=receipt)
+            else:
+                missing.append(dict(ts_code=code, reason="OFFLINE_FACTOR_EXCLUSION_WITHOUT_RAW_PROOF"))
+            continue
+        if receipt["status"] in ("RESEARCH_CACHE_CARRY_FORWARD", OFFLINE_CASH):
             if research_cache_config_ref is None:
                 raise QfqGateError("RESEARCH_CACHE_REQUIRES_EXPLICIT_BUILDER_OPT_IN")
             from ops.research_panel_factor_cache import research_carry_events
@@ -490,8 +518,14 @@ def prepare_snapshot(*, tdx_root: Path, data_root: Path, target: int, driver,
             ref = receipt["original_provider_response"]
             sources[ref["path"]] = ref
             sources[research_cache_config_ref["path"]] = research_cache_config_ref
-            method = "RESEARCH_CACHE_CARRY_FORWARD"
+            method = receipt["status"]
             factor_refs = [ref]
+            if receipt.get("offline_scope") is not None:
+                for extra in [receipt["offline_scope"], receipt["parent_metadata"],
+                              *([receipt["official_cash_notice"]] if method == OFFLINE_CASH else [])]:
+                    _source(extra, owner=code)
+                    sources[extra["path"]] = extra
+                    factor_refs.append(extra)
         elif receipt["status"] in ("OK", "EMPTY"):
             ref = receipt["response"]
             events, response_scope = _full_provider_response_events(receipt, code, target, binding["compute_start_date"], metadata)
@@ -565,7 +599,12 @@ def prepare_snapshot(*, tdx_root: Path, data_root: Path, target: int, driver,
         snapshot["legacy_preservation_policy"] = legacy_ref
         snapshot["legacy_preservation_codes"] = sorted(legacy_codes)
         snapshot["original_target_codes"] = sorted(current_codes)
-    snapshot.update(quarantine_symbols=quarantine, original_quarantine_eligible=eligible, accepted_target_date_floor=floor)
+    snapshot.update(quarantine_symbols=quarantine, original_quarantine_eligible=eligible,
+                    accepted_target_date_floor=floor - len(factor_excluded_ready))
+    if offline_scope is not None:
+        snapshot.update(offline_factor_scope=offline_scope, original_raw_accepted_target_date_floor=floor,
+                        offline_factor_excluded_target_codes=sorted(factor_excluded_ready),
+                        offline_factor_implementation=implementation_ref)
     if retained_history is not None:
         snapshot["history_retention_binding"] = retained_history
         snapshot["retained_history_codes"] = retained_codes
