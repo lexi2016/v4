@@ -1,5 +1,6 @@
 // @vitest-environment node
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
 import {test} from 'vitest';
 import {entryUrl, requestedEntry, resolveCatalogRequest, requestedSelectionFromSearch, resolveRequestedSelection} from '../public/research-panel/workbench-host/entry-date.mjs';
 
@@ -103,4 +104,19 @@ test('keeps explicitly requested exact stock when the visible formula list does 
  }
  assert.equal(resolveRequestedSelection(visible,requestedSelectionFromSearch('')).row,visible[0]);
  assert.equal(resolveRequestedSelection(visible,requestedSelectionFromSearch('?symbol=300015.SZ')).row,visible[0]);
+});
+
+
+test('a fresh workbench entry selects matching module URLs despite unversioned cached assets', async () => {
+ const entry = new URL('../public/research-panel/workbench.html', import.meta.url);
+ const html = await readFile(entry, 'utf8');
+ const bootstrap = new URL(html.match(/src="(workbench-host\/bootstrap\.mjs\?v=[^"]+)"/)[1], entry);
+ const boot = await readFile(bootstrap, 'utf8');
+ const shell = new URL(boot.match(/import\('([^']*workbench\.local\.mjs\?v=[^']+)'\)/)[1], bootstrap);
+ const source = await readFile(shell, 'utf8');
+ const dates = new URL(source.match(/from '([^']*entry-date\.mjs\?v=[^']+)'/)[1], shell);
+ assert.ok(bootstrap.search);
+ assert.equal(shell.search, bootstrap.search);
+ assert.equal(dates.search, bootstrap.search);
+ assert.equal(typeof (await import(dates.href)).requestedSelectionFromSearch, 'function');
 });

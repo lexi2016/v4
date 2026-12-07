@@ -1,6 +1,6 @@
 import {sortHistoryRates,rateLabel,historyRate} from '../../rate-sort.mjs';
 import {loadPerfectPattern} from './perfect-pattern-left.mjs';
-import {requestedEntry,resolveCatalogRequest,entryUrl,preferredCatalogEntry,shanghaiToday,requestedSelectionFromSearch,resolveRequestedSelection} from '../../entry-date.mjs';
+import {requestedEntry,resolveCatalogRequest,entryUrl,preferredCatalogEntry,shanghaiToday,requestedSelectionFromSearch,resolveRequestedSelection} from '../../entry-date.mjs?v=20261207-r02';
 import {matchesClassification} from '../../classification-local.mjs';
 import {PARTIAL_POSITIVE_QFQ,renderDailyChart,validateDailyChart} from './formula-daily-chart.mjs';
 import {createFormulaF10Cards,isFormulaF10Completion} from './formula-f10.mjs';
