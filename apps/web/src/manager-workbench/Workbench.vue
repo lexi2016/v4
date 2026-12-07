@@ -776,6 +776,11 @@ function revisionAssessments(value: unknown): [string, unknown][] {
         <div><strong>{{ showCount(vm.counts.not_selected) }}</strong><span>未入选</span></div>
       </div>
       <p v-else-if="!vm.dayLoading && vm.snapshot && !usMappingSelection && !singleDaySummary()" class="mwb-muted">完整分类计数未知（无已保存计数，不能当作 0）。</p>
+      <p v-if="vm.day?.data?.evaluation_input_gaps" class="mwb-muted">
+        缺输入 {{ vm.day.data.evaluation_input_gaps.missing_input_count }} 只，其中港股通月度资格待核
+        {{ vm.day.data.evaluation_input_gaps.missing_connect_membership_count }} 只，TDX 精确历史缺失
+        {{ vm.day.data.evaluation_input_gaps.missing_exact_history_count }} 只，两类可重叠。
+      </p>
 
       <!-- The compact legacy projection has no full source archive; do not evaluate its absent fields. -->
       <details v-if="vm.day?.data?.us_mapping_summary?.source_decision_counts"><summary>旧版美股映射汇总与关系档案</summary>
@@ -914,6 +919,8 @@ function revisionAssessments(value: unknown): [string, unknown][] {
               </td>
               <td><div class="mwb-main-reason">{{ firstReason(stock) }}</div>
                 <small>待确认：{{ stock.conditions?.length ? conditionLabel(stock.conditions[0]) : "无已记录条件" }}</small>
+                <small v-if="stock.evaluation_missing_inputs?.includes('MONTHLY_CONNECT_MEMBERSHIP_UNVERIFIED')">缺口：月度港股通资格未核验</small>
+                <small v-if="stock.evaluation_missing_inputs?.includes('TDXPY_EXACT_HISTORY_UNAVAILABLE')">缺口：TDX 精确历史未取得</small>
               </td>
               <td class="mwb-wide"><span>{{ stock.changed || "变化未提供" }}</span>
                 <small>{{ humanTime(stock.available_at) }}</small>

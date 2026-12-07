@@ -124,6 +124,22 @@ describe("ResearchView (research lane)", () => {
     expect(screen.getByText("LEGACY_NAIVE_TIMESTAMP_ASSUMED_ASIA_SHANGHAI")).toBeTruthy();
   });
 
+  it("renders exact-day isolated PDF accounting for the live owner view", async () => {
+    const fetchMock = vi.fn(async (url: string) => url === "/api/v4/research/pdf-queue?date=20261207"
+      ? response({ ...frozenPosition, trade_date: "2026-12-07", queue_accounting: {
+          status: "READY", expected: 750, accounted: 750, successful: 1, failed: 0, pending: 749,
+          unknown: 0, duplicate_document_identities: 0, repeated_source_attachments: 161,
+        } })
+      : response(lane("20261207")));
+    vi.stubGlobal("fetch", fetchMock);
+    render(ResearchView, { props: { archiveDate: "20261207", ownerLive: true } });
+    const tray = within(screen.getByRole("region", { name: "PDF 解析队列" }));
+    expect(await tray.findByText(/成功 1 · 失败 0 · 待处理 749/)).toBeTruthy();
+    expect(tray.getByText(/已对账 750 \/ 750 · 队列内重复附件文件 ID 161/)).toBeTruthy();
+    expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/pdf-queue?date=20261207",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }));
+  });
+
   it("renders the three-column desk and status strip", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => response(lane())));
     render(ResearchView, { props: { archiveDate: "20260804" } });

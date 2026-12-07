@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from datetime import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 from typing import Any
@@ -203,6 +205,63 @@ def enqueue_staged_partial_pdfs(
     return receipt
 
 
+def _read_queue_accounting(root: Path, day: str, receipt: dict[str, Any]) -> dict[str, Any]:
+    """Read the current private consumer index without touching its owner sources."""
+    from v4_core.composite_manifest import read_json_file
+
+    index_rel = Path("external_sources/zsxq_hourly/zsxq_pdf_ingestion_index.json")
+    day = _normalize_iso_day(day).replace("-", "")
+    try:
+        index, digest = read_json_file(root, index_rel)
+        scope = {slot["source_run_id"] for slot in receipt["slots"]}
+        if not scope or receipt.get("queue_data_root") != str(root):
+            raise ValueError("PDF_QUEUE_ACCOUNTING_SCOPE_UNBOUND")
+        docs = index["documents"]
+        if not isinstance(docs, dict):
+            raise ValueError("PDF_QUEUE_ACCOUNTING_INDEX_INVALID")
+        counts: Counter[str] = Counter()
+        identities: set[tuple[str, ...]] = set()
+        attachment_file_ids: set[str] = set()
+        matched = 0
+        for key, row in docs.items():
+            source = row.get("source")
+            if (not isinstance(source, dict) or source.get("trade_date") != day
+                    or source.get("source_run_id") not in scope):
+                continue
+            matched += 1
+            identity = tuple(source[name] for name in ("source_run_id", "group_id", "topic_id", "file_id"))
+            if not all(isinstance(value, str) and value for value in identity):
+                raise ValueError("PDF_QUEUE_ACCOUNTING_SOURCE_INVALID")
+            identities.add(identity)
+            attachment_file_ids.add(identity[-1])
+            if not re.fullmatch(r"[a-f0-9]{64}", key) or source.get("document_key") != key:
+                raise ValueError("PDF_QUEUE_ACCOUNTING_DOCUMENT_KEY_INVALID")
+            runs = row.get("engine_runs") or {}
+            if not isinstance(runs, dict):
+                raise ValueError("PDF_QUEUE_ACCOUNTING_ENGINE_INVALID")
+            latest = max(
+                ((ident, run) for ident, run in runs.items() if isinstance(run, dict)),
+                key=lambda item: (str(item[1].get("updated_at") or item[1].get("completed_at")
+                                      or item[1].get("created_at") or ""), item[0]), default=None,
+            )
+            state = latest[1].get("status") if latest else "PENDING" if row.get("engine_binding_pending") is True else None
+            counts[state if state in {"READY", "FAILED", "PENDING", "PROCESSING", "PARTIAL"} else "UNKNOWN"] += 1
+        expected = receipt["total_unique_enqueued_documents"]
+        return {
+            "status": "READY" if matched == expected and not counts["UNKNOWN"] and matched == len(identities)
+            else "CANNOT_CONFIRM",
+            "expected": expected, "accounted": matched,
+            "successful": counts["READY"], "failed": counts["FAILED"],
+            "pending": counts["PENDING"] + counts["PROCESSING"] + counts["PARTIAL"],
+            "partial": counts["PARTIAL"], "unknown": counts["UNKNOWN"],
+            "duplicate_document_identities": matched - len(identities),
+            "repeated_source_attachments": matched - len(attachment_file_ids),
+            "current_index_sha256": digest,
+        }
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return {"status": "CANNOT_CONFIRM", "reason": "PDF_QUEUE_ACCOUNTING_INDEX_UNAVAILABLE_OR_INVALID"}
+
+
 def read_pdf_partial_enqueue_summary(isolated_data_root: Path, day: str) -> dict[str, Any] | None:
     """Read-only API helper: return verified PDF PARTIAL enqueue summary for day if present."""
     path = receipt_path_for_day(isolated_data_root, day)
@@ -221,6 +280,7 @@ def read_pdf_partial_enqueue_summary(isolated_data_root: Path, day: str) -> dict
         **doc,
         "receipt_file": str(path),
         "receipt_sha256": _sha256_bytes(raw),
+        "queue_accounting": _read_queue_accounting(Path(isolated_data_root), day, doc),
     }
 
 

@@ -1218,11 +1218,30 @@ def test_pdf_033b_contract_rollover_keeps_separate_permanent_engine_guard(tmp_pa
     assert calls["metadata"] == calls["download"] == 1
 
 
-def test_queue_tick_advances_multiple_documents_across_bounded_calls(tmp_path, monkeypatch):
+@pytest.mark.parametrize("staged_partial", [False, True])
+def test_queue_tick_advances_multiple_documents_across_bounded_calls(tmp_path, monkeypatch, staged_partial):
     root, files = _fixture(tmp_path)
     from infrastructure import zsxq_pdf_ingestion as pdf_module
 
     original = pdf_module.process_pdf_batch
+    staged_manifest = None
+    if staged_partial:
+        store, _ = _bounded_033b_source(root)
+        status_rel = f"research_module/runtime_outputs/zsxq_hourly/{DATE}/{SLOT}/v35_zsxq_hourly_status_{DATE}_{SLOT}.json"
+        status = store._read(status_rel)
+        topic_sha = status.pop("recent_topics_sha256")
+        store._write(status_rel, status)
+        flags = {"RESEARCH_ONLY": True, "production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
+        upstream = {"owner_slot": SLOT, "run_id": RUN_ID, "owner_topics_sha256": topic_sha,
+                    "owner_status_sha256": hashlib.sha256((root / status_rel).read_bytes()).hexdigest(),
+                    "owner_fetch_result_sha256": status["fetch_result_sha256"]}
+        payload_path = root / "capture-payload.json"
+        payload_path.write_text(json.dumps({"upstream_evidence": upstream, **flags}))
+        staged_manifest = root / "capture-manifest.json"
+        staged_manifest.write_text(json.dumps({"schema": "v4.native_capture_staging.v1",
+            "capture_mode": "REAL_OBSERVATION", "trade_date": "2026-10-15", **flags,
+            "sources": {"research/2300": {"path": payload_path.name,
+                                         "sha256": hashlib.sha256(payload_path.read_bytes()).hexdigest()}}}))
     original(
         data_root=root,
         trade_date=DATE,
@@ -1232,7 +1251,9 @@ def test_queue_tick_advances_multiple_documents_across_bounded_calls(tmp_path, m
         page_counter=lambda _pdf: 2,
         page_renderer=lambda _pdf, page, output_dir: _write_fake_page(output_dir, page),
         enqueue_only=True,
+        staged_manifest_path=staged_manifest,
     )
+    assert len(pending_pdf_tasks(root)) == 3
     calls = {"batch": 0, "download": 0, "ocr": 0}
     now_value = datetime(2026, 10, 16, 1, 30, tzinfo=SHANGHAI)
 
@@ -1278,6 +1299,26 @@ def test_queue_tick_advances_multiple_documents_across_bounded_calls(tmp_path, m
     persisted = b"".join(path.read_bytes() for path in root.rglob("*") if path.is_file())
     assert b"DO_NOT_PERSIST" not in persisted
     assert b"download.invalid" not in persisted
+
+
+def test_pinned_pdf_vision_pair_rejects_changed_dependency(tmp_path, monkeypatch):
+    import sys
+    from infrastructure import zsxq_pdf_ingestion as pdf_module
+
+    source = tmp_path / "vision.py"
+    source.write_text("from wechat_common import configuration\ndef _ocr_config_sha256(): return configuration\n")
+    common = tmp_path / "wechat_common.py"
+    common.write_text("configuration = 'bound config'\n")
+    monkeypatch.setenv("V4_PDF_VISION_OCR_SOURCE", str(source))
+    monkeypatch.setenv("V4_PDF_VISION_OCR_SHA256", hashlib.sha256(source.read_bytes()).hexdigest())
+    monkeypatch.setenv("V4_PDF_VISION_COMMON_SHA256", hashlib.sha256(common.read_bytes()).hexdigest())
+    prior_module = sys.modules.get("wechat_common")
+    _, _, config = pdf_module._load_vision_module()
+    assert config == "bound config"
+    assert sys.modules.get("wechat_common") is prior_module
+    common.write_text("configuration = 'changed'\n")
+    with pytest.raises(ZsxqPdfError, match="LOCAL_VISION_BINDING_SHA_MISMATCH"):
+        pdf_module._load_vision_module()
 
 
 def test_queue_tick_backs_off_transient_failure_before_one_bounded_retry(tmp_path, monkeypatch):

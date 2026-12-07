@@ -111,7 +111,9 @@ describe("announcement candidate workbench", () => {
     const calls: { url: string; method: string; body: string | null }[] = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
       const url = String(input); const method = init.method || "GET";
-      if (url === "/api/v1/runs/date-list") return response({ dates: ["20261016"] });
+      if (url === "/api/v1/runs/date-list?date=20261016&manager_run_id=") {
+        return response({ ok: true, dates: ["20261016"], default_date: "20261016", selected_date: "20261016" });
+      }
       calls.push({ url, method, body: typeof init.body === "string" ? init.body : null });
       if (url.includes("/days/20261016/recommendations/")) return response(envelope(day));
       if (url.includes("/announcement-flash/update")) return response(envelope(accepted, "QUEUED"), 202);
@@ -302,7 +304,9 @@ describe("announcement candidate workbench", () => {
     const calls: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "/api/v1/runs/date-list") return response({ dates: ["20261016"] });
+      if (url === "/api/v1/runs/date-list?date=20261016&manager_run_id=") {
+        return response({ ok: true, dates: ["20261016"], default_date: "20261016", selected_date: "20261016" });
+      }
       calls.push(url);
       if (url.includes("/days/20261016/recommendations/")) return response(envelope(day));
       if (url.includes("/announcement-flash")) return response(envelope(result, "PARTIAL"));

@@ -618,22 +618,48 @@ def _render_pdf_page(
 
 
 def _load_vision_module() -> tuple[Any, str, str]:
-    if not VISION_OCR_SOURCE.is_file():
+    source = VISION_OCR_SOURCE
+    bound_source = os.environ.get("V4_PDF_VISION_OCR_SOURCE")
+    bound_sha = os.environ.get("V4_PDF_VISION_OCR_SHA256")
+    bound_common_sha = os.environ.get("V4_PDF_VISION_COMMON_SHA256")
+    installed = None
+    if any(value is not None for value in (bound_source, bound_sha, bound_common_sha)):
+        if not bound_source or not bound_sha or not bound_common_sha:
+            raise ZsxqPdfError("LOCAL_VISION_BINDING_INCOMPLETE")
+        source = Path(bound_source)
+        common = source.with_name("wechat_common.py")
+        if (not source.is_absolute() or source.resolve(strict=True) != source
+                or common.resolve(strict=True) != common
+                or not source.is_file() or not common.is_file()):
+            raise ZsxqPdfError("LOCAL_VISION_BINDING_PATH_INVALID")
+        installed = (source.read_bytes(), common.read_bytes())
+        if (_sha256(installed[0]) != bound_sha or _sha256(installed[1]) != bound_common_sha):
+            raise ZsxqPdfError("LOCAL_VISION_BINDING_SHA_MISMATCH")
+    if not source.is_file():
         raise ZsxqPdfError("LOCAL_VISION_SOURCE_MISSING")
-    source_sha = _file_sha256(VISION_OCR_SOURCE)
+    source_sha = bound_sha if installed is not None else _file_sha256(source)
     old_write_bytecode = sys.dont_write_bytecode
     old_path = list(sys.path)
     old_common = sys.modules.get("wechat_common")
     sys.dont_write_bytecode = True
-    sys.path.insert(0, str(VISION_OCR_SOURCE.parent))
+    sys.path.insert(0, str(source.parent))
     module_name = "_v4_zsxq_reused_wechat_vision_ocr"
     try:
-        spec = importlib.util.spec_from_file_location(module_name, VISION_OCR_SOURCE)
+        spec = importlib.util.spec_from_file_location(module_name, source)
         if spec is None or spec.loader is None:
             raise ZsxqPdfError("LOCAL_VISION_IMPORT_FAILED")
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
-        spec.loader.exec_module(module)
+        if installed is None:
+            spec.loader.exec_module(module)
+        else:
+            common_spec = importlib.util.spec_from_file_location("wechat_common", common)
+            if common_spec is None:
+                raise ZsxqPdfError("LOCAL_VISION_IMPORT_FAILED")
+            common_module = importlib.util.module_from_spec(common_spec)
+            sys.modules["wechat_common"] = common_module
+            exec(compile(installed[1], str(common), "exec"), common_module.__dict__)
+            exec(compile(installed[0], str(source), "exec"), module.__dict__)
         config_sha = str(module._ocr_config_sha256())
         return module, source_sha, config_sha
     except ZsxqPdfError:
@@ -939,13 +965,12 @@ def _source_row_for_document(
     if source_entry.get("trade_date") != trade_date or source_entry.get("source_run_id") != source_run_id:
         raise ZsxqPdfError("SOURCE_RUN_IDENTITY_MISMATCH")
 
-    staged_manifest = source_entry.get("staged_manifest_path")
     status, fetch_result, recent, _summary, input_hashes = _source_binding(
         store,
         trade_date=trade_date,
         slot=slot,
         source_run_id=source_run_id,
-        staged_manifest_path=Path(staged_manifest) if staged_manifest else None,
+        staged_manifest_path=_recorded_staged_manifest(source_entry),
     )
     if dict(source_entry.get("input_sha256") or {}) != input_hashes:
         raise ZsxqPdfError("SOURCE_INPUT_SHA256_MISMATCH")
@@ -984,13 +1009,12 @@ def _verified_source_enumeration(
         or source_entry.get("enumeration_scope") != "topics_brief.files_all_topics_including_noise"
     ):
         raise ZsxqPdfError("PDF_SOURCE_ENUMERATION_MISSING")
-    staged_manifest = source_entry.get("staged_manifest_path")
     status, _fetch_result, recent, _summary, input_hashes = _source_binding(
         store,
         trade_date=trade_date,
         slot=slot,
         source_run_id=source_run_id,
-        staged_manifest_path=Path(staged_manifest) if staged_manifest else None,
+        staged_manifest_path=_recorded_staged_manifest(source_entry),
     )
     if dict(source_entry.get("input_sha256") or {}) != input_hashes:
         raise ZsxqPdfError("SOURCE_INPUT_SHA256_MISMATCH")
@@ -3358,6 +3382,11 @@ def recover_one_pdf(
         )
 
 
+def _recorded_staged_manifest(source_entry: Mapping[str, Any]) -> Path | None:
+    path = source_entry.get("staged_manifest_path")
+    return Path(path) if path else None
+
+
 def pending_pdf_tasks(
     data_root: Path,
     *,
@@ -3367,7 +3396,8 @@ def pending_pdf_tasks(
     root = Path(data_root).expanduser()
     if not root.is_dir() or root.is_symlink():
         raise ZsxqPdfError("DATA_ROOT_INVALID")
-    index = _read_index(NativeDataStore(root))
+    store = NativeDataStore(root)
+    index = _read_index(store)
     excluded = set(exclude_source_run_ids)
     tasks: list[dict[str, Any]] = []
     verified_sources: dict[str, tuple[str, bool]] = {}
@@ -3391,10 +3421,11 @@ def pending_pdf_tasks(
                 source_date = _date(str(source.get("trade_date") or ""))
                 source_slot = str(source_meta.get("slot") or "")
                 _status, _fetch, _recent, _summary, hashes = _source_binding(
-                    NativeDataStore(root),
+                    store,
                     trade_date=source_date,
                     slot=source_slot,
                     source_run_id=source_run_id,
+                    staged_manifest_path=_recorded_staged_manifest(source_meta),
                 )
                 signature = _sha256(
                     json.dumps(
@@ -3598,6 +3629,7 @@ def process_next_pdf_task(
             max_pages_per_document=max_pages_per_document,
             time_budget_seconds=time_budget_seconds,
             now=now,
+            staged_manifest_path=_recorded_staged_manifest(index["sources"][task["source_run_id"]]),
         )
     except Exception as error:
         return {
@@ -3711,6 +3743,9 @@ def process_pdf_continuation(
                     file_id=task["file_id"],
                     max_pages_per_document=1,
                     time_budget_seconds=remaining,
+                    staged_manifest_path=_recorded_staged_manifest(
+                        _read_index(NativeDataStore(data_root))["sources"][task["source_run_id"]]
+                    ),
                 )
             except Exception as error:
                 outcome = {

@@ -18,22 +18,30 @@ export function isFormulaF10Completion(day, event) {
 }
 
 export function validateFormulaF10(value, day, symbol) {
-  if (value?.status === 'CANNOT_CONFIRM' && value.f10 === null &&
+  const samePublication = value?.symbol === symbol && value.source_date === day.source_date &&
+    value.observation_date === day.observation_date && value.revision === day.revision &&
+    value.generation === day.generation && value.composite_publication_id === day.composite_publication_id &&
+    value.input_sha256 === day.input_sha256 && boundRef(day.numeric_manifest) &&
+    value.numeric_manifest?.path === day.numeric_manifest.path &&
+    value.numeric_manifest?.sha256 === day.numeric_manifest.sha256 &&
+    value.RESEARCH_ONLY === true && safetyFlags.every(key => value[key] === false);
+  if (samePublication && value.status === 'CANNOT_CONFIRM' && value.f10 === null &&
       Array.isArray(value.cannot_confirm) && value.cannot_confirm.length === 1 &&
-      value.cannot_confirm[0] === 'BOUND_F10_EVIDENCE_UNAVAILABLE' &&
-      value.symbol === symbol && value.source_date === day.source_date &&
-      value.observation_date === day.observation_date && value.revision === day.revision &&
-      value.generation === day.generation &&
-      value.composite_publication_id === day.composite_publication_id &&
-      value.input_sha256 === day.input_sha256 && boundRef(day.numeric_manifest) &&
-      value.numeric_manifest?.path === day.numeric_manifest.path &&
-      value.numeric_manifest?.sha256 === day.numeric_manifest.sha256 &&
-      value.RESEARCH_ONLY === true && safetyFlags.every(key => value[key] === false)) {
+      ['BOUND_F10_EVIDENCE_UNAVAILABLE', 'BOUND_ORIGINAL_F10_EVIDENCE_INVALID'].includes(value.cannot_confirm[0])) {
     return {...value, status: 'UNBOUND_PUBLICATION_EVIDENCE'};
   }
+  const owner = value?.owner_evidence;
+  let sameSource = value?.source_generation === day.generation && value?.input_sha256 === day.input_sha256;
+  if (owner) {
+    const formula = day.native_evidence?.input_refs?.formula_evaluation;
+    sameSource = samePublication && owner.scope === 'EXACT_ORIGINAL_WORKBENCH_OWNER' &&
+      digest(owner.source_generation) && value.source_generation === owner.source_generation &&
+      owner.source_generation === formula?.numeric_generation &&
+      digest(owner.input_sha256) && owner.input_sha256 === formula?.numeric_input_sha256 &&
+      boundRef(owner.numeric_manifest) && owner.numeric_manifest.sha256 === formula?.numeric_manifest_sha256;
+  }
   if (!['OBSERVED', 'CANNOT_CONFIRM_SOURCE_GAP', 'NOT_MATERIALIZED'].includes(value?.status) ||
-      value.symbol !== symbol || value.data_date !== day.source_date.replaceAll('-', '') ||
-      value.source_generation !== day.generation || value.input_sha256 !== day.input_sha256 ||
+      value.symbol !== symbol || value.data_date !== day.source_date.replaceAll('-', '') || !sameSource ||
       value.historical_PIT !== false || value.RESEARCH_ONLY !== true || safetyFlags.some(key => value[key] !== false) ||
       (value.status !== 'NOT_MATERIALIZED' && !boundRef(value.receipt)) ||
       (value.status === 'OBSERVED' && (!boundRef(value.stock_ref) || !digest(value.f10?.source_text_sha256)))) {

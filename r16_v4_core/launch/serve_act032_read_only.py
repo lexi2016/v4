@@ -16,6 +16,7 @@ import sys
 
 from v4_core.config import V4Config
 from v4_core.read_models.same_source_replay import SameSourceReplay
+from v4_core.read_models.workbench_owner_evidence import WorkbenchOwnerEvidence
 
 
 _SOURCE_FILES = {
@@ -164,7 +165,9 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
     config = V4Config.from_env(private_root, api_port=18874, enable_native_workflows=True)
     if config.api_host != "127.0.0.1":
         raise ValueError("ACT032_CONFIG_HOST_MUST_BE_LOOPBACK")
-    return config, commit, release_sha, publication_root, frontend_root, identity, replay
+    workbench_owner = (WorkbenchOwnerEvidence(inputs["workbench_owner_evidence"], private_root)
+                       if "workbench_owner_evidence" in inputs else None)
+    return config, commit, release_sha, publication_root, frontend_root, identity, replay, workbench_owner
 
 
 def build_app(manifest_path: Path, expected_sha: str | None = None):
@@ -172,7 +175,7 @@ def build_app(manifest_path: Path, expected_sha: str | None = None):
     from v4_core.api.app import create_app
     from v4_core.publication_index import PublicationIndex
 
-    config, commit, release_sha, publication_root, frontend_root, identity, replay = _verified_release(
+    config, commit, release_sha, publication_root, frontend_root, identity, replay, workbench_owner = _verified_release(
         manifest_path, expected_sha
     )
     publication_index = PublicationIndex(publication_root, publication_root.parent / "logs")
@@ -202,6 +205,7 @@ def build_app(manifest_path: Path, expected_sha: str | None = None):
         runtime_identity=runtime,
         same_source_replay=replay,
         read_only_replay=True,
+        workbench_owner_evidence=workbench_owner,
     )
 
 

@@ -266,6 +266,21 @@ def archived_manager_response(saved: dict, *, lane: str | None = None, recommend
         "RESEARCH_ONLY": True, "production_allowed": False, "buy_gate_updated": False, "orders_sent": False,
     }
 
+    input_gaps = {}
+    if current and group and lane == "OVERSOLD":
+        lane_gaps = set(group["gaps"])
+        missing_membership = "MONTHLY_CONNECT_MEMBERSHIP_UNVERIFIED" in lane_gaps
+        for item in group["rows"]:
+            symbol = item.get("symbol")
+            if item["decision"] != "UNASSESSED" or not symbol:
+                continue
+            flags = []
+            if missing_membership and item.get("reason") == "CONNECT_MEMBERSHIP_NOT_VERIFIED":
+                flags.append("MONTHLY_CONNECT_MEMBERSHIP_UNVERIFIED")
+            if f"TDXPY_EXACT_HISTORY_UNAVAILABLE:{symbol}" in lane_gaps:
+                flags.append("TDXPY_EXACT_HISTORY_UNAVAILABLE")
+            if flags:
+                input_gaps[symbol] = flags
     allowed = {decision} if decision else {"SELECTED", "CONDITIONAL_WATCH"} if recommendations else None
     term = (q or "").strip().casefold()
     rows = []
@@ -277,6 +292,8 @@ def archived_manager_response(saved: dict, *, lane: str | None = None, recommend
         visible_row = {**{key: row[key] for key in _VISIBLE_STOCK_FIELDS}, "display_only": True}
         if current:
             visible_row["detail_unavailable_reason"] = "MANAGER_OWNER_NATIVE_STOCK_DETAIL_UNBOUND"
+        if row["symbol"] in input_gaps:
+            visible_row["evaluation_missing_inputs"] = input_gaps[row["symbol"]]
         rows.append(visible_row)
     visible = rows[offset:offset + limit]
     status = group["state"] if recommendations and group else "CANNOT_CONFIRM" if recommendations else "PARTIAL"
@@ -289,4 +306,12 @@ def archived_manager_response(saved: dict, *, lane: str | None = None, recommend
         "display_projection": {"display_only": True, "snapshot_hash_basis": "ORIGINAL_SAVED_SNAPSHOT"},
         "legacy": not current, "selection_identity": None, "evaluation_complete": None,
     }
+    if input_gaps:
+        data["evaluation_input_gaps"] = {
+            "missing_input_count": len(input_gaps),
+            "missing_connect_membership_count": sum("MONTHLY_CONNECT_MEMBERSHIP_UNVERIFIED" in value
+                                                    for value in input_gaps.values()),
+            "missing_exact_history_count": sum("TDXPY_EXACT_HISTORY_UNAVAILABLE" in value
+                                              for value in input_gaps.values()),
+        }
     return {**manager_envelope({**item, "status": status, "cannot_confirm": gaps}, data), **data}

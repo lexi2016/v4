@@ -42,6 +42,47 @@ const repairSopLoading = ref(false);
 const repairSopError = ref("");
 const repairSopResult = ref<SingleStockRepairSopResult | null>(null);
 
+type PdfQueueAccounting = {
+  status: "READY"; expected: number; accounted: number; successful: number; failed: number;
+  pending: number; unknown: number; duplicate_document_identities: number; repeated_source_attachments: number;
+};
+const pdfQueue = ref<PdfQueueAccounting | null>(null);
+const pdfQueueLoading = ref(false);
+
+watch([() => props.archiveDate, () => props.ownerLive], ([date, enabled], _, cleanup) => {
+  pdfQueue.value = null;
+  pdfQueueLoading.value = false;
+  if (!enabled || !date) return;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5_000);
+  let active = true;
+  cleanup(() => {
+    active = false;
+    controller.abort();
+    clearTimeout(timeout);
+  });
+  pdfQueueLoading.value = true;
+  void fetch("/api/v4/research/pdf-queue?" + new URLSearchParams({ date }),
+    { signal: controller.signal, cache: "no-store" }).then(async response => {
+    if (!response.ok) return;
+    const payload = await response.json();
+    const counts = payload.queue_accounting;
+    if (active && payload.trade_date?.replaceAll("-", "") === date.replaceAll("-", "")
+        && payload.RESEARCH_ONLY === true && payload.production_allowed === false
+        && payload.buy_gate_updated === false && payload.orders_sent === false && counts?.status === "READY"
+        && [counts.expected, counts.accounted, counts.successful, counts.failed, counts.pending, counts.unknown,
+            counts.duplicate_document_identities, counts.repeated_source_attachments]
+          .every(value => Number.isSafeInteger(value) && value >= 0)
+        && counts.expected === counts.accounted
+        && counts.successful + counts.failed + counts.pending + counts.unknown === counts.accounted) {
+      pdfQueue.value = counts;
+    }
+  }).catch(() => {}).finally(() => {
+    clearTimeout(timeout);
+    if (active) pdfQueueLoading.value = false;
+  });
+}, { immediate: true });
+
 watch([() => props.archiveDate, pin, () => props.followLatest, () => props.ownerLive], () => {
   if (props.followLatest) loadLatest();
   else loadExact();
@@ -261,6 +302,18 @@ watch([pin, position25Symbol], clearPosition25, { flush: "sync" });
         </p>
         <pre class="repair-sop-content">{{ repairSopResult.content }}</pre>
       </template>
+    </section>
+
+    <section v-if="ownerLive" class="research-message" aria-label="PDF 解析队列">
+      <strong>PDF 解析队列 · {{ archiveDate }}</strong>
+      <p v-if="pdfQueueLoading" role="status">正在读取隔离队列。</p>
+      <template v-else-if="pdfQueue">
+        <p>成功 {{ pdfQueue.successful }} · 失败 {{ pdfQueue.failed }} · 待处理 {{ pdfQueue.pending }}
+          · 待核 {{ pdfQueue.unknown }} · 重复任务键 {{ pdfQueue.duplicate_document_identities }}</p>
+        <p>已对账 {{ pdfQueue.accounted }} / {{ pdfQueue.expected }} · 队列内重复附件文件 ID
+          {{ pdfQueue.repeated_source_attachments }}</p>
+      </template>
+      <p v-else role="status">CANNOT_CONFIRM · 当日隔离队列计数待核。</p>
     </section>
 
     <p v-if="loading" class="research-message" role="status">正在读取研报决策台。</p>

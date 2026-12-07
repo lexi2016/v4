@@ -25,6 +25,7 @@ from v4_core.composite_manifest import PublicationUnavailable, sealed_file_ident
 from v4_core.config import V4Config
 from v4_core.contracts.workflows import ALIASES, SHA256
 from v4_core.read_models.same_source_replay import SameSourceReplay
+from v4_core.read_models.workbench_owner_evidence import WorkbenchOwnerEvidence
 from v4_core.storage.db import V4Store
 from v4_core.publication_index import PublicationIndex
 from v4_core.publications import NativePublications
@@ -120,6 +121,7 @@ def create_app(
     scheduler_registration: dict | None = None,
     same_source_replay: SameSourceReplay | None = None,
     read_only_replay: bool = False,
+    workbench_owner_evidence: WorkbenchOwnerEvidence | None = None,
 ) -> FastAPI:
     cfg = config or V4Config.from_env()
     if default_ui_compat and (not cfg.native_workflows or (publication_index and publication_index.reference)):
@@ -130,6 +132,8 @@ def create_app(
     )
     if same_source_replay is not None and not replay_allowed:
         raise ValueError("SAME_SOURCE_REPLAY_REQUIRES_EXPLICIT_READ_ONLY_18874")
+    if workbench_owner_evidence is not None and not replay_allowed:
+        raise ValueError("WORKBENCH_OWNER_EVIDENCE_REQUIRES_EXPLICIT_READ_ONLY_18874")
     if read_only_replay and (same_source_replay is None or not replay_allowed):
         raise ValueError("READ_ONLY_REPLAY_REQUIRES_EXPLICIT_18874_ADAPTER")
     cfg.ensure_dirs()
@@ -244,7 +248,8 @@ def create_app(
     ), same_source_replay=same_source_replay)
 
     # Four consolidated pure-V4 domain routers (92 kept URLs; pure V4 namespace only; 6 pruned routes excluded)
-    app.include_router(build_workbench_router(store, index, native=native, default_ui_compat=default_ui_compat))
+    app.include_router(build_workbench_router(store, index, native=native, default_ui_compat=default_ui_compat,
+                                              workbench_owner_evidence=workbench_owner_evidence))
     app.include_router(build_top200_router(store, index if default_ui_compat else None))
     app.include_router(build_sse_router(event_bus, store=store, publication_index=index if native else None))
     docs = sop_root or Path(os.environ.get("V4_SOP_ROOT", Path(__file__).resolve().parents[3] / "docs"))

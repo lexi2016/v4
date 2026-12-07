@@ -256,6 +256,11 @@ def test_readonly_api_endpoints_for_pdf_queue_and_quote_fallback(tmp_path: Path)
     assert r1.status_code == 200
     assert r1.json()["total_unique_enqueued_documents"] == 1
     assert r1.json()["orders_sent"] is False
+    accounting = r1.json()["queue_accounting"]
+    assert accounting["status"] == "READY"
+    assert accounting["successful"] == accounting["failed"] == accounting["unknown"] == 0
+    assert accounting["accounted"] == accounting["expected"] == accounting["pending"] == 1
+    assert accounting["duplicate_document_identities"] == accounting["repeated_source_attachments"] == 0
 
     r2 = client.get("/api/v4/workbench/intraday-quote-fallback?date=20261207")
     assert r2.status_code == 200

@@ -83,6 +83,7 @@ export interface StockDecision {
   recommendation_lane?: RecommendationLane | null;
   display_only?: boolean;
   detail_unavailable_reason?: "MANAGER_OWNER_NATIVE_STOCK_DETAIL_UNBOUND";
+  evaluation_missing_inputs?: ("MONTHLY_CONNECT_MEMBERSHIP_UNVERIFIED" | "TDXPY_EXACT_HISTORY_UNAVAILABLE")[];
   membership_status?: string | null;
   available_at?: string | null;
   changed?: string | null;
@@ -542,6 +543,11 @@ export interface HKDirectionalProxyLists {
   };
 }
 export interface DayData {
+  evaluation_input_gaps?: {
+    missing_input_count: number;
+    missing_connect_membership_count: number;
+    missing_exact_history_count: number;
+  };
   recommendation_counts?: Partial<Record<RecommendationLane, DecisionCounts | null>>;
   recommendation_projection?: {
     display_only: true; lane: RecommendationLane;

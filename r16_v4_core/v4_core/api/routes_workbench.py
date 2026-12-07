@@ -269,7 +269,8 @@ def _native_workbench_day(record: dict, executions: list[dict]) -> dict[str, Any
     }
 
 
-def build_workbench_router(store: V4Store, publication_index=None, *, native=False, default_ui_compat=False) -> APIRouter:
+def build_workbench_router(store: V4Store, publication_index=None, *, native=False, default_ui_compat=False,
+                           workbench_owner_evidence=None) -> APIRouter:
     router = APIRouter(prefix="/api/v4/research", tags=["research-workbench"])
     formula_root = store.db_path.parent / "workbench_formula_groups"
     shared_pattern_root = perfect_pattern.root_path(os.environ.get(perfect_pattern.ROOT_ENV)) if default_ui_compat else None
@@ -628,7 +629,16 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         market: str = Query(default="A"),
     ):
         if binding := composite_binding(source_date, revision):
-            return workbench_native.single_research_view(daily_product(binding, source_date), stock_symbol(symbol), binding)
+            record = daily_product(binding, source_date)
+            canon = stock_symbol(symbol)
+            original = (workbench_owner_evidence.score(record, canon)
+                        if workbench_owner_evidence and binding.requested_owner_id is None else None)
+            if original is not None:
+                identity = workbench_native.day_identity(record, binding)
+                return {**identity, **original, "schema": "v4.workbench.daily_kb_research.v1",
+                        "symbol": canon, "name": record["payload"]["security_names"].get(canon),
+                        "historical_PIT": False, **workbench_native.SAFETY_FLAGS}
+            return workbench_native.single_research_view(record, canon, binding)
         if default_ui_compat and _canonical_source_date(source_date):
             record = workbench_native.read_workbench(publication_index, source_date, revision)
             if record is not None:
@@ -772,9 +782,13 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             record = daily_product(binding, source_date) if binding else workbench_native.read_workbench(publication_index, source_date, revision)
             if record is not None:
                 canon = stock_symbol(symbol)
-                return {**workbench_native.day_identity(record, binding), "symbol": canon,
-                        "display_name": record["payload"]["security_names"].get(canon), "status": "CANNOT_CONFIRM",
-                        "f10": None, "cannot_confirm": ["BOUND_F10_EVIDENCE_UNAVAILABLE"], **workbench_native.SAFETY_FLAGS}
+                original = (workbench_owner_evidence.f10(record, canon)
+                            if workbench_owner_evidence and binding and binding.requested_owner_id is None else None)
+                evidence = original if original is not None else {
+                    "status": "CANNOT_CONFIRM", "f10": None, "cannot_confirm": ["BOUND_F10_EVIDENCE_UNAVAILABLE"],
+                }
+                return {**workbench_native.day_identity(record, binding), **evidence, "symbol": canon,
+                        "display_name": record["payload"]["security_names"].get(canon), **workbench_native.SAFETY_FLAGS}
         if native:
             exact = bound_stock(source_date, symbol, revision)
             f10 = exact["f10"]
