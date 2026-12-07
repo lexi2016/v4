@@ -39,6 +39,7 @@ from v4_core.runner.workflow_owner import WorkflowOwner
 
 
 _PRIMARY_KEY = "fixed:1540:a_daily_primary"
+_EARLY_KEY = "fixed:1555:a_daily_early"
 _MANAGER_WORKBENCH = "manager/workbench-research"
 _WORKBENCH_RECOVERY_ROLES = {"a_daily_retry": WORKBENCH_ROLE, "manager_workbench": _MANAGER_WORKBENCH}
 _OVERNIGHT_SLOTS = {"overnight_materials": "0100", "overnight_industry_mapping": "0200", "preopen_cross_check": "0630"}
@@ -50,6 +51,7 @@ _DOMAIN_PRODUCTS = {
     ("native_workflow", "1130"): ("review/1130",),
     ("native_workflow", "1630"): ("manager/1630",),
     ("a_daily_primary", "1540"): (WORKBENCH_ROLE, "stocks/exact", "announcements/exact", _LATE_MEMBERSHIP),
+    ("a_daily_early", "1555"): (WORKBENCH_ROLE,),
     ("a_daily_retry", "1610"): (WORKBENCH_ROLE,),
     ("manager_workbench", "1610"): (_MANAGER_WORKBENCH,),
 }
@@ -102,6 +104,7 @@ class NativePlanOwners:
             "native_workflow": self.execute_domains,
             "a_daily_preflight": self.preflight_a_daily,
             "a_daily_primary": self.execute_domains,
+            "a_daily_early": self.execute_domains,
             "a_daily_retry": self.execute_domains,
             "manager_workbench": self.execute_domains,
             "stage7_carry": self.carry_stage7,
@@ -258,7 +261,7 @@ class NativePlanOwners:
         if role not in roles or key != f"fixed:1610:{task}" or now.date().isoformat() != day:
             return None
         owner = self.owner_factory(self.config)
-        if role == WORKBENCH_ROLE and self._primary_workbench(owner, day, now)[0] != "RETRY_REQUIRED":
+        if role == WORKBENCH_ROLE and self._primary_workbench(owner, day, now)[0] not in {"RETRY_REQUIRED", "QUALIFIED_PARTIAL"}:
             return None
         kind, slot = role.split("/")
         if owner.product_status(owner.publications.read(day, kind, slot)) in {"READY", "READY_EMPTY"}:
@@ -413,34 +416,50 @@ class NativePlanOwners:
             scopes.append(SessionScope("US", session.date, self.calendar.next_session("US", session.date).date))
         return tuple(eligible), tuple(scopes)
 
-    def _primary_workbench(self, owner, day, asof):
+    def _primary_workbench(self, owner, day, asof, *, include_early=True):
         if self.ledger is None:
             raise ValueError("NATIVE_A_DAILY_PLAN_LEDGER_UNBOUND")
-        event = self.ledger.read(day)["events"].get(_PRIMARY_KEY)
-        if event is None:
+        events = self.ledger.read(day)["events"]
+        if _PRIMARY_KEY not in events:
             raise ValueError("NATIVE_A_DAILY_PRIMARY_PLAN_EVENT_UNBOUND")
-        if event["state"] == "RUNNING":
-            return "RUNNING", ()
+        keys = (_PRIMARY_KEY, _EARLY_KEY) if include_early else (_PRIMARY_KEY,)
+        running = False
         prefix = f"native:{WORKBENCH_ROLE}:"
-        for attempt in reversed(event["attempts"]):
-            for ref in attempt.get("refs", ()):
-                if not ref.startswith(prefix):
-                    continue
-                pin = ref.removeprefix(prefix)
-                if not SHA256.fullmatch(pin):
-                    continue
-                kind, slot = WORKBENCH_ROLE.split("/")
-                record = owner.publications.read(day, kind, slot, publication_id=pin)
-                if (record and record["run_id"] == _product_run(attempt["attempt_id"], WORKBENCH_ROLE)
-                        and aware_timestamp(record["observed_at"]) <= asof
-                        and (not self.formal_a_daily or "authority_panel" in record["payload"])
-                        and owner.product_status(record) in {"READY", "READY_EMPTY"}):
-                    return "READY", (ref,)
+        for key in keys:
+            event = events.get(key)
+            if event is None:
+                continue
+            running |= event["state"] == "RUNNING"
+            for attempt in reversed(event["attempts"]):
+                for ref in attempt.get("refs", ()):
+                    if not ref.startswith(prefix):
+                        continue
+                    pin = ref.removeprefix(prefix)
+                    if not SHA256.fullmatch(pin):
+                        continue
+                    kind, slot = WORKBENCH_ROLE.split("/")
+                    record = owner.publications.read(day, kind, slot, publication_id=pin)
+                    if (record and record["run_id"] == _product_run(attempt["attempt_id"], WORKBENCH_ROLE)
+                            and aware_timestamp(record["observed_at"]) <= asof
+                            and (not self.formal_a_daily or "authority_panel" in record["payload"])):
+                        status = owner.product_status(record)
+                        if status in {"READY", "READY_EMPTY"}:
+                            return "READY", (ref,)
+                        if (self.formal_a_daily and status == "PARTIAL"
+                                and owner.publications.read(day, kind, slot) == record):
+                            return "QUALIFIED_PARTIAL", (ref,)
+        if running:
+            return "RUNNING", ()
         return "RETRY_REQUIRED", ()
 
     def _domain_input(self, owner, role, task, start, asof, mode):
         day = start.date().isoformat()
         if role == WORKBENCH_ROLE:
+            if task == "a_daily_early":
+                if mode != "NATURAL" or not self.formal_a_daily:
+                    return None, None, False
+                pin = self.find_staged(self.config, start, roles=frozenset({role}), a_daily_primary_asof=asof)
+                return None, pin, False
             try:
                 digest = owner.a_daily_preflight(day, asof=asof, calendar=self.calendar,
                                                  require_managed=self.formal_a_daily)
@@ -486,15 +505,19 @@ class NativePlanOwners:
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 return SourceDecision("BLOCKED", bounded_error_reason(exc), scopes)
             return SourceDecision("READY", "VERIFIED_WORKBENCH_RECOVERY_SOURCE_BOUND", scopes)
-        if task == "a_daily_retry" and WORKBENCH_ROLE in roles:
+        if task == "a_daily_early" and (mode != "NATURAL" or not self.formal_a_daily):
+            return SourceDecision("BLOCKED", "NATIVE_A_DAILY_EARLY_MODE_INVALID", scopes)
+        if task in {"a_daily_early", "a_daily_retry"} and WORKBENCH_ROLE in roles:
             try:
-                primary, _ = self._primary_workbench(owner, day, asof)
+                primary, _ = self._primary_workbench(owner, day, asof, include_early=task == "a_daily_retry")
             except (OSError, ValueError, KeyError) as exc:
                 return SourceDecision("BLOCKED", bounded_error_reason(exc), scopes)
             if primary == "RUNNING":
                 return SourceDecision("WAITING_INPUT", "NATIVE_A_DAILY_PRIMARY_ATTEMPT_RUNNING", scopes)
             if primary == "READY":
                 return SourceDecision("READY", "NATIVE_A_DAILY_PRIMARY_VERIFIED_SKIP_RETRY", scopes)
+            if primary == "QUALIFIED_PARTIAL":
+                return SourceDecision("READY", "NATIVE_A_DAILY_EARLY_PARTIAL_VERIFIED", scopes)
         ready = []
         source_sha = (recovery or {}).get("source_sha256")
         for role in roles:
@@ -540,7 +563,7 @@ class NativePlanOwners:
         run = _product_run(context.attempt_id, role)
         kwargs = {"calendar": self.calendar} if role in {WORKBENCH_ROLE, HK_DAILY_ROLE, CONTEXT_ROLE} else {}
         if role == WORKBENCH_ROLE:
-            kwargs.update(a_daily_primary=context.task == "a_daily_primary",
+            kwargs.update(a_daily_primary=context.task in {"a_daily_primary", "a_daily_early"},
                           a_daily_require_managed=self.formal_a_daily)
         if workbench_recovery:
             kwargs["expected_source_sha256"] = recovery_sha
@@ -594,9 +617,10 @@ class NativePlanOwners:
         owner = self.owner_factory(self.config)
         asof = replay_asof(day, self.clock())
         refs, gaps = [], []
-        if context.task == "a_daily_retry" and WORKBENCH_ROLE in roles:
+        if context.task in {"a_daily_early", "a_daily_retry"} and WORKBENCH_ROLE in roles:
             try:
-                primary, previous = self._primary_workbench(owner, day, asof)
+                primary, previous = self._primary_workbench(
+                    owner, day, asof, include_early=context.task == "a_daily_retry")
             except (OSError, ValueError, KeyError) as exc:
                 return TaskResult("FAILED", reason=bounded_error_reason(exc))
             if primary == "RUNNING":
@@ -604,6 +628,17 @@ class NativePlanOwners:
             if primary == "READY":
                 refs.extend(previous)
                 roles = tuple(role for role in roles if role != WORKBENCH_ROLE)
+            if primary == "QUALIFIED_PARTIAL" and context.execution_mode == "NATURAL":
+                if context.task == "a_daily_early":
+                    return TaskResult("PARTIAL", previous, "NATIVE_A_DAILY_PRIMARY_PARTIAL_ALREADY_PUBLISHED")
+                try:
+                    current = owner.publications.read(day, *WORKBENCH_ROLE.split("/"))
+                    digest, pin, _ = self._domain_input(
+                        owner, WORKBENCH_ROLE, context.task, start, asof, context.execution_mode)
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    return TaskResult("PARTIAL", previous, bounded_error_reason(exc))
+                if pin is None and (digest is None or digest == current["input_sha256"]):
+                    return TaskResult("PARTIAL", previous, "NATIVE_A_DAILY_EARLY_PARTIAL_NO_NEW_VERIFIED_INPUT")
         for role in roles:
             context.heartbeat()
             try:

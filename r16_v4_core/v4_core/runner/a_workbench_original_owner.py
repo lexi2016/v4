@@ -1,6 +1,5 @@
 """Project the original A-share owner's settled close into the native intake."""
 from collections import defaultdict
-from datetime import timedelta
 from hashlib import sha256
 import json
 from math import isfinite
@@ -25,7 +24,7 @@ PRODUCT = PRODUCT_BASE / "today_full_r1/daily_products/a_share"
 FORMULA = PRODUCT_BASE / "dashboard_resume_20261030/workbench_engineering_rectification_20261030/formula_groups"
 READER = OWNER_APP / "ops/research_panel_logical.py"
 EVALUATOR_SHA = "8ed647524c70ae2b7f57bde27bbed91e7c84c3864b33d1cbfe1ae589a48f003e"
-OWNER_SLOTS = ("1610", "1640")
+OWNER_SLOTS = ("1540", "1610", "1640")
 SELECTOR_ROOT = Path("workspace/数据/selector_ready_panels/data_layer_daily_formula_increment_update_v1")
 LOGICAL_MAGIC = b"V4_LOGICAL_PANEL_V1\n"
 A_SYMBOL = re.compile(r"[0-9]{6}\.(?:SH|SZ|BJ)")
@@ -48,8 +47,9 @@ def _require(condition, reason):
 
 
 def owner_window(now):
-    start = now.replace(hour=16, minute=10, second=0, microsecond=0)
-    return start, start + timedelta(hours=2, minutes=20)
+    start = now.replace(hour=15, minute=40, second=0, microsecond=0)
+    deadline = now.replace(hour=18, minute=30, second=0, microsecond=0)
+    return start, deadline
 
 
 def owner_read_scope(home, day):
@@ -80,15 +80,17 @@ def _ref(value, root, *, limit=JSON_LIMIT):
 
 
 def _completion(receipts, compact, now):
-    start, deadline = owner_window(now)
+    _, deadline = owner_window(now)
     for slot in reversed(OWNER_SLOTS):
+        earliest = now.replace(hour=int(slot[:2]), minute=int(slot[2:]), second=0, microsecond=0)
         for index, path in enumerate(sorted((receipts / slot).glob("*.dispatch-receipt.json")), 1):
             _require(index <= 16, "A_WORKBENCH_OWNER_RECEIPTS_LIMIT")
-            event = json.loads(_raw(path, root=receipts))
+            raw = _raw(path, root=receipts)
+            event = json.loads(raw)
             if (event.get("mode"), event.get("target_date"), event.get("slot")) != ("LIVE", compact, slot):
                 continue
             finished = aware_timestamp(event["finished_at"])
-            if not start <= finished <= now < deadline:
+            if not earliest <= finished <= now < deadline:
                 continue
             for result in event.get("workload_results", ()):
                 if (result.get("workload_id") == "research_panel_daily_a" and result.get("status") == "SUCCEEDED"
@@ -96,7 +98,7 @@ def _completion(receipts, compact, now):
                         and result.get("formula_groups", {}).get("status") in {"COMMITTED", "ALREADY_COMMITTED"}
                         and result.get("perfect_pattern", {}).get("status") in {"PUBLISHED", "ALREADY_PUBLISHED"}
                         and safe_record(event) and safe_record(result)):
-                    return finished, result
+                    return finished, result, {"slot": slot, "sha256": sha256(raw).hexdigest()}
     raise OwnerPending("A_WORKBENCH_OWNER_COMPLETION_NOT_READY")
 
 
@@ -291,7 +293,7 @@ def stage_original_workbench(cfg, home, calendar, now, reader_factory, *, clock)
              "A_WORKBENCH_OWNER_OUTSIDE_SESSION_WINDOW")
     observation = calendar.next_session("A", day).date
     receipts = home / OWNER_STATE / "dispatcher/receipts/live" / compact
-    completed, result = _completion(receipts, compact, now)
+    completed, result, owner_dispatch = _completion(receipts, compact, now)
     formula, evaluation_raw, top, top_raw, pattern = _original_products(home, day, observation, result)
     source, selector = _selector(home, day, result, formula)
     reader = reader_factory(source["logical_reader_sha256"])
@@ -369,6 +371,6 @@ def stage_original_workbench(cfg, home, calendar, now, reader_factory, *, clock)
         value["authority_panel"] = {"generation": formula["generation"], "input_sha256": formula["input_sha256"], "sha256": authority_sha}
         _require(clock() < deadline, "A_WORKBENCH_OWNER_EXPORT_WINDOW_CLOSED")
         return {**submit_a_workbench_completion(cfg, day, value, top200_raw=top_raw, completed_at=completed,
-                                                calendar=calendar, clock=clock),
+                                                calendar=calendar, clock=clock, original_owner_dispatch=owner_dispatch),
                 "prefix_count": len(members), "prefix_bytes": prefix_bytes, "quote_count": len(quotes),
                 "owner_source_date": day, **SAFE}

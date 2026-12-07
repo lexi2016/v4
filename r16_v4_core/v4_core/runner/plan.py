@@ -12,6 +12,7 @@ from v4_core.runner.schedule import MAIN_STAGES, NATIVE_WORKFLOW_WINDOWS, slot_c
 
 
 CLAIM_WINDOW = timedelta(seconds=120)
+A_DAILY_EARLY_WINDOW = timedelta(minutes=5)
 ATTEMPT_LEASE_SECONDS = 600
 _PREOPEN = "slot_1_preopen_research"
 _REVIEW = "slot_6_review_and_maint"
@@ -148,6 +149,8 @@ def plan_for_date(execution_date: str) -> tuple[PlanEvent, ...]:
             elif phase == "native_workflow":
                 tasks = []
             tasks.append("hourly_research")
+        if point == (15, 55):
+            tasks.append("a_daily_early")
         if point == (16, 10):
             tasks.append("manager_workbench")
         if point in {(22, 0), (23, 0)}:
@@ -162,8 +165,9 @@ def plan_for_date(execution_date: str) -> tuple[PlanEvent, ...]:
             if key in USER_DEFERRED_KEYS:
                 recovery = "DEFERRED_USER"
             capture = _capture_interval(scheduled, point) if recovery == "IN_WINDOW_ONLY" else {}
+            claim_window = A_DAILY_EARLY_WINDOW if task == "a_daily_early" else CLAIM_WINDOW
             events.append(PlanEvent(key, day, task, slot, "fixed",
-                                    scheduled, scheduled + CLAIM_WINDOW, recovery, **capture))
+                                    scheduled, scheduled + claim_window, recovery, **capture))
     deferred = datetime.combine(date.fromisoformat(day), time(3), ZONE)
     events.append(PlanEvent("dynamic:chart_review_deferred:user", day, "chart_review_deferred",
                             _PREOPEN, "chart_review", deferred, deferred + CLAIM_WINDOW,

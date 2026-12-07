@@ -1873,9 +1873,12 @@ class WorkflowOwner:
                     or asof.time() >= POST_CLOSE_FALLBACKS["review"]):
                 raise ValueError("POST_CLOSE_REVIEW_CLOCK_OR_SCOPE_UNBOUND")
             self._verify_post_close_review(day, asof, calendar, sources, post_close_review)
-        if a_daily_primary and (roles != {WORKBENCH_ROLE} or scheduled_clock != "1540"
+        if a_daily_primary and (roles != {WORKBENCH_ROLE} or scheduled_clock not in {"1540", "1555"}
                                 or mode not in {"NATURAL", "RECOVERY"} or derive_missing):
             raise ValueError("NATIVE_A_DAILY_PRIMARY_SCOPE_INVALID")
+        if a_daily_primary and scheduled_clock == "1555" and (mode != "NATURAL" or not a_daily_require_managed
+                or not scheduled <= asof < scheduled + timedelta(minutes=5)):
+            raise ValueError("NATIVE_A_DAILY_EARLY_SCOPE_INVALID")
         if expected_source_sha256 is not None and (
                 not isinstance(expected_source_sha256, str) or not SHA256.fullmatch(expected_source_sha256)
                 or mode != "RECOVERY" or scheduled_clock != "1610"
@@ -1893,7 +1896,7 @@ class WorkflowOwner:
                 gaps[str(role)] = "NATIVE_WORKFLOW_ROLE_UNKNOWN"
                 continue
             kind, slot = role.split("/")
-            clock = "1540" if a_daily_primary else role_window(role)
+            clock = scheduled_clock if a_daily_primary else role_window(role)
             if scheduled_clock and clock != scheduled_clock and post_close_review is None:
                 continue
             standalone_disclosure = (kind == "announcements" and mode == "BACKFILL"

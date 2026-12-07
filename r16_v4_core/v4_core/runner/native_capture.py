@@ -264,6 +264,12 @@ def _staged(folder: Path, pin: str, day: str, before: datetime, allowed: frozens
             top200 = (value.get("source_refs") or {}).get("top200_owner") or {}
             expected = {"completed_at": value["observed_at"], "generation": authority.get("generation"),
                         "authority_sha256": authority.get("sha256"), "owner_top200_sha256": top200.get("sha256")}
+            if original := value.get("original_owner_dispatch"):
+                if (not isinstance(original, dict) or set(original) != {"slot", "sha256"} or original["slot"] != "1540"
+                        or not isinstance(original["sha256"], str) or not SHA256.fullmatch(original["sha256"])):
+                    raise ValueError("A_WORKBENCH_COMPLETION_ORIGINAL_DISPATCH_INVALID")
+                expected["original_owner_dispatch"] = original
+                evidence[role]["original_owner_dispatch"] = original
             if index.get("owner_completion") != expected:
                 raise ValueError("A_WORKBENCH_COMPLETION_INDEX_IDENTITY_UNBOUND")
         age_floor = earliest
@@ -278,7 +284,7 @@ def _staged(folder: Path, pin: str, day: str, before: datetime, allowed: frozens
 
 def submit_a_workbench_completion(
     cfg: V4Config, day: str, managed_export: dict, *, top200_raw: bytes,
-    completed_at: datetime, calendar: SessionCalendar, clock=_now,
+    completed_at: datetime, calendar: SessionCalendar, clock=_now, original_owner_dispatch: dict | None = None,
 ) -> dict:
     """Hand off an original owner's completed close export without admitting or scheduling it."""
     from v4_core.runner.native_workbench import read_workbench_publication_inputs
@@ -287,7 +293,15 @@ def submit_a_workbench_completion(
     day = trade_date(day)
     roles = frozenset({WORKBENCH_ROLE})
     require_capture_config(cfg, day, roles=roles)
-    retry_start = timestamp(f"{day}T16:10:00+08:00", day)
+    owner_slot = "1610"
+    if original_owner_dispatch is not None:
+        if (not isinstance(original_owner_dispatch, dict) or set(original_owner_dispatch) != {"slot", "sha256"}
+                or original_owner_dispatch["slot"] not in {"1540", "1610", "1640"}
+                or not isinstance(original_owner_dispatch["sha256"], str)
+                or not SHA256.fullmatch(original_owner_dispatch["sha256"])):
+            raise ValueError("A_WORKBENCH_COMPLETION_ORIGINAL_DISPATCH_INVALID")
+        owner_slot = original_owner_dispatch["slot"]
+    retry_start = timestamp(f"{day}T{owner_slot[:2]}:{owner_slot[2:]}:00+08:00", day)
     completed = timestamp(completed_at.isoformat(), day)
     now = timestamp(clock().isoformat(), day)
     if not retry_start <= completed <= now:
@@ -301,6 +315,8 @@ def submit_a_workbench_completion(
 
     member = {**managed_export, "trade_date": day, "role": WORKBENCH_ROLE, "capture_mode": REAL_CAPTURE,
               "observed_at": completed.isoformat(), **SAFE}
+    if owner_slot == "1540":
+        member["original_owner_dispatch"] = original_owner_dispatch
     validate_capture_member(member, day, WORKBENCH_ROLE, now)
     validated, coverage, _, authority, _ = read_workbench_publication_inputs(
         cfg.data_dir, day, member, calendar=calendar,
@@ -336,6 +352,8 @@ def submit_a_workbench_completion(
     source_sha = sha256(raw).hexdigest()
     completion = {"completed_at": completed.isoformat(), "generation": authority["generation"],
                   "authority_sha256": member["authority_panel"]["sha256"], "owner_top200_sha256": top_digest}
+    if owner_slot == "1540":
+        completion["original_owner_dispatch"] = original_owner_dispatch
     index_raw = json_bytes({"schema": STAGING_SCHEMA, "trade_date": day, "capture_mode": REAL_CAPTURE,
                             "capture_owner": A_WORKBENCH_COMPLETION_OWNER, "owner_completion": completion,
                             "sources": {WORKBENCH_ROLE: {"path": f"{source_sha}.json", "sha256": source_sha}}, **SAFE})
@@ -1335,7 +1353,7 @@ def _native_window_roles(start: datetime, *, include_primary_workbench: bool = F
 
     window = start.strftime("%H%M")
     return frozenset(role for role in _INGRESS_ROLES if (role_window(role) == window or (
-                         include_primary_workbench and window == "1540" and role == WORKBENCH_ROLE))
+                         include_primary_workbench and window in {"1540", "1555"} and role == WORKBENCH_ROLE))
                      and role != "pool/d1" and not role.startswith("observation/"))
 
 
@@ -1356,7 +1374,11 @@ def window_staged_pin(cfg: V4Config, start: datetime, *, roles: frozenset[str] |
         raise ValueError("CAPTURE_WINDOW_ROLES_OUTSIDE_SCOPE")
     if a_daily_retry_asof is not None and (start.strftime("%H%M") != "1610" or roles != {WORKBENCH_ROLE}):
         raise ValueError("A_DAILY_RETRY_CAPTURE_SCOPE_INVALID")
-    if a_daily_primary_asof is not None and (start.strftime("%H%M") != "1540" or roles != {WORKBENCH_ROLE}):
+    window = start.strftime("%H%M")
+    if (window == "1555" and WORKBENCH_ROLE in roles
+            and (a_daily_primary_asof is None or not start <= a_daily_primary_asof < start + timedelta(minutes=5))):
+        raise ValueError("A_DAILY_EARLY_CAPTURE_WINDOW_INVALID")
+    if a_daily_primary_asof is not None and (window not in {"1540", "1555"} or roles != {WORKBENCH_ROLE}):
         raise ValueError("A_DAILY_PRIMARY_CAPTURE_SCOPE_INVALID")
     if a_daily_require_managed and a_daily_retry_asof is None:
         raise ValueError("A_DAILY_RETRY_CAPTURE_SCOPE_INVALID")
@@ -1379,13 +1401,14 @@ def window_staged_pin(cfg: V4Config, start: datetime, *, roles: frozenset[str] |
                     and roles.intersection(index["sources"])):
                 if a_daily_primary_asof is not None:
                     try:
-                        primary, _ = _staged(folder, path.stem, day, a_daily_primary_asof, allowed, role_filter=roles,
+                        primary, evidence = _staged(folder, path.stem, day, a_daily_primary_asof, allowed, role_filter=roles,
                                              earliest=start - timedelta(minutes=15))
                     except ValueError as exc:
                         if str(exc) == "CAPTURE_MEMBER_PRECEDES_WINDOW":
                             continue
                         raise
-                    if not _has_managed_workbench(primary):
+                    if (not _has_managed_workbench(primary) or (window == "1555" and
+                            not evidence[WORKBENCH_ROLE].get("original_owner_dispatch"))):
                         continue
                 if a_daily_retry_asof is not None:
                     ref = index["sources"][WORKBENCH_ROLE]
@@ -1447,6 +1470,9 @@ def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *,
     try:
         if not roles <= allowed:
             raise ValueError("CAPTURE_WINDOW_ROLES_OUTSIDE_SCOPE")
+        if window == "1555" and WORKBENCH_ROLE in roles and (roles != {WORKBENCH_ROLE}
+                or not start <= observed < start + timedelta(minutes=5) or futu_stage_clock is not None):
+            raise ValueError("A_DAILY_EARLY_CAPTURE_WINDOW_INVALID")
         retry = (start, a_daily_retry_calendar) if a_daily_retry_calendar is not None else None
         if retry is not None and (start.strftime("%H%M") != "1610" or roles != {WORKBENCH_ROLE}):
             raise ValueError("A_DAILY_RETRY_CAPTURE_SCOPE_INVALID")
@@ -1457,7 +1483,7 @@ def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *,
         require_capture_config(cfg, day, roles=roles)
         if staged_pin is None:
             staged_pin = window_staged_pin(cfg, start, roles=roles, a_daily_retry_asof=observed if retry else None,
-                                          a_daily_primary_asof=observed if window == "1540"
+                                          a_daily_primary_asof=observed if window in {"1540", "1555"}
                                           and roles == {WORKBENCH_ROLE} else None,
                                           a_daily_require_managed=a_daily_require_managed)
         if staged_pin is None and futu_stage_clock is not None:
@@ -1476,12 +1502,13 @@ def collect_window_inputs(cfg: V4Config, start: datetime, observed: datetime, *,
                 raise ValueError("FUTU_STAGE_COLLECTION_OUTSIDE_WINDOW")
         if staged_pin is None:
             return {**base, "status": "CANNOT_CONFIRM", "reason": "CAPTURE_WINDOW_OWNER_DROP_UNAVAILABLE"}
-        if (window == "1540" and WORKBENCH_ROLE in roles) or a_daily_require_managed:
+        if (window in {"1540", "1555"} and WORKBENCH_ROLE in roles) or a_daily_require_managed:
             folder = cfg.data_dir / "native_inputs" / day / "staged"
-            workbench, _ = _staged(folder, staged_pin, day, observed, allowed,
+            workbench, evidence = _staged(folder, staged_pin, day, observed, allowed,
                                    role_filter=frozenset({WORKBENCH_ROLE}), earliest=start - timedelta(minutes=15))
-            if not _has_managed_workbench(workbench):
-                phase = "PRIMARY" if window == "1540" else "RETRY"
+            if (not _has_managed_workbench(workbench) or (window == "1555" and
+                    not evidence[WORKBENCH_ROLE].get("original_owner_dispatch"))):
+                phase = {"1540": "PRIMARY", "1555": "EARLY"}.get(window, "RETRY")
                 return {**base, "status": "CANNOT_CONFIRM", "reason": f"A_DAILY_{phase}_MANAGED_CAPTURE_REQUIRED"}
         recovery = ({"a_daily_recovery_attempt_id": a_daily_recovery_attempt_id}
                     if a_daily_recovery_attempt_id is not None else {})
