@@ -343,7 +343,11 @@ def build_research_router(
             payload = owner_view.research(reads, payload, endpoint_mode, inputs=owner_inputs)
         if same_source_replay is not None and endpoint_mode == "LATEST":
             payload = {**payload, "selected_date": reads.compact, "source_date": payload["research_date"]}
-        native_data = getattr(getattr(publication_index, "native", None), "data", None)
+        native_data = (
+            getattr(publication_index, "data", None)
+            or getattr(getattr(publication_index, "native", None), "root", None)
+            or getattr(getattr(publication_index, "native", None), "data", None)
+        )
         if native and native_data is not None:
             pdf_summary = read_pdf_partial_enqueue_summary(native_data, reads.day)
             if pdf_summary is not None:
@@ -381,7 +385,11 @@ def build_research_router(
     @router.get("/research/pdf-queue")
     def get_research_pdf_queue(date: str | None = Query(default=None)):
         day = request_day(date) if date is not None else shanghai_request_date(publication_index.clock()).isoformat() if publication_index is not None else shanghai_request_date().isoformat()
-        native_data = getattr(getattr(publication_index, "native", None), "data", None)
+        native_data = (
+            getattr(publication_index, "data", None)
+            or getattr(getattr(publication_index, "native", None), "root", None)
+            or getattr(getattr(publication_index, "native", None), "data", None)
+        )
         if native and native_data is not None:
             summary = read_pdf_partial_enqueue_summary(native_data, day)
             if summary is not None:

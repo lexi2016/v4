@@ -893,7 +893,11 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
     @router.get("/workbench/intraday-quote-fallback")
     def get_intraday_quote_fallback(date: str | None = Query(default=None)):
         day = request_day(date) if date is not None else shanghai_request_date(publication_index.clock()).isoformat() if publication_index is not None else shanghai_request_date().isoformat()
-        native_data = getattr(getattr(publication_index, "native", None), "data", None)
+        native_data = (
+            getattr(publication_index, "data", None)
+            or getattr(getattr(publication_index, "native", None), "root", None)
+            or getattr(getattr(publication_index, "native", None), "data", None)
+        )
         if native and native_data is not None:
             receipt = read_intraday_quote_fallback_receipt(native_data, day)
             if receipt is not None:
