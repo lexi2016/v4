@@ -270,12 +270,12 @@ def archived_manager_response(saved: dict, *, lane: str | None = None, recommend
     if current and group and lane == "OVERSOLD":
         lane_gaps = set(group["gaps"])
         missing_membership = "MONTHLY_CONNECT_MEMBERSHIP_UNVERIFIED" in lane_gaps
-        for item in group["rows"]:
-            symbol = item.get("symbol")
-            if item["decision"] != "UNASSESSED" or not symbol:
+        for lane_row in group["rows"]:
+            symbol = lane_row.get("symbol")
+            if lane_row["decision"] != "UNASSESSED" or not symbol:
                 continue
             flags = []
-            if missing_membership and item.get("reason") == "CONNECT_MEMBERSHIP_NOT_VERIFIED":
+            if missing_membership and lane_row.get("reason") == "CONNECT_MEMBERSHIP_NOT_VERIFIED":
                 flags.append("MONTHLY_CONNECT_MEMBERSHIP_UNVERIFIED")
             if f"TDXPY_EXACT_HISTORY_UNAVAILABLE:{symbol}" in lane_gaps:
                 flags.append("TDXPY_EXACT_HISTORY_UNAVAILABLE")

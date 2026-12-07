@@ -172,6 +172,17 @@ def test_manager_owner_product_pin_survives_head_and_pointer_rotation(tmp_path):
                         "trigger": "OPENING", "source_sessions": [], "rules_version": "test"},
             "RESEARCH_ONLY": True, "orders_sent": False, "production_allowed": False, "buy_gate_updated": False,
         }
+        if phase == "INTRADAY":
+            reason = "CONNECT_MEMBERSHIP_NOT_VERIFIED"
+            row = {"symbol": "HK.00001", "decision": "UNASSESSED", "reason": reason}
+            snap["lanes"].append({"lane": "OVERSOLD", "state": "PARTIAL", "coverage": {},
+                                  "input_sha256": None, "run_id": None, "rows": [row],
+                                  "gaps": ["MONTHLY_CONNECT_MEMBERSHIP_UNVERIFIED",
+                                           "TDXPY_EXACT_HISTORY_UNAVAILABLE:HK.00001"]})
+            snap["stocks"] = [{"market": "HK_CONNECT", "symbol": row["symbol"], "name": None,
+                               "decision": row["decision"], "lane_decisions": {"OVERSOLD": [row]},
+                               "reasons": [reason], "conditions": [], "invalidation_conditions": [],
+                               "risks": [], "evidence_ids": []}]
         raw = json.dumps(snap, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
         product = sha256((raw + "\n").encode()).hexdigest()
         pointer = {"run_id": run, "product_sha256": product, "generated_at": generated}
@@ -195,6 +206,29 @@ def test_manager_owner_product_pin_survives_head_and_pointer_rotation(tmp_path):
     latest_pin = publish(latest_run, "PREOPEN", "2026-12-07T09:27:00+08:00", "READY_EMPTY")
     intraday_pin = publish("d" * 32, "INTRADAY", "2026-12-07T09:28:00+08:00", "INPUT_MISSING")
     assert select_current_owner_manager(index, replay, day, None, None, None)[2] == intraday_pin
+
+    from fastapi import FastAPI
+    from v4_core.api.routes_research import build_research_router
+
+    app = FastAPI()
+    app.include_router(build_research_router(SimpleNamespace(), index, native=True, same_source_replay=replay))
+    with TestClient(app) as client:
+        endpoint = f"/api/v4/manager-workbench/days/{day}/recommendations/OVERSOLD"
+        for decision in (None, "UNASSESSED"):
+            params = {"publication_id": intraday_pin, "phase": "INTRADAY"}
+            if decision:
+                params["decision"] = decision
+            response = client.get(endpoint, params=params)
+            assert response.status_code == 200
+            body = response.json()
+            # The frontend exact-view assertPublicationPin compares this outer field.
+            assert body["publication_id"] == intraday_pin
+            assert body["state"] == "PARTIAL" and body["data"]["counts"]["unassessed"] == 1
+            assert body["data"]["evaluation_input_gaps"]["missing_input_count"] == 1
+            if decision:
+                assert body["data"]["stocks"][0]["evaluation_missing_inputs"] == [
+                    "MONTHLY_CONNECT_MEMBERSHIP_UNVERIFIED", "TDXPY_EXACT_HISTORY_UNAVAILABLE",
+                ]
     saved, versions, pin = select_current_owner_manager(index, replay, day, "PREOPEN", opening_run, first_pin)
     assert archived_manager_response(saved, lane="US_MAPPING", recommendations=True,
                                      owner_versions=versions, current_pin=pin) == result
