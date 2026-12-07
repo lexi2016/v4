@@ -8,7 +8,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from time import monotonic, sleep
-from typing import Iterable
+from typing import Callable, Iterable
 import uuid
 
 from v4_core.contracts.publication import trade_date
@@ -23,6 +23,8 @@ _RECOVERABLE = frozenset({"MISSED", "PARTIAL", "FAILED"})
 _UNCLAIMED = frozenset({"NOT_DUE", "WAITING_INPUT"})
 _AUXILIARY_TTL = timedelta(minutes=10)
 _METADATA_LOCK_GRACE_SECONDS = 2
+EVENING_RECOVERY_KEY = "fixed:1900:evening"
+_EVENING_RECOVERY_REASON = "EVENING_RECOVERY_REUSED_PREPARED_D1"
 
 
 class PlanConflict(ValueError):
@@ -389,6 +391,59 @@ class PlanLedger:
                 raise PlanConflict("PLAN_RECOVERY_INPUT_ALREADY_USED")
             event["pending_recovery"] = {**proof, "admitted_at": now.isoformat()}
             _change(event, "RECOVERY", now, "VERIFIED_DURABLE_INPUT_ADMITTED")
+
+    def evening_recovery_origin(self, event: dict, day: str, now: datetime) -> dict:
+        spec = event["spec"]
+        start = datetime.fromisoformat(spec["scheduled_for"])
+        if (self.origin != "NATURAL_ADMITTED_OWNER" or spec["key"] != EVENING_RECOVERY_KEY
+                or spec["execution_date"] != day or spec["task"] != "evening" or spec["trigger"] != "fixed"
+                or spec["recovery"] != "DURABLE_INPUT" or start.date().isoformat() != day
+                or start.strftime("%H%M") != "1900" or now.date().isoformat() != day
+                or now < datetime.fromisoformat(spec["claim_before"]) or event["state"] != "FAILED"
+                or event["pending_recovery"] is not None or len(event["attempts"]) != 1):
+            raise PlanConflict("EVENING_RECOVERY_ORIGINAL_FAILURE_UNBOUND")
+        original = event["attempts"][0]
+        if (original["execution_mode"] != "NATURAL" or original["status"] != "FAILED"
+                or not any(reason.endswith(":NATIVE_D1_EXACT_STAGED_SOURCE_UNAVAILABLE")
+                           for reason in (original.get("reason") or "").split("|"))):
+            raise PlanConflict("EVENING_RECOVERY_ORIGINAL_FAILURE_UNBOUND")
+        return original
+
+    def complete_evening_recovery(self, expected_event: dict, *, evidence: RecoveryInput, release_sha256: str,
+                                  session_scopes: tuple[SessionScope, ...], started_at: datetime, at: datetime,
+                                  status: str, current_composite: Callable[[], str]) -> dict:
+        """Atomically record the verified manual result with no scheduler claim state."""
+        proof = evidence.record()
+        day = proof["execution_date"]
+        start, now = beijing_time(started_at), beijing_time(at)
+        available = datetime.fromisoformat(proof["available_at"])
+        original = self.evening_recovery_origin(expected_event, day, now)
+        scopes = sorted(session_scopes, key=lambda scope: scope.market)
+        targets = {scope.observation_date for scope in scopes}
+        if (proof["event_key"] != EVENING_RECOVERY_KEY or not evidence.product_publication_id or not evidence.staging_pin
+                or not SHA256.fullmatch(release_sha256) or status not in {"DONE", "PARTIAL"}
+                or not datetime.fromisoformat(original["completed_at"]) <= available <= start <= now
+                or len(targets) != 1 or not scopes or len({scope.market for scope in scopes}) != len(scopes)
+                or any(scope.source_session != day or scope.observation_date <= day
+                       or scope.market not in {"A", "HK_CONNECT"} for scope in scopes)):
+            raise PlanConflict("EVENING_RECOVERY_RESULT_UNBOUND")
+        target, = targets
+        with self._edit(day) as records:
+            event = records[EVENING_RECOVERY_KEY]
+            if event != expected_event:
+                raise PlanConflict("EVENING_RECOVERY_ORIGINAL_FAILURE_CHANGED")
+            composite = current_composite()
+            if not SHA256.fullmatch(composite):
+                raise PlanConflict("EVENING_RECOVERY_COMPOSITE_UNBOUND")
+            attempt = {"attempt_id": uuid.uuid4().hex, "execution_mode": "RECOVERY", "release_sha256": release_sha256,
+                       "started_at": start.isoformat(), "completed_at": now.isoformat(), "lease_expires_at": now.isoformat(),
+                       "status": status, "recovery_input": {**proof, "admitted_at": now.isoformat()},
+                       "refs": [f"native:pool/d1:{target}:{evidence.product_publication_id}",
+                                f"native:composite:{composite}"],
+                       "session_scopes": [asdict(scope) for scope in scopes], "reason": _EVENING_RECOVERY_REASON}
+            event["attempts"].append(attempt)
+            _change(event, status, now, _EVENING_RECOVERY_REASON)
+            return attempt
 
     @staticmethod
     def recovery_due(event: dict, now: datetime) -> bool:

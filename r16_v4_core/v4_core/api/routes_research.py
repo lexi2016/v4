@@ -423,12 +423,16 @@ def build_research_router(
 
     # --- Announcement flash control (5 kept; recover-cached-product pruned per blueprint) ---
 
-    def default_announcement_flash_date(snapshot):
+    def default_announcement_flash_date(snapshot, *, pinned=False):
         today = shanghai_request_date(publication_index.clock()).isoformat()
         try:
             calendar = SessionCalendar.from_runtime()
             session = calendar.session("HK_CONNECT", today) or calendar.previous_session("HK_CONNECT", today)
         except (OSError, ValueError):
+            # Historical pins do not determine which Hong Kong session is latest.
+            # Only the date comes from the current manifest; the response uses the requested pin.
+            if pinned:
+                snapshot = snapshot_for_read(None)
             if snapshot is not None:
                 products = publication_index.native
                 market_roles = {("hk", "1730"), ("hk", "1800"), ("workbench", "hk-daily"), ("pool", "d1")}
@@ -462,11 +466,12 @@ def build_research_router(
 
     @router.get("/manager-workbench/announcement-flash")
     def get_announcement_flash(target_date: str | None = Query(default=None), publication_id: str | None = None):
-        if publication_id is not None and target_date is None:
-            raise HTTPException(422, "ANNOUNCEMENT_EXACT_DATE_REQUIRED")
         if native:
-            snapshot = snapshot_for_read(None) if target_date is None else None
-            day = request_day(target_date) if target_date is not None else default_announcement_flash_date(snapshot)
+            if target_date is None:
+                snapshot = snapshot_for_read(publication_id)
+                day = default_announcement_flash_date(snapshot, pinned=publication_id is not None)
+            else:
+                snapshot, day = None, request_day(target_date)
             read = workflow_reads(publication_index, day, publication_id, snapshot=snapshot)
             facts = read.announcements()
             screened = read.announcement_screen()
@@ -511,6 +516,8 @@ def build_research_router(
             return {**manager_envelope({"status": data["state"], "target_date": read.day,
                                         "publication_id": read.metadata["publication_id"]}, data), "gaps": gaps}
         if publication_id is not None:
+            if target_date is None:
+                raise HTTPException(422, "ANNOUNCEMENT_EXACT_DATE_REQUIRED")
             raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE")
         t_date = target_date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().isoformat())
         rows = store.query_announcements(trade_date=t_date)

@@ -604,9 +604,21 @@ def test_announcement_flash_defaults_to_committed_trading_day_without_rewriting_
         assert exact.status_code == 200 and exact.json()["target_date"] == "2026-12-06"
         for invalid in ("", "20261299", "2026-12-6"):
             assert client.get(path, params={"target_date": invalid}).status_code == 422
-        assert client.get(path, params={"publication_id": pin}).status_code == 422
+        pinned_default = client.get(path, params={"publication_id": pin})
+        assert pinned_default.status_code == 200 and pinned_default.json() == default.json()
+        for invalid_pin in ("", "malformed", "0" * 64):
+            assert client.get(path, params={"publication_id": invalid_pin}).status_code == 404
         assert client.get(path, params={"target_date": DAY, "publication_id": "0" * 64}).status_code == 404
         assert client.get(path, params={"target_date": "20261206", "publication_id": pin}).status_code == 404
+        native.publish(NEXT, "hk", "1730", {"source_date": NEXT, "target_date": "2026-12-03", "status": "READY",
+                       "market": "HK_CONNECT"}, input_sha256="b" * 64, observed_at=f"{NEXT}T17:30:00+08:00",
+                       mode="NATURAL", run_id="next-hk-close")
+        newer_pin = native.manifests.active().publication_id
+        latest = client.get(path, params={"publication_id": newer_pin})
+        assert latest.status_code == 200 and latest.json()["target_date"] == NEXT
+        assert latest.json()["publication_id"] == newer_pin
+        assert client.get(path, params={"publication_id": pin}).status_code == 404
+        assert client.get(path, params={"target_date": DAY, "publication_id": pin}).json() == default.json()
 
 
 def test_announcement_flash_defaults_to_calendar_session_even_if_prior_day_has_articles(
@@ -625,6 +637,7 @@ def test_announcement_flash_defaults_to_calendar_session_even_if_prior_day_has_a
             "document_sha256": "d" * 64, "body_sha256": "e" * 64,
         }],
     }, input_sha256="b" * 64, observed_at=f"{DAY}T10:00:00+08:00", mode="NATURAL", run_id="first-day-news")
+    old_pin = native.manifests.active().publication_id
     workbench(native, day=NEXT, observation="2026-12-03")
     pin = native.manifests.active().publication_id
     app = create_app(config=cfg, default_ui_compat=True)
@@ -638,6 +651,13 @@ def test_announcement_flash_defaults_to_calendar_session_even_if_prior_day_has_a
         assert default.status_code == 200
         assert default.json()["target_date"] == NEXT and default.json()["state"] == "CANNOT_CONFIRM"
         assert default.json() == client.get(path, params={"target_date": NEXT, "publication_id": pin}).json()
+        assert default.json() == client.get(path, params={"publication_id": pin}).json()
+        assert client.get(path, params={"publication_id": old_pin}).status_code == 404
+        assert client.get(path, params={"target_date": DAY, "publication_id": old_pin}).json()["publication_id"] == old_pin
+        workbench(native, day=NEXT, observation="2026-12-03", name="new head", hour=18)
+        current_pin = native.manifests.active().publication_id
+        assert current_pin != pin and client.get(path).json()["publication_id"] == current_pin
+        assert default.json() == client.get(path, params={"publication_id": pin}).json()
 
 
 def test_weekend_bare_routes_use_committed_date_without_rewriting_explicit_date(exact_app, monkeypatch):

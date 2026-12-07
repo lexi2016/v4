@@ -29,7 +29,7 @@ from v4_core.runner.plan import (
 )
 from v4_core.runner.plan_dispatch import SourceDecision, TaskContext, TaskResult
 from v4_core.runner.plan_dynamic_events import SourceEvents, US_CLOSE_BUFFER
-from v4_core.runner.plan_ledger import CaptureEvidence, PlanConflict, PlanLedger, RecoveryInput
+from v4_core.runner.plan_ledger import EVENING_RECOVERY_KEY, CaptureEvidence, PlanConflict, PlanLedger, RecoveryInput
 from v4_core.runner.plan_post_close import (
     DashboardInputs, OwnerInput, admitted_workbench, before_fallback, d1_has_a_input, exact_product,
 )
@@ -39,7 +39,6 @@ from v4_core.runner.workflow_owner import WorkflowOwner
 
 
 _PRIMARY_KEY = "fixed:1540:a_daily_primary"
-_EVENING_KEY = "fixed:1900:evening"
 _EVENING_D1_LANES = {"A": "a_share_main_pool", "HK_CONNECT": "hk_connect_pool"}
 _MANAGER_WORKBENCH = "manager/workbench-research"
 _WORKBENCH_RECOVERY_ROLES = {"a_daily_retry": WORKBENCH_ROLE, "manager_workbench": _MANAGER_WORKBENCH}
@@ -972,8 +971,8 @@ class NativePlanOwners:
 
     def execute_close_dashboard(self, context):
         task, day, now = context.task, context.execution_date, beijing_time(self.clock())
-        if context.event_key == _EVENING_KEY and context.execution_mode == "RECOVERY":
-            return self._verify_evening_recovery(context, now)
+        if context.event_key == EVENING_RECOVERY_KEY and context.execution_mode == "RECOVERY":
+            return TaskResult("FAILED", reason="EVENING_RECOVERY_REQUIRES_ATOMIC_MANUAL_COMPLETION")
         if context.event_key != f"dynamic:post_close:{task}":
             if outcome := self._early_result(task, day, now):
                 return outcome
@@ -1007,34 +1006,38 @@ class NativePlanOwners:
         except (LookupError, OSError, ValueError, TypeError, KeyError) as exc:
             return TaskResult("FAILED", reason=bounded_error_reason(exc))
 
-    def admit_evening_recovery(self, day, publication_id):
-        """Record a manual request to verify an existing prepared D-1 product."""
+    def complete_evening_recovery(self, day, publication_id, *, release_sha256):
+        """Verify the already prepared D-1 product and record one completed recovery."""
         if not self.formal_a_daily or not SHA256.fullmatch(str(publication_id)):
             raise PlanConflict("EVENING_RECOVERY_LEDGER_OR_PUBLICATION_UNBOUND")
-        now = beijing_time(self.clock())
-        event = self.ledger.read(day)["events"][_EVENING_KEY]
-        spec = event["spec"]
-        start = timestamp(spec["scheduled_for"], day)
-        if (event["state"] != "FAILED" or len(event["attempts"]) != 1
-                or start.strftime("%H%M") != "1900" or now < aware_timestamp(spec["claim_before"])):
-            raise PlanConflict("EVENING_RECOVERY_ORIGINAL_FAILURE_UNBOUND")
-        original = event["attempts"][0]
-        if (original["execution_mode"] != "NATURAL" or original["status"] != "FAILED"
-                or not any(reason.endswith(":NATIVE_D1_EXACT_STAGED_SOURCE_UNAVAILABLE")
-                           for reason in (original.get("reason") or "").split("|"))):
-            raise PlanConflict("EVENING_RECOVERY_ORIGINAL_FAILURE_UNBOUND")
+        started_at = beijing_time(self.clock())
+        event = self.ledger.read(day)["events"][EVENING_RECOVERY_KEY]
+        self.ledger.evening_recovery_origin(event, day, started_at)
+        scheduled = timestamp(event["spec"]["scheduled_for"], day)
         owner = self.owner_factory(self.config)
         head = owner.publications.manifests.active()
         if head is None or head.publication_id != publication_id:
             raise PlanConflict("EVENING_RECOVERY_COMPOSITE_NOT_CURRENT")
-        _, product, source_sha, drop_sha = self._bound_evening_recovery(owner, head, day, start, now)
-        available = aware_timestamp(product["observed_at"])
-        if available < aware_timestamp(original["completed_at"]):
-            raise PlanConflict("EVENING_RECOVERY_INPUT_PRECEDES_ORIGINAL_FAILURE")
-        proof = RecoveryInput(day, _EVENING_KEY, source_sha, available, staging_pin=drop_sha,
-                              product_publication_id=product["publication_id"])
-        self.ledger.recover(day, _EVENING_KEY, at=now, evidence=proof)
-        return proof.record()
+        scopes, product, source_sha, drop_sha = self._bound_evening_recovery(owner, head, day, scheduled, started_at)
+        product_id = product["publication_id"]
+        target = product["trade_date"]
+        proof = RecoveryInput(day, EVENING_RECOVERY_KEY, source_sha, aware_timestamp(product["observed_at"]),
+                              staging_pin=drop_sha, product_publication_id=product_id)
+        status = owner.product_status(product)
+        if status not in {"READY", "READY_EMPTY", "PARTIAL"}:
+            raise PlanConflict("EVENING_RECOVERY_PREPARED_D1_UNAVAILABLE")
+
+        def current_composite():
+            latest = owner.publications.manifests.active()
+            if latest is None or latest.references.get(f"{target}/pool/d1") != product_id:
+                raise PlanConflict("EVENING_RECOVERY_ADMITTED_SOURCE_CHANGED")
+            return latest.publication_id
+
+        return self.ledger.complete_evening_recovery(
+            event, evidence=proof, release_sha256=release_sha256, session_scopes=scopes,
+            started_at=started_at, at=self.clock(), status="PARTIAL" if status == "PARTIAL" else "DONE",
+            current_composite=current_composite,
+        )
 
     def _bound_evening_recovery(self, owner, head, day, start, now):
         sessions, gaps = available_adjacent_sessions(self.calendar, day, tuple(_EVENING_D1_LANES))
@@ -1071,27 +1074,6 @@ class NativePlanOwners:
                 raise ValueError(f"EVENING_RECOVERY_LANE_UNBOUND:{market}")
         scopes = tuple(SessionScope(market, day, date) for market, date in sessions.items())
         return scopes, product, digest, generation["drop_sha256"]
-
-    def _verify_evening_recovery(self, context, now):
-        try:
-            proof = context.recovery_input or {}
-            owner = self.owner_factory(self.config)
-            head = owner.publications.manifests.active()
-            day = context.execution_date
-            scopes, product, digest, drop_sha = self._bound_evening_recovery(
-                owner, head, day, context.scheduled_for, now,
-            )
-            if (product["publication_id"] != proof.get("product_publication_id")
-                    or scopes != context.session_scopes or proof.get("source_sha256") != digest
-                    or proof.get("staging_pin") != drop_sha or proof.get("available_at") != product["observed_at"]):
-                raise ValueError("EVENING_RECOVERY_ADMITTED_SOURCE_CHANGED")
-            target, pin = product["trade_date"], product["publication_id"]
-            refs = (f"native:pool/d1:{target}:{pin}", f"native:composite:{head.publication_id}")
-            status = owner.product_status(product)
-            return TaskResult("DONE" if status in {"READY", "READY_EMPTY"} else "PARTIAL", refs,
-                              "EVENING_RECOVERY_REUSED_PREPARED_D1")
-        except (LookupError, OSError, ValueError, TypeError, KeyError) as exc:
-            return TaskResult("FAILED", reason=bounded_error_reason(exc))
 
     def _run_post_close_review(self, owner, context, inputs):
         day, role = context.execution_date, "review/close"

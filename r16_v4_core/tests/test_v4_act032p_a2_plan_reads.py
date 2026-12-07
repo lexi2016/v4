@@ -9,6 +9,7 @@ from test_v4_act032p_d1_chain import admit_d1, at, config, stage_d1
 from test_v4_act032p_session_calendar import pinned_calendar
 from v4_core.api.app import create_app
 from v4_core.contracts.workflows import SAFE
+from v4_core.runner import plan_ledger
 from v4_core.runner.native_d1 import next_market_session_binding
 from v4_core.runner.plan import plan_for_date
 from v4_core.runner.plan_dispatch import PlanDispatcher
@@ -114,41 +115,64 @@ def test_evening_manual_recovery_reuses_exact_prepared_d1_and_retains_natural_fa
     monkeypatch.setattr("v4_core.runner.plan_native_owner.futu_stage_role", reject_producer)
 
     with pytest.raises(PlanConflict, match="EVENING_RECOVERY_COMPOSITE_NOT_CURRENT"):
-        adapters.admit_evening_recovery(PRIOR, "0" * 64)
+        adapters.complete_evening_recovery(PRIOR, "0" * 64, release_sha256=RELEASE)
     assert ledger.read(PRIOR)["events"][key] == before
-    proof = adapters.admit_evening_recovery(PRIOR, pin)
-    assert proof["source_sha256"] == prepared["owner_source_sha256"]
-    assert proof["product_publication_id"] == prepared["publication_id"]
-    assert ledger.read(PRIOR)["events"][key]["pending_recovery"]["product_publication_id"] == prepared["publication_id"]
+    old_dispatch = PlanDispatcher(ledger, clock=clock, release_sha256=RELEASE,
+                                  resolve_source=adapters.resolve_source, owners={"evening": reject_producer})
+    commit = ledger.complete_evening_recovery
+    ledger_writes = []
+    publish = plan_ledger.publish_json
+
+    def observe_ledger_write(path, plan, **kwargs):
+        ledger_writes.append(plan["events"][key]["state"])
+        return publish(path, plan, **kwargs)
+
+    monkeypatch.setattr(plan_ledger, "publish_json", observe_ledger_write)
+
+    def rotate_before_commit(expected_event, **verification):
+        assert expected_event == ledger.read(PRIOR)["events"][key] == before
+        assert old_dispatch.run_due(PRIOR, key)["status"] == "FAILED"
+        if replace_product:
+            snapshot = owner.publications.manifests.active()
+            product = owner.publications.read_pinned(snapshot, TARGET, "pool", "d1")
+            changed = {**product["payload"], "cannot_confirm": [*product["payload"]["cannot_confirm"], "CHANGED_GAP"]}
+            replacement = owner.publications.publish(TARGET, "pool", "d1", changed, input_sha256=product["input_sha256"],
+                                                     observed_at=product["observed_at"], mode=product["execution_mode"],
+                                                     run_id=product["run_id"])
+            assert replacement["publication_id"] != product["publication_id"]
+        else:
+            owner.publications.publish(PRIOR, "research", "1700", {"articles": []}, input_sha256="3" * 64,
+                                       observed_at=at(PRIOR, "17:00").isoformat(), mode="NATURAL", run_id="unrelated")
+        return commit(expected_event, **verification)
+
+    monkeypatch.setattr(ledger, "complete_evening_recovery", rotate_before_commit)
     if replace_product:
-        snapshot = owner.publications.manifests.active()
-        product = owner.publications.read_pinned(snapshot, TARGET, "pool", "d1")
-        changed = {**product["payload"], "cannot_confirm": [*product["payload"]["cannot_confirm"], "CHANGED_GAP"]}
-        replacement = owner.publications.publish(TARGET, "pool", "d1", changed, input_sha256=product["input_sha256"],
-                                                 observed_at=product["observed_at"], mode=product["execution_mode"],
-                                                 run_id=product["run_id"])
-        assert replacement["publication_id"] != product["publication_id"]
-    else:
-        owner.publications.publish(PRIOR, "research", "1700", {"articles": []}, input_sha256="3" * 64,
-                                   observed_at=at(PRIOR, "17:00").isoformat(), mode="NATURAL", run_id="unrelated")
-    current_pin = owner.publications.manifests.active().publication_id
-    assert current_pin != pin
-    outcome = dispatch.run_due(PRIOR, key)
+        with pytest.raises(PlanConflict, match="EVENING_RECOVERY_ADMITTED_SOURCE_CHANGED"):
+            adapters.complete_evening_recovery(PRIOR, pin, release_sha256=RELEASE)
+        assert ledger.read(PRIOR)["events"][key] == before
+        assert ledger_writes == []
+        return
+
+    outcome = adapters.complete_evening_recovery(PRIOR, pin, release_sha256=RELEASE)
     after = ledger.read(PRIOR)["events"][key]
     assert after["attempts"][0] == original
     recovered = after["attempts"][1]
-    assert recovered["execution_mode"] == "RECOVERY"
-    assert owner.publications.manifests.active().publication_id == current_pin
-    if replace_product:
-        assert outcome["status"] == recovered["status"] == "FAILED"
-        assert recovered["reason"] == "EVENING_RECOVERY_ADMITTED_SOURCE_CHANGED" and not recovered["refs"]
-        return
-    assert outcome["status"] == recovered["status"] == "PARTIAL"
+    assert outcome == recovered and recovered["execution_mode"] == "RECOVERY" and recovered["status"] == "PARTIAL"
+    assert after["pending_recovery"] is None
+    assert after["history"] == [*before["history"], {"state": "PARTIAL", "at": recovered["completed_at"],
+                                                   "reason": "EVENING_RECOVERY_REUSED_PREPARED_D1"}]
+    proof = recovered["recovery_input"]
+    assert proof["source_sha256"] == prepared["owner_source_sha256"]
+    assert proof["product_publication_id"] == prepared["publication_id"]
     assert recovered["reason"] == "EVENING_RECOVERY_REUSED_PREPARED_D1"
     prepared_ref = f"native:pool/d1:{TARGET}:{prepared['publication_id']}"
+    current_pin = owner.publications.manifests.active().publication_id
+    assert current_pin != pin
     assert recovered["refs"] == [prepared_ref, f"native:composite:{current_pin}"]
+    assert old_dispatch.run_due(PRIOR, key)["status"] == "PARTIAL"
+    assert ledger_writes == ["PARTIAL"]
     with pytest.raises(PlanConflict, match="EVENING_RECOVERY_ORIGINAL_FAILURE_UNBOUND"):
-        adapters.admit_evening_recovery(PRIOR, pin)
+        adapters.complete_evening_recovery(PRIOR, current_pin, release_sha256=RELEASE)
 
     with TestClient(_app(cfg)) as client:
         _, tasks = _statuses(client, PRIOR, current_pin)
