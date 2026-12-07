@@ -1,7 +1,8 @@
 // @vitest-environment node
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {test} from 'vitest';
+import {afterEach,test,vi} from 'vitest';
+import {JSDOM} from 'jsdom';
 import {entryUrl, requestedEntry, resolveCatalogRequest, requestedSelectionFromSearch, resolveRequestedSelection} from '../public/research-panel/workbench-host/entry-date.mjs';
 
 const row = (source_date, observation_date, revision='a'.repeat(64)) => ({source_date, observation_date, revision});
@@ -95,7 +96,9 @@ test('keeps explicitly requested exact stock when the visible formula list does 
  const outside = {symbol:'600827.SH'};
  const full = [...visible,outside];
  for (const symbol of ['600004.SH','600060.SH','600827.SH']) {
-  const request = requestedSelectionFromSearch('?symbol='+symbol);
+  const url=new URL(entryUrl('http://localhost/research-panel/workbench.html?mode=current&symbol='+symbol,current));
+  assert.equal(url.searchParams.get('symbol'),symbol);
+  const request = requestedSelectionFromSearch(url.search);
   const exact = resolveRequestedSelection(visible,request,full);
   assert.equal(exact.status,'EXACT_DETAIL');
   assert.equal(exact.symbol,symbol);
@@ -118,5 +121,76 @@ test('a fresh workbench entry selects matching module URLs despite unversioned c
  assert.ok(bootstrap.search);
  assert.equal(shell.search, bootstrap.search);
  assert.equal(dates.search, bootstrap.search);
+ const score = new URL(boot.match(/from '([^']*kb-single-stock\.mjs\?v=[^']+)'/)[1], bootstrap);
+ const chart = new URL(source.match(/from '([^']*formula-daily-chart\.mjs\?v=[^']+)'/)[1], shell);
+ assert.equal(score.search, bootstrap.search);
+ assert.equal(chart.search, bootstrap.search);
  assert.equal(typeof (await import(dates.href)).requestedSelectionFromSearch, 'function');
+});
+
+
+afterEach(() => vi.unstubAllGlobals());
+
+test('plans for the same immutable day rebind without discarding in-flight single-stock scores', async () => {
+ const panel=new URL('../public/research-panel/',import.meta.url);
+ const [html,controllerSource]=await Promise.all([
+  readFile(new URL('workbench.html',panel),'utf8'),
+  readFile(new URL('workbench-host/kb-single-stock.mjs',panel),'utf8'),
+ ]);
+ // The daily scoring route does not load the legacy renderer from the release overlay.
+ const renderer='const actionPresentation=()=>({flat:"待核",held:"待核",reasons:[]}), HOLD_ITEMS=[];';
+ const code=controllerSource.replace(/^import .+;$/gm,'');
+ const moduleUrl='data:text/javascript;base64,'+Buffer.from(renderer+'\n'+code).toString('base64');
+ const {installSingleResearch}=await import(/* @vite-ignore */ moduleUrl);
+ const dom = new JSDOM(html,{url:'http://localhost/research-panel/workbench.html?mode=current&symbol=600060.SH'});
+ try {
+  const {window}=dom,{document}=window;
+  for(const [key,value] of Object.entries({window,document,location:window.location,history:window.history}))
+   vi.stubGlobal(key,value);
+  const requests=[];
+  vi.stubGlobal('fetch',vi.fn((url,{signal})=>new Promise(resolve=>requests.push({
+   url,signal,complete: meta=>resolve({ok:true,json:async()=>meta}),
+  }))));
+  const digest=character=>character.repeat(64);
+  const day={
+   source_date:'2026-12-07',observation_date:'2026-12-08',revision:digest('a'),
+   composite_publication_id:digest('a'),generation:digest('b'),input_sha256:digest('c'),
+   numeric_manifest:{path:'v4_core://fixture',sha256:digest('d')},
+   formula_groups:{artifact:{sha256:digest('e')}},
+  };
+  const score=(symbol,value)=>({
+   ...day,symbol,status:'MATERIALIZED',schema:'v4.workbench.daily_kb_research.v1',
+   historical_PIT:false,RESEARCH_ONLY:true,production_allowed:false,buy_gate_updated:false,orders_sent:false,
+   score_row_sha256:digest('f'),action_contract_sha256:digest('1'),
+   row:{trade_date:20261207,hold_score:{kb_hold_score:value},cache_identity:{
+    rules:{'a_share_kb_action_v1.json':digest('1')},
+   }},
+  });
+  const controller=installSingleResearch(),read=id=>document.getElementById(id).textContent;
+  controller.bindDay(day);
+  controller.openSymbol('600060.SH','海信视像');
+  assert.match(requests[0].url,/single-research\/600060\.SH/);
+  controller.bindDay(structuredClone(day));
+  assert.equal(requests[0].signal.aborted,false);
+  requests[0].complete(score('600060.SH',3));
+  await vi.waitFor(()=>assert.equal(read('kbSingleScore'),'持股评分：3/5'));
+  assert.equal(window.location.search,'?mode=current&symbol=600060.SH');
+
+  controller.openSymbol('600004.SH','白云机场');
+  controller.openSymbol('600827.SH','百联股份');
+  assert.equal(requests[1].signal.aborted,true);
+  requests[1].complete(score('600004.SH',5));
+  requests[2].complete(score('600827.SH',2));
+  await vi.waitFor(()=>assert.equal(read('kbSingleScore'),'持股评分：2/5'));
+  assert.match(window.location.search,/symbol=600827\.SH/);
+
+  controller.openSymbol('600060.SH','海信视像');
+  controller.bindDay({...day,revision:digest('9'),composite_publication_id:digest('9')});
+  assert.equal(requests[3].signal.aborted,true);
+  requests[3].complete(score('600060.SH',1));
+  await new Promise(resolve=>setTimeout(resolve,0));
+  assert.equal(read('kbSingleScore'),'');
+ } finally {
+  dom.window.close();
+ }
 });

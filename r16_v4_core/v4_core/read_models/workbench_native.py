@@ -358,23 +358,33 @@ def _chart_only_canary(data_root, record, symbol, limit, result, basis, evaluati
 
 # Precomputed by the original engine on the complete, verified signed prefix.
 # The existing daily candle reader still uses only its contiguous positive end.
-_SIGNED_PREFIX_D35C = (
-    "2026-12-07", "600060.SH",
+_SIGNED_PREFIX_D35C_INPUT = (
+    "2026-12-07",
     "4e2009341fee913bf9c2e946a18a800729fd34a89edc630c9d3fa07a3869b590",
     "e1983b31819fdc633d79543491868f31d3854726bb64c202a62ca883e7262e06",
-    "ba0a68bc62ff5fda868e2d9769cc6019c70c847caddc7c20555816fbad437ebe",
-    "fbdc1b7a6e1b3d7653cbb2b061882c1abf4afb36ffda171295c0e09522a33f91",
 )
-_SIGNED_PREFIX_D35C_SIDECAR = "5f0e7984078cc0160c5af11834fab8136eae7770ff0b3f4f97614dd3320d5c0c"
+_SIGNED_PREFIX_D35C = {
+    "600060.SH": (
+        "ba0a68bc62ff5fda868e2d9769cc6019c70c847caddc7c20555816fbad437ebe",
+        "fbdc1b7a6e1b3d7653cbb2b061882c1abf4afb36ffda171295c0e09522a33f91",
+        "5f0e7984078cc0160c5af11834fab8136eae7770ff0b3f4f97614dd3320d5c0c",
+    ),
+    "600827.SH": (
+        "8ad0466515e3220acd10c6a57896432216f2f8af9b4debf3323ab9277a2add85",
+        "8fd1987955c79fbfe09697c9a1d6ba0337f6b2ff335c14584fef134a96b8aa8c",
+        "a0282c56faec26042048eba7daec47f8c2808e73aa09aeb031b3f23ffa9dcec5",
+    ),
+}
 
 
 def _signed_prefix_d35c(data_root, record, symbol, truncation, full_rows, display_rows):
     day = record["trade_date"]
     authority, prefix = truncation["authority_panel"], truncation["prefix"]
-    observed = (day, symbol, record["input_sha256"], authority["sha256"], prefix["sha256"], prefix["prefix_sha256"])
-    if observed != _SIGNED_PREFIX_D35C:
+    binding = _SIGNED_PREFIX_D35C.get(symbol)
+    if (not binding or (day, record["input_sha256"], authority["sha256"]) != _SIGNED_PREFIX_D35C_INPUT
+            or (prefix["sha256"], prefix["prefix_sha256"]) != binding[:2]):
         return None
-    pin = _SIGNED_PREFIX_D35C_SIDECAR
+    pin = binding[2]
     payload = record["payload"]
     expected = {
         "schema": ORIGINAL_MARK_SCHEMA, "formula_sha256": ORIGINAL_FORMULA_SHA256,

@@ -136,16 +136,28 @@ function drawOriginalLines(ctx, lines, start, count, left, right, top, bottom, s
 
 export const PARTIAL_POSITIVE_QFQ = 'PARTIAL_TRUNCATED_NON_POSITIVE_QFQ';
 
+const signedPrefixOverlays = new Map([
+  ['600060.SH', {
+    member: 'ba0a68bc62ff5fda868e2d9769cc6019c70c847caddc7c20555816fbad437ebe',
+    prefix: 'fbdc1b7a6e1b3d7653cbb2b061882c1abf4afb36ffda171295c0e09522a33f91',
+    sidecar: '5f0e7984078cc0160c5af11834fab8136eae7770ff0b3f4f97614dd3320d5c0c',
+  }],
+  ['600827.SH', {
+    member: '8ad0466515e3220acd10c6a57896432216f2f8af9b4debf3323ab9277a2add85',
+    prefix: '8fd1987955c79fbfe09697c9a1d6ba0337f6b2ff335c14584fef134a96b8aa8c',
+    sidecar: 'a0282c56faec26042048eba7daec47f8c2808e73aa09aeb031b3f23ffa9dcec5',
+  }],
+]);
+
 function verifiedSignedPrefixOverlay(chart, prefix, authority) {
-  if (chart.source_date !== '2026-12-07' || chart.symbol !== '600060.SH' ||
+  const binding = signedPrefixOverlays.get(chart.symbol);
+  if (!binding || chart.source_date !== '2026-12-07' ||
       chart.input_sha256 !== '4e2009341fee913bf9c2e946a18a800729fd34a89edc630c9d3fa07a3869b590' ||
       authority?.sha256 !== 'e1983b31819fdc633d79543491868f31d3854726bb64c202a62ca883e7262e06' ||
-      prefix?.sha256 !== 'ba0a68bc62ff5fda868e2d9769cc6019c70c847caddc7c20555816fbad437ebe' ||
-      prefix?.prefix_sha256 !== 'fbdc1b7a6e1b3d7653cbb2b061882c1abf4afb36ffda171295c0e09522a33f91') return false;
+      prefix?.sha256 !== binding.member || prefix?.prefix_sha256 !== binding.prefix) return false;
   const marks = verifiedOriginalMarks(chart);
   return marks?.status === 'READY' && marks.unresolved_conditions === 0 &&
-    marks.sidecar.sha256 === '5f0e7984078cc0160c5af11834fab8136eae7770ff0b3f4f97614dd3320d5c0c' &&
-    marks.source_sha256 === prefix.prefix_sha256 && Boolean(marks.lines);
+    marks.sidecar.sha256 === binding.sidecar && marks.source_sha256 === prefix.prefix_sha256 && Boolean(marks.lines);
 }
 
 export function validateDailyChart(chart, day, symbol) {

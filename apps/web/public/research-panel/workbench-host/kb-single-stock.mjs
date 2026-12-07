@@ -39,6 +39,14 @@ async function readBoundGzip(ref,signal){
   return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(plain));
 }
 
+function sameSingleResearchBinding(left,right){
+  return Boolean(left&&right&&left.source_date===right.source_date&&left.observation_date===right.observation_date&&
+    left.revision===right.revision&&left.composite_publication_id===right.composite_publication_id&&
+    left.generation===right.generation&&left.input_sha256===right.input_sha256&&
+    left.numeric_manifest?.path===right.numeric_manifest?.path&&left.numeric_manifest?.sha256===right.numeric_manifest?.sha256&&
+    left.formula_groups?.artifact?.sha256===right.formula_groups?.artifact?.sha256);
+}
+
 export function installSingleResearch({loadDetails=()=>{}}={}){
   const host=$('kbSingleResearch'),body=$('kbSingleBody'),status=$('kbSingleStatus'),frame=$('kbSingleChart'),select=$('kbSingleDate');
   const stocks={'002865.SZ':'钧达股份','301048.SZ':'金鹰重工','300206.SZ':'理邦仪器'};
@@ -64,7 +72,7 @@ export function installSingleResearch({loadDetails=()=>{}}={}){
   }
   function unavailable(date){clearDaily();frame.hidden=true;select.setAttribute('aria-invalid','true');
     $('kbSingleDateStatus').textContent=String(date)+' 无已绑定交易数据，不自动替换日期。';}
-  const isCurrent=(mine,bound)=>mine===serial&&day===bound;
+  const isCurrent=(mine,bound)=>mine===serial&&sameSingleResearchBinding(day,bound);
   function paint(date){
     if(!active)return;const row=active.byDate.get(Number(date));if(!row){$('kbSingleDateStatus').textContent='该日期没有已绑定交易日，不使用临近日替代。';return}
     select.value=iso(row.trade_date);select.removeAttribute('aria-invalid');$('kbSingleDateStatus').textContent='交易日 '+iso(row.trade_date)+' · 单股数据截至 '+day.source_date;$('kbSingleSelected').textContent=iso(row.trade_date);
@@ -251,7 +259,7 @@ export function installSingleResearch({loadDetails=()=>{}}={}){
   select.onchange=()=>selectDate(select.value.replaceAll('-',''));
   $('kbSingleLatest').onclick=()=>{if(active)selectDate(active.scoped?active.meta.last_date:active.view.rows.at(-1).trade_date,{latest:true})};
   for(const button of host.querySelectorAll('[data-kb-window]'))button.onclick=()=>{const w=frame.contentWindow,s=w?.RESEARCH_PANEL_STATE;if(!active||!s?.rows?.length)return;const value=button.dataset.kbWindow==='all'?s.rows.length:Number(button.dataset.kbWindow),count=Math.min(value,s.rows.length),chosen=Number(select.value.replaceAll('-','')),i=s.rows.findIndex(row=>row.trade_date===chosen),end=i<0||i===s.rows.length-1?s.rows.length:Math.min(s.rows.length,i+Math.floor(count*.7));w.setOriginalWindow?.(count,end);if(i>=0)w.choose?.(i);w.paint?.()};
-  return {openSymbol,clear,refresh(){if(active?.daily&&day)open();else if(active&&day&&!request?.signal.aborted)loadDetails(day,active.meta,request.signal,active.assets)},bindDay(value){const same=day?.source_date===value?.source_date&&day?.generation===value?.generation&&day?.input_sha256===value?.input_sha256,focused=document.body.classList.contains('kb-single-focus');day=value;host.hidden=!value?.source_date;if(!same&&value?.source_date!=='2026-10-30'){clear();if(value){host.hidden=false;dailyMode(true);status.textContent='选择股票查看本日五分评分与持仓研究建议'}}if(!host.hidden&&(!same||focused)&&value.source_date==='2026-10-30'){if(!same){const wanted=new URLSearchParams(location.search).get('symbol');symbol=/^\d{6}\.(SH|SZ|BJ)$/.test(wanted??'')?wanted:'002865.SZ';if(!stocks[symbol])stocks[symbol]=symbol}open()}},unbindDay(){clear();day=null;host.hidden=true}};
+  return {openSymbol,clear,refresh(){if(active?.daily&&day)open();else if(active&&day&&!request?.signal.aborted)loadDetails(day,active.meta,request.signal,active.assets)},bindDay(value){const same=sameSingleResearchBinding(day,value),focused=document.body.classList.contains('kb-single-focus');day=value;host.hidden=!value?.source_date;if(!same&&value?.source_date!=='2026-10-30'){clear();if(value){host.hidden=false;dailyMode(true);status.textContent='选择股票查看本日五分评分与持仓研究建议'}}if(!host.hidden&&(!same||focused)&&value.source_date==='2026-10-30'){if(!same){const wanted=new URLSearchParams(location.search).get('symbol');symbol=/^\d{6}\.(SH|SZ|BJ)$/.test(wanted??'')?wanted:'002865.SZ';if(!stocks[symbol])stocks[symbol]=symbol}open()}},unbindDay(){clear();day=null;host.hidden=true}};
 }
 export function financialLines(official={},f10={}){
   const report=f10.financials??{},period=report.report_period??'报告期待核';

@@ -148,7 +148,20 @@ test('accepts only fresh positive bound rows for truncated QFQ display', () => {
   assert.throws(() => validateDailyChart(chart, {...day,authority_panel:undefined}, chart.symbol));
 });
 
-test('truncated Hisense viewport admits only its full signed D35C overlay', () => {
+test.each([
+  ['600060.SH',7119,2959,'2009-09-30',
+    'ba0a68bc62ff5fda868e2d9769cc6019c70c847caddc7c20555816fbad437ebe',
+    'fbdc1b7a6e1b3d7653cbb2b061882c1abf4afb36ffda171295c0e09522a33f91',
+    '5f0e7984078cc0160c5af11834fab8136eae7770ff0b3f4f97614dd3320d5c0c',
+    '27.11939606435397348927248888','27.06235767543859645614035088'],
+  ['600827.SH',7798,1115,'1998-08-19',
+    '8ad0466515e3220acd10c6a57896432216f2f8af9b4debf3323ab9277a2add85',
+    '8fd1987955c79fbfe09697c9a1d6ba0337f6b2ff335c14584fef134a96b8aa8c',
+    'a0282c56faec26042048eba7daec47f8c2808e73aa09aeb031b3f23ffa9dcec5',
+    '7.418986528652128426649841304','7.574213659147869664317042608'],
+])('truncated %s viewport admits only its full signed D35C overlay', (
+  symbol,count,discarded,lastNonpositive,member,enginePrefix,sidecar,white,yellow,
+) => {
   const digest = 'a'.repeat(64);
   const ref = {path:'v4_core://fixture',sha256:digest};
   const authority = {
@@ -162,17 +175,16 @@ test('truncated Hisense viewport admits only its full signed D35C overlay', () =
     formula_groups:{artifact:{sha256:digest}},authority_panel:authority,
   };
   const prefix = {
-    rows:7119,sha256:'ba0a68bc62ff5fda868e2d9769cc6019c70c847caddc7c20555816fbad437ebe',
-    prefix_sha256:'fbdc1b7a6e1b3d7653cbb2b061882c1abf4afb36ffda171295c0e09522a33f91',
+    rows:count,sha256:member,prefix_sha256:enginePrefix,
   };
   const chart = {
-    ...day,schema:'V4_WORKBENCH_DAILY_K_V1',symbol:'600060.SH',selector:ref,snapshot:ref,
+    ...day,schema:'V4_WORKBENCH_DAILY_K_V1',symbol,selector:ref,snapshot:ref,
     formula_group_sha256:digest,price_basis:'QFQ_ASOF_20261207',volume_basis:'QFQ_EVENT_VOLUME',
     historical_PIT:false,RESEARCH_ONLY:true,production_allowed:false,buy_gate_updated:false,orders_sent:false,
     rows:[{trade_date:'20261207',open:27,high:29,low:26,close:28.54,volume:1}],
     status:PARTIAL_POSITIVE_QFQ,cannot_confirm:['WORKBENCH_QFQ_HISTORICAL_NONPOSITIVE'],
     d35c_coverage:{status:'CANNOT_CONFIRM'},
-    truncation:{prefix,discarded_rows:2959,positive_suffix_rows:4160,last_nonpositive_date:'2009-09-30',
+    truncation:{prefix,discarded_rows:discarded,positive_suffix_rows:count-discarded,last_nonpositive_date:lastNonpositive,
       authority_panel:authority},
   };
   const marks = {
@@ -181,10 +193,10 @@ test('truncated Hisense viewport admits only its full signed D35C overlay', () =
     schema:'V4_WORKBENCH_ORIGINAL_D35C_MARKS_V1',
     formula_sha256:'d35c9a30d7133420272ee5a2014f67ce64c0c7cd5a5ef9c16b846c025e2a05ac',
     engine_sha256:'ae4243ec9582055fb6f2ee796978ad20e17f9dee7a56388063cbdbcb56ef0d1c',
-    status:'READY',sidecar:{sha256:'5f0e7984078cc0160c5af11834fab8136eae7770ff0b3f4f97614dd3320d5c0c'},
+    status:'READY',sidecar:{sha256:sidecar},
     source_sha256:prefix.prefix_sha256,unresolved_conditions:0,marks:[],
-    lines:{白线:[{trade_date:'20261207',y:'27.11939606435397348927248888'}],
-      黄线:[{trade_date:'20261207',y:'27.06235767543859645614035088'}]},
+    lines:{白线:[{trade_date:'20261207',y:white}],
+      黄线:[{trade_date:'20261207',y:yellow}]},
   };
   const exact = {...chart,original_marks:marks};
   assert.equal(validateDailyChart(exact, day, chart.symbol), exact);
@@ -192,8 +204,11 @@ test('truncated Hisense viewport admits only its full signed D35C overlay', () =
     assert.throws(() => validateDailyChart({...chart,original_marks:{...marks,[key]:digest}}, day, chart.symbol));
   }
   assert.throws(() => validateDailyChart({...chart,original_marks:{...marks,sidecar:ref}}, day, chart.symbol));
-  assert.throws(() => validateDailyChart({...chart,symbol:'600827.SH',original_marks:{...marks,symbol:'600827.SH'}},
-                                       day, '600827.SH'));
+  const otherSymbol = symbol === '600060.SH' ? '600827.SH' : '600060.SH';
+  for (const changed of [otherSymbol,'600004.SH']) {
+    assert.throws(() => validateDailyChart({...chart,symbol:changed,original_marks:{...marks,symbol:changed}},
+                                         day, changed));
+  }
   assert.throws(() => validateDailyChart({...chart,original_marks:{...marks,lines:{...marks.lines,白线:[]}}},
                                        day, chart.symbol));
 });

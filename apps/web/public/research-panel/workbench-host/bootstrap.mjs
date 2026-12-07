@@ -1,4 +1,4 @@
-import {installSingleResearch,financialLines,financialDisclosureText,visibleSingleHistoryGroups} from './kb-single-stock.mjs';
+import {installSingleResearch,financialLines,financialDisclosureText,visibleSingleHistoryGroups} from './kb-single-stock.mjs?v=20261207-r02-stock-fix';
 import {makeStockBridge} from './stock/stock-bridge.mjs';
 import {loadProjection,adaptProjection} from './dot/src/projection-view.mjs';
 import {loadSkillProjection} from './dot/src/workbench-model.mjs';
@@ -315,4 +315,4 @@ const refreshReceivedCompany=createReceivedCompanyRefresh({getContext:()=>contex
   onError:identity=>renderCompanyStatus(document,'ERROR',identity.symbol)});
 events.addEventListener('a_share_daily_completed',event=>{try{const e=JSON.parse(event.data),action=completionAction(context,e);if((e.f10||e.score_action)&&activeDay&&e.data_date===activeDay.source_date.replaceAll('-','')&&e.source_generation===activeDay.generation&&e.input_sha256===activeDay.input_sha256)singleResearch.refresh();if(action==='catalog')completionCallback?.catalog?.();else if(action==='refresh'){completionCallback?.refresh?.();if(e.company_materials)refreshReceivedCompany(e);}else if(action==='source_changed'){window.OriginalFullChart.clear();completionCallback?.sourceChanged?.();}else if(action==='gap')el('projectionStatus').textContent='完成事件来源字段待核；当前已绑定版本未替换。';}catch{}});
 window.addEventListener('pagehide',()=>{events.close();moduleEvents?.close();++moduleSerial;bridge.clear()},{once:true});
-await import('./dot/shell/workbench.local.mjs?v=20261207-r02-d35c');
+await import('./dot/shell/workbench.local.mjs?v=20261207-r02-stock-fix');
