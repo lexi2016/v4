@@ -1,0 +1,125 @@
+{
+  "task": "ACT-134",
+  "base_commit": "b8cde19a59bdc92fafc35b94f0e3c8dd8b0564b5",
+  "status": "STAGE1_COMPLETE_NO_BLIND_ADMISSION",
+  "development_through": "2021-12-31",
+  "signal_end": "2021-12-17",
+  "purge_dates": [
+    "2021-12-20",
+    "2021-12-21",
+    "2021-12-22",
+    "2021-12-23",
+    "2021-12-24",
+    "2021-12-27",
+    "2021-12-28",
+    "2021-12-29",
+    "2021-12-30",
+    "2021-12-31"
+  ],
+  "frozen_dictionary_sha256": "3a1b7152269e2f60cc482cb97ad8a37337a2959139f06f11ba22eed1af917568",
+  "stage1_spec_file_sha256": "9553fc722f25ccd3a427d3345148d5170a0916f73463de96993590cb0d8973e1",
+  "source_sha256": {
+    "act134.py": "eb4ecea1be88532ea3c82b9a81959255a729812f28a9f7f552f6165ce1ae1be0",
+    "deliverables.py": "eebf0f7352a28904815e07d935ff14a4e72d3d3ca0af03f56212848a3feeb3f9",
+    "edge_reference.py": "97032af5ada52eb20db7c2ab71ae5736680d4655a6aae4d215fc875cb588cb1c",
+    "features.py": "65107469b7f23376a3bfdd5788f65d896bd084aaaba3037b52514e547990695b",
+    "inputs.py": "18046e3a20dcf499b225fdae06c6fbc3d1aec64a50aa32c82817cb2e5899b26e",
+    "metrics.py": "e3183e2db6f650b44d9728c14878ced0abbdc140bd1afee26e4698b2f4de2a11",
+    "preflight.sb": "97eacd7c2cf42c0f2bf37ebbac588b4b99f80b2ee0d0d2e2d3ab173869abb42c",
+    "profile.py": "635b2be251c7a1c0ac3df72fe7ecea14e3daaf7ac3f3a517b599c7347bc1fb64",
+    "research.py": "4bbe8d563be81f3f10acc26bfcbd0f32d1953551b075a6d4213585c9d45dcc97",
+    "routes.py": "9541c3927521d4081be52d9eac2a34ed98d881c459bf404ea552861e29929e3d",
+    "run_isolated.sh": "9e5d977b422dd949701e6090b1c80253b2775d069f30e58d9b5e8c5f7eaada78",
+    "selftest.py": "286f69c3b96eefbc6671029dd010e9d900b228c1091c76d43f73726214d76d91",
+    "settlement.py": "6ee3a4eb3e75852d6c12698c39a4a485b6e29a519abd38e7421ae001666c55ee",
+    "stage_runner.py": "d09baed07f6a56de3dbc65c44775d36e1f12c90bffe238e7053c5b16b7ee2f81"
+  },
+  "routing": {
+    "authority": "OWNER_ERRATUM_01",
+    "sha256": "cf2b0308da5cffbfebec349a7a0ea11090750db2bcd384bfa4898949b9ba6a12",
+    "absent_states": [
+      "R6",
+      "R7"
+    ],
+    "R5_budget": [
+      0,
+      0,
+      0
+    ]
+  },
+  "development_decisions": {
+    "B1": {
+      "criteria": {
+        "annualized": {
+          "operator": "ge",
+          "status": "CANNOT_CONFIRM",
+          "threshold": 0.08,
+          "value": 0.052929878098551264
+        },
+        "max_dd": {
+          "operator": "gt",
+          "status": "CANNOT_CONFIRM",
+          "threshold": -0.3,
+          "value": -0.6899170954610918
+        },
+        "turnover_drop_vs_baseline": {
+          "operator": "ge",
+          "status": "CANNOT_CONFIRM",
+          "threshold": 0.35,
+          "value": 0.46642320159867856
+        }
+      },
+      "status": "CANNOT_CONFIRM_REQUIRED_EVIDENCE"
+    },
+    "PFT": {
+      "criteria": {
+        "r1_proxy_trade_expectancy": {
+          "operator": "ge",
+          "status": "FAIL",
+          "threshold": 0.014,
+          "value": 0.006365393342449744
+        },
+        "r1_proxy_trade_p5_lift": {
+          "operator": "ge",
+          "status": "FAIL",
+          "threshold": 0.01,
+          "value": -0.004788639428197822
+        }
+      },
+      "status": "KILL_STAGE1_GATE"
+    },
+    "TC": {
+      "criteria": {
+        "b1_daily_correlation": {
+          "operator": "lt",
+          "status": "CANNOT_CONFIRM",
+          "threshold": 0.3,
+          "value": 0.37015627590277184
+        },
+        "pft_daily_correlation": {
+          "operator": "lt",
+          "status": "CANNOT_CONFIRM",
+          "threshold": 0.3,
+          "value": 0.004707014154536402
+        },
+        "r3r4_proxy_trade_expectancy": {
+          "operator": "gt",
+          "status": "PASS",
+          "threshold": 0.0025,
+          "value": 0.005957240614683897
+        }
+      },
+      "status": "CANNOT_CONFIRM_REQUIRED_EVIDENCE"
+    },
+    "V4": {
+      "status": "MISSING_FULL_COVERAGE_BROAD_INDEX"
+    }
+  },
+  "post_2021_rows_read_in_stage1": 0,
+  "stage2_blind_run_count": 0,
+  "RESEARCH_ONLY": true,
+  "FIT": 0,
+  "orders_sent": false,
+  "port_8873_access": 0,
+  "port_18874_access": 0
+}
