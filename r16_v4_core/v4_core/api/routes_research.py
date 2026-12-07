@@ -13,7 +13,9 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Body, HTTPException, Query
 from starlette.responses import JSONResponse, Response
 
-from v4_core.api.manager_saved import archived_manager_response, select_archived_manager
+from v4_core.api.manager_saved import (
+    archived_manager_response, select_archived_manager, select_current_owner_manager,
+)
 from v4_core.api.mapping_catalog import native_mapping_catalog
 from v4_core.api.wechat_stage_a import STAGE_A_SLOT, open_stage_a_archive
 from v4_core.api.workflows import manager_envelope, stock_symbol, workflow_reads
@@ -487,8 +489,16 @@ def build_research_router(
         publication_id: str | None = None,
     ):
         if native:
-            saved = select_archived_manager(publication_index, request_day(date).replace("-", ""),
-                                            phase, run_id, publication_id)
+            day = request_day(date).replace("-", "")
+            if current := select_current_owner_manager(
+                publication_index, same_source_replay, day, phase, run_id, publication_id,
+            ):
+                saved, versions, pin = current
+                return archived_manager_response(
+                    saved, lane=lane.upper() if lane else None, offset=offset, limit=limit, decision=decision,
+                    q=q, owner_versions=versions, current_pin=pin,
+                )
+            saved = select_archived_manager(publication_index, day, phase, run_id, publication_id)
             if saved is not None:
                 return archived_manager_response(saved, lane=lane.upper() if lane else None,
                                                  offset=offset, limit=limit, decision=decision, q=q)
@@ -533,8 +543,18 @@ def build_research_router(
         if native:
             if lane.upper() not in {"US_MAPPING", "OVERSOLD"}:
                 raise HTTPException(422, "INVALID_MANAGER_RECOMMENDATION_LANE")
-            saved = select_archived_manager(publication_index, request_day(date).replace("-", ""),
-                                            phase, run_id, publication_id)
+            day = request_day(date).replace("-", "")
+            if current := select_current_owner_manager(
+                publication_index, same_source_replay, day, phase, run_id, publication_id,
+            ):
+                if view not in (None, "compact") or symbol is not None:
+                    raise HTTPException(409, "MANAGER_OWNER_SELECTION_IDENTITY_UNAVAILABLE")
+                saved, versions, pin = current
+                return archived_manager_response(
+                    saved, lane=lane.upper(), recommendations=True, offset=offset, limit=limit, decision=decision,
+                    q=q, owner_versions=versions, current_pin=pin,
+                )
+            saved = select_archived_manager(publication_index, day, phase, run_id, publication_id)
             if saved is not None:
                 if view not in (None, "compact") or symbol is not None:
                     raise HTTPException(409, "HISTORICAL_MANAGER_SELECTION_IDENTITY_UNAVAILABLE")
@@ -588,8 +608,13 @@ def build_research_router(
             raise HTTPException(422, "MANAGER_EXACT_DATE_REQUIRED")
         if native:
             if date is not None:
-                saved = select_archived_manager(publication_index, request_day(date).replace("-", ""),
-                                                None, None, publication_id)
+                day = request_day(date).replace("-", "")
+                if current := select_current_owner_manager(
+                    publication_index, same_source_replay, day, None, None, publication_id,
+                ):
+                    saved, versions, pin = current
+                    return archived_manager_response(saved, history=True, owner_versions=versions, current_pin=pin)
+                saved = select_archived_manager(publication_index, day, None, None, publication_id)
                 if saved is not None:
                     return archived_manager_response(saved, history=True)
             item = workflow_reads(publication_index, date, publication_id).manager()

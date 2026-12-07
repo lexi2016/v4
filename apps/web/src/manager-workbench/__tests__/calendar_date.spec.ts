@@ -46,7 +46,7 @@ describe("workbench native target-day calendar", () => {
     const pin = "a".repeat(64);
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "/api/v1/runs/date-list") return response({
+      if (url === "/api/v1/runs/date-list?manager_owner=true") return response({
         default_date: "20261204", dates: ["20261206", "20261204"], system_date: "20261206",
         source_scope: "COMMITTED_PUBLICATION_REFERENCES", publication_id: pin,
       });
@@ -58,7 +58,7 @@ describe("workbench native target-day calendar", () => {
     await waitFor(() => expect((screen.getByLabelText("目标港股日") as HTMLInputElement).value).toBe("2026-12-04"));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
     const urls = fetchMock.mock.calls.map(([input]) => String(input));
-    expect(urls[0]).toBe("/api/v1/runs/date-list");
+    expect(urls[0]).toBe("/api/v1/runs/date-list?manager_owner=true");
     expect(urls[1]).toContain("/days/20261204/recommendations/");
     expect(new URL(urls[1], "http://localhost").searchParams.get("publication_id")).toBe(pin);
     expect(urls.every(url => !url.includes("20261206"))).toBe(true);
@@ -71,7 +71,7 @@ describe("workbench native target-day calendar", () => {
     const catalogue = new Promise<Response>(resolve => { finishCatalogue = resolve; });
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url === "/api/v1/runs/date-list") return catalogue;
+      if (url === "/api/v1/runs/date-list?manager_owner=true") return catalogue;
       if (url.startsWith("/api/v1/runs/date-list?date=20261207")) return response({ default_date: "20261207" });
       if (url.includes("/days/20261207/recommendations/")) return response(envelope(day));
       throw new Error("Unexpected business request " + url + String(init?.signal?.aborted));
@@ -171,5 +171,58 @@ describe("workbench native target-day calendar", () => {
       body: { phase: "FIRST", report_sha256: reportSha, first_delivery_sha256: null }
     });
     expect(calls.some(call => call.url.endsWith("/announcement-flash/update"))).toBe(false);
+  });
+
+  it("queries the phase picker with its own product pin and disables unavailable owner detail", async () => {
+    window.history.replaceState(null, "", "/manager-selection/");
+    const product = { PREOPEN: "a".repeat(64), INTRADAY: "b".repeat(64) } as const;
+    const companion = "c".repeat(64);
+    const requests: URL[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), window.location.origin);
+      requests.push(url);
+      if (url.pathname === "/api/v1/runs/date-list") {
+        const phase = url.searchParams.get("manager_phase") === "PREOPEN" ? "PREOPEN" : "INTRADAY";
+        return response({ default_date: "20261207", dates: ["20261207"], publication_id: product[phase],
+          native_companion_publication_id: companion, source_scope: "VERIFIED_CURRENT_OWNER_MANAGER" });
+      }
+      if (url.pathname.includes("/recommendations/")) {
+        const phase = url.searchParams.get("phase") === "PREOPEN" ? "PREOPEN" : "INTRADAY";
+        if (url.searchParams.get("publication_id") !== product[phase]) {
+          return response({ detail: "MANAGER_PHASE_PIN_MISMATCH" }, 404);
+        }
+        const stocks = url.searchParams.get("decision") === "UNASSESSED" ? [{
+          market: "HK_CONNECT", symbol: "HK.00700", name: "观察样本", decision: "UNASSESSED",
+          lane_decisions: {}, reasons: [], conditions: [], invalidation_conditions: [], risks: [], evidence_ids: [],
+          detail_unavailable_reason: "MANAGER_OWNER_NATIVE_STOCK_DETAIL_UNBOUND",
+        }] : [];
+        return response({ ...envelope({ ...day, versions: [], stocks,
+          snapshot: { context: { target_date: "20261207", phase }, run_id: phase.toLowerCase() },
+        }), publication_id: product[phase] });
+      }
+      throw new Error("Unexpected business request " + url.pathname);
+    }));
+    render(Workbench);
+    const phasePicker = screen.getByLabelText("阶段") as HTMLSelectElement;
+    await waitFor(() => expect(requests.some(u => u.pathname.includes("/recommendations/"))).toBe(true));
+    await fireEvent.change(phasePicker, { target: { value: "PREOPEN" } });
+    await waitFor(() => expect(requests.some(u =>
+      u.pathname.includes("/recommendations/") && u.searchParams.get("phase") === "PREOPEN"
+      && u.searchParams.get("publication_id") === product.PREOPEN)).toBe(true));
+    expect(requests.find(u => u.searchParams.get("manager_phase") === "PREOPEN")
+      ?.searchParams.get("manager_run_id")).toBe("");
+    await fireEvent.change(phasePicker, { target: { value: "INTRADAY" } });
+    await waitFor(() => expect(requests.some(u =>
+      u.pathname.includes("/recommendations/") && u.searchParams.get("phase") === "INTRADAY"
+      && u.searchParams.get("publication_id") === product.INTRADAY)).toBe(true));
+    expect(requests.find(u => u.searchParams.get("manager_phase") === "INTRADAY")
+      ?.searchParams.get("manager_run_id")).toBe("");
+    await fireEvent.click(screen.getByRole("button", { name: /超跌推荐/ }));
+    await fireEvent.change(screen.getByLabelText("分类"), { target: { value: "UNASSESSED" } });
+    const detail = await screen.findByRole("button", { name: "查看 HK.00700 观察样本 详情" }) as HTMLButtonElement;
+    expect(detail.disabled).toBe(true);
+    expect(screen.getByText("该保存版本未绑定原生个股详情。")).toBeTruthy();
+    await fireEvent.click(detail);
+    expect(requests.some(u => u.pathname.includes("/manager-workbench/stocks/"))).toBe(false);
   });
 });

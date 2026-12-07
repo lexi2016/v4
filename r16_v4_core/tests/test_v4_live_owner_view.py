@@ -142,3 +142,117 @@ def test_stage_batch_refreshes_verified_owner_without_overriding_native_empty(ap
     native = client.get(exact).json()
     assert native["markets"]["HK"]["status"] == "READY_EMPTY"
     assert native["selected_hk_rows"] == 0 and "owner_live_generation" not in native
+
+
+def test_manager_owner_product_pin_survives_head_and_pointer_rotation(tmp_path):
+    from hashlib import sha256
+    import json
+
+    from v4_core.api.manager_saved import archived_manager_response, select_current_owner_manager
+
+    def write(path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value))
+
+    root = tmp_path / "com.lexi.v4.local/state/manager_workbench/manager_workbench"
+    replay = SimpleNamespace(root=tmp_path / "com.lexi.v35.local/state")
+    source = SimpleNamespace(head=SimpleNamespace(publication_id=HEAD, references={}))
+    native = SimpleNamespace(manifests=SimpleNamespace(active=lambda: source.head))
+    index = SimpleNamespace(native=native, clock=lambda: datetime(2026, 12, 7, 10, tzinfo=owner.ZONE))
+    day = "20261207"
+    cut = "2026-12-07T09:25:00+08:00"
+
+    def publish(run, phase, generated, state):
+        snap = {
+            "schema_version": "v4.manager_workbench.v1", "run_id": run, "input_sha256": "f" * 64,
+            "generated_at": generated, "available_at": generated, "stocks": [], "gaps": [], "counts": {},
+            "lanes": [{"lane": "US_MAPPING", "state": state, "coverage": {}, "input_sha256": None,
+                       "run_id": None, "gaps": ["OWNER_INPUT_MISSING"] if state == "NOT_RUN" else [], "rows": []}],
+            "context": {"target_date": day, "phase": phase, "market": "HK_CONNECT", "cutoff": cut,
+                        "trigger": "OPENING", "source_sessions": [], "rules_version": "test"},
+            "RESEARCH_ONLY": True, "orders_sent": False, "production_allowed": False, "buy_gate_updated": False,
+        }
+        raw = json.dumps(snap, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        product = sha256((raw + "\n").encode()).hexdigest()
+        pointer = {"run_id": run, "product_sha256": product, "generated_at": generated}
+        write(root / "snapshots" / f"{run}.json", {**snap, "product_sha256": product})
+        write(root / "pointers" / day / f"{phase}.json", pointer)
+        write(root / "catalog" / day / phase / f"{run}.json", {**pointer, "input_sha256": snap["input_sha256"]})
+        return product
+
+    opening_run = "a" * 32
+    first_pin = publish(opening_run, "PREOPEN", "2026-12-07T09:25:30+08:00", "NOT_RUN")
+    saved, versions, pin = select_current_owner_manager(index, replay, day, "PREOPEN", None, None)
+    result = archived_manager_response(saved, lane="US_MAPPING", recommendations=True,
+                                       owner_versions=versions, current_pin=pin)
+    assert result["publication_id"] == first_pin and result["state"] == "NOT_RUN"
+    assert set(result["data"]["counts"].values()) == {None}
+    assert result["data"]["versions"][0]["publication_id"] == first_pin
+    assert result["data"]["snapshot"]["source_sha256"]
+
+    source.head = SimpleNamespace(publication_id=OLD, references={})
+    latest_run = "c" * 32
+    latest_pin = publish(latest_run, "PREOPEN", "2026-12-07T09:27:00+08:00", "READY_EMPTY")
+    intraday_pin = publish("d" * 32, "INTRADAY", "2026-12-07T09:28:00+08:00", "INPUT_MISSING")
+    assert select_current_owner_manager(index, replay, day, None, None, None)[2] == intraday_pin
+    saved, versions, pin = select_current_owner_manager(index, replay, day, "PREOPEN", opening_run, first_pin)
+    assert archived_manager_response(saved, lane="US_MAPPING", recommendations=True,
+                                     owner_versions=versions, current_pin=pin) == result
+    saved, versions, pin = select_current_owner_manager(index, replay, day, "PREOPEN", latest_run, latest_pin)
+    latest = archived_manager_response(saved, lane="US_MAPPING", recommendations=True,
+                                       owner_versions=versions, current_pin=pin)
+    assert latest["state"] == "READY_EMPTY" and set(latest["data"]["counts"].values()) == {0}
+    assert select_current_owner_manager(index, replay, day, None, latest_run, first_pin) is None
+    assert select_current_owner_manager(index, replay, day, None, None, OLD) is None
+    assert select_current_owner_manager(index, replay, "20261204", None, None, first_pin) is None
+    catalog = root / "catalog" / day / "PREOPEN" / f"{opening_run}.json"
+    corrupt = json.loads(catalog.read_text())
+    write(catalog, {**corrupt, "input_sha256": "e" * 64})
+    assert select_current_owner_manager(index, replay, day, None, opening_run, first_pin) is None
+
+
+def test_isolated_plan_source_uses_only_adjacent_owner_seal(tmp_path):
+    from hashlib import sha256
+    import json
+
+    from v4_core.api.plan_status import read_isolated_owner_plan_source
+
+    home = tmp_path / "home"
+    logs = home / "logs"
+    ledger = logs / "plan_ledger" / DAY / "plan.json"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text("{}")
+    manifest = tmp_path / "runtime_source" / "release_manifest.json"
+    manifest.parent.mkdir()
+    safety = {"schema": "v4.plan_candidate_bundle.v1", "track": "r21_isolated_readonly_18874",
+              "production_switch": "NO_GO", "RESEARCH_ONLY": True, "production_allowed": False,
+              "buy_gate_updated": False, "orders_sent": False}
+    manifest.write_text(json.dumps(safety))
+    index = SimpleNamespace(data=home / "data", logs=logs)
+    assert read_isolated_owner_plan_source(index, DAY) == (logs, sha256(manifest.read_bytes()).hexdigest())
+    assert read_isolated_owner_plan_source(index, "2026-12-04") is None
+    manifest.write_text(json.dumps({**safety, "production_switch": "GO"}))
+    assert read_isolated_owner_plan_source(index, DAY) is None
+
+
+def test_native_hourly_reports_input_custody_without_unsigned_stock_attribution(tmp_path):
+    from v4_core.runner.workflow_owner import WorkflowOwner
+
+    timestamp = "2026-12-07T09:00:15+08:00"
+    src = {
+        "source_rows": [{
+            "crawl_time": timestamp, "first_seen_at": timestamp, "published_at": timestamp,
+            "raw_id": "unverified-1", "raw_text": "未归属个股的原始研报", "require_verified_body_entity": True,
+            "source_name": "知识星球", "source_type": "ZSXQ", "title": "盘前动态",
+            "url": "https://example.test/topic/1",
+        }],
+        "stock_master": {}, "pool_rows": [], "observed_at": timestamp, "source_timestamp": timestamp,
+        "status": "PARTIAL_WITH_ROWS", "cannot_confirm": ["NATIVE_ZSXQ_BODY_STOCK_EVIDENCE_UNAVAILABLE"],
+    }
+    cfg = V4Config.from_env(tmp_path / "config", api_port=18874, enable_native_workflows=True)
+    payload = WorkflowOwner(cfg)._research(
+        DAY, "1000", src, "example.json", "d" * 64, datetime(2026, 12, 7, 10, tzinfo=owner.ZONE),
+    )
+    assert payload["raw_source_row_count"] == 1 and payload["article_count"] == 0
+    assert "NATIVE_ZSXQ_BODY_STOCK_EVIDENCE_UNAVAILABLE" in payload["cannot_confirm"]
+    assert payload["status"] == "PARTIAL"

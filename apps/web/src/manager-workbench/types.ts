@@ -82,6 +82,7 @@ export interface StockDecision {
   row_id?: string | null;
   recommendation_lane?: RecommendationLane | null;
   display_only?: boolean;
+  detail_unavailable_reason?: "MANAGER_OWNER_NATIVE_STOCK_DETAIL_UNBOUND";
   membership_status?: string | null;
   available_at?: string | null;
   changed?: string | null;
@@ -301,6 +302,7 @@ export interface PlanMetadata extends SafetyFlags {
 export interface PlanVersion {
   run_id: string;
   phase: Phase;
+  publication_id?: string;
   target_date?: string;
   generated_at?: string | null;
   available_at?: string | null;

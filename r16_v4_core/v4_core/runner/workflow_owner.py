@@ -832,6 +832,8 @@ class WorkflowOwner:
             snapshot["source_manifest"] = {"trade_date": day, "hourly_slot": slot, "generated_at": source["observed_at"],
                                            "natural_execution_verified": False}
             snapshot["slot"] = slot
+            source_gaps = _array(source["cannot_confirm"], "NATIVE_HOURLY_RAW_GAPS_UNAVAILABLE")
+            snapshot["cannot_confirm"] = [*source_gaps, *snapshot["cannot_confirm"]]
             data = json_bytes(snapshot)
             derived = sha256(data).hexdigest()
             owner_files[path] = (FileEvidence(path, derived, data), None)
@@ -845,7 +847,11 @@ class WorkflowOwner:
         chronology = ({"source_observed_at": source["observed_at"], "source_timestamp": source["source_timestamp"],
                        "source_cutoff_at": role_cutoff(day, f"research/{slot}").isoformat()}
                       if source.get("capture_mode") == REAL_CAPTURE else {})
-        return {**summary, **items, **chronology, "raw_collector_sha256": digest, "derived_snapshot_sha256": derived,
+        raw_counts = ({"raw_source_row_count": len(rows),
+                       "normalized_research_item_count": snapshot["research_quality_summary"]["research_item_count"]}
+                      if owner_files else {})
+        return {**summary, **items, **chronology, **raw_counts,
+                "raw_collector_sha256": digest, "derived_snapshot_sha256": derived,
                 "cannot_confirm": snapshot["cannot_confirm"] if owner_files else source["cannot_confirm"],
                 "market_articles": _array(source.get("morning_news", []), "NATIVE_MORNING_NEWS_INVALID"),
                 "machine_cards": _array(source.get("machine_cards", []), "NATIVE_MACHINE_CARDS_INVALID")}
