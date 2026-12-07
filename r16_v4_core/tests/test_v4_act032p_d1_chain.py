@@ -17,7 +17,7 @@ from v4_core.runner.plan import plan_for_date
 from v4_core.runner.plan_dispatch import PlanDispatcher
 from v4_core.runner.plan_ledger import CaptureEvidence, PlanLedger, RecoveryInput
 from v4_core.runner.plan_native_owner import NativePlanOwners
-from v4_core.runner.state import json_bytes
+from v4_core.runner.state import WriterBusy, json_bytes, writer_lease
 from v4_core.runner.workflow_owner import WorkflowOwner
 
 
@@ -179,6 +179,14 @@ def test_late_d1_worker_extends_owner_generation_and_keeps_verified_lanes(captur
     cutoff = at(PRIOR, "21:15")
     assert owner.source_digest(TARGET, "pool/d1", asof=cutoff) == before["payload"]["owner_source_sha256"]
     assert owner._available_overnight_product(TARGET, "pool", "d1", cutoff) == before
+    with pytest.raises(ValueError, match="SOURCE_GENERATION_SUPERSEDED"):
+        owner.prepare_d1(TARGET, asof=cutoff, calendar=pinned_calendar)
+    with pytest.raises(ValueError, match="PUBLICATION_GENERATION_CONFLICT"):
+        owner.prepare_d1(TARGET, asof=decision[0])
+    with writer_lease(owner.inputs / TARGET, cfg.logs_dir, "isolated-shared-admission"):
+        with pytest.raises(WriterBusy):
+            owner.prepare_d1(TARGET, asof=decision[0], calendar=pinned_calendar)
+    assert owner.publications.read(TARGET, "pool", "d1") == after
 
     decision[0] = at(PRIOR, "23:00")
     unchanged = worker.tick()["events"][f"{PRIOR}/fixed:2300:d1_late_refresh"]

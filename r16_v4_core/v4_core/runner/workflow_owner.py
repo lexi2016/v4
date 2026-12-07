@@ -51,7 +51,7 @@ from v4_core.runner.replay_transform import FORMAL_POOL_PROXY_SCOPE, build_daily
 from v4_core.runner.plan import CLAIM_WINDOW, POST_CLOSE_FALLBACKS
 from v4_core.runner.plan_ledger import PlanLedger
 from v4_core.runner.plan_post_close import admitted_workbench, d1_has_a_input, exact_product, review_board_materialized
-from v4_core.runner.state import ConcurrentHistoryChange, WriterBusy, json_bytes, publish_json, writer_lease
+from v4_core.runner.state import ConcurrentHistoryChange, WriterBusy, file_identity, json_bytes, publish_json, writer_lease
 from v4_core.strategies.manager_oversold import run_oversold
 from v4_core.strategies.manager_us.common import validate_context
 from v4_core.strategies.manager_us.mapping import run_us_mapping
@@ -281,6 +281,12 @@ class WorkflowOwner:
             raise ValueError("NATIVE_INPUT_ROOT_MUST_BE_LOCAL")
         self.publications = NativePublications(cfg.data_dir, cfg.logs_dir)
 
+    def _publication_folder(self, day):
+        folder = self.inputs / day
+        if any(path.resolve() != path for path in (folder, folder / "manifest.json", folder / ".r16-writer.lock")):
+            raise ValueError("NATIVE_WORKFLOW_INPUT_PATH_INVALID")
+        return folder
+
     def admit_input_drop(self, day: str, expected_sha256: str, *, asof: datetime, prepare_d1: bool = False,
                          a_daily_retry: tuple[datetime, SessionCalendar] | None = None,
                          requested_roles: frozenset[str] | None = None,
@@ -363,13 +369,12 @@ class WorkflowOwner:
                 else:
                     validate_workbench_input(data, day, calendar=calendar)
         assert_disk_space(self.config.base_dir, self.config.min_free_gib)
+        folder = self._publication_folder(day)
         current_path = folder / "manifest.json"
-        lock_path = folder / ".r16-writer.lock"
-        if folder.resolve() != folder or current_path.resolve() != current_path or lock_path.resolve() != lock_path:
-            raise ValueError("NATIVE_WORKFLOW_INPUT_PATH_INVALID")
-        with writer_lease(folder, self.config.logs_dir, f"native-workflow-ingress-{day}"):
-            current, _ = read_json_file(folder, Path("manifest.json")) if current_path.exists() else ({}, "")
-            installed = self._manifest(day) if current else {}
+        with writer_lease(folder, self.config.logs_dir, f"native-workflow-ingress-{day}") as lease:
+            expected = file_identity(current_path)
+            current = self._manifest_data(day) if expected is not None else {}
+            installed = _object(current.get("sources"), "NATIVE_WORKFLOW_SOURCE_BINDINGS_UNAVAILABLE") if current else {}
             conflicts = {role for role, ref in sources.items() if role in installed and installed[role] != ref}
             ledger = _object(current.get("collector_drops", {}), "NATIVE_WORKFLOW_DROP_LEDGER_INVALID")
             versions = current.get("d1_source_versions", [])
@@ -400,7 +405,7 @@ class WorkflowOwner:
                             "collector_drops": {**ledger, actual: receipt}, **SAFE}
                 if versions:
                     manifest["d1_source_versions"] = versions
-                publish_json(current_path, manifest)
+                publish_json(current_path, manifest, lease=lease, expected=expected)
         return {"status": "ADMITTED", "trade_date": day, **receipt, **SAFE}
 
     def _extend_d1_sources(self, day, versions, previous, ledger, binding, drop_sha, source, asof):
@@ -437,7 +442,7 @@ class WorkflowOwner:
         return [*versions, {"generation": len(versions) + 1, "binding": binding, "drop_sha256": drop_sha,
                             "available_at": asof.isoformat()}]
 
-    def _d1_source_at(self, day, asof):
+    def _d1_source_at(self, day, asof, *, require_current=False):
         data = self._manifest_data(day)
         installed = _object(data.get("sources"), "NATIVE_WORKFLOW_SOURCE_BINDINGS_UNAVAILABLE")["pool/d1"]
         versions = data.get("d1_source_versions", [])
@@ -459,6 +464,8 @@ class WorkflowOwner:
             raise ValueError("NATIVE_D1_ACTIVE_SOURCE_GENERATION_INVALID")
         if selected is None:
             raise ValueError("NATIVE_D1_SOURCE_NOT_YET_ADMITTED")
+        if require_current and selected is not versions[-1]:
+            raise ValueError("NATIVE_D1_SOURCE_GENERATION_SUPERSEDED")
         drop_sha = selected["drop_sha256"]
         receipt = data.get("collector_drops", {}).get(drop_sha, {})
         drop, actual = read_json_file(self.inputs / day, Path("inbox") / f"{drop_sha}.json")
@@ -1290,9 +1297,13 @@ class WorkflowOwner:
         asof = aware_timestamp(asof.isoformat())
         if asof >= d1_preparation_cutoff(day):
             raise ValueError("D1_PREPARATION_TARGET_FROZEN")
-        with self.publications.transaction() as commit:
+        folder = self._publication_folder(day)
+        current_path = folder / "manifest.json"
+        with (writer_lease(folder, self.config.logs_dir, f"native-d1-publication-{day}"),
+              self.publications.transaction() as commit):
+            expected = file_identity(current_path)
             role = "pool/d1"
-            binding, generation = self._d1_source_at(day, asof)
+            binding, generation = self._d1_source_at(day, asof, require_current=True)
             source, source_sha = self._source(day, role, binding, asof)
             if expected_source_sha256 is not None and source_sha != expected_source_sha256:
                 raise ValueError("D1_PREPARATION_SOURCE_PIN_MISMATCH")
@@ -1310,6 +1321,14 @@ class WorkflowOwner:
                 payload["owner_source_observed_at"] = source["observed_at"]
                 payload["owner_source_admitted_at"] = generation["available_at"]
             previous = self.publications.read(day, kind, slot)
+            if previous and previous["execution_mode"] == PREPARED_MODE:
+                old = previous["payload"]
+                old_generation = old.get("owner_source_generation", 0)
+                new_generation = payload.get("owner_source_generation", 0)
+                if old.get("target_date") != day or type(old_generation) is not int or old_generation > new_generation:
+                    raise ValueError("NATIVE_D1_PUBLICATION_GENERATION_SUPERSEDED")
+                if old_generation == new_generation and old.get("owner_source_sha256") != source_sha:
+                    raise ValueError("NATIVE_D1_PUBLICATION_GENERATION_CONFLICT")
             if (previous and previous["execution_mode"] == PREPARED_MODE
                     and aware_timestamp(previous["observed_at"]) <= asof
                     and previous["payload"].get("calendar_sha256") == payload.get("calendar_sha256")
@@ -1328,8 +1347,10 @@ class WorkflowOwner:
                 if retained:
                     payload["retained_lane_publications"] = retained
                     digest = sha256(json_bytes({"source": digest, "retained_lanes": retained})).hexdigest()
-            if (previous and previous["execution_mode"] == PREPARED_MODE and previous["input_sha256"] == digest
-                    and {k: v for k, v in previous["payload"].items() if k != "prepared_evidence_asof"} == payload):
+            if previous and previous["execution_mode"] == PREPARED_MODE and old_generation == new_generation:
+                old_payload = {key: value for key, value in previous["payload"].items() if key != "prepared_evidence_asof"}
+                if previous["input_sha256"] != digest or old_payload != payload:
+                    raise ValueError("NATIVE_D1_PUBLICATION_GENERATION_CONFLICT")
                 asof = aware_timestamp(previous["observed_at"])
             payload["prepared_evidence_asof"] = asof.isoformat()
             record = self.publications.publish(day, kind, slot, payload, input_sha256=digest,
@@ -1338,6 +1359,8 @@ class WorkflowOwner:
                     record["payload"].get("owner_source_sha256") != source_sha or
                     (calendar is not None and record["payload"].get("calendar_sha256") != calendar.sha256)):
                 raise ValueError("D1_PREPARATION_PUBLICATION_NOT_BOUND")
+            if file_identity(current_path) != expected:
+                raise ConcurrentHistoryChange("NATIVE_D1_PUBLICATION_INPUT_CHANGED")
         return {"trade_date": day, "status": self.product_status(record), "execution_mode": record["execution_mode"],
                 "publication_id": record["publication_id"], "composite_publication_id": commit.publication_id,
                 "owner_source_sha256": source_sha,

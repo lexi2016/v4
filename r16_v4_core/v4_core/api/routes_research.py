@@ -17,7 +17,8 @@ from v4_core.api.manager_saved import (
     archived_manager_response, latest_native_manager_day, select_archived_manager,
     select_current_owner_manager, select_latest_owner_manager,
 )
-from v4_core.api.mapping_catalog import native_mapping_catalog
+from v4_core.api.mapping_catalog import FrozenMappingCatalog, native_mapping_catalog
+from v4_core.decoupled.us_mapping_catalog import RESEARCH_USES
 from v4_core.api.wechat_stage_a import STAGE_A_SLOT, open_stage_a_archive
 from v4_core.api.native_business_date import owner_now
 from v4_core.api.workflows import manager_envelope, stock_symbol, workflow_reads
@@ -289,7 +290,7 @@ def _clue_observation(row: dict, date: str) -> tuple[str, bool] | None:
 
 def build_research_router(
     store: V4Store, publication_index=None, *, native=False, dashboard_router: APIRouter | None = None,
-    same_source_replay=None,
+    same_source_replay=None, mapping_catalog: FrozenMappingCatalog | None = None, owner_research_peripherals=False,
 ) -> APIRouter:
     prefix, tags = "/api/v4", ["research-command"]
     router = APIRouter(prefix=prefix, tags=tags)
@@ -342,7 +343,9 @@ def build_research_router(
     def native_research_lane(reads, endpoint_mode, *, owner_view=None, owner_inputs=None):
         payload = reads.research(endpoint_mode, same_source_replay=same_source_replay)
         if owner_view is not None:
-            payload = owner_view.research(reads, payload, endpoint_mode, inputs=owner_inputs)
+            owner_peripherals = owner_view.research_peripherals() if owner_research_peripherals else {}
+            payload = owner_view.research(reads, payload, endpoint_mode, inputs=owner_inputs,
+                                          peripherals=owner_peripherals)
         if same_source_replay is not None and endpoint_mode == "LATEST":
             payload = {**payload, "selected_date": reads.compact, "source_date": payload["research_date"]}
         native_data = (
@@ -779,7 +782,8 @@ def build_research_router(
         publication_id: str | None = None,
     ):
         if native:
-            if offset < 0 or not 1 <= limit <= 200 or len(q or "") > 128:
+            if (offset < 0 or not 1 <= limit <= 200 or len(q or "") > 128
+                    or (mapping_catalog is not None and research_use and research_use not in RESEARCH_USES)):
                 raise HTTPException(422, "NATIVE_MAPPING_CATALOG_QUERY_INVALID")
             publications = publication_index.native if publication_index is not None else None
             try:
@@ -787,6 +791,8 @@ def build_research_router(
                             else publications.manifests.active()) if publications is not None else None
                 if publication_id is not None and snapshot is None:
                     raise PublicationUnavailable("MAPPING_CATALOG_PUBLICATION_UNAVAILABLE")
+                if mapping_catalog is not None:
+                    return mapping_catalog.read(q, research_use, offset, limit, snapshot=snapshot)
                 return native_mapping_catalog(publications, q, research_use, offset, limit, snapshot=snapshot)
             except PublicationUnavailable as exc:
                 raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE") from exc

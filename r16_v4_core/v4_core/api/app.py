@@ -14,6 +14,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from v4_core.api.mapping_catalog import FrozenMappingCatalog
 from v4_core.read_models.scheduler_registration import SchedulerRegistration
 from v4_core.api.routes_research import build_research_router
 from v4_core.api.routes_review import build_review_router
@@ -123,6 +124,8 @@ def create_app(
     same_source_replay: SameSourceReplay | None = None,
     read_only_replay: bool = False,
     workbench_owner_evidence: WorkbenchOwnerEvidence | None = None,
+    mapping_catalog: FrozenMappingCatalog | None = None,
+    owner_research_peripherals: bool = False,
 ) -> FastAPI:
     cfg = config or V4Config.from_env()
     if default_ui_compat and (not cfg.native_workflows or (publication_index and publication_index.reference)):
@@ -135,6 +138,10 @@ def create_app(
         raise ValueError("SAME_SOURCE_REPLAY_REQUIRES_EXPLICIT_READ_ONLY_18874")
     if workbench_owner_evidence is not None and not replay_allowed:
         raise ValueError("WORKBENCH_OWNER_EVIDENCE_REQUIRES_EXPLICIT_READ_ONLY_18874")
+    if mapping_catalog is not None and not replay_allowed:
+        raise ValueError("FROZEN_MAPPING_CATALOG_REQUIRES_EXPLICIT_READ_ONLY_18874")
+    if owner_research_peripherals and not replay_allowed:
+        raise ValueError("OWNER_RESEARCH_PERIPHERALS_REQUIRES_EXPLICIT_READ_ONLY_18874")
     if read_only_replay and (same_source_replay is None or not replay_allowed):
         raise ValueError("READ_ONLY_REPLAY_REQUIRES_EXPLICIT_18874_ADAPTER")
     cfg.ensure_dirs()
@@ -260,7 +267,8 @@ def create_app(
     # Their first request then avoids materializing unrelated route contexts.
     research_router = build_research_router(store, index, native=native, dashboard_router=(
         app.router if default_ui_compat else None
-    ), same_source_replay=same_source_replay)
+    ), same_source_replay=same_source_replay, mapping_catalog=mapping_catalog,
+        owner_research_peripherals=owner_research_peripherals)
 
     # Four consolidated pure-V4 domain routers (92 kept URLs; pure V4 namespace only; 6 pruned routes excluded)
     app.include_router(build_workbench_router(store, index, native=native, default_ui_compat=default_ui_compat,

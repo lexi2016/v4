@@ -1,6 +1,104 @@
 """ops.materialize_research_peripherals: ai_feeds (review candidate, not deployment)."""
 from __future__ import annotations
+from datetime import datetime
+from html.parser import HTMLParser
+import re
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
 from ._namespace import read_global as _v4_global
+
+
+_CHINA_TIME = ZoneInfo("Asia/Shanghai")
+_ITEM_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_AIHOT_HOST = "aihot.virxact.com"
+
+
+class _PublicArticleParser(HTMLParser):
+    """Read the public article layout when the legacy timeline is absent."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.items = []
+        self.current = None
+        self.in_heading = False
+        self.field = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "article":
+            identity = attrs.get("data-item-id")
+            self.current = {"item_id": identity} if identity and _ITEM_ID.fullmatch(identity) else None
+            self.in_heading = False
+            self.field = None
+        if self.current is None:
+            return
+        if tag == "time" and "time" not in self.current:
+            self.current["time"] = attrs.get("datetime")
+        elif tag == "h3":
+            self.in_heading = True
+        elif tag == "a" and self.in_heading and "href" not in self.current:
+            self.current["href"] = attrs.get("href")
+            self.current["title"] = ""
+            self.field = "title"
+        elif tag == "p" and "summary" not in self.current:
+            self.current["summary"] = ""
+            self.field = "summary"
+
+    def handle_data(self, data):
+        if self.current is not None and self.field:
+            self.current[self.field] += data
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.field == "title":
+            self.field = None
+        elif tag == "h3":
+            self.in_heading = False
+            if self.field == "title":
+                self.field = None
+        elif tag == "p" and self.field == "summary":
+            self.field = None
+        elif tag == "article" and self.current is not None:
+            self.items.append(self.current)
+            self.current = None
+            self.field = None
+
+
+def _public_article_items(page_html, fetched_iso, source_url, clean_text):
+    try:
+        origin = urlsplit(source_url)
+        observed = datetime.fromisoformat(fetched_iso).astimezone(_CHINA_TIME)
+    except (TypeError, ValueError, OverflowError):
+        return []
+    if origin.scheme != "https" or origin.netloc != _AIHOT_HOST:
+        return []
+    parser = _PublicArticleParser()
+    parser.feed(page_html)
+    seen, items = set(), []
+    for row in parser.items:
+        title = clean_text(row.get("title"))
+        href = row.get("href")
+        if not title or not href or row["item_id"] in seen:
+            continue
+        detail_path = f"/items/{row['item_id']}"
+        detail_url = f"https://{_AIHOT_HOST}{detail_path}"
+        if href not in {detail_path, detail_url}:
+            continue
+        try:
+            available = datetime.fromisoformat(row.get("time"))
+            if available.utcoffset() is None:
+                continue
+            available = available.astimezone(_CHINA_TIME)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if available.date() != observed.date() or available > observed:
+            continue
+        seen.add(row["item_id"])
+        items.append({
+            "item_id": row["item_id"], "title": title, "summary": clean_text(row.get("summary")),
+            "url": detail_url, "time": available.isoformat(), "score": None, "public_article_layout": True,
+        })
+    return items
 
 
 def _AIHotParser_handle_starttag_body(_v4_scope, /, self, tag, attrs_list):
@@ -78,13 +176,16 @@ def _parse_aihot_items_body(_v4_scope, /, page_html, *, fetched_at, source_url, 
     parser = _v4_global(_v4_scope, 'AIHotParser')()
     parser.feed(page_html)
     fetched_iso = _v4_global(_v4_scope, 'isoformat_utc')(fetched_at)
+    parsed = parser.items or _public_article_items(page_html, fetched_iso, source_url, _v4_global(_v4_scope, 'clean_text'))
     items: list[dict[str, Any]] = []
-    for raw in parser.items[: _v4_global(_v4_scope, 'max')(0, limit)]:
+    for raw in parsed[: _v4_global(_v4_scope, 'max')(0, limit)]:
         item = _v4_global(_v4_scope, 'dict')(raw)
         item["source_url"] = source_url
         item["original_url"] = _v4_global(_v4_scope, '_original_url')(item)
         item["fetched_at"] = fetched_iso
         item["cannot_confirm"] = ["AIHOT_PUBLIC_PAGE_DISCOVERY_ONLY"]
+        if item.get("public_article_layout"):
+            item["cannot_confirm"].append("AIHOT_ORIGINAL_PUBLISHER_UNVERIFIED")
         item["recommendation_status"] = "RESEARCH_ONLY"
         item.setdefault("source_name", item.get("source") or item.get("handle") or "AIHot")
         item.setdefault(
@@ -173,7 +274,7 @@ def _build_ai_items_body(_v4_scope, /, raw_items, *, fetched_at, source_url):
         for field in ("title_zh", "summary_zh", "translation_status", "translation_source"):
             if field in raw:
                 item[field] = raw[field]
-        item["priority_score"] = _v4_global(_v4_scope, '_priority_score')(item)
+        item["priority_score"] = None if raw.get("public_article_layout") else _v4_global(_v4_scope, '_priority_score')(item)
         records.append(item)
     return _v4_global(_v4_scope, 'sorted')(records, key=lambda item: _v4_global(_v4_scope, '_score_value')(item.get("score")), reverse=True)[:_v4_global(_v4_scope, '_AI_MAX_ITEMS')]
 
@@ -187,6 +288,8 @@ def _build_ai_news_payload_body(_v4_scope, /, trade_date, *, page_html, fetched_
         source_url=source_url,
         limit=limit,
     )
+    raw_items = [row for row in raw_items if not row.get("public_article_layout")
+                 or row["time"][:10].replace("-", "") == selected_date]
     cannot_confirm = ["AIHOT_PUBLIC_PAGE_DISCOVERY_ONLY"]
     if translate_text is not None:
         raw_items = _v4_global(_v4_scope, '_translate_rows')(

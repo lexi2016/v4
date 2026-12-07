@@ -1,4 +1,6 @@
 from datetime import datetime
+import os
+from pathlib import Path
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -29,7 +31,7 @@ def app_and_owner(tmp_path, monkeypatch):
     old = SimpleNamespace(publication_id=OLD, references=references)
     manifests = SimpleNamespace(claimed=lambda: True, active=lambda: head,
                                 resolve=lambda pin: {HEAD: head, OLD: old}[pin])
-    sources = SimpleNamespace(calls=[], active_stages={STAGE}, native_stages={}, native_index={})
+    sources = SimpleNamespace(calls=[], active_stages={STAGE}, native_stages={}, native_index={}, now=now, root=tmp_path)
 
     def resolve(day, *, publication_id=None, snapshot=None, **_options):
         snapshot = snapshot or (manifests.resolve(publication_id) if publication_id else head)
@@ -40,7 +42,7 @@ def app_and_owner(tmp_path, monkeypatch):
                            owned={"research": {}}, composite_snapshot=snapshot)
 
     index = SimpleNamespace(reference=False, native=SimpleNamespace(
-        manifests=manifests, read_pinned=lambda *args: None), resolve=resolve, clock=lambda: now)
+        manifests=manifests, read_pinned=lambda *args: None), resolve=resolve, clock=lambda: sources.now)
 
     def hourly(root, day, asof):
         sources.calls.append(("hourly", day))
@@ -81,7 +83,7 @@ def app_and_owner(tmp_path, monkeypatch):
                              review=lambda data: data, morning_archive_date=lambda pin: None)
     config = V4Config.from_env(tmp_path / "config", api_port=18874, enable_native_workflows=True)
     app = create_app(config, publication_index=index, default_ui_compat=True,
-                     same_source_replay=replay, read_only_replay=True)
+                     same_source_replay=replay, read_only_replay=True, owner_research_peripherals=True)
     with TestClient(app) as client:
         yield client, sources
 
@@ -108,6 +110,31 @@ def test_research_owner_is_bound_to_today_and_current_generation(app_and_owner):
     archive = client.get("/api/v4/research/articles?archive_date=20261207").json()
     assert archive["available_count"] == 2 and archive["owner_live_generation"] == result["owner_live_generation"]
     assert all(result[key] is False for key in ("production_allowed", "buy_gate_updated", "orders_sent"))
+
+
+def test_research_owner_reads_exact_original_peripheral_capture(app_and_owner):
+    source_root = os.environ.get("V4_TEST_RESEARCH_PERIPHERAL_CAPTURE")
+    if source_root is None:
+        pytest.skip("requires the isolated 20261208 original producer capture")
+    client, sources = app_and_owner
+    (sources.root / "data").symlink_to(Path(source_root), target_is_directory=True)
+    url = "/api/v4/research/lane?research_date=20261208"
+    sources.now = datetime(2026, 12, 8, 1, 5, tzinfo=owner.ZONE)
+    assert "external_finance" not in client.get(url).json().get("owner_live_sources", {})
+    sources.now = datetime(2026, 12, 8, 1, 30, tzinfo=owner.ZONE)
+    result = client.get(url).json()
+    finance, ai = result["external_finance"], result["ai_news"]
+    assert (finance["status"], finance["item_count"], finance["raw_item_count"]) == ("CANNOT_CONFIRM", 1, 21)
+    assert (ai["status"], ai["item_count"]) == ("READY_EMPTY", 0)
+    assert finance["source_binding"] == result["owner_live_sources"]["external_finance"]
+    assert ai["source_binding"] == result["owner_live_sources"]["ai_news"]
+    for channel in (finance, ai):
+        assert channel["coverage_status"] == "CANNOT_CONFIRM"
+        assert "FULL_DAY_PROVIDER_COVERAGE_NOT_VERIFIED" in channel["cannot_confirm"]
+    assert "external_finance" not in client.get(url + f"&publication_id={HEAD}").json().get("owner_live_sources", {})
+    assert "external_finance" not in client.get(
+        url + f"&publication_id={OLD}&owner_live=true"
+    ).json().get("owner_live_sources", {})
 
 
 def test_stage_batch_refreshes_verified_owner_without_overriding_native_empty(app_and_owner):

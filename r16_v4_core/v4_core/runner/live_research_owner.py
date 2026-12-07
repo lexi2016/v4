@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 
@@ -15,6 +16,14 @@ SHA = re.compile(r"[0-9a-f]{64}")
 STOCK = re.compile(r"(?:0[0-3]|30|60|68|[48][0-9]|92)[0-9]{4}|HK\.[0-9]{5}")
 V35_HOME = Path.home() / "Library/Application Support/com.lexi.v35.local/state"
 MARKET_HOME = Path.home() / "Library/Application Support/com.lexi.v4.local/state/data"
+RESEARCH_PERIPHERALS = ("external_finance", "ai_news")
+_PERIPHERAL_ROW_FIELDS = (
+    "id", "title", "title_zh", "summary", "summary_zh", "published_at", "fetched_at",
+    "source_name", "source_tier", "theme_bucket", "theme_label", "translation_source", "translation_status",
+)
+_PERIPHERAL_URL_FIELDS = ("url", "original_url", "source_url")
+_PRIVATE_LINK = re.compile(r"(?i)(auth|token|secret|password|api[_-]?key|sign(?:ature)?|subscription|subscriber)")
+_PERIPHERAL_GAP = re.compile(r"[A-Z][A-Z0-9_]{0,127}")
 
 
 def owner_roots():
@@ -65,6 +74,82 @@ def read_json(root, relative, *, maximum=4 * 1024**2):
 
 def safe(value):
     return all(value.get(key) is False for key in SAFETY)
+
+
+def _public_peripheral_row(row):
+    result = {key: row[key] for key in _PERIPHERAL_ROW_FIELDS if isinstance(row.get(key), str)}
+    for key in _PERIPHERAL_URL_FIELDS:
+        value = row.get(key)
+        if not isinstance(value, str):
+            continue
+        parsed = urlsplit(value)
+        if (parsed.scheme in {"http", "https"} and parsed.hostname and parsed.username is None
+                and not _PRIVATE_LINK.search(parsed.query + parsed.fragment)):
+            result[key] = value
+    gaps = row.get("cannot_confirm")
+    if isinstance(gaps, list):
+        result["cannot_confirm"] = [gap for gap in gaps if isinstance(gap, str) and _PERIPHERAL_GAP.fullmatch(gap)]
+    return {**result, "recommendation_status": "RESEARCH_ONLY"}
+
+
+def read_research_peripheral(root, day, asof, source):
+    """Verify the existing owner's exact-date index, artifact and receipt together."""
+    if source not in RESEARCH_PERIPHERALS:
+        raise ValueError("OWNER_RESEARCH_PERIPHERAL_SOURCE_INVALID")
+    stamp = compact_day(day)
+    manifest_path = "research/peripherals/manifest.json"
+    path = f"research/peripherals/{stamp}/{source}.json"
+    receipt_path = "receipts/" + path
+    manifest, manifest_sha = read_json(root, manifest_path)
+    if path not in manifest:
+        return None
+    payload, artifact_sha = read_json(root, path)
+    receipt, receipt_sha = read_json(root, receipt_path)
+    count, raw_count = payload.get("item_count"), payload.get("raw_item_count")
+    status, fetched = payload.get("status"), instant(payload.get("fetched_at"))
+    gaps = payload.get("cannot_confirm")
+    rows = {key: payload.get(key) for key in ("items", "overview", "details")}
+    if (payload.get("schema_version") != "v3_5.research_peripheral.v1"
+            or receipt.get("schema_version") != "v3_5.research_peripheral_receipt.v1"
+            or any(record.get("trade_date") != stamp or record.get("source") != source
+                   or record.get("write_policy") != "read_only"
+                   or record.get("recommendation_status") != "RESEARCH_ONLY" or not safe(record)
+                   for record in (payload, receipt))
+            or receipt.get("payload_path") != path
+            or receipt.get("payload_sha256") != manifest[path] or manifest[path] != canonical(payload)
+            or receipt.get("feed_receipts") != payload.get("feed_receipts")
+            or fetched is None or fetched.date().isoformat() != day or fetched > asof
+            or type(count) is not int or type(raw_count) is not int or not 0 <= count <= raw_count
+            or receipt.get("item_count") != count or status not in {"READY", "READY_EMPTY", "CANNOT_CONFIRM"}
+            or (status == "READY" and not count) or (status == "READY_EMPTY" and count)
+            or not isinstance(gaps, list) or any(not isinstance(gap, str) for gap in gaps)
+            or any(not isinstance(items, list)
+                   or any(not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]
+                          for row in items) for items in rows.values())):
+        raise ValueError("OWNER_RESEARCH_PERIPHERAL_BINDING_UNVERIFIED")
+    if source == "external_finance":
+        ids = {row["id"] for row in rows["details"]}
+        overview_ids = {row["id"] for row in rows["overview"]}
+        rows_valid = (not rows["items"] and len(rows["details"]) == len(ids) == count
+                      and len(overview_ids) == len(rows["overview"]) and overview_ids <= ids)
+    else:
+        rows_valid = (not rows["overview"] and not rows["details"]
+                      and len(rows["items"]) == len({row["id"] for row in rows["items"]}) == count)
+    if not rows_valid:
+        raise ValueError("OWNER_RESEARCH_PERIPHERAL_ROWS_UNVERIFIED")
+    return {
+        "status": status, "source": source, "trade_date": stamp, "fetched_at": fetched.isoformat(),
+        "item_count": count, "raw_item_count": raw_count, "coverage_status": "CANNOT_CONFIRM",
+        "cannot_confirm": [*gaps, "FULL_DAY_PROVIDER_COVERAGE_NOT_VERIFIED"],
+        **{key: [_public_peripheral_row(row) for row in items] for key, items in rows.items()},
+        "source_binding": {
+            "artifact": {"path": path, "sha256": artifact_sha},
+            "manifest": {"path": manifest_path, "sha256": manifest_sha},
+            "receipt": {"path": receipt_path, "sha256": receipt_sha},
+            "payload_sha256": manifest[path],
+        },
+        "write_policy": "read_only", "recommendation_status": "RESEARCH_ONLY", "RESEARCH_ONLY": True, **SAFETY,
+    }
 
 
 def _hourly_entries(root, day, asof):

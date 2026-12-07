@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 
+from v4_core.api.mapping_catalog import FrozenMappingCatalog
 from v4_core.config import V4Config
 from v4_core.read_models.same_source_replay import SameSourceReplay
 from v4_core.read_models.scheduler_registration import SchedulerRegistration
@@ -27,6 +28,16 @@ _SOURCE_FILES = {
 _SCHEDULER_SOURCE_FILES = {
     "r16_v4_core/v4_core/api/routes_review.py",
     "r16_v4_core/v4_core/read_models/scheduler_registration.py",
+}
+_MAPPING_SOURCE_FILES = {
+    "r16_v4_core/v4_core/api/mapping_catalog.py",
+    "r16_v4_core/v4_core/api/routes_research.py",
+    "r16_v4_core/v4_core/decoupled/us_mapping_catalog.py",
+}
+_OWNER_RESEARCH_PERIPHERAL_SOURCE_FILES = {
+    "r16_v4_core/v4_core/api/routes_research.py",
+    "r16_v4_core/v4_core/read_models/live_owner_view.py",
+    "r16_v4_core/v4_core/runner/live_research_owner.py",
 }
 _NETWORK_GUARD_INSTALLED = False
 _WORKER_MANIFEST = "V4_ACT032_WORKER_MANIFEST"
@@ -125,7 +136,16 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
         raise ValueError("ACT032_RUNNING_SOURCE_COMMIT_MISMATCH")
     source_files = manifest.get("source_files")
     inputs = manifest["inputs"]
-    expected_files = _SOURCE_FILES | _SCHEDULER_SOURCE_FILES if "scheduler_registration" in inputs else _SOURCE_FILES
+    expected_files = set(_SOURCE_FILES)
+    if "scheduler_registration" in inputs:
+        expected_files.update(_SCHEDULER_SOURCE_FILES)
+    if "mapping_catalog" in inputs:
+        expected_files.update(_MAPPING_SOURCE_FILES)
+    owner_research_peripherals = inputs.get("owner_research_peripherals", False)
+    if type(owner_research_peripherals) is not bool:
+        raise ValueError("ACT032_OWNER_RESEARCH_PERIPHERALS_FLAG_INVALID")
+    if owner_research_peripherals:
+        expected_files.update(_OWNER_RESEARCH_PERIPHERAL_SOURCE_FILES)
     if not isinstance(source_files, dict) or set(source_files) != expected_files:
         raise ValueError("ACT032_SOURCE_FILE_MAP_INVALID")
     for relative in expected_files:
@@ -165,6 +185,9 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
         frontend_root,
         audit_path.parent,
     )
+    mapping_catalog = FrozenMappingCatalog(inputs["mapping_catalog"]) if "mapping_catalog" in inputs else None
+    if mapping_catalog is not None:
+        protected_paths += (mapping_catalog.root,)
     if any(path == private_root or path in private_root.parents or private_root in path.parents
            for path in protected_paths):
         raise ValueError("ACT032_PRIVATE_STATE_OVERLAPS_READ_ONLY_INPUT")
@@ -176,7 +199,8 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
     scheduler_registration = (
         SchedulerRegistration(inputs["scheduler_registration"]) if "scheduler_registration" in inputs else None
     )
-    return config, commit, release_sha, publication_root, frontend_root, identity, replay, workbench_owner, scheduler_registration
+    return (config, commit, release_sha, publication_root, frontend_root, identity, replay,
+            workbench_owner, scheduler_registration, mapping_catalog, owner_research_peripherals)
 
 
 def build_app(manifest_path: Path, expected_sha: str | None = None):
@@ -185,7 +209,8 @@ def build_app(manifest_path: Path, expected_sha: str | None = None):
     from v4_core.publication_index import PublicationIndex
 
     (config, commit, release_sha, publication_root, frontend_root, identity, replay,
-     workbench_owner, scheduler_registration) = _verified_release(manifest_path, expected_sha)
+     workbench_owner, scheduler_registration, mapping_catalog, owner_research_peripherals) = _verified_release(
+        manifest_path, expected_sha)
     publication_index = PublicationIndex(publication_root, publication_root.parent / "logs")
     runtime = {
         "status": "MANIFEST_EXECUTION_FILES_VERIFIED",
@@ -215,6 +240,8 @@ def build_app(manifest_path: Path, expected_sha: str | None = None):
         same_source_replay=replay,
         read_only_replay=True,
         workbench_owner_evidence=workbench_owner,
+        mapping_catalog=mapping_catalog,
+        owner_research_peripherals=owner_research_peripherals,
     )
 
 

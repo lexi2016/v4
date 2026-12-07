@@ -12,7 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from .static_projection import read_member
-from .us_mapping_catalog import CatalogStore, CatalogValidationError, RECOVERY_OVERLAY_NAME
+from .us_mapping_catalog import CATALOG_BASE, CATALOG_REVIEW, CatalogStore, CatalogValidationError, RECOVERY_OVERLAY_NAME
 
 PREFIX = "/api/v4/manager-workbench"
 LANES = ("US_MAPPING", "OVERSOLD")
@@ -29,8 +29,6 @@ SUMMARY_STOCK_FIELDS = ("symbol", "name", "decision", "reasons", "evidence_ids",
 RELATION_FIELDS = ("symbol", "us_symbol", "relation_type", "decision", "reason", "reasons",
                    "quote", "source_sha256", "source_session", "available_at")
 SAFETY = {"RESEARCH_ONLY": True, "production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
-CATALOG_BASE = "us_hk_667_catalog_20261015.json"
-CATALOG_REVIEW = "us_hk_667_review_overlay_20261015.json"
 
 
 def envelope(state, data=None, gaps=None):

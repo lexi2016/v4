@@ -12,7 +12,7 @@ from v4_core.runner.evidence import DatedInputs, FileEvidence, mapping, require
 from v4_core.runner.native_capture import MEMBER_LIMIT, REAL_CAPTURE, STAGING_SCHEMA
 from v4_core.runner.plan import CLAIM_WINDOW
 from v4_core.runner.schedule import dispatch_evidence_deadline
-from v4_core.runner.state import json_bytes, publish_bytes
+from v4_core.runner.state import WriterBusy, json_bytes, publish_bytes, writer_lease
 
 CAPTURE_OWNER = "v4_core.hk_original_owner_export"
 LEGACY_RELEASE = "v4-r2-20261201-workbench-perfect-pattern-scheduler-r1"
@@ -264,6 +264,20 @@ def active_cache_claim(ledger, day, start, now, release, *, attempt_id=None):
     return arrived
 
 
+def _check_staged_role(stage, day, role, pin):
+    for checked, path in enumerate(stage.iterdir(), 1):
+        require(checked <= 512, "HK_ORIGINAL_OWNER_STAGE_SEARCH_LIMIT")
+        if (path.suffix != ".json" or not SHA256.fullmatch(path.stem)
+                or path.is_symlink() or not path.is_file() or path.stat().st_size > 64 * 1024):
+            continue
+        raw = _read(stage, Path(path.name))
+        body = json.loads(raw)
+        if isinstance(body, dict) and body.get("schema") == STAGING_SCHEMA and role in body.get("sources", {}):
+            require(body.get("trade_date") == day and sha256(raw).hexdigest() == path.stem,
+                    "HK_ORIGINAL_OWNER_STAGE_GENERATION_UNBOUND")
+            require(path.stem == pin, "HK_ORIGINAL_OWNER_STAGE_GENERATION_CONFLICT")
+
+
 def stage_original(owner, home, calendar, slot, now, *, clock=None, claimed_at=None):
     hour, minute = int(slot[:2]), int(slot[2:])
     start = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -276,11 +290,13 @@ def stage_original(owner, home, calendar, slot, now, *, clock=None, claimed_at=N
     market = "HK" if slot == "1720" else "HK_CONNECT"
     session = calendar.session(market, day)
     require(session is not None and session.close_at < start, "HK_ORIGINAL_OWNER_MARKET_SESSION_UNBOUND")
-    if slot == "1720":
-        source, finished = _ingest_source(owner, day, start, now)
-    else:
+    def read_original():
+        if slot == "1720":
+            return _ingest_source(owner, day, start, now)
         target = calendar.next_session(market, day).date
-        source, finished = _cache_source(owner, day, target, start, now)
+        return _cache_source(owner, day, target, start, now)
+
+    source, finished = read_original()
     written_at = now if clock is None else clock()
     require(now <= written_at < deadline, "HK_ORIGINAL_OWNER_OUTSIDE_NATURAL_WINDOW")
     role = f"hk/{slot}"
@@ -293,12 +309,25 @@ def stage_original(owner, home, calendar, slot, now, *, clock=None, claimed_at=N
                         **SAFE})
     pin = sha256(index).hexdigest()
     stage = home / "data" / "native_inputs" / day / "staged"
-    require(stage.resolve() == stage and len(raw) <= MEMBER_LIMIT, "HK_ORIGINAL_OWNER_STAGE_UNBOUND")
-    for encoded, key in ((raw, digest), (index, pin)):
-        path = stage / f"{key}.json"
-        if path.exists():
-            require(_read(stage, Path(path.name)) == encoded, "HK_ORIGINAL_OWNER_STAGE_COLLISION")
-        else:
-            publish_bytes(path, encoded)
+    lock = stage / ".r16-writer.lock"
+    require(stage.resolve() == stage and lock.resolve() == lock and len(raw) <= MEMBER_LIMIT,
+            "HK_ORIGINAL_OWNER_STAGE_UNBOUND")
+    try:
+        with writer_lease(stage, home / "logs", f"native-hk-owner-export-{day}-{slot}") as lease:
+            _check_staged_role(stage, day, role, pin)
+            payload_path = stage / f"{digest}.json"
+            if payload_path.exists():
+                require(_read(stage, Path(payload_path.name)) == raw, "HK_ORIGINAL_OWNER_STAGE_COLLISION")
+            else:
+                publish_bytes(payload_path, raw, lease=lease, expected=None)
+            index_path = stage / f"{pin}.json"
+            if index_path.exists():
+                require(_read(stage, Path(index_path.name)) == index, "HK_ORIGINAL_OWNER_STAGE_COLLISION")
+            else:
+                require(read_original() == (source, finished), "HK_ORIGINAL_OWNER_SOURCE_GENERATION_CHANGED")
+                require(clock is None or now <= clock() < deadline, "HK_ORIGINAL_OWNER_OUTSIDE_NATURAL_WINDOW")
+                publish_bytes(index_path, index, lease=lease, expected=None)
+    except WriterBusy as exc:
+        raise OriginalOwnerPending("HK_ORIGINAL_OWNER_STAGE_BUSY") from exc
     return {"status": "STAGED_EXISTING_OWNER_CAPTURE", "role": role, "trade_date": day, "source_sha256": digest,
             "staging_sha256": pin, "original_observed_at": time, **SAFE}

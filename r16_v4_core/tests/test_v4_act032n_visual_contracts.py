@@ -1,11 +1,14 @@
 """Regression coverage for isolated backend contracts read by the frozen screens."""
 
+import os
 from struct import pack
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from v4_core.api.app import create_app
+from v4_core.api.mapping_catalog import FrozenMappingCatalog, _FROZEN_FILES
 from v4_core.config import V4Config
 from v4_core.contracts.workbench import SAFETY_FLAGS
 from v4_core.runner.tdx_daily import decode_tdx_daily_records
@@ -14,6 +17,49 @@ from v4_core.runner.tdx_daily import decode_tdx_daily_records
 DAY = "2026-12-01"
 CATALOG = "/api/v4/manager-workbench/mapping-catalog"
 MENTIONS = "/api/v4/research/wechat/materials/mentions"
+
+
+def test_frozen_catalog_rejects_unsealed_members(tmp_path):
+    binding = {"root": str(tmp_path), "files": _FROZEN_FILES}
+    with pytest.raises(FileNotFoundError):
+        FrozenMappingCatalog(binding)
+    for name in _FROZEN_FILES:
+        (tmp_path / name).write_text("{}")
+    with pytest.raises(ValueError, match="FROZEN_MAPPING_CATALOG_MEMBER_SHA_MISMATCH"):
+        FrozenMappingCatalog(binding)
+
+
+def test_frozen_catalog_reads_original_members(tmp_path):
+    root = os.environ.get("V4_TEST_FROZEN_MAPPING_ROOT")
+    if root is None:
+        pytest.skip("requires the original frozen catalogue and overlays")
+    catalog = FrozenMappingCatalog({"root": root, "files": _FROZEN_FILES})
+    cfg = V4Config.from_env(tmp_path, api_port=18874, enable_native_workflows=True)
+    with pytest.raises(ValueError, match="FROZEN_MAPPING_CATALOG_REQUIRES_EXPLICIT_READ_ONLY_18874"):
+        create_app(cfg, mapping_catalog=catalog)
+    app = create_app(cfg, default_ui_compat=True, read_only_replay=True,
+                     same_source_replay=SimpleNamespace(root=tmp_path), mapping_catalog=catalog)
+    with TestClient(app) as client:
+        response = client.get(CATALOG)
+        assert response.status_code == 200
+        result = response.json()
+        assert result["state"] == "STRUCTURE_VALID"
+        assert all(result[key] is flag for key, flag in SAFETY_FLAGS.items())
+        data = result["data"]
+        assert data["total"] == data["coverage"]["membership_count"] == 667
+        assert data["coverage"]["relation_row_count"] == 1003
+        assert data["review_progress"]["source_reviewed_relations"] == 700
+        assert data["recovery_v2r1"] is not None
+        assert data["source"]["frozen_member_sha256"] == _FROZEN_FILES
+        assert data["source"]["is_membership_snapshot"] is True
+        assert data["safety"]["prediction_validation"] == "UNTESTED"
+        assert data["safety"]["historical_PIT"] == "NOT_VALIDATED"
+        final_page = client.get(CATALOG, params={"offset": 666, "limit": 1}).json()["data"]
+        assert len(final_page["items"]) == 1 and final_page["total"] == 667
+        match = client.get(CATALOG, params={"q": "R001"}).json()["data"]
+        assert [row["relation_id"] for item in match["items"] for row in item["relations"]] == ["R001"]
+        assert client.get(CATALOG, params={"publication_id": "0" * 64}).status_code == 404
+        assert client.get(CATALOG, params={"research_use": "INVALID"}).status_code == 422
 
 
 def test_native_catalog_envelope_and_source_bound_lookup(tmp_path):

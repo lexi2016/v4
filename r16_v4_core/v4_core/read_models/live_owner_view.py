@@ -9,7 +9,8 @@ from v4_core.runner.a_share_intraday_quote_fallback import (
     read_a_stage_fallback_selection,
 )
 from v4_core.runner.live_research_owner import (
-    ZONE, canonical, owner_read, read_hourly_publication, read_morning_news,
+    RESEARCH_PERIPHERALS, ZONE, canonical, owner_read, read_hourly_publication, read_morning_news,
+    read_research_peripheral,
 )
 from v4_core.runner.main_windows import _materialize_market, observe_stage_receipt
 from v4_core.runner.schedule import MAIN_STAGES
@@ -59,6 +60,13 @@ class LiveOwnerView:
             news = None
         return research, news
 
+    def research_peripherals(self):
+        return {
+            source: payload for source in RESEARCH_PERIPHERALS
+            if (payload := owner_read(read_research_peripheral, self.root / "data", self.day, self.now, source))
+            is not None
+        }
+
     @staticmethod
     def research_sources(research, news):
         sources = {}
@@ -71,23 +79,24 @@ class LiveOwnerView:
             sources["morning_news"] = {**news["source_binding"], "article_count": news["article_count"]}
         return sources
 
-    def research(self, reads, payload, mode, *, inputs=None):
+    def research(self, reads, payload, mode, *, inputs=None, peripherals=None):
         publication = reads.publication
         research, news = inputs if inputs is not None else self.research_inputs(
             hourly=publication.research is None, morning=publication.morning_news is None,
         )
         sources = self.research_sources(research, news)
-        if not sources:
-            return payload
-        gaps = publication.gaps
-        if research is not None:
-            gaps = tuple(gap for gap in gaps if gap != "RESEARCH_OWNER_PUBLICATION_UNAVAILABLE") + tuple(research[3])
-        view = replace(publication, research=publication.research if research is None else research,
-                       morning_news=publication.morning_news if news is None else news, gaps=gaps)
-        result = {**payload, **VerticalReads(view).research(mode), **self.metadata(**sources)}
-        if research is not None:
-            result.pop("reason", None)
-        return result
+        if sources:
+            gaps = publication.gaps
+            if research is not None:
+                gaps = tuple(gap for gap in gaps if gap != "RESEARCH_OWNER_PUBLICATION_UNAVAILABLE") + tuple(research[3])
+            view = replace(publication, research=publication.research if research is None else research,
+                           morning_news=publication.morning_news if news is None else news, gaps=gaps)
+            payload = {**payload, **VerticalReads(view).research(mode)}
+            if research is not None:
+                payload.pop("reason", None)
+        peripherals = peripherals or {}
+        sources.update({source: item["source_binding"] for source, item in peripherals.items()})
+        return {**payload, **peripherals, **self.metadata(**sources)} if sources else payload
 
     def stage(self, reads, payload, market, limit):
         stage = payload["stage_id"]

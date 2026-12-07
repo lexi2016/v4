@@ -23,7 +23,7 @@ from v4_core.runner.native_capture import REAL_CAPTURE, STAGING_SCHEMA
 from v4_core.runner.plan_dispatch import PlanDispatcher
 from v4_core.runner.plan_ledger import PlanLedger
 from v4_core.runner.plan_native_owner import NativePlanOwners
-from v4_core.runner.state import WriterBusy, json_bytes
+from v4_core.runner.state import WriterBusy, json_bytes, writer_lease
 from v4_core.runner.workflow_owner import WorkflowOwner
 from v4_core.storage.db import V4Store
 
@@ -189,6 +189,49 @@ def chain(capture_home, native_calendar):
         return ledger.read(DAY)["events"][f"fixed:{clock}:{task}"]
 
     return owner, live, run, moment
+
+
+def test_shared_hk_export_uses_native_staging_lock_and_rejects_late_or_wrong_date(chain, tmp_path, monkeypatch):
+    owner, live, _, _ = chain
+    original = tmp_path / "original-owner"
+    first, second, cache = staged_bars(), staged_bars(finished="17:20:07"), staged_cache()
+    write_original_tree(original, first, cache)
+    stage = owner.inputs / DAY / "staged"
+
+    def export():
+        return stage_original(original, live.config.base_dir, live.calendar, "1720", at("17:20:10"))
+
+    with writer_lease(stage, live.config.logs_dir, "isolated-native-staging-writer"):
+        with pytest.raises(OriginalOwnerPending, match="STAGE_BUSY"):
+            export()
+    assert not list(stage.glob("*.json"))
+
+    read_original = hk_owner._ingest_source
+
+    def rotate_after_first_read(*args):
+        result = read_original(*args)
+        write_original_tree(original, second, cache)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hk_owner, "_ingest_source", rotate_after_first_read)
+        with pytest.raises(ValueError, match="SOURCE_GENERATION_CHANGED"):
+            export()
+    assert all(json.loads(path.read_bytes()).get("schema") != STAGING_SCHEMA for path in stage.glob("*.json"))
+
+    published = export()
+    assert export() == published
+    write_original_tree(original, first, cache)
+    with pytest.raises(ValueError, match="STAGE_GENERATION_CONFLICT"):
+        export()
+    previous_index = stage / f"{published['staging_sha256']}.json"
+    assert sha256(previous_index.read_bytes()).hexdigest() == published["staging_sha256"]
+
+    wrong_index = json_bytes({**json.loads(previous_index.read_bytes()), "trade_date": NEXT_DAY})
+    (stage / f"{sha256(wrong_index).hexdigest()}.json").write_bytes(wrong_index)
+    write_original_tree(original, second, cache)
+    with pytest.raises(ValueError, match="STAGE_GENERATION_UNBOUND"):
+        export()
 
 
 def test_natural_evening_hk_ingest_cache_write_read(chain, monkeypatch, tmp_path):

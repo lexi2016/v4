@@ -17,6 +17,8 @@ from typing import Any, Mapping
 
 
 SCHEMA_VERSION = "v4.us_hk_mapping_catalog.v1"
+CATALOG_BASE = "us_hk_667_catalog_20261015.json"
+CATALOG_REVIEW = "us_hk_667_review_overlay_20261015.json"
 SOURCE_PACKAGE_SHA256 = "dac3c820fcd6919fabdccc9c37ee9055b729b200fcde5e48f0dcf527de81bc6d"
 MEMBERSHIP_SHA256 = "9b799c0b74ac5047f4e44a1b3dfd1dfa5ca9ce978fa3b8e7877913c423424c9c"
 BASE_FILE_SHA256 = "3d7e1c3931a66a6844f4cb5c0d35030ed0e615e3e8246bc0b22caddc61dbb671"
@@ -185,9 +187,11 @@ def validate_catalog(value: Any) -> dict[str, Any]:
     return value
 
 
-def load_catalog(path: Path | str) -> dict[str, Any]:
+def load_catalog(path: Path | str, *, expected_sha: str | None = None) -> dict[str, Any]:
     try:
         raw = Path(path).read_bytes()
+        if expected_sha is not None and hashlib.sha256(raw).hexdigest() != expected_sha:
+            raise CatalogValidationError("catalog pinned SHA mismatch")
         value = json.loads(raw.decode("utf-8"), parse_constant=lambda token: (_ for _ in ()).throw(ValueError(token)))
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
         raise CatalogValidationError("catalog file cannot be read as valid JSON") from exc
@@ -452,7 +456,7 @@ def load_recovery_overlay(path: Path | str, catalog: Mapping[str, Any],
 class CatalogStore:
     """Validated, stat-bound in-process cache; responses never expose cached objects.
 
-    Both files are pinned by SHA on each identity change. The complete stat
+    All files are pinned by SHA on each identity change. The complete stat
     signature includes ctime to detect an in-place rewrite with restored mtime.
     A failed reload clears the previous cache and cannot serve stale success.
     """
@@ -473,9 +477,7 @@ class CatalogStore:
                                   for p in paths for s in [p.stat()])
                 if signature != self._signature:
                     self._signature = self._catalog = self._overlay = self._recovery_overlay = None
-                    if hashlib.sha256(paths[0].read_bytes()).hexdigest() != BASE_FILE_SHA256:
-                        raise CatalogValidationError("catalog pinned SHA mismatch")
-                    catalog = load_catalog(paths[0])
+                    catalog = load_catalog(paths[0], expected_sha=BASE_FILE_SHA256)
                     overlay = load_review_overlay(paths[1], catalog)
                     recovery_overlay = load_recovery_overlay(paths[2], catalog, overlay)
                     # Reject a concurrent writer rather than cache mixed file versions.

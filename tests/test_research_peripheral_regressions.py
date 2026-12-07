@@ -1,7 +1,50 @@
 """Focused R2 regressions for external finance admission and translation."""
 from __future__ import annotations
 
+from hashlib import sha256
+import os
+from pathlib import Path
+
+import pytest
+
 from ops import materialize_research_peripherals as peripherals
+
+
+def test_ai_public_article_layout_uses_only_exact_day_observable_source_cards() -> None:
+    path = os.environ.get("V4_TEST_AIHOT_PUBLIC_RESPONSE")
+    if not path:
+        pytest.skip("requires the original public AIHot response")
+    captured = Path(path).read_bytes()
+    assert sha256(captured).hexdigest() == "2ed8abaa8cdfcdd3e6a8e421b6a361c09329a48d9ab4bc9794c5986d906277d9"
+    html = captured.decode()
+    fetched = "2026-12-08T01:20:00+08:00"
+
+    def read(page, *, observed=fetched, day="20261208"):
+        return peripherals.build_ai_news_payload(day, page_html=page, fetched_at=observed)
+
+    payload = read(html)
+    assert (payload["status"], payload["raw_item_count"], payload["item_count"]) == ("READY", 4, 4)
+    assert payload["cannot_confirm"] == ["AIHOT_PUBLIC_PAGE_DISCOVERY_ONLY"]
+    assert len({item["id"] for item in payload["items"]}) == 4
+    for item in payload["items"]:
+        identity = item["id"].removeprefix("ai-")
+        assert item["original_url"] == f"https://aihot.virxact.com/items/{identity}"
+        assert item["published_at"].startswith("2026-12-08T")
+        assert item["score"] is None and item["priority_score"] is None
+        assert "AIHOT_ORIGINAL_PUBLISHER_UNVERIFIED" in item["cannot_confirm"]
+
+    assert read(html, observed="2026-12-08T01:05:00+08:00")["item_count"] == 3
+    assert read(html, day="20261207")["item_count"] == 0
+    first = payload["items"][0]["id"].removeprefix("ai-")
+    for bad_href in (
+        "javascript:void(0)", f"https://example.test/items/{first}", f"/other/{first}",
+        f"/items/{first}?token=value", f"/items/{first}#fragment",
+        f"https://user@aihot.virxact.com/items/{first}",
+    ):
+        invalid = html.replace(f'href="/items/{first}"', f'href="{bad_href}"', 1)
+        assert read(invalid)["item_count"] == 3
+    invalid_time = html.replace('dateTime="2026-12-07T17:13:36.646Z"', 'dateTime="9999-12-31T23:59:59-12:00"')
+    assert read(invalid_time)["item_count"] == 3
 
 
 def _rss(*items: str) -> bytes:
