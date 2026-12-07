@@ -31,7 +31,7 @@ export type ResearchAuxCountPresentation = number | "读取中" | "CANNOT_CONFIR
 /** One payload-bound view model for the status strip; source counts stay distinct. */
 export interface ResearchStatusPresentation {
   newItemCount: ResearchCountPresentation;
-  zsxqTopicCount: number;
+  zsxqTopicCount: ResearchCountPresentation;
   ocr: string;
   externalFinanceCount: ResearchCountPresentation;
   aiNewsCount: ResearchCountPresentation;
@@ -41,7 +41,7 @@ export interface ResearchStatusPresentation {
   stockMainlineLength: number;
   stockTimelineLength: number;
   keyMessagesCount: ResearchCountPresentation;
-  hourlySlotCount: number;
+  hourlySlotCount: ResearchCountPresentation;
 }
 
 function statusRecord(value: unknown): Record<string, unknown> {
@@ -133,7 +133,7 @@ export function researchStatusPresentation(
 
   return {
     newItemCount: assessedCount(quality.new_item_count),
-    zsxqTopicCount: num(zsxq.topic_count ?? zsxq.zsxq_topic_count_0800_0900),
+    zsxqTopicCount: assessedCount(zsxq.topic_count ?? zsxq.zsxq_topic_count_0800_0900),
     ocr: ocrStatusText(ocr),
     externalFinanceCount: assessedCount(finance.raw_item_count),
     aiNewsCount: assessedCount(ai.item_count),
@@ -147,7 +147,7 @@ export function researchStatusPresentation(
       : Array.isArray(payload.key_investment_messages)
         ? payload.key_investment_messages.length
         : "未评估",
-    hourlySlotCount: num(hourly.slot_count),
+    hourlySlotCount: assessedCount(hourly.slot_count),
   };
 }
 

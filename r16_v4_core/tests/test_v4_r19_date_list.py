@@ -34,14 +34,14 @@ def test_default_navigation_and_verified_runtime_facts(tmp_path):
     app = create_app(config=cfg, default_ui_compat=True, runtime_identity=identity,
                      scheduler_registration={"status": "VERIFIED", "jobs": jobs})
     with TestClient(app, follow_redirects=False) as client:
-        assert client.get("/v45/research/").headers["location"] == "/research-panel/workbench.html?mode=current"
-        assert client.get("/v45/research/?date=20261204&symbol=600004.SH").headers["location"] == (
-            "/research-panel/workbench.html?symbol=600004.SH&source_date=2026-12-04"
-        )
-        assert client.get("/v45/research/?source_date=2026-12-04&observation_date=2026-12-04").headers[
-            "location"
-        ] == "/research-panel/workbench.html?source_date=2026-12-04&observation_date=2026-12-04"
-        assert client.get("/v45/review/?date=20261130").headers["location"] == "/?view=review&date=20261130"
+        for path in (
+            "/v45/selection",
+            "/v45/research/?source_date=2026-12-04&observation_date=2026-12-04&symbol=600004.SH",
+            "/v45/review/index.html?date=20261130",
+        ):
+            response = client.get(path)
+            assert response.status_code == 200
+            assert "location" not in response.headers
         assert client.get(URL).json()["runtime_identity"]["release_id"] == "a" * 12
         tasks = client.get("/api/v4/tasks/status?date=20261201").json()
         assert tasks["scheduler_observation"]["status"] == "VERIFIED"

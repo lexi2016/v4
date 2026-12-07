@@ -212,6 +212,8 @@ const fallingRows = computed(() => [...rows.value].filter((row) => row.direction
 const unknownRows = computed(() => [...rows.value].filter((row) => row.direction === "CANNOT_CONFIRM").sort(
   (left, right) => left.label.localeCompare(right.label, "zh-CN"),
 ));
+const assessedMovement = computed(() => state.value === "READY" || (state.value === "PARTIAL"
+  && (risingRows.value.length + fallingRows.value.length + flatRows.value.length) > 0));
 const marketGroups = computed(() => [
   { key: "up", label: "上涨", rows: risingRows.value },
   ...(flatRows.value.length ? [{ key: "flat", label: "平盘", rows: flatRows.value }] : []),
@@ -604,10 +606,10 @@ onBeforeUnmount(() => controller?.abort());
 
     <section v-if="state !== 'LOADING'" class="us-industry-overview" aria-label="板块涨跌概览">
       <div class="us-industry-overview-item us-industry-overview-up">
-        <strong>{{ risingRows.length }}</strong><span>上涨</span>
+        <strong>{{ assessedMovement ? risingRows.length : "待核" }}</strong><span>{{ state === "PARTIAL" ? "已确认上涨" : "上涨" }}</span>
       </div>
       <div class="us-industry-overview-item us-industry-overview-down">
-        <strong>{{ fallingRows.length }}</strong><span>下跌</span>
+        <strong>{{ assessedMovement ? fallingRows.length : "待核" }}</strong><span>{{ state === "PARTIAL" ? "已确认下跌" : "下跌" }}</span>
       </div>
       <div class="us-industry-overview-item us-industry-overview-pending">
         <strong>{{ unmatchedBoardCount }}</strong><span>{{ nativeMode ? "数据未确认" : "待匹配" }}</span>

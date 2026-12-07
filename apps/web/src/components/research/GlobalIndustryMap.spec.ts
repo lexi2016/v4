@@ -233,6 +233,24 @@ describe("GlobalIndustryMap", () => {
     );
   });
 
+  it("keeps unconfirmed directional breadth distinct from a measured zero", async () => {
+    const date = "20260909";
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url === "/api/v4/research/dates") return response({ market_snapshot_dates: [date] });
+      if (url === `/api/v4/research/us-market?research_date=${date}`) {
+        return response(snapshot(date, { status: "CANNOT_CONFIRM", providerSessionDates: [] }));
+      }
+      throw new Error(`unexpected URL: ${url}`);
+    }));
+
+    render(GlobalIndustryMap, { props: { targetDate: date } });
+
+    const overview = await screen.findByLabelText("板块涨跌概览");
+    expect(overview.querySelector(".us-industry-overview-up strong")?.textContent).toBe("待核");
+    expect(overview.querySelector(".us-industry-overview-down strong")?.textContent).toBe("待核");
+    expect(screen.queryByLabelText("涨幅前三")).toBeNull();
+  });
+
   it("accepts a same-date close", async () => {
     const date = "20260808";
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
