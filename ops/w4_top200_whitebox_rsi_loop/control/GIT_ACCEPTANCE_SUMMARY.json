@@ -1,0 +1,50 @@
+{
+  "task": "V4-W4-TOP200-WHITEBOX-RSI-LOOP-01",
+  "status": "RESEARCH_RESULT_COMPLETE",
+  "result_time": "2026-12-08T02:47:44.594014+08:00",
+  "git_parent_commit": "40b1f0a21fcd75d0206146e7e1b0834ddd767579",
+  "source_tree": "ops/w4_top200_whitebox_rsi_loop",
+  "runtime": {
+    "role": "CODEX_MAC",
+    "platform": "macOS arm64",
+    "python": "PANEL_PYTHON",
+    "cpu_threads_budget": 4,
+    "is_wall_seconds": 46.27,
+    "oos_source_wall_seconds": 45.98,
+    "oos_single_pass_wall_seconds": 65.58,
+    "oos_peak_rss_bytes": 11377819648
+  },
+  "frozen_lock_sha256": "1da6a7ed443fd26c963c19621af4f2fd33d87ed2e98239639fe25c7920e80181",
+  "frozen_research_sources_sha256": {
+    "run_loop.py": "473cbe1d8a90082e1a18a0648b3057a3c80d6537219a1d954cc62b13339c0927",
+    "test_loop.py": "ca539bb694d16a3adc3ad43ee2571eb2ac499048749d23353344054f9ec61951",
+    "whitebox_account.py": "7e35e6fcb0deb66557638b4d83230c93ade8f06c02b12b0fb297f37bea112c7e",
+    "whitebox_data.py": "2e8e54cba31c8d2e5da78889a9989eaed87ec0302b57b0eb7706c36fbc37625b",
+    "whitebox_features.py": "dcd84004e8c522d29735c2cc848c1333ada5d1febfab087779bfaa41261bfe58",
+    "whitebox_rounds.py": "b4de49e09280e27d36b2d3da4e0ecd7da734994575177ba22297b55589ab28a8",
+    "whitebox_rules.py": "2c91e776d1e82586b2abec154020c7d9bb4d39bc770d3704f95f06469b1ad90f"
+  },
+  "is_2022_plus_rows_footer_read_bytes": 0,
+  "strict_smoke_denominator_rate": 0.9683315084645835,
+  "unit_tests": {
+    "passed": 11,
+    "total": 11,
+    "subtests": 4
+  },
+  "full_is_rerun_numeric_csv_parity": true,
+  "round3_mutation": "MA3_VOL_OVER_MA20_VOL <= 0.75 (from 0.90)",
+  "primary_B_horizon": "H20",
+  "oos_completed_attempts": 1,
+  "oos_verdicts": {
+    "A": "STOP_LOSS_TOMBSTONE",
+    "B": "STOP_LOSS_TOMBSTONE",
+    "C": "STOP_LOSS_TOMBSTONE"
+  },
+  "owner_scope": "OWNER_AUTHORIZED_PROXY_RESEARCH",
+  "pit_certified": false,
+  "blackbox_fits": 0,
+  "service_access": 0,
+  "production_allowed": false,
+  "buy_gate_updated": false,
+  "orders_sent": false
+}
