@@ -16,12 +16,17 @@ import sys
 
 from v4_core.config import V4Config
 from v4_core.read_models.same_source_replay import SameSourceReplay
+from v4_core.read_models.scheduler_registration import SchedulerRegistration
 from v4_core.read_models.workbench_owner_evidence import WorkbenchOwnerEvidence
 
 
 _SOURCE_FILES = {
     "r16_v4_core/v4_core/api/app.py",
     "r16_v4_core/launch/serve_act032_read_only.py",
+}
+_SCHEDULER_SOURCE_FILES = {
+    "r16_v4_core/v4_core/api/routes_review.py",
+    "r16_v4_core/v4_core/read_models/scheduler_registration.py",
 }
 _NETWORK_GUARD_INSTALLED = False
 _WORKER_MANIFEST = "V4_ACT032_WORKER_MANIFEST"
@@ -119,9 +124,11 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
     if actual_commit != commit:
         raise ValueError("ACT032_RUNNING_SOURCE_COMMIT_MISMATCH")
     source_files = manifest.get("source_files")
-    if not isinstance(source_files, dict) or set(source_files) != _SOURCE_FILES:
+    inputs = manifest["inputs"]
+    expected_files = _SOURCE_FILES | _SCHEDULER_SOURCE_FILES if "scheduler_registration" in inputs else _SOURCE_FILES
+    if not isinstance(source_files, dict) or set(source_files) != expected_files:
         raise ValueError("ACT032_SOURCE_FILE_MAP_INVALID")
-    for relative in _SOURCE_FILES:
+    for relative in expected_files:
         source_path = source_root / relative
         if source_path.resolve(strict=True) != source_path or _sha256(source_path) != source_files[relative]:
             raise ValueError("ACT032_SOURCE_FILE_SHA_MISMATCH")
@@ -130,7 +137,6 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
     if target != {"host": "127.0.0.1", "port": 18874, "read_only": True}:
         raise ValueError("ACT032_TARGET_MUST_BE_EXPLICIT_READ_ONLY_18874")
     frontend_root, identity = _verified_frontend(manifest)
-    inputs = manifest["inputs"]
     owner_path = Path(inputs["owner_root"])
     audit_input = Path(inputs["audit_path"])
     owner_root = owner_path.resolve(strict=True)
@@ -167,7 +173,10 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
         raise ValueError("ACT032_CONFIG_HOST_MUST_BE_LOOPBACK")
     workbench_owner = (WorkbenchOwnerEvidence(inputs["workbench_owner_evidence"], private_root)
                        if "workbench_owner_evidence" in inputs else None)
-    return config, commit, release_sha, publication_root, frontend_root, identity, replay, workbench_owner
+    scheduler_registration = (
+        SchedulerRegistration(inputs["scheduler_registration"]) if "scheduler_registration" in inputs else None
+    )
+    return config, commit, release_sha, publication_root, frontend_root, identity, replay, workbench_owner, scheduler_registration
 
 
 def build_app(manifest_path: Path, expected_sha: str | None = None):
@@ -175,9 +184,8 @@ def build_app(manifest_path: Path, expected_sha: str | None = None):
     from v4_core.api.app import create_app
     from v4_core.publication_index import PublicationIndex
 
-    config, commit, release_sha, publication_root, frontend_root, identity, replay, workbench_owner = _verified_release(
-        manifest_path, expected_sha
-    )
+    (config, commit, release_sha, publication_root, frontend_root, identity, replay,
+     workbench_owner, scheduler_registration) = _verified_release(manifest_path, expected_sha)
     publication_index = PublicationIndex(publication_root, publication_root.parent / "logs")
     runtime = {
         "status": "MANIFEST_EXECUTION_FILES_VERIFIED",
@@ -203,6 +211,7 @@ def build_app(manifest_path: Path, expected_sha: str | None = None):
         publication_index=publication_index,
         default_ui_compat=True,
         runtime_identity=runtime,
+        scheduler_registration=scheduler_registration,
         same_source_replay=replay,
         read_only_replay=True,
         workbench_owner_evidence=workbench_owner,

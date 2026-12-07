@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 
+from v4_core.read_models.scheduler_registration import SchedulerRegistration
 from v4_core.api.manager_saved import SAVED_SHA, select_archived_manager, select_current_owner_manager
 from v4_core.api.workflows import latest_materialized_day, manager_envelope, publication_day, stock_symbol, workflow_reads
 from v4_core.runner.a_share_intraday_quote_fallback import read_a_stage_fallback_selection, read_intraday_quote_fallback_receipt
@@ -158,6 +159,9 @@ def _runtime_identity(request: Request) -> dict:
 
 def _scheduler_registration(request: Request) -> dict | None:
     facts = getattr(request.app.state, "scheduler_registration", None)
+    if isinstance(facts, SchedulerRegistration):
+        config = request.app.state.config
+        return facts.read() if (config.api_host, config.api_port) == ("127.0.0.1", 18874) else None
     if not facts or facts.get("status") != "VERIFIED":
         return None
     from v4_core.runner.cli import NATURAL_SCHEDULER_LABEL, NATIVE_WORKFLOW_WINDOWS
@@ -610,8 +614,16 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         if runtime_verified:
             message = f"18874 PID {identity['pid']} · 提交 {identity['candidate_commit_sha']} · 启动 {identity['started_at']}"
         if registrations is not None:
-            labels = "、".join(job["label"] for job in registrations["jobs"])
-            message += f" · {len(registrations['jobs'])} 项 launchd 注册，每项 {registrations['window_count']} 个窗口 · {labels}"
+            if registrations.get("verification_scope") == "LAUNCHD_REGISTRATION_AND_UNCHANGED_PROCESS":
+                labels = "、".join(
+                    f"{job['label']} PID {job['pid']} SHA {job.get('addon_manifest_sha256', job['release_manifest_sha256'])[:12]} "
+                    + (f"{job['window_count']} 个日历窗口" if job["schedule_mode"] == "LAUNCHD_CALENDAR" else "持续分钟调度")
+                    for job in registrations["jobs"]
+                )
+                message += f" · launchd 验签 {labels}"
+            else:
+                labels = "、".join(job["label"] for job in registrations["jobs"])
+                message += f" · {len(registrations['jobs'])} 项 launchd 注册，每项 {registrations['window_count']} 个窗口 · {labels}"
         def read_close_product(day, kind, slot):
             try:
                 return publications.read_pinned(bound, day, kind, slot)

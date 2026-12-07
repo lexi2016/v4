@@ -14,6 +14,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from v4_core.read_models.scheduler_registration import SchedulerRegistration
 from v4_core.api.routes_research import build_research_router
 from v4_core.api.routes_review import build_review_router
 from v4_core.api.routes_sse import EventBus, build_sse_router
@@ -118,7 +119,7 @@ def create_app(
     sop_root: Path | None = None,
     default_ui_compat: bool = False,
     runtime_identity: dict | None = None,
-    scheduler_registration: dict | None = None,
+    scheduler_registration: SchedulerRegistration | dict | None = None,
     same_source_replay: SameSourceReplay | None = None,
     read_only_replay: bool = False,
     workbench_owner_evidence: WorkbenchOwnerEvidence | None = None,
