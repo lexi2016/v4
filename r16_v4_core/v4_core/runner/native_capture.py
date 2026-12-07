@@ -995,6 +995,134 @@ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
         return {**base, "status": "CANNOT_CONFIRM", "reason": bounded_error_reason(exc)}
 
 
+def prepare_a_share_non_futu_stage_fallback(
+    cfg,
+    start: datetime,
+    role: str,
+    *,
+    clock=_now,
+    quote_fetcher=None,
+) -> dict:
+    """Stage a read-only A-share non-Futu intraday quote observation from public HTTP fallback."""
+    from v4_core.publications import NativePublications
+    from v4_core.runner.a_share_intraday_quote_fallback import fetch_a_share_intraday_quotes
+
+    day = start.date().isoformat()
+    base = {
+        "role": role,
+        "collector_invoked": False,
+        "capture_performed": False,
+        "new_capture_verified": False,
+        "acquisition_mode": "PUBLIC_READONLY_A_SHARE_FALLBACK",
+        "history_requests": 0,
+        "futu_history_calls": 0,
+        **SAFE,
+    }
+    try:
+        require_capture_config(cfg, day, roles=frozenset({role}))
+        publications = NativePublications(cfg.data_dir, cfg.logs_dir)
+        snapshot = publications.manifests.active()
+        pool = publications.read_pinned(snapshot, day, "pool", "d1") if snapshot else None
+        if not pool or aware_timestamp(pool["observed_at"]) > start:
+            raise ValueError("A_SHARE_FALLBACK_D1_POOL_UNAVAILABLE")
+        a_scope: dict[str, dict] = {}
+        for group in (pool.get("payload", {}).get("pools") or {}).values():
+            if group.get("market") != "A":
+                continue
+            for item in group.get("rows", ()):
+                code = item.get("symbol")
+                if code and item.get("stage_selection_eligible") is not False and item.get("source_merge_role") != "SOURCE_ONLY":
+                    a_scope.setdefault(code, item)
+        if not a_scope:
+            raise ValueError("A_SHARE_FALLBACK_NO_ELIGIBLE_CANDIDATES")
+        base["collector_invoked"] = True
+        fetched = fetch_a_share_intraday_quotes(list(a_scope.keys())[:STAGE_SNAPSHOT_A_LIMIT], day=day, fetcher=quote_fetcher)
+        base["capture_performed"] = True
+        if not fetched.get("rows"):
+            return {**base, "status": "CANNOT_CONFIRM", "reason": "A_SHARE_FALLBACK_NO_QUOTES"}
+        observed = timestamp(clock().isoformat(), day)
+        source_at = max((row["available_at"] for row in fetched["rows"]), key=aware_timestamp)
+        candidate_rows = [
+            {
+                "symbol": row["symbol"],
+                "market": "A",
+                "trade_date": day,
+                "name": a_scope[row["symbol"]].get("name") or row.get("name"),
+                "price": row["last_price"],
+                "open": row["open"],
+                "high": row["high"],
+                "low": row["low"],
+                "pre_close": row["pre_close"],
+                "change_pct": row["change_pct"],
+                "volume": row["volume"],
+                "amount": row["amount"],
+                "available_at": row["available_at"],
+                "quote_provider": row["provider"],
+                "price_mode": row["price_mode"],
+                "recommendation_status": "WATCH_ONLY",
+                **SAFE,
+            }
+            for row in fetched["rows"]
+            if row["symbol"] in a_scope
+        ]
+        gaps = ["PUBLIC_READONLY_A_SHARE_FALLBACK_NO_ORDERBOOK_PROOF"]
+        if len(candidate_rows) != len(a_scope):
+            gaps.append(f"A_SHARE_FALLBACK_COVERAGE:{len(candidate_rows)}/{len(a_scope)}")
+        markets = {"A": {"status": "PARTIAL", "candidate_rows": candidate_rows, "gaps": gaps, "cutoff_at": source_at, **SAFE}}
+        member = {
+            "role": role,
+            "trade_date": day,
+            "capture_mode": REAL_CAPTURE,
+            "markets": markets,
+            "observed_at": observed.isoformat(),
+            "source_timestamp": source_at,
+            "upstream_evidence": {
+                "acquisition_mode": base["acquisition_mode"],
+                "providers_used": fetched["providers_used"],
+                "requested_count": fetched["requested_count"],
+                "fetched_count": fetched["fetched_count"],
+                "d1_publication_id": pool["publication_id"],
+                "d1_composite_id": snapshot.publication_id,
+                "history_requests": 0,
+                "futu_history_calls": 0,
+            },
+            **SAFE,
+        }
+        validate_capture_member(member, day, role, observed)
+        raw = json_bytes(member)
+        source_sha = sha256(raw).hexdigest()
+        index_raw = json_bytes(
+            {
+                "schema": STAGING_SCHEMA,
+                "trade_date": day,
+                "capture_mode": REAL_CAPTURE,
+                "capture_owner": "v4_core.a_share_intraday_quote_fallback",
+                "sources": {role: {"path": f"{source_sha}.json", "sha256": source_sha}},
+                **SAFE,
+            }
+        )
+        pin = sha256(index_raw).hexdigest()
+        staged = cfg.data_dir / "native_inputs" / day / "staged"
+        with writer_lease(staged, cfg.logs_dir, f"native-a-fallback-{day}-{role.split('/')[1]}"):
+            for digest, content in ((source_sha, raw), (pin, index_raw)):
+                target = staged / f"{digest}.json"
+                if target.exists():
+                    _read_local(staged, target.name, digest)
+                else:
+                    publish_bytes(target, content)
+        return {
+            **base,
+            "status": "STAGED",
+            "new_capture_verified": True,
+            "stage_manifest_sha256": pin,
+            "source_sha256": source_sha,
+            "providers_used": fetched["providers_used"],
+            "fetched_count": len(candidate_rows),
+        }
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, WriterBusy) as exc:
+        return {**base, "status": "CANNOT_CONFIRM", "reason": bounded_error_reason(exc)}
+
+
 def _quote_coverage(universe_count: int, times: list[datetime | None], supplements: int = 0,
                     supplemented_early: int = 0) -> dict:
     older_updates = sum(point is not None and point.time() < CLOSING_SESSION_START for point in times)

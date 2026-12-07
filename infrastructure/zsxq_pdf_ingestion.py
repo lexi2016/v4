@@ -175,12 +175,82 @@ def pdf_hourly_source_admissible(status: Mapping[str, Any]) -> bool:
     return status.get("status") in ("READY", "READY_EMPTY")
 
 
+def _load_staged_attestation(
+    staged_manifest_path: Path,
+    *,
+    trade_date: str,
+    slot: str,
+    source_run_id: str,
+) -> dict[str, str]:
+    """Verify staged native capture manifest and extract attested owner hashes."""
+    manifest_file = Path(staged_manifest_path)
+    if not manifest_file.is_file() or manifest_file.is_symlink():
+        raise ZsxqPdfError("SOURCE_STAGED_MANIFEST_UNAVAILABLE")
+    try:
+        manifest_raw = manifest_file.read_bytes()
+        manifest = json.loads(manifest_raw.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ZsxqPdfError("SOURCE_STAGED_MANIFEST_UNREADABLE") from error
+    iso_day = f"{trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:8]}"
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("schema") != "v4.native_capture_staging.v1"
+        or manifest.get("capture_mode") != "REAL_OBSERVATION"
+        or manifest.get("trade_date") != iso_day
+        or manifest.get("production_allowed") is not False
+        or manifest.get("buy_gate_updated") is not False
+        or manifest.get("orders_sent") is not False
+    ):
+        raise ZsxqPdfError("SOURCE_STAGED_MANIFEST_INVALID")
+    sources = manifest.get("sources")
+    if not isinstance(sources, dict) or not sources:
+        raise ZsxqPdfError("SOURCE_STAGED_MANIFEST_INVALID")
+    research_entries = [v for k, v in sources.items() if isinstance(k, str) and k.startswith("research/") and isinstance(v, dict)]
+    if len(research_entries) != 1:
+        raise ZsxqPdfError("SOURCE_STAGED_MANIFEST_INVALID")
+    entry = research_entries[0]
+    payload_rel = str(entry.get("path") or "")
+    payload_sha = str(entry.get("sha256") or "")
+    if not payload_rel or "/" in payload_rel or "\\" in payload_rel:
+        raise ZsxqPdfError("SOURCE_STAGED_PAYLOAD_PATH_INVALID")
+    payload_file = manifest_file.parent / payload_rel
+    if not payload_file.is_file() or payload_file.is_symlink():
+        raise ZsxqPdfError("SOURCE_STAGED_PAYLOAD_UNAVAILABLE")
+    payload_raw = payload_file.read_bytes()
+    if _sha256(payload_raw) != payload_sha:
+        raise ZsxqPdfError("SOURCE_STAGED_PAYLOAD_HASH_MISMATCH")
+    try:
+        payload = json.loads(payload_raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise ZsxqPdfError("SOURCE_STAGED_PAYLOAD_UNREADABLE") from error
+    upstream = payload.get("upstream_evidence") if isinstance(payload, dict) else None
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(upstream, dict)
+        or payload.get("RESEARCH_ONLY") is not True
+        or payload.get("production_allowed") is not False
+        or payload.get("buy_gate_updated") is not False
+        or payload.get("orders_sent") is not False
+        or str(upstream.get("owner_slot") or "") != slot
+        or str(upstream.get("run_id") or "") != source_run_id
+    ):
+        raise ZsxqPdfError("SOURCE_STAGED_ATTESTATION_MISMATCH")
+    return {
+        "stage_manifest_sha256": _sha256(manifest_raw),
+        "payload_sha256": payload_sha,
+        "owner_status_sha256": str(upstream.get("owner_status_sha256") or ""),
+        "owner_fetch_result_sha256": str(upstream.get("owner_fetch_result_sha256") or ""),
+        "owner_topics_sha256": str(upstream.get("owner_topics_sha256") or ""),
+    }
+
+
 def _source_binding(
     store: NativeDataStore,
     *,
     trade_date: str,
     slot: str,
     source_run_id: str,
+    staged_manifest_path: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, str]]:
     _date(trade_date)
     _safe_run_id(source_run_id)
@@ -224,7 +294,20 @@ def _source_binding(
     summary, summary_hash = read_source_bytes(summary_relative)
     bounded = _pdf_source_bounded(status)
     if bounded and "recent_topics_sha256" not in status:
-        raise ZsxqPdfError("SOURCE_RECENT_TOPICS_HASH_REQUIRED")
+        if staged_manifest_path is None:
+            raise ZsxqPdfError("SOURCE_RECENT_TOPICS_HASH_REQUIRED")
+        attested = _load_staged_attestation(
+            staged_manifest_path,
+            trade_date=trade_date,
+            slot=slot,
+            source_run_id=source_run_id,
+        )
+        if (
+            attested["owner_status_sha256"] != status_hash
+            or attested["owner_fetch_result_sha256"] != fetch_hash
+            or attested["owner_topics_sha256"] != recent_hash
+        ):
+            raise ZsxqPdfError("SOURCE_STAGED_ATTESTATION_MISMATCH")
     if "recent_topics_sha256" in status and status["recent_topics_sha256"] != recent_hash:
         raise ZsxqPdfError("SOURCE_RECENT_TOPICS_HASH_MISMATCH")
     if fetch_result.get("success") is not True or recent.get("success") is not True:
@@ -856,11 +939,13 @@ def _source_row_for_document(
     if source_entry.get("trade_date") != trade_date or source_entry.get("source_run_id") != source_run_id:
         raise ZsxqPdfError("SOURCE_RUN_IDENTITY_MISMATCH")
 
+    staged_manifest = source_entry.get("staged_manifest_path")
     status, fetch_result, recent, _summary, input_hashes = _source_binding(
         store,
         trade_date=trade_date,
         slot=slot,
         source_run_id=source_run_id,
+        staged_manifest_path=Path(staged_manifest) if staged_manifest else None,
     )
     if dict(source_entry.get("input_sha256") or {}) != input_hashes:
         raise ZsxqPdfError("SOURCE_INPUT_SHA256_MISMATCH")
@@ -899,11 +984,13 @@ def _verified_source_enumeration(
         or source_entry.get("enumeration_scope") != "topics_brief.files_all_topics_including_noise"
     ):
         raise ZsxqPdfError("PDF_SOURCE_ENUMERATION_MISSING")
+    staged_manifest = source_entry.get("staged_manifest_path")
     status, _fetch_result, recent, _summary, input_hashes = _source_binding(
         store,
         trade_date=trade_date,
         slot=slot,
         source_run_id=source_run_id,
+        staged_manifest_path=Path(staged_manifest) if staged_manifest else None,
     )
     if dict(source_entry.get("input_sha256") or {}) != input_hashes:
         raise ZsxqPdfError("SOURCE_INPUT_SHA256_MISMATCH")
@@ -1737,6 +1824,8 @@ def process_pdf_batch(
     now: Callable[[], datetime] = _now,
     max_pages_per_document: int = MAX_PDF_PAGES_PER_BATCH,
     enqueue_only: bool = False,
+    queue_data_root: Path | None = None,
+    staged_manifest_path: Path | None = None,
     _recovery_authorization_id: str | None = None,
     _recovery_continuation: bool = False,
     _reserved_upstream_request_id: str | None = None,
@@ -1773,11 +1862,20 @@ def process_pdf_batch(
     if not root.is_dir() or root.is_symlink():
         raise ZsxqPdfError("DATA_ROOT_INVALID")
     store = NativeDataStore(root)
+    if queue_data_root is not None:
+        q_root = Path(queue_data_root).expanduser()
+        if q_root.is_symlink():
+            raise ZsxqPdfError("QUEUE_DATA_ROOT_INVALID")
+        (q_root / "external_sources" / "zsxq_hourly").mkdir(parents=True, exist_ok=True)
+        queue_store = NativeDataStore(q_root)
+    else:
+        queue_store = store
     status, fetch_result, recent, summary, input_hashes = _source_binding(
         store,
         trade_date=trade_date,
         slot=slot,
         source_run_id=source_run_id,
+        staged_manifest_path=staged_manifest_path,
     )
     source_coverage = "BOUNDED_PARTIAL" if _pdf_source_bounded(status) else "SOURCE_WINDOW_COMPLETE"
     try:
@@ -1793,15 +1891,15 @@ def process_pdf_batch(
             ).encode("utf-8")
         )
         lock_budget_seconds = time_budget_seconds
-        with _store_io(store).kernel_lock(
+        with _store_io(queue_store).kernel_lock(
             LOCK_RELATIVE,
             timeout=lock_budget_seconds,
             poll=min(0.05, lock_budget_seconds),
         ):
-            index = _read_index(store)
+            index = _read_index(queue_store)
             if _recovery_authorization_id is not None:
                 _require_active_recovery_claim(
-                    store,
+                    queue_store,
                     index,
                     document_key=str(document_key),
                     authorization_id=_recovery_authorization_id,
@@ -1823,8 +1921,9 @@ def process_pdf_batch(
                 "enumeration_error": error.code,
                 "fetch_count": fetch_result.get("count"),
                 "source_fetched_at": status.get("fetched_at"),
+                **({"staged_manifest_path": str(Path(staged_manifest_path))} if staged_manifest_path is not None else {}),
             }
-            _write_json(store, STATE_RELATIVE, index)
+            _write_json(queue_store, STATE_RELATIVE, index)
         return {
             "status": "CANNOT_CONFIRM",
             "trade_date": trade_date,
@@ -1931,15 +2030,15 @@ def process_pdf_batch(
         lock_budget_seconds = time_budget_seconds - (time.monotonic() - batch_start_monotonic)
         if lock_budget_seconds <= 0:
             raise ZsxqPdfError("PDF_TIME_BUDGET_EXHAUSTED")
-        with _store_io(store).kernel_lock(
+        with _store_io(queue_store).kernel_lock(
             LOCK_RELATIVE,
             timeout=lock_budget_seconds,
             poll=min(0.05, lock_budget_seconds),
         ):
-            index = _read_index(store)
+            index = _read_index(queue_store)
             if _recovery_authorization_id is not None:
                 _require_active_recovery_claim(
-                    store,
+                    queue_store,
                     index,
                     document_key=str(document_key),
                     authorization_id=_recovery_authorization_id,
@@ -1965,6 +2064,7 @@ def process_pdf_batch(
                 "processing_run_id": (
                     processing_run_id if engine_identity is not None else (prior_source or {}).get("processing_run_id")
                 ),
+                **({"staged_manifest_path": str(Path(staged_manifest_path))} if staged_manifest_path is not None else {}),
             }
             for source in documents:
                 source["source_fetched_at"] = status.get("fetched_at")
@@ -1995,7 +2095,7 @@ def process_pdf_batch(
                         "created_at": _iso(now()),
                     },
                 )
-            _write_json(store, STATE_RELATIVE, index)
+            _write_json(queue_store, STATE_RELATIVE, index)
 
             chosen = []
             if _recovery_authorization_id is not None:
@@ -2071,7 +2171,7 @@ def process_pdf_batch(
                                 "checked_at": _iso(now()),
                             }
                             engine_run["updated_at"] = _iso(now())
-                            _write_json(store, STATE_RELATIVE, index)
+                            _write_json(queue_store, STATE_RELATIVE, index)
                         else:
                             raw, pdf_sha, observed_pages, pdf_path = verified
                             engine_run.update(
@@ -2098,7 +2198,7 @@ def process_pdf_batch(
                                 },
                                 updated_at=_iso(now()),
                             )
-                            _write_json(store, STATE_RELATIVE, index)
+                            _write_json(queue_store, STATE_RELATIVE, index)
                             chosen = [selected]
             else:
                 chosen = []
@@ -2124,10 +2224,10 @@ def process_pdf_batch(
                 cache = index["ocr_cache"]
 
                 def persist_current() -> None:
-                    _write_json(store, STATE_RELATIVE, index)
+                    _write_json(queue_store, STATE_RELATIVE, index)
 
                 outcome = _process_one(
-                    store=store,
+                    store=queue_store,
                     source=source,
                     document_row=document_row,
                     source_sha256=source_signature,
@@ -2157,10 +2257,10 @@ def process_pdf_batch(
                     "trade_date": trade_date,
                     "slot": slot,
                     "source_run_id": source_run_id,
-                    "data_root": str(store.root.resolve()),
+                    "data_root": str(queue_store.root.resolve()),
                     "source_status_path": str(_safe_artifact_path(store.root, f"research_module/runtime_outputs/zsxq_hourly/{trade_date}/{slot}/v35_zsxq_hourly_status_{trade_date}_{slot}.json")),
                     "source_run_path": str(_safe_artifact_path(store.root, f"external_sources/zsxq_hourly/{source_run_id}")),
-                    "processing_run_path": str(_safe_artifact_path(store.root, processing_root)),
+                    "processing_run_path": str(_safe_artifact_path(queue_store.root, processing_root)),
                     "source_signature": source_signature,
                     "input_sha256": input_hashes,
                     "enumeration_scope": "topics_brief.files_all_topics_including_noise",
@@ -2199,7 +2299,7 @@ def process_pdf_batch(
                     "diagnostic_redaction_note": "One transient diagnostic output contained an unrelated group metadata URL; no API response, signed file URL, or credential field was persisted.",
                     **SAFETY,
                 }
-                _write_json(store, f"{processing_root}/processing_receipt.json", batch_receipt)
+                _write_json(queue_store, f"{processing_root}/processing_receipt.json", batch_receipt)
             def queue_counts() -> tuple[int, int, int, int]:
                 runs = [
                     latest[1]
@@ -2231,10 +2331,10 @@ def process_pdf_batch(
                     "trade_date": trade_date,
                     "slot": slot,
                     "source_run_id": source_run_id,
-                    "data_root": str(store.root.resolve()),
+                    "data_root": str(queue_store.root.resolve()),
                     "source_status_path": str(_safe_artifact_path(store.root, f"research_module/runtime_outputs/zsxq_hourly/{trade_date}/{slot}/v35_zsxq_hourly_status_{trade_date}_{slot}.json")),
                     "source_run_path": str(_safe_artifact_path(store.root, f"external_sources/zsxq_hourly/{source_run_id}")),
-                    "processing_run_path": str(_safe_artifact_path(store.root, processing_root)),
+                    "processing_run_path": str(_safe_artifact_path(queue_store.root, processing_root)),
                     "source_signature": source_signature,
                     "input_sha256": input_hashes,
                     "enumeration_scope": "topics_brief.files_all_topics_including_noise",
@@ -2292,7 +2392,7 @@ def process_pdf_batch(
             )
             if source_coverage == "BOUNDED_PARTIAL":
                 batch_receipt["cannot_confirm"] = [BOUNDED_PAGINATION_REASON]
-            _write_json(store, f"{processing_root}/processing_receipt.json", batch_receipt)
+            _write_json(queue_store, f"{processing_root}/processing_receipt.json", batch_receipt)
         return {
             "status": result_status,
             "processing_run_id": processing_run_id,

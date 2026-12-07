@@ -20,6 +20,7 @@ from v4_core.contracts.workflows import SAFE, STAGE_CLOCKS, shanghai_request_dat
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.publication_index import SLICE_STAGE
 from v4_core.read_models.live_owner_view import LiveOwnerView
+from v4_core.runner.a_share_intraday_quote_fallback import read_intraday_quote_fallback_receipt
 from v4_core.runner.cache_lanes import STAGE7_ID, read_stage7
 from v4_core.runner.evidence import EvidenceError
 from v4_core.runner.schedule import MAIN_STAGES
@@ -888,5 +889,24 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
                 "generated_at": None, "cutoff_at": None,
                 "core": [], "conditional": [], "KEEP": [], "ADD": [], "REMOVE": [], "qualification_refs": [],
                 "safety": {"RESEARCH_ONLY": True, "WATCH_ONLY": True, **SAFE}}
+
+    @router.get("/workbench/intraday-quote-fallback")
+    def get_intraday_quote_fallback(date: str | None = Query(default=None)):
+        day = request_day(date) if date is not None else shanghai_request_date(publication_index.clock()).isoformat() if publication_index is not None else shanghai_request_date().isoformat()
+        native_data = getattr(getattr(publication_index, "native", None), "data", None)
+        if native and native_data is not None:
+            receipt = read_intraday_quote_fallback_receipt(native_data, day)
+            if receipt is not None:
+                return receipt
+        return {
+            "schema_version": "v4.a_share_intraday_quote_fallback.v1",
+            "trade_date": day,
+            "status": "CANNOT_CONFIRM",
+            "fetched_count": 0,
+            "futu_history_calls": 0,
+            "cannot_confirm": ["A_SHARE_INTRADAY_FALLBACK_RECEIPT_UNAVAILABLE"],
+            "RESEARCH_ONLY": True,
+            **SAFE,
+        }
 
     return router

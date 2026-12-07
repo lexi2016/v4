@@ -32,6 +32,7 @@ from v4_core.decoupled.wechat_archive import ArchiveError
 from v4_core.strategies.manager_us.common import membership
 from v4_core.read_models.live_owner_view import LiveOwnerView
 from v4_core.read_models.research_projections import CARD_LIMIT, machine_cards_v1, string_list, unavailable_stock_clues_v1
+from v4_core.runner.pdf_partial_enqueue import read_pdf_partial_enqueue_summary
 from v4_core.runner.state import json_bytes
 from v4_core.storage.db import V4Store, normalize_compact_date, normalize_iso_date, normalize_symbol
 
@@ -342,6 +343,11 @@ def build_research_router(
             payload = owner_view.research(reads, payload, endpoint_mode, inputs=owner_inputs)
         if same_source_replay is not None and endpoint_mode == "LATEST":
             payload = {**payload, "selected_date": reads.compact, "source_date": payload["research_date"]}
+        native_data = getattr(getattr(publication_index, "native", None), "data", None)
+        if native and native_data is not None:
+            pdf_summary = read_pdf_partial_enqueue_summary(native_data, reads.day)
+            if pdf_summary is not None:
+                payload = {**payload, "pdf_partial_enqueue": pdf_summary}
         try:
             response = JSONResponse(payload)
         except TypeError:
@@ -371,6 +377,24 @@ def build_research_router(
             value = {**value, "query": {**value["query"], "date": date}}
         return JSONResponse({**value, "publication_id": snapshot.publication_id,
                             "archive_scope": "BOUND_ORIGINAL_RECORDS"}, headers=_WECHAT_HEADERS)
+
+    @router.get("/research/pdf-queue")
+    def get_research_pdf_queue(date: str | None = Query(default=None)):
+        day = request_day(date) if date is not None else shanghai_request_date(publication_index.clock()).isoformat() if publication_index is not None else shanghai_request_date().isoformat()
+        native_data = getattr(getattr(publication_index, "native", None), "data", None)
+        if native and native_data is not None:
+            summary = read_pdf_partial_enqueue_summary(native_data, day)
+            if summary is not None:
+                return summary
+        return {
+            "schema_version": "v4.pdf_partial_enqueue_receipt.v1",
+            "trade_date": day,
+            "status": "CANNOT_CONFIRM",
+            "total_unique_enqueued_documents": 0,
+            "cannot_confirm": ["PDF_PARTIAL_ENQUEUE_RECEIPT_UNAVAILABLE"],
+            "RESEARCH_ONLY": True,
+            **_NO_SIDE_EFFECTS,
+        }
 
     # --- Baimao observations (2) ---
 
