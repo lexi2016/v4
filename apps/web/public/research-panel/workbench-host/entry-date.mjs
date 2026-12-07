@@ -25,6 +25,11 @@ export const catalogEntryKey=entry=>entry.source_date+(entry.revision?'|'+entry.
 export function preferredCatalogEntry(entries){
  return entries.filter(entry=>entry.revision).sort((a,b)=>b.source_date.localeCompare(a.source_date)||Number(b.ruleset_id==='ZGE_SKILL_DAILY_CANDIDATES_R2')-Number(a.ruleset_id==='ZGE_SKILL_DAILY_CANDIDATES_R2'))[0]??null;
 }
+const isSha256=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
+function isLaterObservation(value,sourceDate){
+ try{return typeof value==='string'&&parsedDate(value)===value&&value>sourceDate;}
+ catch{return false;}
+}
 export function resolveCatalogRequest(intent,entries,now=new Date(),sessionCalendar=null){
  if(intent.mode==='current')intent={mode:'current',observation_date:shanghaiToday(now)};
  const missing=status=>({entry:null,status,intent});
@@ -40,19 +45,26 @@ export function resolveCatalogRequest(intent,entries,now=new Date(),sessionCalen
   if(exactSource.length)return bound(preferredCatalogEntry(exactSource));
  }
  const observation=intent.observation_date??intent.legacy_date,matches=entries.filter(entry=>entry.observation_date===observation&&entry.revision);
- if(new Set(matches.map(entry=>entry.source_date)).size>1)return missing('AMBIGUOUS_OBSERVATION_DATE');
- // A missing product does not prove a closure. Weekdays require same-date calendar evidence.
- if(intent.mode==='current'&&!matches.length){
+ if(intent.mode==='current'){
   const weekday=new Date(observation+'T00:00:00Z').getUTCDay();
   const weekend=weekday===0||weekday===6;
-  const calendarMatches=sessionCalendar?.date===observation&&/^[a-f0-9]{64}$/.test(sessionCalendar.calendar_sha256??'');
+  const calendarMatches=sessionCalendar?.date===observation&&isSha256(sessionCalendar.calendar_sha256);
   const holiday=calendarMatches&&sessionCalendar.status==='CLOSED';
   const knownOpen=calendarMatches&&sessionCalendar.status==='OPEN';
-  if(!knownOpen&&(weekend||holiday)){
+  if(knownOpen&&!weekend){
+   // The native catalog only admits this source after the same-day close.
+   const sameDayClose=preferredCatalogEntry(entries.filter(entry=>entry.source_date===observation&&
+    isLaterObservation(entry.observation_date,observation)&&entry.observation_date_basis==='PINNED_NATIVE_SESSION_INPUT'&&
+    isSha256(entry.revision)&&isSha256(entry.generation)));
+   if(sameDayClose)return bound(sameDayClose);
+  }
+  // A missing product does not prove a closure. Weekdays require same-date calendar evidence.
+  if(!matches.length&&!knownOpen&&(weekend||holiday)){
    const entry=preferredCatalogEntry(entries.filter(item=>item.source_date<=observation));
    if(entry)return {...bound(entry),fallback:weekend?'NONTRADING_WEEKEND':'NONTRADING_HOLIDAY'};
   }
  }
+ if(new Set(matches.map(entry=>entry.source_date)).size>1)return missing('AMBIGUOUS_OBSERVATION_DATE');
  return bound(preferredCatalogEntry(matches));
 }
 export function entryUrl(href,intent){

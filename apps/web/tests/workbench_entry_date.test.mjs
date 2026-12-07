@@ -7,6 +7,8 @@ const row = (source_date, observation_date, revision='a'.repeat(64)) => ({source
 const beforeSundayUtc = new Date('2026-12-05T16:01:00Z');
 const current = requestedEntry('?mode=current');
 const calendar = (date,status) => ({date,status,calendar_sha256:'b'.repeat(64)});
+const native = (source, observation) => ({...row(source,observation),
+  observation_date_basis:'PINNED_NATIVE_SESSION_INPUT', generation:'c'.repeat(64)});
 
 test('uses the last published source on a Shanghai weekend without reading a future source', () => {
   const last = row('2026-12-04','2026-12-07');
@@ -46,4 +48,42 @@ test('preserves exact source and observation and leaves ambiguous current observ
   ],beforeSundayUtc);
   assert.equal(ambiguous.entry,null);
   assert.equal(ambiguous.status,'AMBIGUOUS_OBSERVATION_DATE');
+});
+
+test('uses the authoritative same-day close for the default and current routes after publication', () => {
+  const now = new Date('2026-12-07T12:45:00Z');
+  const old = native('2026-12-04','2026-12-07');
+  const close = native('2026-12-07','2026-12-08');
+  const future = native('2026-12-08','2026-12-09');
+  const open = calendar('2026-12-07','OPEN');
+  const entries = [future,old,close];
+  for(const intent of [current,requestedEntry('')]){
+    const result = resolveCatalogRequest(intent,entries,now,open);
+    assert.equal(result.entry,close);
+    assert.deepEqual(result.intent,{mode:'current',observation_date:'2026-12-07'});
+  }
+  assert.equal(resolveCatalogRequest(current,[old],now,open).entry,old);
+  for(const query of ['?date=2026-12-04','?source_date=2026-12-04&observation_date=2026-12-07','?observation_date=2026-12-07']){
+    assert.equal(resolveCatalogRequest(requestedEntry(query),entries,now,open).entry,old);
+  }
+  assert.equal(resolveCatalogRequest(requestedEntry('?mode=latest'),entries,now,open).entry,future);
+});
+
+test('does not use a same-day close without full native and open-calendar evidence', () => {
+  const day = '2026-12-07';
+  const now = new Date('2026-12-07T12:45:00Z');
+  const old = native('2026-12-04',day);
+  const close = native(day,'2026-12-08');
+  const open = calendar(day,'OPEN');
+  for(const incomplete of [
+    {...close,observation_date_basis:'VERIFIED_OWNER_FORMULA_BINDING'},
+    {...close,revision:'bad'}, {...close,generation:null}, {...close,generation:[close.generation]},
+    {...close,observation_date:'2026-13-08'}, {...close,observation_date:'2026-12-06'},
+    {...close,source_date:'2026-12-08'},
+  ])assert.equal(resolveCatalogRequest(current,[old,incomplete],now,open).entry,old);
+  for(const evidence of [null,calendar('2026-12-04','OPEN'),calendar(day,'CLOSED'),{...open,calendar_sha256:'x'}]){
+    assert.equal(resolveCatalogRequest(current,[old,close],now,evidence).entry,old);
+  }
+  assert.equal(resolveCatalogRequest(current,[old,native('2026-12-06',day)],beforeSundayUtc,
+    calendar('2026-12-06','OPEN')).entry,null);
 });

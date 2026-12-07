@@ -227,7 +227,7 @@ const f10Cards=createFormulaF10Cards(document,async(url,signal)=>{
  const value=await loadJson(url,(target,options)=>fetch(target,{...options,signal}));
  return requireCompanion(value,bound);
 });
-const originalTitle=document.title,originalTexts=[['.brand small','原公式研究 · 原图优先'],['.sidebar-title .subtle','四组数值候选 · 风险待核另列'],['label[for="stockSort"]','股票栏排序（不改变四组数值候选 · 风险待核另列）'],['.evidence-intro','海外资料仅解释环境与风险，不改四组数值候选 · 风险待核另列、评分或资格。原式数值命中 ≠ 图审通过 ≠ 买点。'],['.scope-banner','数值命中 ≠ 图审通过 ≠ 监测激活 ≠ 买点确认。完整公式独审仍待完成；仅供研究，不下单。'],['.review-badge','原式待审 · 研究展示']];
+const originalTitle=document.title,originalTexts=[['.brand small','原公式研究 · 原图优先'],['.sidebar-title .subtle','四组数值候选 · 风险待核另列'],['label[for="stockSort"]','股票栏排序（不改变四组数值候选 · 风险待核另列）'],['.evidence-intro','海外资料仅解释环境与风险，不改四组数值候选 · 风险待核另列、评分或资格。原式数值命中 ≠ 图审通过 ≠ 买点。'],['.scope-banner','数值命中 ≠ 图审通过 ≠ 监测激活 ≠ 买点确认。完整公式独审仍待完成；仅供研究，不下单。']];
 function configureDayGroups(currentDay) {
  const formulaGroups=currentDay?.formula_groups;
  f10Cards.configure(Boolean(formulaGroups));
@@ -252,10 +252,17 @@ function configureDayGroups(currentDay) {
  if(formulaGroups&&/^d[25]_/.test($('stockSort').value))$('stockSort').value='name_asc';
  setRulePresentation(currentDay);
 }
-function setRulePresentation(day){const skill=day?.ruleset_id==='ZGE_SKILL_DAILY_CANDIDATES_R2',texts=['Z哥技能R2研究 · 原图优先','九组技能数值候选 · 待核和风险另列','股票栏排序（不改变技能数值分组）','海外资料仅作背景；技能R2数值命中与图审结论分别显示。','数值命中、图审结论和风险待核分别记录；仅供研究，不下单。','技能R2候选 · 研究展示'];const formulaTexts=['用户公式选股','192选股 · 回测选股','股票栏排序','海外资料用于研究背景。','本批展示两份公式的收盘命中。','两组收盘候选'];
+function setReviewBadge(currentDay){
+ const badge=document.querySelector('.review-badge');if(!badge)return;
+ badge.textContent=selected?.price_only?'仅看日K · 未入候选':!currentDay||currentDay.formula_groups?'两组收盘候选':
+  currentDay.ruleset_id==='ZGE_SKILL_DAILY_CANDIDATES_R2'?'技能R2候选 · 研究展示':'原式待审 · 研究展示';
+}
+function setRulePresentation(day){const skill=day?.ruleset_id==='ZGE_SKILL_DAILY_CANDIDATES_R2',texts=['Z哥技能R2研究 · 原图优先','九组技能数值候选 · 待核和风险另列','股票栏排序（不改变技能数值分组）','海外资料仅作背景；技能R2数值命中与图审结论分别显示。','数值命中、图审结论和风险待核分别记录；仅供研究，不下单。'];const formulaTexts=['用户公式选股','192选股 · 回测选股','股票栏排序','海外资料用于研究背景。','本批展示两份公式的收盘命中。'];
  const formula=!day||Boolean(day.formula_groups);
  document.title=formula?'跨市场观察工作台 · 用户公式选股':skill?'跨市场观察工作台 · Z哥技能R2':originalTitle;
- originalTexts.forEach(([selector,old],i)=>{const element=document.querySelector(selector);if(element)element.textContent=formula?formulaTexts[i]:skill?texts[i]:old})}
+ originalTexts.forEach(([selector,old],i)=>{const element=document.querySelector(selector);if(element)element.textContent=formula?formulaTexts[i]:skill?texts[i]:old});
+ setReviewBadge(day);
+}
 let day=null,chartSet=null,charts=new Map,names={},selected=null,group='all',page=0,loadToken=0,stockToken=0,filtered=[];const pageSize=40;
 let pendingView=null;
 let top200Rows=[],top200State='NOT_LOADED',top200Reason='本日 Top200 待读取';
@@ -459,6 +466,7 @@ function renderTop200List(selectFirst=false,preferredSymbol){
  if(preferredSymbol||selectFirst||!selected||!filtered.some(r=>r.symbol===selected.symbol))selectTop200Stock(filtered.find(row=>row.symbol===preferredSymbol)??pageRows[0]);
 }
 function renderList(selectFirst=false,requestedSelection=null){
+ setReviewBadge(day);
  if(!day)return;
  if(selectFirst||pendingView?.group!==group)pendingView=null;
  if(pendingView&&((group==='top200'&&top200State==='NOT_LOADED')||
@@ -508,13 +516,14 @@ function selectTop200Stock(r){
 function selectPriceOnlyCanary(symbol){
  const stock={symbol,price_only:true,group_states:{}},token=++stockToken;
  selected=stock;
+ setReviewBadge(day);
  clearInteractive();f10Cards.cancel();window.StockPanelHost.clearCompany();
  $('content').hidden=false;$('loadingState').textContent='';
  $('stockName').textContent='白云机场';$('stockCode').textContent=symbol;
  $('selectedGroup').textContent='同日收盘日K核验';
  $('dates').textContent=`源数据 ${day.source_date} · 观察日期 ${day.observation_date} · 非实时行情`;
  $('groupChips').replaceChildren();
- $('stateLabels').replaceChildren(node('p','此处只展示同日价格图表，名单与数量按已发布候选统计。'));
+ $('stateLabels').replaceChildren(node('p','此处只展示同日价格图表，该股票未计入候选名单。'));
  $('numericDetails').textContent='';$('classificationSummary').replaceChildren();
  $('companySummary').replaceChildren();$('companyMetrics').replaceChildren();$('companyEvidence').replaceChildren();
  $('kbSingleResearch').hidden=true;
