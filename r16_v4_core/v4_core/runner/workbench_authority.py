@@ -20,6 +20,7 @@ from v4_core.runner.workbench_original_chart import (
 MANAGED_SCHEMA = "v4.native_workbench_session_input.v2"
 AUTHORITY_SCHEMA = "v4.native_a_panel_workbench_export.v1"
 PREFIX_SCHEMA = "v4.native_a_panel_workbench_prefix.v1"
+STOCK_DETAIL_ROLE = "stock_detail_prefixes"
 ROSTER_SCHEMA = "V4_WORKBENCH_FORMULA_GROUP_OVERRIDE_V1"
 OFFICIAL_CLOSE_RANK_BASIS = "CLOSE_GAIN_DESC_SYMBOL_ASC"
 ASSETS = Path(__file__).resolve().with_name("authority_assets")
@@ -93,6 +94,21 @@ def read_authority_manifest(data_root, day, observation, value):
         raise ValueError("WORKBENCH_CURRENT_AUTHORITY_MEMBERS_INVALID")
     verify_managed_backfill_reference(data_root, day, manifest, refs)
     return manifest
+
+
+def stock_detail_members(day, source_refs, authority):
+    """Admit exact detail histories without changing the formula or rank rosters."""
+    ref = source_refs.get(STOCK_DETAIL_ROLE)
+    if ref is None:
+        return frozenset()
+    members = ref.get("members")
+    if (not isinstance(members, dict) or not 1 <= len(members) <= 32 or ref.get("source_date") != day
+            or ref.get("sha256") != _digest({"source_date": day, "members": members})
+            or any(not isinstance(symbol, str) or not _sha(pin)
+                   or authority["members"].get(symbol, {}).get("sha256") != pin
+                   for symbol, pin in members.items())):
+        raise ValueError("WORKBENCH_EXACT_DETAIL_PREFIX_BINDING_UNAVAILABLE")
+    return frozenset(members)
 
 
 def _read_formula_rosters(data_root, manifest):

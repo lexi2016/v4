@@ -21,6 +21,18 @@ export function requestedEntry(search){
  if(observation)return {mode:'observation',observation_date:observation};
  return legacy?{mode:'legacy',legacy_date:legacy}:{mode:'current'};
 }
+export function requestedSelectionFromSearch(search){
+ const values=new URLSearchParams(search).getAll('symbol');
+ if(!values.length)return {status:'ABSENT',symbol:null};
+ if(values.length!==1||!/^[0-9]{6}\.(SH|SZ|BJ)$/.test(values[0]))return {status:'INVALID',symbol:values[0]??null};
+ return {status:'REQUESTED',symbol:values[0]};
+}
+export function resolveRequestedSelection(rows,request,dayRows=rows){
+ if(request?.status!=='REQUESTED')return {status:request?.status??'ABSENT',symbol:request?.symbol??null,row:rows[0]??null,index:rows.length?0:-1};
+ const index=rows.findIndex(row=>row.symbol===request.symbol);
+ if(index>=0)return {status:'MATCHED',symbol:request.symbol,row:rows[index],index};
+ return {status:'EXACT_DETAIL',symbol:request.symbol,row:dayRows.find(row=>row.symbol===request.symbol)??null,index:-1};
+}
 export const catalogEntryKey=entry=>entry.source_date+(entry.revision?'|'+entry.revision:'');
 export function preferredCatalogEntry(entries){
  return entries.filter(entry=>entry.revision).sort((a,b)=>b.source_date.localeCompare(a.source_date)||Number(b.ruleset_id==='ZGE_SKILL_DAILY_CANDIDATES_R2')-Number(a.ruleset_id==='ZGE_SKILL_DAILY_CANDIDATES_R2'))[0]??null;

@@ -1,7 +1,7 @@
 // @vitest-environment node
 import assert from 'node:assert/strict';
 import {test} from 'vitest';
-import {entryUrl, requestedEntry, resolveCatalogRequest} from '../public/research-panel/workbench-host/entry-date.mjs';
+import {entryUrl, requestedEntry, resolveCatalogRequest, requestedSelectionFromSearch, resolveRequestedSelection} from '../public/research-panel/workbench-host/entry-date.mjs';
 
 const row = (source_date, observation_date, revision='a'.repeat(64)) => ({source_date, observation_date, revision});
 const beforeSundayUtc = new Date('2026-12-05T16:01:00Z');
@@ -86,4 +86,21 @@ test('does not use a same-day close without full native and open-calendar eviden
   }
   assert.equal(resolveCatalogRequest(current,[old,native('2026-12-06',day)],beforeSundayUtc,
     calendar('2026-12-06','OPEN')).entry,null);
+});
+
+
+test('keeps explicitly requested exact stock when the visible formula list does not contain it', () => {
+ const visible = [{symbol:'300015.SZ'}];
+ const outside = {symbol:'600827.SH'};
+ const full = [...visible,outside];
+ for (const symbol of ['600004.SH','600060.SH','600827.SH']) {
+  const request = requestedSelectionFromSearch('?symbol='+symbol);
+  const exact = resolveRequestedSelection(visible,request,full);
+  assert.equal(exact.status,'EXACT_DETAIL');
+  assert.equal(exact.symbol,symbol);
+  assert.equal(exact.row,symbol===outside.symbol?outside:null);
+  assert.equal(exact.index,-1);
+ }
+ assert.equal(resolveRequestedSelection(visible,requestedSelectionFromSearch('')).row,visible[0]);
+ assert.equal(resolveRequestedSelection(visible,requestedSelectionFromSearch('?symbol=300015.SZ')).row,visible[0]);
 });

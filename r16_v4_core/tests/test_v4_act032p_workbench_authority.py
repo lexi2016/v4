@@ -27,7 +27,7 @@ from v4_core.runner.native_capture import (
 from v4_core.runner.native_workbench import materialize_workbench
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workbench_authority import (
-    AUTHORITY_SCHEMA, MANAGED_SCHEMA, OFFICIAL_CLOSE_RANK_BASIS, PREFIX_SCHEMA, ROSTER_SCHEMA,
+    AUTHORITY_SCHEMA, MANAGED_SCHEMA, OFFICIAL_CLOSE_RANK_BASIS, PREFIX_SCHEMA, ROSTER_SCHEMA, STOCK_DETAIL_ROLE,
 )
 from v4_core.runner.workbench_original_chart import read_chart_checkpoint
 
@@ -885,6 +885,52 @@ def test_only_reviewed_hostless_original_transport_is_adapted(defect):
     else:
         assert normalized is sync and proof is None
     assert json_bytes(sync) == original_bytes
+
+
+def test_exact_stock_detail_resolves_positive_suffix_outside_formula_and_rank_rosters(
+    capture_home, pinned_calendar, monkeypatch,
+):
+    run = Run(capture_home, pinned_calendar, _at(DAY, "15:39:59"), origin="NATURAL_ADMITTED_OWNER")
+    source, authority, _ = _managed_source(run, monkeypatch, official_source=True)
+    ref = source["authority_panel"]
+    root = run.owner.inputs / DAY / "authority" / ref["generation"]
+    stock = next(row for row in source["rows"] if row["symbol"] == STOCK)
+    detail = "600823.SH"
+    source["rows"].append({**stock, "symbol": detail, "name": "测试证券",
+                           "official_close_rank_eligible": False,
+                           "group_states": dict.fromkeys(stock["group_states"], "FALSE")})
+    source["source_refs"]["top200_owner"]["directory_count"] += 1
+    original = authority["members"][STOCK]
+    fragment = json.loads((root / f"{original['sha256']}.json").read_bytes())
+    fragment["symbol"] = detail
+    bars = fragment["bars"]
+    bars[0].update(open="0", low="-1", high="0", close="0")
+    raw_ref, _ = _protected_member(run, fragment)
+    engine = [{key: value for key, value in bar.items() if key != "amount_cny"} for bar in bars]
+    authority["members"][detail] = {**original, **raw_ref,
+        "prefix_sha256": sha256(json_bytes(engine).removesuffix(b"\n")).hexdigest()}
+    ref_body = {"source_date": DAY, "members": {detail: raw_ref["sha256"]}}
+    source["source_refs"][STOCK_DETAIL_ROLE] = {**ref_body, "sha256": _digest(ref_body), "provenance": "fixture owner"}
+    authority["session_rows_sha256"] = _digest(source["rows"])
+    raw_ref, _ = _protected_member(run, authority)
+    ref["sha256"] = raw_ref["sha256"]
+    _stage(run.owner, DAY, ROLE, "15:39:55", source)
+    report = run.tick("15:40:00", "a_daily_primary")
+    record = run.owner.publications.read(DAY, "workbench", "daily")
+    assert record is not None, report
+    with TestClient(create_app(config=run.cfg, default_ui_compat=True)) as api:
+        base = f"/api/v4/research/workbench/days/{DAY}"
+        day = api.get(base).json()
+        assert day["stock_detail_names"] == {detail: "测试证券"}
+        assert detail not in {row["symbol"] for row in day["rows"]}
+        assert detail not in {row["symbol"] for row in api.get(base + "/top200").json()["top200"]}
+        for size in (60, 120):
+            chart = api.get(base + f"/formula-daily-k/{detail}", params={"limit": size}).json()
+            assert chart["status"] == "PARTIAL_TRUNCATED_NON_POSITIVE_QFQ"
+            assert chart["symbol"] == detail and chart["rows"][-1]["trade_date"] == DAY.replace("-", "")
+            assert len(chart["rows"]) == min(size, len(bars) - 1)
+            assert chart["cannot_confirm"] == ["WORKBENCH_QFQ_HISTORICAL_NONPOSITIVE"]
+            assert "original_marks" not in chart
 
 
 @pytest.mark.parametrize("defect", ["valid", "old_date", "other_symbol", "other_generation", "staged_ref", "prefix_sha"])

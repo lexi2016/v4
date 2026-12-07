@@ -12,7 +12,8 @@ from v4_core.contracts.workflows import ZONE
 from v4_core.publications import NativePublications, read_json_file, verified_record_file_sha256
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workbench_authority import (
-    MANAGED_SCHEMA, read_authority_manifest, read_authority_prefix, read_positive_authority_suffix,
+    MANAGED_SCHEMA, STOCK_DETAIL_ROLE, read_authority_manifest, read_authority_prefix, read_positive_authority_suffix,
+    stock_detail_members,
 )
 from v4_core.runner.workbench_original_chart import (
     chart_checkpoint_path, chart_rows_sha256, drawable_chart_lines, original_chart_marks,
@@ -135,6 +136,8 @@ def day_view(record, binding=None):
     group_ref = {"path": f"v4_core://admitted/{identity['source_date']}/formula_evaluation",
                  "sha256": refs["formula_evaluation"]["sha256"]} if ready else None
     coverage = payload.get("d35c_coverage")
+    detail_symbols = refs.get(STOCK_DETAIL_ROLE, {}).get("members", {})
+    detail_names = {symbol: name for symbol, name in payload["security_names"].items() if symbol in detail_symbols}
     prices = payload.get("close_reference", {})
     price_basis = f"QFQ_ASOF_{identity['source_date'].replace('-', '')}"
     close_reference = {"source_date": identity["source_date"], "selector": selector, "snapshot": snapshot}
@@ -145,6 +148,7 @@ def day_view(record, binding=None):
                            "price_basis": price_basis, "amount_basis": "RAW_TURNOVER", "rows": prices, **SAFETY_FLAGS}
     return {"schema": "RESEARCH_SYSTEM_DAY_V1", **identity, "source_selector_sha256": selector["sha256"],
             "count": len(rows), "scope_count": len(rows), "rows": rows,
+            **({"stock_detail_names": detail_names} if detail_names else {}),
             "observation_date_basis": "PINNED_NATIVE_SESSION_INPUT", "formula_review": "PENDING",
             "chart_review": "UNKNOWN_NOT_REVIEWED",
             "formula_groups": {"labels": FORMULA_LABELS, "group_counts": counts, "group_evidence": evidence,
@@ -315,7 +319,10 @@ def _bound_chart_authority(data_root, record):
 
 def _truncated_authority_history(data_root, record, symbol):
     manifest, bound = _bound_chart_authority(data_root, record)
-    rows, truncation = read_positive_authority_suffix(data_root, record["trade_date"], manifest, symbol)
+    day = record["trade_date"]
+    if STOCK_DETAIL_ROLE in record["payload"]["source_refs"]:
+        stock_detail_members(day, record["payload"]["source_refs"], manifest)
+    rows, truncation = read_positive_authority_suffix(data_root, day, manifest, symbol)
     return rows, {**truncation, "authority_panel": bound}
 
 
@@ -363,13 +370,15 @@ def native_daily_chart(data_root, record, symbol, limit, binding=None):
     basis = f"QFQ_ASOF_{record['trade_date'].replace('-', '')}"
     digest = payload["history_sha256"].get(symbol)
     evaluation = payload["source_refs"].get("formula_evaluation")
-    if "d35c_coverage" in payload and symbol not in payload["d35c_coverage"]["symbols"]:
+    detail = symbol in payload["source_refs"].get(STOCK_DETAIL_ROLE, {}).get("members", {})
+    if not detail and "d35c_coverage" in payload and symbol not in payload["d35c_coverage"]["symbols"]:
         return _chart_only_canary(data_root, record, symbol, limit, result, basis, evaluation)
     if (not evaluation or payload["history_price_basis"] != basis
             or payload["history_volume_basis"] != "QFQ_EVENT_VOLUME"):
         return result
     if not digest:
-        if not payload.get("authority_panel") or _display_gap(payload, symbol, "daily_k") != "WORKBENCH_QFQ_HISTORICAL_NONPOSITIVE":
+        reason = "WORKBENCH_QFQ_HISTORICAL_NONPOSITIVE"
+        if not payload.get("authority_panel") or (not detail and _display_gap(payload, symbol, "daily_k") != reason):
             return result
         try:
             suffix, truncation = _truncated_authority_history(data_root, record, symbol)
@@ -379,6 +388,8 @@ def native_daily_chart(data_root, record, symbol, limit, binding=None):
         selector, snapshot = _source_references(record)
         return {
             **result, "schema": "V4_WORKBENCH_DAILY_K_V1", "status": PARTIAL_POSITIVE_QFQ,
+            "cannot_confirm": [reason],
+            "d35c_coverage": {"status": "CANNOT_CONFIRM", "groups": groups, "reason": reason},
             "historical_PIT": False, "selector": selector, "snapshot": snapshot,
             "formula_group_sha256": evaluation["sha256"], "price_basis": basis,
             "volume_basis": "QFQ_EVENT_VOLUME", "truncation": truncation,

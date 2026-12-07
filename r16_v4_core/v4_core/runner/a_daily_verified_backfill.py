@@ -30,6 +30,10 @@ _TRUSTED_BACKFILLS = {
                    "601cd78e386a3695b1b2eed33fc1f0033d6c6461fc7ad9a58bdc9bdbe06fbf6e",
                    "21a3a1fec1f049d6b1c2d434d70cd9100a2998be34d7fd33d5af90bff2abdd2d"),
 }
+# Same already-audited source and calendar, with three independently bound display prefixes.
+_TRUSTED_DISPLAY_REVISIONS = {
+    "2026-12-07": frozenset({"4e2009341fee913bf9c2e946a18a800729fd34a89edc630c9d3fa07a3869b590"}),
+}
 CLOSED_GAP_REASONS = {"TARGET_DATE_MISSING", "SUSPENSION_SOURCE_STALE_REVERIFY_REQUIRED",
                       "VERIFIED_DELISTED_NO_CURRENT_BARS"}
 ALIAS_REASON = "VERIFIED_BSE_OLD_CODE_REPLACED"
@@ -431,7 +435,8 @@ def require_trusted_backfill_pin(day, digest, *, calendar=None, source_sha=None)
     trusted = _TRUSTED_BACKFILLS.get(day)
     if trusted is None or trusted[0] != digest:
         raise ValueError("A_BACKFILL_INDEPENDENT_RECEIPT_PIN_MISMATCH")
-    if source_sha is not None and source_sha != trusted[2]:
+    if (source_sha is not None and source_sha != trusted[2]
+            and source_sha not in _TRUSTED_DISPLAY_REVISIONS.get(day, ())):
         raise ValueError("A_BACKFILL_INDEPENDENT_STAGED_PIN_MISMATCH")
     if calendar is not None:
         if not isinstance(calendar, SessionCalendar) or calendar.sha256 != trusted[1]:

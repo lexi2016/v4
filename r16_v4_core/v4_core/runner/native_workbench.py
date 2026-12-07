@@ -29,7 +29,7 @@ from v4_core.runner.workbench_authority import (
     ASSETS, FORMULA_ASSET, HistoricalNonpositivePrices, MANAGED_SCHEMA, OFFICIAL_CLOSE_RANK_BASIS,
     _path as authority_prefix_path,
     compute_original_marks, formula_engine, project_original_marks, read_authority_manifest,
-    read_authority_prefix, validate_authority_rosters,
+    read_authority_prefix, stock_detail_members, validate_authority_rosters,
 )
 from v4_core.runner.workbench_chart_cache import chart_recipe_sha, read_chart_cache, save_chart_cache, value_sha
 from v4_core.workbench_chart_parallel import (
@@ -534,7 +534,12 @@ def prepare_workbench_product(cfg, day, value, source_sha, *, calendar=None, ver
     basis, volume_basis, bound_qfq = history_basis
     managed = authority is not None
     automatic = calendar is not None
-    symbols = coverage["symbols"] if automatic else {row["symbol"] for row in rows}
+    symbols = set(coverage["symbols"]) if automatic else {row["symbol"] for row in rows}
+    if managed:
+        details = stock_detail_members(day, refs, authority)
+        if not details <= names.keys() & close_reference.keys():
+            raise ValueError("WORKBENCH_EXACT_DETAIL_CLOSE_BINDING_UNAVAILABLE")
+        symbols.update(details)
     close_reference = {symbol: close_reference[symbol] for symbol in symbols if symbol in close_reference}
     if automatic:
         histories = {symbol: bars for symbol, bars in histories.items() if symbol in symbols}

@@ -633,7 +633,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             canon = stock_symbol(symbol)
             original = (workbench_owner_evidence.score(record, canon)
                         if workbench_owner_evidence and binding.requested_owner_id is None else None)
-            if original is not None:
+            if original is not None and original.get("row") is not None:
                 identity = workbench_native.day_identity(record, binding)
                 return {**identity, **original, "schema": "v4.workbench.daily_kb_research.v1",
                         "symbol": canon, "name": record["payload"]["security_names"].get(canon),
