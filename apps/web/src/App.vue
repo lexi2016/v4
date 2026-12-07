@@ -123,6 +123,7 @@ const {
   closeReviewLoading,
   closeReviewError,
   closeReviewPayload,
+  currentHkReviewOwnerLive,
   isHkObservationOnlyDate,
   nextFutureTargetDate,
   nextHkTargetDate,
@@ -286,7 +287,15 @@ const aEmptyStateDetails = computed(() => {
 </script>
 
 <template>
-  <main class="dashboard-shell" :class="{ 'a-top200-view': aTop200Active, 'stage-selection-view': !sopActive && !taskStatusActive && !researchActive && !closeReviewActive && !aTop200Active }">
+  <main
+    class="dashboard-shell"
+    :class="{
+      'a-top200-view': aTop200Active,
+      'review-scroll-viewport': closeReviewActive,
+      'stage-selection-view': !sopActive && !taskStatusActive && !researchActive && !closeReviewActive && !aTop200Active,
+    }"
+    :tabindex="closeReviewActive ? 0 : undefined"
+  >
     <header class="page-header">
       <div>
         <h1>{{ researchActive ? "V4 研报决策台" : closeReviewActive ? reviewTitle : taskStatusActive ? "V4 任务状态" : sopActive ? "V4 运行规程" : aTop200Active ? "A股收盘 Top200" : "V4 阶段选股" }}</h1>
@@ -647,7 +656,8 @@ const aEmptyStateDetails = computed(() => {
       <ManualCollectionControls v-if="reviewFocus === 'HK'" :date="selectedDate" target="HK_CLOSE" @completed="selectedDate === $event.trade_date && reviewFocus === 'HK' && loadCloseReview('HK', true, false)" />
       <p v-if="closeReviewLoading" class="review-loading" role="status">正在读取 {{ selectedDate }} 的{{ reviewTitle }}。</p>
       <p v-else-if="closeReviewError" class="review-loading error" role="alert">{{ closeReviewError }}</p>
-      <ReviewView v-else-if="closeReviewPayload" :payload="closeReviewPayload" :focus="reviewFocus" />
+      <ReviewView v-else-if="closeReviewPayload" :payload="closeReviewPayload" :focus="reviewFocus"
+        :owner-live="currentHkReviewOwnerLive" />
       <template v-else>
         <div class="review-status-line">
           <strong>{{ closeReview.status || "REFERENCE_NOT_IMPORTED" }}</strong>
@@ -682,7 +692,7 @@ const aEmptyStateDetails = computed(() => {
       </template>
     </section>
 
-    <section id="unifiedPreselectPanel" class="panel pool-panel" aria-label="统一预选池">
+    <section v-if="!closeReviewActive" id="unifiedPreselectPanel" class="panel pool-panel" aria-label="统一预选池" tabindex="-1">
       <div class="section-heading">
         <div><span class="eyebrow">目标交易日 {{ selectedDate }}</span><h2>D-1 预选池</h2></div>
         <p>{{ pool?.data_status || (loading ? "读取目标日预选池" : "目标日回执待核") }}</p>

@@ -224,6 +224,7 @@ export type HkObservedModelMetric = HkObservedStageUnion & {
 };
 
 type HkStageInputEvidence = {
+  status?: string;
   source_evidence?: readonly string[];
   cannot_confirm?: readonly string[];
   input_count_correction?: string;
@@ -247,11 +248,19 @@ export type HkModelSelectionReview = {
   observed_stage_union?: HkObservedStageUnion | null;
   stages?: Record<string, ReviewMetric>;
   stage_input_evidence?: Record<string, HkStageInputEvidence>;
-  row_counts?: Record<string, number>;
+  owner_observation?: {
+    scope: "OWNER_CLOSE_READ_ONLY";
+    observed_at: string;
+    close_snapshot_rows: number;
+    verified_stage_count: number;
+    expected_stage_count: number;
+  };
+  row_counts?: Record<string, number | null>;
   close_top20?: readonly HkAttributionRow[];
   top20_attribution?: readonly HkAttributionRow[];
   cannot_confirm?: readonly string[];
   missing_stages?: readonly string[];
+  unverified_stages?: readonly string[];
 };
 
 export type HkCloseCacheEvidence = {

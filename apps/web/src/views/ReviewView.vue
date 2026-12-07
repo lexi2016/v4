@@ -7,7 +7,7 @@ import HkCloseReviewPanel from "../components/review/HkCloseReviewPanel.vue";
 import ReviewEvidencePanel from "../components/review/ReviewEvidencePanel.vue";
 import type { ReviewEnvelope } from "../contracts/review";
 
-const props = defineProps<{ payload: ReviewEnvelope; focus?: "A" | "HK" | "research" }>();
+const props = defineProps<{ payload: ReviewEnvelope; focus?: "A" | "HK" | "research"; ownerLive?: boolean }>();
 const focusRoot = ref<HTMLElement | null>(null);
 const sections = computed(() => {
   const first = props.focus || "HK";
@@ -29,12 +29,15 @@ watch(() => props.payload, () => { refreshed.value = undefined; message.value = 
 
 async function readSelectedDate() {
   if (reading.value) return;
-  const date = props.payload.trade_date;
+  const payload = props.payload;
+  const date = payload.trade_date;
+  const ownerLive = props.ownerLive;
+  const isCurrent = () => props.payload === payload && props.ownerLive === ownerLive;
   reading.value = true;
   message.value = "";
   try {
-    const value = await loadReview(date, undefined, props.payload.publication_id);
-    if (props.payload.trade_date === date && value.trade_date === date) {
+    const value = await loadReview(date, undefined, payload.publication_id, undefined, ownerLive);
+    if (isCurrent() && value.trade_date === date) {
       refreshed.value = value;
       const status = value.status ?? value.market_reviews.A.status;
       const gaps = value.cannot_confirm ?? value.market_reviews.A.cannot_confirm;
@@ -43,7 +46,7 @@ async function readSelectedDate() {
         : "所选日期复盘已读取。";
     }
   } catch (error) {
-    if (props.payload.trade_date === date) message.value = error instanceof Error ? error.message : "读取状态未确认。";
+    if (isCurrent()) message.value = error instanceof Error ? error.message : "读取状态未确认。";
   } finally {
     reading.value = false;
   }

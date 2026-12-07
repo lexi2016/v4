@@ -2,8 +2,12 @@ import type { ReviewEnvelope } from "../contracts/review";
 import { assertExactResponseDate } from "../app_shell/formatters";
 import { assertPublicationPin, pinnedUrl, type PublicationPin } from "./publicationPin";
 
-export async function loadReview(date: string, signal?: AbortSignal, pin?: PublicationPin, dateLabel = "复盘"): Promise<ReviewEnvelope> {
-  const url = pinnedUrl(`/api/v4/review?date=${encodeURIComponent(date)}`, pin);
+export async function loadReview(
+  date: string, signal?: AbortSignal, pin?: PublicationPin, dateLabel = "复盘", ownerLive = false,
+): Promise<ReviewEnvelope> {
+  const query = new URLSearchParams({ date });
+  if (ownerLive) query.set("owner_live", "true");
+  const url = pinnedUrl(`/api/v4/review?${query}`, pin);
   const response = signal ? await fetch(url, { signal }) : await fetch(url);
   if (!response.ok) throw new Error("所选日期复盘读取未完成。");
   const payload: ReviewEnvelope = await response.json();

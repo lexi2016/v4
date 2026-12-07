@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import type { HkPrefixResearch, HkReview } from "../../contracts/review";
 const props = defineProps<{ review: HkReview; historical?: HkPrefixResearch }>();
+const ownerObservation = computed(() => props.review.model_selection_review?.owner_observation);
 
 const hasReviewEvidence = computed(() => {
   const payload = props.review.model_selection_review;
@@ -124,11 +125,14 @@ const stageEvidenceRows = computed(() => {
     const markers = Array.isArray(evidence.source_evidence) ? evidence.source_evidence.filter((v): v is string => typeof v === "string") : [];
     const gaps = Array.isArray(evidence.cannot_confirm) ? evidence.cannot_confirm.filter((v): v is string => typeof v === "string") : [];
     const corrected = evidence.input_count_correction === "SECOND_FILTER_TOP20_NOT_D1_TOP100";
-    const ready = payload?.stages?.[id]?.evidence_status === "READY";
+    const ready = evidence.status === "READY" || payload?.stages?.[id]?.evidence_status === "READY";
+    const state = payload?.missing_stages?.includes(id) ? "缺失"
+      : payload?.unverified_stages?.includes(id) ? "待核"
+      : ready ? "已核验" : "待核";
     const captured = markers.find((v) => v.startsWith("futu_captured_at="))?.split("=")[1];
     const count = (value: unknown) => typeof value === "number" ? value : "未记录";
     return {
-      id, label: labels[id] ?? id, ready, rows: count(evidence.row_count),
+      id, label: labels[id] ?? id, ready, state, rows: count(evidence.row_count),
       input: `${count(corrected ? evidence.review_source_rows : evidence.source_rows)}/${count(corrected ? evidence.review_expected_rows : evidence.requested_rows)}`,
       reason: corrected ? "已核对完整二筛20行，原先误用Top100作分母；原阶段记录保留"
         : gaps.length ? gaps.map((gap) => reasons[gap] ?? gap).join("；")
@@ -198,6 +202,11 @@ function shortHash(value?: string) {
         <small>源可用 {{ review.post_close_hk100.available_at.slice(11, 19) }} · SHA-256 {{ shortHash(review.post_close_hk100.cache_sha256) }}</small>
       </article>
     </div>
+    <div v-if="ownerObservation?.scope === 'OWNER_CLOSE_READ_ONLY'" class="review-pending" data-testid="hk-owner-close-observation">
+      <strong>同日港股通收盘观察 · PARTIAL</strong>
+      <p>已读取 {{ ownerObservation.close_snapshot_rows }} 行收盘快照，已核验 {{ ownerObservation.verified_stage_count }}/{{ ownerObservation.expected_stage_count }} 个阶段。原生港股收盘复盘待发布。</p>
+      <time :datetime="ownerObservation.observed_at">来源时间 {{ ownerObservation.observed_at }}</time>
+    </div>
     <p v-if="review.model_selection_review">{{ review.model_selection_review.status }} · {{ review.model_selection_review.primary_kpi ?? "全港股通收盘涨幅Top20覆盖率" }}</p>
     <p v-if="review.model_selection_review?.status === 'NON_TRADING_DAY'" class="review-pending" data-testid="hk-close-calendar-skip">
       港股市场当日休市，没有正式收盘 Top20；收盘命中统计不适用。
@@ -209,8 +218,10 @@ function shortHash(value?: string) {
         <small>观察候选 {{ observedModel.selectedCount }}/{{ observedModel.expectedCount ?? "不可用" }} 行 · PIT未验证 · NO_BUY</small>
       </article>
       <article v-else-if="formalModelFallback" data-testid="hk-formal-model-fallback">
-        <span>0.2候选数据（来自现有正式指标）</span><strong>{{ hitTop20(formalModelFallback.hitCount) }}</strong>
-        <small>正式候选 {{ formalModelFallback.selectedCount }} 行；研究观察字段 CANNOT_CONFIRM · PIT未验证 · NO_BUY</small>
+        <span>{{ ownerObservation ? "0.2候选数据（同日只读来源）" : "0.2候选数据（来自现有正式指标）" }}</span>
+        <strong>{{ hitTop20(formalModelFallback.hitCount) }}</strong>
+        <small v-if="ownerObservation">已核验候选 {{ formalModelFallback.selectedCount }} 行 · NO_BUY</small>
+        <small v-else>正式候选 {{ formalModelFallback.selectedCount }} 行；研究观察字段 CANNOT_CONFIRM · PIT未验证 · NO_BUY</small>
       </article>
       <article v-else data-testid="hk-observed-model-unavailable">
         <span>研究观察 0.2</span><strong>不可用</strong><small>没有可验证的正式候选指标或研究观察行</small>
@@ -239,7 +250,7 @@ function shortHash(value?: string) {
         <thead><tr><th>阶段</th><th>输入行</th><th>展示行</th><th>依据与缺口</th></tr></thead>
         <tbody><tr v-for="row in stageEvidenceRows" :key="row.id">
           <td>{{ row.label }}</td><td>{{ row.input }}</td><td>{{ row.rows }}</td>
-          <td>{{ row.reason }}<small v-if="row.captured"> · 采集于 {{ row.captured }}</small></td>
+          <td><strong v-if="ownerObservation">{{ row.state }} · </strong>{{ row.reason }}<small v-if="row.captured"> · 采集于 {{ row.captured }}</small></td>
         </tr></tbody>
       </table></div>
     </section>

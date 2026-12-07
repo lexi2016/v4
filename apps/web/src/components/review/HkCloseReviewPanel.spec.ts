@@ -30,6 +30,44 @@ describe("HK close calendar states", () => {
 });
 
 describe("HK close partial observation", () => {
+  it("displays exact-day owner evidence with missing and unverified stages kept explicit", () => {
+    const review = {
+      market: "HK",
+      status: "PARTIAL",
+      model_selection_review: {
+        status: "MODEL_REVIEW_PARTIAL_STAGE_EVIDENCE",
+        owner_observation: {
+          scope: "OWNER_CLOSE_READ_ONLY",
+          observed_at: "2026-12-07T16:10:00+08:00",
+          close_snapshot_rows: 468,
+          verified_stage_count: 1,
+          expected_stage_count: 3,
+        },
+        stage_input_evidence: {
+          STAGE_0925: { status: "READY" },
+          STAGE_0930_0935: { status: "NOT_MATERIALIZED", cannot_confirm: ["HK_STAGE_INPUT_MISSING"] },
+          STAGE_0935_0940: { status: "CANNOT_CONFIRM", cannot_confirm: ["HK_ACTIVE_SNAPSHOT_UNAVAILABLE"] },
+        },
+        missing_stages: ["STAGE_0930_0935"],
+        unverified_stages: ["STAGE_0935_0940"],
+        row_counts: { close_top20: 20, stage_rows: null },
+        top20_attribution: [{ rank: 1, code: "HK.00325", name: "布鲁可", stage_union_hit: null }],
+      },
+    } as const;
+    render(HkCloseReviewPanel, { props: { review } });
+
+    const evidence = screen.getByTestId("hk-owner-close-observation");
+    expect(evidence.textContent).toContain("同日港股通收盘观察 · PARTIAL");
+    expect(evidence.textContent).toContain("468 行收盘快照，已核验 1/3 个阶段");
+    expect(evidence.textContent).toContain("原生港股收盘复盘待发布");
+    expect(screen.getByRole("row", { name: /09:20 竞价二筛/ }).textContent).toContain("已核验");
+    expect(screen.getByRole("row", { name: /09:30–09:35/ }).textContent).toContain("缺失 · HK_STAGE_INPUT_MISSING");
+    expect(screen.getByRole("row", { name: /09:35–09:40/ }).textContent).toContain("待核 · 没有可用");
+    expect(screen.getByTestId("hk-stage-union-summary").textContent).toContain("统计待验证");
+    expect(screen.getByRole("cell", { name: "布鲁可" })).toBeTruthy();
+    expect(screen.queryByText("0/20")).toBeNull();
+  });
+
   it("shows existing partial evidence and tri-state Top20 observations separately from the formal union", () => {
     const review = {
       market: "HK",

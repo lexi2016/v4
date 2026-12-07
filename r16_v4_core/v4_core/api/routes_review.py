@@ -17,7 +17,8 @@ from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.contracts.http_v1 import review_v1
 from v4_core.contracts.workflows import aware_timestamp, safe_record, shanghai_request_date
 from v4_core.read_models.live_owner_view import LiveOwnerView
-from v4_core.read_models.review_evidence import hk_close_cache_evidence
+from v4_core.read_models.review_evidence import hk_close_cache_evidence, read_hk_owner_close
+from v4_core.runner.live_research_owner import owner_read
 from v4_core.read_models.workflows import read_sop, schedule_registrations, snapshot_for_manager_run
 from v4_core.api.vertical import publication_reads, request_day
 from v4_core.api.routes_workbench import SIX_SLOT_CONTRACT
@@ -329,7 +330,8 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
         }
 
     @router.get("/api/v4/review")
-    def get_review(date: str | None = Query(default=None), publication_id: str | None = None):
+    def get_review(date: str | None = Query(default=None), publication_id: str | None = None,
+                   owner_live: bool = False):
         if native and publication_index.native.manifests.claimed():
             target, snapshot = publication_day(publication_index, date, publication_id)
             reads = workflow_reads(publication_index, target, publication_id, snapshot=snapshot,
@@ -340,6 +342,16 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             response = _review_envelope({**report, "plan_run_id": payload.get("plan_run_id"),
                                          "slot_executions": payload.get("slot_executions", []), "data": payload},
                                         trade_date=reads.compact)
+            hk = response["market_reviews"]["HK"]
+            if (
+                hk["status"] in {"CANNOT_CONFIRM", "NOT_MATERIALIZED"}
+                and not hk.get("model_selection_review")
+                and (view := LiveOwnerView.open(
+                    publication_index, same_source_replay, reads.snapshot, reads.day, publication_id, owner_live,
+                ))
+            ):
+                if observed := owner_read(read_hk_owner_close, view.root, view.day, view.now):
+                    response["market_reviews"]["HK"] = {**hk, **observed}
             return same_source_replay.review(response) if same_source_replay is not None else response
         requested_date = date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().isoformat())
         target_date = request_day(requested_date)

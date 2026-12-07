@@ -1629,6 +1629,10 @@ describe("V4 legacy-compatible stage workbench", () => {
     const fetchMock = vi.mocked(fetch);
     const { container } = render(App);
     await screen.findByText("美图公司");
+    const dashboard = screen.getByRole("main");
+    const poolButton = within(container.querySelector("nav")!).getByRole("button", { name: "D-1 预选池" });
+    expect(container.querySelector("#unifiedPreselectPanel")).not.toBeNull();
+    expect(dashboard.classList.contains("review-scroll-viewport")).toBe(false);
 
     const closeButton = screen.getByText("9. 16:10 港股通正式收盘：0.2 × 七阶段 Top20").closest("button")!;
     const openingButton = screen.getByText("1. 港股通09:20 / A股09:25竞价选股").closest("button")!;
@@ -1639,6 +1643,9 @@ describe("V4 legacy-compatible stage workbench", () => {
     expect(container.contains(closeButton)).toBe(false); // Review owns the first screen, not the stage timeline.
     expect(reviewEntry.classList.contains("active")).toBe(true);
     expect(container.contains(openingButton)).toBe(false);
+    expect(container.querySelector("#unifiedPreselectPanel")).toBeNull();
+    expect(dashboard.classList.contains("review-scroll-viewport")).toBe(true);
+    expect(dashboard.tabIndex).toBe(0);
     await waitFor(() => expect(container.querySelector(".review-view")).not.toBeNull());
     const reviewPanel = within(container.querySelector(".review-view")!);
     expect(reviewPanel.getByRole("heading", { name: "收盘复盘" })).toBeTruthy();
@@ -1652,6 +1659,94 @@ describe("V4 legacy-compatible stage workbench", () => {
     expect(reviewPanel.getByText("仅0.2")).toBeTruthy();
     expect(reviewPanel.getByText("A_REVIEW_GAP")).toBeTruthy();
     expect(fetchMock).not.toHaveBeenCalledWith("/api/v4/review?date=20260729");
+
+    await fireEvent.click(poolButton);
+    const pool = await screen.findByRole("region", { name: "统一预选池" });
+    await waitFor(() => expect(document.activeElement).toBe(pool));
+    expect(container.querySelector(".review-view")).toBeNull();
+    expect(dashboard.classList.contains("review-scroll-viewport")).toBe(false);
+    expect(dashboard.hasAttribute("tabindex")).toBe(false);
+    expect(new URLSearchParams(window.location.search).get("view")).toBeNull();
+    expect(new URLSearchParams(window.location.search).get("date")).toBe("20260730");
+  });
+
+  it("requests HK owner evidence only for the current 18874 date, with the publication pin", async () => {
+    const dom = (globalThis as typeof globalThis & { jsdom: { reconfigure(options: { url: string }): void } }).jsdom;
+    const previousUrl = window.location.href;
+    dom.reconfigure({ url: "http://localhost:18874/?date=20261207&view=review" });
+    const pin = "a".repeat(64);
+    let ownerReads = 0;
+    const fetchMock = vi.fn(async (value: string) => {
+      const { pathname, searchParams } = new URL(value, window.location.origin);
+      if (pathname === "/api/v1/runs/date-list") return jsonResponse({
+        publication_id: pin, source_scope: "COMMITTED_PUBLICATION_REFERENCES",
+        default_date: "20261207", system_date: "20261207", navigation_date: "20261207",
+        stage_dates: ["20261204", "20261207"], review_dates: ["20261204", "20261207"],
+        future_target_dates: [],
+      });
+      if (pathname === "/api/v4/review") {
+        const envelope = { ...closeReview, publication_id: pin, trade_date: searchParams.get("date") };
+        if (searchParams.get("owner_live") !== "true") return jsonResponse(envelope);
+        return jsonResponse({
+          ...envelope,
+          market_reviews: {
+            ...envelope.market_reviews,
+            HK: {
+              ...envelope.market_reviews.HK,
+              status: "PARTIAL",
+              model_selection_review: {
+                ...envelope.market_reviews.HK.model_selection_review,
+                owner_observation: {
+                  scope: "OWNER_CLOSE_READ_ONLY", observed_at: "2026-12-07T16:10:00+08:00",
+                  close_snapshot_rows: 467 + ++ownerReads, verified_stage_count: 0, expected_stage_count: 7,
+                },
+              },
+            },
+          },
+        });
+      }
+      return jsonResponse({ ...blockedPool, publication_id: pin, trade_date: searchParams.get("date") });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { container } = render(App);
+      await waitFor(() => expect(container.querySelector("[data-review-focus=HK]")).not.toBeNull());
+      const live = "/api/v4/review?date=20261207&owner_live=true&publication_id=" + pin;
+      const historical = "/api/v4/review?date=20261204&publication_id=" + pin;
+      const sealed = "/api/v4/review?date=20261207&publication_id=" + pin;
+      expect(fetchMock).toHaveBeenCalledWith(live);
+      const readReview = () => screen.getByRole("button", { name: "重新读取所选日期复盘" });
+      const observation = () => screen.getByTestId("hk-owner-close-observation");
+      expect(observation().textContent).toContain("468 行收盘快照");
+      await fireEvent.click(readReview());
+      await waitFor(() => expect(observation().textContent).toContain("469 行收盘快照"));
+      expect(fetchMock.mock.calls.filter(([url]) => url === live)).toHaveLength(2);
+
+      const date = screen.getByLabelText("交易日（日历选择）");
+      await fireEvent.change(date, { target: { value: "2026-12-04" } });
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(historical));
+      await waitFor(() => expect(container.querySelector("[data-review-focus=HK]")).not.toBeNull());
+      await fireEvent.click(readReview());
+      await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url === historical)).toHaveLength(2));
+      expect(screen.queryByTestId("hk-owner-close-observation")).toBeNull();
+      expect(fetchMock).not.toHaveBeenCalledWith("/api/v4/review?date=20261204&owner_live=true&publication_id=" + pin);
+
+      await fireEvent.change(date, { target: { value: "2026-12-07" } });
+      await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url === live)).toHaveLength(3));
+      await waitFor(() => expect(container.querySelector("[data-review-focus=HK]")).not.toBeNull());
+      await fireEvent.click(screen.getByRole("button", { name: "A股复盘" }));
+      await waitFor(() => expect(container.querySelector("[data-review-focus=A]")).not.toBeNull());
+      expect(fetchMock).toHaveBeenCalledWith(sealed);
+
+      await fireEvent.click(screen.getByRole("button", { name: "研究复盘" }));
+      await waitFor(() => expect(container.querySelector("[data-review-focus=research]")).not.toBeNull());
+      expect(screen.queryByTestId("hk-owner-close-observation")).toBeNull();
+      await fireEvent.click(readReview());
+      await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => url === sealed)).toHaveLength(2));
+      expect(fetchMock.mock.calls.filter(([url]) => url === live)).toHaveLength(3);
+    } finally {
+      dom.reconfigure({ url: previousUrl });
+    }
   });
 
   it("keeps a missing selected date local instead of falling back", async () => {

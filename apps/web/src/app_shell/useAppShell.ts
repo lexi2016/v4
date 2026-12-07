@@ -1,5 +1,5 @@
 
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { StageSummary } from "../components/review/StageSummaryPanel.vue";
 import { loadReview } from "../api/review";
 import { assertPublicationPin, pinnedUrl, publicationPin, type PublicationPin } from "../api/publicationPin";
@@ -104,6 +104,7 @@ const closeReviewLoading = ref(false);
 const closeReviewError = ref("");
 const closeReviewPayload = ref<ReviewEnvelope | null>(null);
 let closeReviewRequestVersion = 0;
+let closeReviewOwnerLive = false;
 let stageRequestVersion = 0;
 let stageTimelineRequestVersion = 0;
 let stageRequestController: AbortController | null = null;
@@ -129,6 +130,10 @@ const defaultTradingDate = computed(() => {
 const defaultResearchDate = computed(() => usesPublishedDates.value ? defaultTradingDate.value : todayDate.value);
 const ownerLiveToday = computed(() => window.location.port === "18874" &&
   usesPublishedDates.value && selectedDate.value === todayDate.value,
+);
+const currentHkReviewOwnerLive = computed(() =>
+  reviewFocus.value === "HK" && ownerLiveToday.value && typeof viewPublicationId.value === "string"
+    && selectedDate.value === dateData.value.system_date,
 );
 const researchDefaultLatest = computed(() =>
   !ownerLiveToday.value && usesPublishedDates.value && !fixedDate.value && Boolean(viewPublicationId.value) &&
@@ -493,15 +498,19 @@ function openManagerSelection() {
     : "";
   window.location.assign(`/manager-selection/${suffix}`);
 }
-function scrollToPool() {
+async function scrollToPool() {
   const fromResearch = researchActive.value;
   const tradingDate = resolveTradingEntryDate();
   taskStatusActive.value = false;
   researchActive.value = false;
+  closeReviewActive.value = false;
   aTop200Active.value = false;
   bindSelectedDate(tradingDate, { view: null, stage: selectedStage.value });
   if (fromResearch) void loadPool(tradingDate);
-  document.querySelector("#unifiedPreselectPanel")?.scrollIntoView?.({ behavior: "smooth" });
+  await nextTick();
+  const panel = document.querySelector<HTMLElement>("#unifiedPreselectPanel");
+  panel?.focus({ preventScroll: true });
+  panel?.scrollIntoView?.({ behavior: "smooth" });
 }
 
 async function loadPool(date = selectedDate.value, offset?: number) {
@@ -790,9 +799,10 @@ async function loadCloseReview(
   const pin = viewPublicationId.value;
   sopActive.value = false;
   closeReviewActive.value = true;
-  // Both views read the same exact envelope, but focus different preserved
-  // sections. Switching labels is not a second fetch/generation operation.
+  const ownerLive = currentHkReviewOwnerLive.value;
+  // Reuse the exact envelope only within the same read scope.
   if (!refresh && closeReviewPayload.value?.trade_date === selectedDate.value
+      && closeReviewOwnerLive === ownerLive
       && (pin === undefined || closeReviewPayload.value.publication_id === pin)) return;
   closeReviewLoading.value = true;
   closeReviewError.value = "";
@@ -802,8 +812,9 @@ async function loadCloseReview(
   const requestedDate = selectedDate.value;
   const requestedLabel = reviewTitle.value;
   try {
-    const payload = await loadReview(requestedDate, undefined, pin, requestedLabel);
+    const payload = await loadReview(requestedDate, undefined, pin, requestedLabel, ownerLive);
     if (version === closeReviewRequestVersion && requestedDate === selectedDate.value && pin === viewPublicationId.value) {
+      closeReviewOwnerLive = ownerLive;
       closeReviewPayload.value = payload;
     }
   } catch (reason) {
@@ -1176,6 +1187,7 @@ onBeforeUnmount(() => {
     closeReviewLoading,
     closeReviewError,
     closeReviewPayload,
+    currentHkReviewOwnerLive,
     isHkObservationOnlyDate,
     nextFutureTargetDate,
     nextHkTargetDate,

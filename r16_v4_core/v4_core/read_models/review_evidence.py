@@ -2,6 +2,9 @@
 import re
 
 from v4_core.contracts.workflows import SAFE, SHA256, STAGE_CLOCKS, timestamp, trade_date
+from v4_core.runner.live_research_owner import canonical
+from v4_core.runner.native_research import build_hk_close
+from v4_core.runner.owner_inputs import read_owner_inputs
 
 FUTU_MINUTE_GAP = re.compile(
     r"futu 只返回 (?P<available>[0-9]+)/(?P<requested>[0-9]+) 只标的分钟线，缺少："
@@ -49,6 +52,73 @@ def summarize_hk_review(report: dict) -> dict:
     gaps = report.get("cannot_confirm")
     return {**report, "stage_input_evidence": displayed,
             "cannot_confirm": [*(gaps if isinstance(gaps, list) else []), *details]}
+
+
+def read_hk_owner_close(root, day, asof):
+    """Project the bound close rank as observation evidence, outside native publication."""
+    inputs = read_owner_inputs(None, day, "a_daily", root)
+    if inputs is None:
+        return None
+    entry = inputs.payload["workloads"].get("hk_close")
+    if not entry or not entry.get("close_review") or not entry.get("close_review_receipt"):
+        return None
+    observed = timestamp(entry["observed_at"], day)
+    if observed > asof:
+        return None
+    stage_root = root.parent.parent / "com.lexi.v4.local/state/stage"
+    summary, rows = build_hk_close(inputs, entry, asof, stage_owner_root=stage_root)
+    stage = summary["stage_evidence"]
+    if not stage.get("identity"):
+        # No fallback to a quote snapshot with an unverified close-review receipt.
+        return None
+    owner = inputs.file(entry["close_review"]).json()
+    source = {**summary["source_identity"], **stage["identity"]}
+    pit = summary["model_pit_status"] == "READY"
+    if pit:
+        source["model_pit"] = summary["model_pit"]["source_identity"]
+    hits = set(summary["model_hit_codes"]) if pit else set()
+    verified_stages = [key for key, evidence in stage["stages"].items() if evidence["status"] == "READY"]
+    missing = owner.get("missing_stages")
+    missing = set(missing) if isinstance(missing, list) and all(isinstance(key, str) for key in missing) else set()
+    expected_stages = [key for key in STAGE_CLOCKS if key != "STAGE_1545_1555"]
+    evidence = {
+        key: {"status": item["status"], "cannot_confirm": [] if item["status"] == "READY"
+              else [item["reason"]]}
+        for key, item in stage["stages"].items()
+    }
+    top = rows["close_top20"]
+    owner_gaps = owner.get("cannot_confirm")
+    owner_gaps = [gap for gap in owner_gaps if isinstance(gap, str)] if isinstance(owner_gaps, list) else []
+    gaps = list(dict.fromkeys(["NATIVE_HK_CLOSE_PUBLICATION_UNAVAILABLE",
+                               *summary["cannot_confirm"], *owner_gaps]))
+    identity = {
+        "trade_date": day, "source_status": owner["status"], "observed_at": observed.isoformat(),
+        "source_identity": source, "stage_input_evidence": evidence,
+    }
+    model = {
+        "status": "MODEL_REVIEW_PARTIAL_STAGE_EVIDENCE", "trade_date": day.replace("-", ""),
+        "primary_kpi": "全港股通收盘涨幅Top20覆盖率", "cannot_confirm": gaps,
+        "owner_observation": {
+            "scope": "OWNER_CLOSE_READ_ONLY", "generation": canonical(identity), "observed_at": identity["observed_at"],
+            "source_status": identity["source_status"], "close_snapshot_rows": summary["close_snapshot_rows"],
+            "verified_stage_count": len(verified_stages), "expected_stage_count": len(expected_stages),
+            "native_publication_id": None,
+        },
+        "source_identity": source, "close_top20": top,
+        "row_counts": {"close_top20": len(top), "model_0_2": summary["model_rows"] if pit else None, "stage_rows": None},
+        "models": {"0.2_prob_active": {"evidence_status": "READY" if pit else "CANNOT_CONFIRM",
+                                     "selected_count": summary["model_rows"] if pit else None,
+                                     "hit_count": summary["model_hit_count"] if pit else None}},
+        "stage_union": {"evidence_status": "CANNOT_CONFIRM", "selected_count": None, "hit_count": None},
+        "stage_input_evidence": evidence,
+        "missing_stages": [key for key in expected_stages if key in missing],
+        "unverified_stages": [key for key in expected_stages if key not in missing and key not in verified_stages],
+        "top20_attribution": [{**row, "model_0_2_hit": row["code"] in hits if pit else None,
+                               "stage_union_hit": None, "classification": "CANNOT_CONFIRM"} for row in top],
+    }
+    return {"status": "PARTIAL", "market": "HK", "trade_date": day.replace("-", ""),
+            "model_selection_review": summarize_hk_review(model), "cannot_confirm": gaps,
+            "RESEARCH_ONLY": True, "write_performed": False, **SAFE}
 
 
 def hk_close_cache_evidence(day, read):

@@ -39,8 +39,8 @@ def app_and_owner(tmp_path, monkeypatch):
                            owned_stages=sources.native_stages,
                            owned={"research": {}}, composite_snapshot=snapshot)
 
-    index = SimpleNamespace(reference=False, native=SimpleNamespace(manifests=manifests), resolve=resolve,
-                            clock=lambda: now)
+    index = SimpleNamespace(reference=False, native=SimpleNamespace(
+        manifests=manifests, read_pinned=lambda *args: None), resolve=resolve, clock=lambda: now)
 
     def hourly(root, day, asof):
         sources.calls.append(("hourly", day))
@@ -78,7 +78,7 @@ def app_and_owner(tmp_path, monkeypatch):
     monkeypatch.setattr(owner, "observe_stage_receipt", observe)
     monkeypatch.setattr(owner, "_materialize_market", market)
     replay = SimpleNamespace(root=tmp_path, a_auction_stage=lambda data: None, research=lambda data: data,
-                             morning_archive_date=lambda pin: None)
+                             review=lambda data: data, morning_archive_date=lambda pin: None)
     config = V4Config.from_env(tmp_path / "config", api_port=18874, enable_native_workflows=True)
     app = create_app(config, publication_index=index, default_ui_compat=True,
                      same_source_replay=replay, read_only_replay=True)
@@ -290,3 +290,51 @@ def test_native_hourly_reports_input_custody_without_unsigned_stock_attribution(
     assert payload["raw_source_row_count"] == 1 and payload["article_count"] == 0
     assert "NATIVE_ZSXQ_BODY_STOCK_EVIDENCE_UNAVAILABLE" in payload["cannot_confirm"]
     assert payload["status"] == "PARTIAL"
+
+
+def test_hk_owner_close_optin_preserves_old_composite_and_other_market(app_and_owner, monkeypatch):
+    client, sources = app_and_owner
+
+    def close(root, day, now):
+        sources.calls.append(("hk-close", day))
+        return {"status": "PARTIAL", "model_selection_review": {
+            "owner_observation": {"verified_stage_count": 0, "expected_stage_count": 7, "native_publication_id": None}
+        }}
+
+    monkeypatch.setattr("v4_core.api.routes_review.read_hk_owner_close", close)
+    url = "/api/v4/review"
+    base = client.get(url, params={"date": DAY, "publication_id": HEAD})
+    assert base.status_code == 200 and base.json()["market_reviews"]["HK"]["status"] == "CANNOT_CONFIRM"
+    for params in ({"date": DAY, "publication_id": OLD, "owner_live": True},
+                   {"date": "2026-12-04", "publication_id": HEAD, "owner_live": True}):
+        hidden = client.get(url, params=params)
+        assert hidden.status_code == 200 and hidden.json()["market_reviews"]["HK"]["status"] == "CANNOT_CONFIRM"
+    assert sources.calls == []
+    for params in ({"date": DAY, "publication_id": HEAD, "owner_live": True}, {"date": DAY}):
+        active = client.get(url, params=params)
+        assert active.status_code == 200
+        result = active.json()
+        assert result["market_reviews"]["HK"]["status"] == "PARTIAL"
+        assert result["market_reviews"]["A"] == base.json()["market_reviews"]["A"]
+        assert result["publication_id"] == HEAD and result["orders_sent"] is False
+    assert sources.calls == [("hk-close", DAY), ("hk-close", DAY)]
+
+
+@pytest.mark.parametrize("status", ["READY", "READY_EMPTY", "NON_TRADING_DAY"])
+def test_hk_owner_close_never_overwrites_native_status_without_model(app_and_owner, monkeypatch, status):
+    client, sources = app_and_owner
+    native_hk = {"status": status, "close_summary": {"verified": True}}
+
+    def unexpected_owner_read(*args):
+        pytest.fail("native HK status must take precedence over owner observation")
+
+    monkeypatch.setattr("v4_core.api.routes_review.read_hk_owner_close", unexpected_owner_read)
+    monkeypatch.setattr("v4_core.read_models.workflows.WorkflowReads.review", lambda self: {
+        "publication_id": self.publication.publication_id, "status": status,
+        "market_reviews": {"A": {"status": "CANNOT_CONFIRM"}, "HK": native_hk},
+    })
+    result = client.get("/api/v4/review", params={"date": DAY, "publication_id": HEAD, "owner_live": True})
+    assert result.status_code == 200
+    hk = result.json()["market_reviews"]["HK"]
+    assert hk["status"] == status and hk["close_summary"] == {"verified": True}
+    assert "model_selection_review" not in hk and sources.calls == []

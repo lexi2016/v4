@@ -10,6 +10,12 @@ button, select, input { font: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: wait; opacity: .58; }
 .dashboard-shell { min-height: 100vh; padding-bottom: 42px; }
+.dashboard-shell.review-scroll-viewport {
+  min-height: 0;
+  height: 100vh;
+  height: 100dvh;
+  overflow-y: auto;
+}
 .page-header {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 24px;
   padding: 22px 32px 18px; color: #fff; background: linear-gradient(115deg, #172f49, #254f76);
