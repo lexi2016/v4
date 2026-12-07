@@ -25,17 +25,20 @@ def test_r03_gate_is_isolated_and_expectation_count_is_frozen():
 
 
 def test_signed_empty_pool_counts_but_unsigned_partial_or_other_day_does_not():
-    groups = [{"pool_id": pool, "market": "A", "status": "EMPTY_VERIFIED", "pool_size": 0,
+    groups = [{"pool_id": pool, "market": "A", "status": "READY_EMPTY", "pool_size": 0, "rows": [],
                "source_binding": {"signal_date": DAY, "source_sha256": SHA, "manifest_sha256": SHA,
                                   "receipt_sha256": SHA}} for pool in gate.SUBPOOLS]
     data = {**gate.SAFETY, "trade_date": NEXT, "publication_id": SHA, "pools": groups}
+    assert gate.pools_check(data, DAY, NEXT)["pass"] is True
+    groups[-1]["status"] = "EMPTY_VERIFIED"
     assert gate.pools_check(data, DAY, NEXT)["pass"] is True
     groups[0]["status"] = "PARTIAL_WITH_ROWS"
     groups[0]["pool_size"] = 48
     groups[1]["source_binding"]["receipt_sha256"] = None
     groups[2]["source_binding"]["signal_date"] = "2026-12-06"
+    groups[3]["rows"] = [{"symbol": "600000.SH"}]
     result = gate.pools_check(data, DAY, NEXT)
-    assert result["pass"] is False and result["verified_pools"] == 3
+    assert result["pass"] is False and result["verified_pools"] == 2
 
 
 def test_eight_exact_slots_require_intact_bindings_and_the_requested_date():
@@ -57,3 +60,17 @@ def test_scheduled_gate_skips_another_date_without_contacting_any_service(monkey
                                      "--window", "16:05"])
     assert gate.main() == 0
     assert "OUTSIDE_EXACT_CONTRACT_WINDOW" in capsys.readouterr().out
+
+
+def test_early_gate_retains_observed_failures_without_calling_later_deliverables_due():
+    checks = {key: {"pass": False} for key in ("research_day_8_slots", "announcement_200", "six_source_pools")}
+    checks["http_79"] = {"pass": False, "publication_pin_available": False,
+                         "count": 78, "status_counts": {"200": 78}, "errors": 0}
+    assert gate.apply_window_expectations(checks, "16:05") == "PENDING_NOT_DUE"
+    assert all(check["pass"] is False for check in checks.values())
+    assert gate.apply_window_expectations(checks, "19:15") == "CANNOT_CONFIRM"
+    assert checks["six_source_pools"]["window_state"] == "PENDING_NOT_DUE"
+    assert gate.apply_window_expectations(checks, "21:30") == "CANNOT_CONFIRM"
+    assert all(check["window_state"] == "CANNOT_CONFIRM" for check in checks.values())
+    checks["http_79"]["status_counts"] = {"200": 77, "404": 1}
+    assert gate.apply_window_expectations(checks, "16:05") == "CANNOT_CONFIRM"

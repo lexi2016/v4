@@ -143,7 +143,7 @@ def pools_check(payload, day, next_day):
         count = group.get("pool_size")
         state = group.get("status", "MISSING")
         populated = (state in ("READY", "READY_WITH_ROWS") and type(count) is int and count > 0)
-        empty = state == "EMPTY_VERIFIED" and type(count) is int and count == 0
+        empty = state in ("READY_EMPTY", "EMPTY_VERIFIED") and type(count) is int and count == 0 and group.get("rows") == []
         bound = (group.get("market") == "A" and same_day(binding.get("signal_date"), day)
                  and all(digest(binding.get(field)) for field in ("source_sha256", "manifest_sha256", "receipt_sha256")))
         checked[key] = {"pass": bound and (populated or empty), "source_state": state, "pool_size": count}
@@ -218,6 +218,25 @@ def rss_mib(runtime):
         return None
 
 
+def apply_window_expectations(checks, window):
+    """Retain the observed failure while marking a deliverable not yet due."""
+    pending = set()
+    if window == "16:05":
+        pending.update(("research_day_8_slots", "announcement_200", "six_source_pools"))
+    if window == "19:15":
+        pending.add("six_source_pools")
+    http = checks["http_79"]
+    if (window != "21:30" and not http["publication_pin_available"]
+            and http["count"] == 78 and http["status_counts"] == {"200": 78} and not http["errors"]):
+        pending.add("http_79")
+    for key, result in checks.items():
+        result["window_state"] = "PASS" if result["pass"] else "PENDING_NOT_DUE" if key in pending else "CANNOT_CONFIRM"
+    states = {check["window_state"] for check in checks.values()}
+    if "CANNOT_CONFIRM" in states:
+        return "CANNOT_CONFIRM"
+    return "PENDING_NOT_DUE" if "PENDING_NOT_DUE" in states else "PASS"
+
+
 def run(day, next_day, *, window, rss_limit, dry_run):
     opener = build_opener(ProxyHandler({}), LocalRedirects())
     _, before, _ = fetch(opener, IDENTITY_PATH, json_body=True)
@@ -257,7 +276,8 @@ def run(day, next_day, *, window, rss_limit, dry_run):
         "six_source_pools": pools_check(pool_data, day, next_day),
         "three_exact_stocks": stock_checks(payloads, keys, day),
         "http_79": {"pass": len(observations) == http["200"] == 79 and not any(item.get("error") for item in observations),
-                    "count": len(observations), "status_counts": dict(http), "publication_pin_available": digest(pin)},
+                    "count": len(observations), "status_counts": dict(http), "publication_pin_available": digest(pin),
+                    "errors": sum(bool(item.get("error")) for item in observations)},
         "18874_rss": {"pass": same_worker and before_rss is not None and after_rss is not None
                       and max(before_rss, after_rss) <= rss_limit,
                       "before_mib": before_rss, "after_mib": after_rss, "limit_mib": rss_limit, "same_worker": same_worker},
@@ -265,7 +285,7 @@ def run(day, next_day, *, window, rss_limit, dry_run):
     return {"schema": "v4.18874.post_close_contract_gate.v1", "business_date": day, "next_session": next_day,
             "window_bjt": window, "mode": "DRY_RUN" if dry_run else "SCHEDULED_OBSERVATION",
             "observed_at_bjt": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(),
-            "status": "PASS" if all(check["pass"] for check in checks.values()) else "CANNOT_CONFIRM",
+            "status": apply_window_expectations(checks, window),
             "checks": checks, "observations": observations, "production_switch": "NO_GO",
             "release_manifest_sha256": after.get("release_manifest_sha256") if same_worker else None,
             "runtime_identity_gets": 2, "futu_history_calls": 0, **SAFETY}
@@ -291,7 +311,7 @@ def main():
     report = run(args.date.isoformat(), args.next_session.isoformat(), window=args.window,
                  rss_limit=args.rss_limit_mib, dry_run=args.dry_run)
     print(json.dumps(report, ensure_ascii=False, separators=(",", ":")))
-    return 0 if report["status"] == "PASS" else 2
+    return 0 if report["status"] in ("PASS", "PENDING_NOT_DUE") else 2
 
 
 if __name__ == "__main__":
