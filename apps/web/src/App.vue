@@ -93,6 +93,7 @@ const {
   selectedDate,
   viewPublicationId,
   researchDefaultLatest,
+  ownerLiveToday,
   goToday,
   selectDate,
   pool,
@@ -365,6 +366,7 @@ const aEmptyStateDetails = computed(() => {
       :archive-date="selectedDate"
       :publication-id="viewPublicationId"
       :follow-latest="researchDefaultLatest"
+      :owner-live="ownerLiveToday"
       :initial-feed-filter="researchArchiveEntry ? 'wechat' : 'latest'"
     />
     <AShareTop200Panel v-else-if="aTop200Active" :date="selectedDate" :publication-id="viewPublicationId" @close="closeAShareTop200" @select-date="selectDate" />
