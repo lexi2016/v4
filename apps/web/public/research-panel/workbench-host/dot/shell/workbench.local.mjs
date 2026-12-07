@@ -2,7 +2,7 @@ import {sortHistoryRates,rateLabel,historyRate} from '../../rate-sort.mjs';
 import {loadPerfectPattern} from './perfect-pattern-left.mjs';
 import {requestedEntry,resolveCatalogRequest,entryUrl,preferredCatalogEntry,shanghaiToday,requestedSelectionFromSearch,resolveRequestedSelection} from '../../entry-date.mjs?v=20261207-r02';
 import {matchesClassification} from '../../classification-local.mjs';
-import {PARTIAL_POSITIVE_QFQ,renderDailyChart,validateDailyChart} from './formula-daily-chart.mjs';
+import {PARTIAL_POSITIVE_QFQ,renderDailyChart,validateDailyChart} from './formula-daily-chart.mjs?v=20261207-r02-d35c';
 import {createFormulaF10Cards,isFormulaF10Completion} from './formula-f10.mjs';
 const candidateSourceNote=s=>`行情日 ${s?.observation_date??'未知'} · 候选来源日 ${day?.source_date??'未绑定'}`;
 function observationCoverageLabel(coverage){
@@ -593,13 +593,14 @@ async function loadInteractive(r,token,{chartOnly=false}={}){clearInteractive();
     if(chart.chart_source_sha256!==expected)throw Error('同日收盘核验来源不一致');
    }
    const truncated=chart.status===PARTIAL_POSITIVE_QFQ;
+   const fullPrefixMarks=truncated&&chart.original_marks?.status==='READY';
    dailyChartHost.hidden=false;
    clearDailyChart=renderDailyChart(dailyChartHost,chart,visibleCount=>{
     if(current())$('projectionStatus').textContent=`${r.symbol} · ${visibleCount}根 · 截至 ${chart.source_date}`+
-     (truncated?` · ${PARTIAL_POSITIVE_QFQ} · 已截断非正价历史，原公式指标待核`:chartOnly?'':' · 同组历史统计待核');
+     (truncated?` · ${PARTIAL_POSITIVE_QFQ} · ${fullPrefixMarks?'日K仅显示正价尾段，白黄线按完整已验前缀计算':'已截断非正价历史，原公式指标待核'}`:chartOnly?'':' · 同组历史统计待核');
    });
    const gap=chart.d35c_coverage?.reason;
-   if(gap)dailyChartHost.append(Object.assign(node('p',chart.chart_only?'仅显示已证实的日K与成交量。':`原主图待核（${gap}）`),{className:'field-note'}));
+   if(gap&&!fullPrefixMarks)dailyChartHost.append(Object.assign(node('p',chart.chart_only?'仅显示已证实的日K与成交量。':`原主图待核（${gap}）`),{className:'field-note'}));
   }catch(error){
    if(!current())return;
    const message=`${r.symbol} · 本日行情待核：${error.message}`;

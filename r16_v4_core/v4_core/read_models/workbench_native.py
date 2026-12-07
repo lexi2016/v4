@@ -16,8 +16,9 @@ from v4_core.runner.workbench_authority import (
     stock_detail_members,
 )
 from v4_core.runner.workbench_original_chart import (
+    ORIGINAL_ENGINE_SHA256, ORIGINAL_FORMULA_SHA256, ORIGINAL_MARK_SCHEMA,
     chart_checkpoint_path, chart_rows_sha256, drawable_chart_lines, original_chart_marks,
-    project_chart_marks, read_chart_checkpoint, valid_chart_lines,
+    project_chart_marks, read_chart_checkpoint, read_original_bundle, valid_chart_lines, valid_original_item,
 )
 
 
@@ -355,6 +356,50 @@ def _chart_only_canary(data_root, record, symbol, limit, result, basis, evaluati
                                                     "reason": "WORKBENCH_PRICE_ONLY_CANARY"}}
 
 
+# Precomputed by the original engine on the complete, verified signed prefix.
+# The existing daily candle reader still uses only its contiguous positive end.
+_SIGNED_PREFIX_D35C = (
+    "2026-12-07", "600060.SH",
+    "4e2009341fee913bf9c2e946a18a800729fd34a89edc630c9d3fa07a3869b590",
+    "e1983b31819fdc633d79543491868f31d3854726bb64c202a62ca883e7262e06",
+    "ba0a68bc62ff5fda868e2d9769cc6019c70c847caddc7c20555816fbad437ebe",
+    "fbdc1b7a6e1b3d7653cbb2b061882c1abf4afb36ffda171295c0e09522a33f91",
+)
+_SIGNED_PREFIX_D35C_SIDECAR = "5f0e7984078cc0160c5af11834fab8136eae7770ff0b3f4f97614dd3320d5c0c"
+
+
+def _signed_prefix_d35c(data_root, record, symbol, truncation, full_rows, display_rows):
+    day = record["trade_date"]
+    authority, prefix = truncation["authority_panel"], truncation["prefix"]
+    observed = (day, symbol, record["input_sha256"], authority["sha256"], prefix["sha256"], prefix["prefix_sha256"])
+    if observed != _SIGNED_PREFIX_D35C:
+        return None
+    pin = _SIGNED_PREFIX_D35C_SIDECAR
+    payload = record["payload"]
+    expected = {
+        "schema": ORIGINAL_MARK_SCHEMA, "formula_sha256": ORIGINAL_FORMULA_SHA256,
+        "engine_sha256": ORIGINAL_ENGINE_SHA256, "source_date": day,
+        "published_input_sha256": record["input_sha256"], "authority_panel": authority, "prefix": prefix,
+        "historical_PIT": False, "price_basis": payload["history_price_basis"],
+        "volume_basis": payload["history_volume_basis"], **SAFETY_FLAGS,
+    }
+    try:
+        bundle = read_original_bundle(data_root, day, pin)
+        if any(bundle.get(field) != value for field, value in expected.items()):
+            return None
+        items = bundle["items"]
+        if not isinstance(items, dict) or set(items) != {symbol}:
+            return None
+        item = items[symbol]
+        if (not valid_original_item(item, full_rows) or item["status"] != "READY"
+                or item["source_sha256"] != prefix["prefix_sha256"] or not drawable_chart_lines(item["lines"])):
+            return None
+        sidecar = {"path": f"v4_core://native_inputs/{day}/staged/{pin}.json", "sha256": pin}
+        return project_chart_marks(sidecar, item, display_rows)
+    except (OSError, ValueError, KeyError, TypeError, PublicationUnavailable):
+        return None
+
+
 def native_daily_chart(data_root, record, symbol, limit, binding=None):
     payload = record["payload"]
     identity = day_identity(record, binding)
@@ -386,15 +431,23 @@ def native_daily_chart(data_root, record, symbol, limit, binding=None):
             return result
         requested = max(1, min(120, limit))
         selector, snapshot = _source_references(record)
-        return {
+        display_rows = [{**row, "trade_date": row["trade_date"].replace("-", "")}
+                        for row in suffix[-requested:]]
+        response = {
             **result, "schema": "V4_WORKBENCH_DAILY_K_V1", "status": PARTIAL_POSITIVE_QFQ,
             "cannot_confirm": [reason],
             "d35c_coverage": {"status": "CANNOT_CONFIRM", "groups": groups, "reason": reason},
             "historical_PIT": False, "selector": selector, "snapshot": snapshot,
             "formula_group_sha256": evaluation["sha256"], "price_basis": basis,
             "volume_basis": "QFQ_EVENT_VOLUME", "truncation": truncation,
-            "rows": [{**row, "trade_date": row["trade_date"].replace("-", "")} for row in suffix[-requested:]],
+            "rows": display_rows,
         }
+        original = _signed_prefix_d35c(data_root, record, symbol, truncation, suffix[-120:], display_rows)
+        if original is not None:
+            chart_bindings = {key: response[key] for key in (
+                "symbol", "selector", "snapshot", "formula_group_sha256", "price_basis", "volume_basis")}
+            response["original_marks"] = {**identity, **chart_bindings, **original}
+        return response
     display = "display_readiness" in payload
     try:
         history = read_chart_checkpoint(data_root, record["trade_date"], symbol, record["input_sha256"],

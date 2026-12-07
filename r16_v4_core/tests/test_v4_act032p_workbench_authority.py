@@ -1024,3 +1024,71 @@ def test_chart_only_canary_uses_dated_signed_prefix_without_roster_changes(tmp_p
         assert chart["chart_source_sha256"] == digest
     else:
         assert chart["status"] == "CANNOT_CONFIRM" and chart["rows"] == []
+
+
+def test_full_signed_prefix_marks_do_not_change_partial_price_window(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    from v4_core.read_models import workbench_native as reader
+    from v4_core.runner.workbench_original_chart import (
+        ORIGINAL_ENGINE_SHA256, ORIGINAL_FORMULA_SHA256, ORIGINAL_MARK_SCHEMA, chart_rows_sha256,
+    )
+
+    day, symbol = "2026-12-07", "600060.SH"
+    bars = [{"trade_date": date.isoformat(), "open": 28.0, "high": 29.0, "low": 27.0, "close": 28.54,
+             "volume": 100.0, "amount_cny": 2800.0} for date in (value + (date.fromisoformat(day) - date.fromisoformat(DAY)) for value in _dates(120))]
+    prefix = {"sha256": "a" * 64, "prefix_sha256": "b" * 64, "rows": 121, "first_date": "2009-09-30"}
+    panel = {"sha256": "c" * 64, "generation": "d" * 64, "input_sha256": "e" * 64}
+    truncation = {"prefix": prefix, "authority_panel": panel, "discarded_rows": 1, "positive_suffix_rows": 120,
+                  "last_nonpositive_date": "2009-09-30"}
+    input_sha = "f" * 64
+    monkeypatch.setattr(reader, "_SIGNED_PREFIX_D35C", (
+        day, symbol, input_sha, panel["sha256"], prefix["sha256"], prefix["prefix_sha256"],
+    ))
+    monkeypatch.setattr(reader, "_truncated_authority_history", lambda *args: (bars, truncation))
+    record = {"trade_date": day, "publication_id": "1" * 64, "input_sha256": input_sha,
+              "payload": {"observation_date": "2026-12-08", "history_sha256": {}, "authority_panel": panel,
+                          "history_price_basis": "QFQ_ASOF_20261207", "history_volume_basis": "QFQ_EVENT_VOLUME",
+                          "source_refs": {"selector_close": {"sha256": "2" * 64}, "formula_evaluation": {"sha256": "3" * 64},
+                                          STOCK_DETAIL_ROLE: {"members": {symbol: prefix["sha256"]}}},
+                          "d35c_coverage": {"symbols": {}}}}
+    points = {name: [{"trade_date": bar["trade_date"].replace("-", ""), "y": value} for bar in bars]
+              for name, value in (("白线", "27.11939606435397348927248888"),
+                                  ("黄线", "27.06235767543859645614035088"))}
+    item = {"status": "READY", "source_kind": "DERIVED_BOUND_SELECTOR_PREFIX",
+            "source_sha256": prefix["prefix_sha256"], "chart_rows_sha256": chart_rows_sha256(bars),
+            "unresolved_conditions": 0, "unresolved_by_trade_date": {}, "lines": points, "marks": []}
+    bundle = {"schema": ORIGINAL_MARK_SCHEMA, "engine_sha256": ORIGINAL_ENGINE_SHA256,
+              "formula_sha256": ORIGINAL_FORMULA_SHA256, "source_date": day, "published_input_sha256": input_sha,
+              "authority_panel": panel, "prefix": prefix, "historical_PIT": False, "price_basis": "QFQ_ASOF_20261207",
+              "volume_basis": "QFQ_EVENT_VOLUME", "items": {symbol: item}, **SAFETY_FLAGS}
+    before = reader.native_daily_chart(tmp_path, record, symbol, 120)
+    raw = json_bytes(bundle)
+    pin = sha256(raw).hexdigest()
+    path = tmp_path / "native_inputs" / day / "staged" / f"{pin}.json"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(raw)
+    monkeypatch.setattr(reader, "_SIGNED_PREFIX_D35C_SIDECAR", pin)
+    for limit in (60, 120):
+        chart = reader.native_daily_chart(tmp_path, record, symbol, limit)
+        assert chart["status"] == before["status"] == reader.PARTIAL_POSITIVE_QFQ
+        assert chart["rows"] == before["rows"][-limit:]
+        assert chart["truncation"] == truncation
+        assert chart["d35c_coverage"]["status"] == "CANNOT_CONFIRM"
+        marks = chart["original_marks"]
+        assert marks["status"] == "READY" and marks["source_sha256"] == prefix["prefix_sha256"]
+        assert marks["lines"] == {name: values[-limit:] for name, values in points.items()}
+    for mismatch in ("published_input_sha256", "formula_sha256", "engine_sha256"):
+        forged = deepcopy(bundle)
+        forged[mismatch] = "7" * 64
+        changed = json_bytes(forged)
+        drift = sha256(changed).hexdigest()
+        path.with_name(f"{drift}.json").write_bytes(changed)
+        monkeypatch.setattr(reader, "_SIGNED_PREFIX_D35C_SIDECAR", drift)
+        assert reader.native_daily_chart(tmp_path, record, symbol, 120) == before
+    monkeypatch.setattr(reader, "_SIGNED_PREFIX_D35C_SIDECAR", pin)
+    record["input_sha256"] = "7" * 64
+    assert "original_marks" not in reader.native_daily_chart(tmp_path, record, symbol, 120)
+    record["input_sha256"] = input_sha
+    path.write_bytes(raw + b" ")
+    assert reader.native_daily_chart(tmp_path, record, symbol, 120) == before
