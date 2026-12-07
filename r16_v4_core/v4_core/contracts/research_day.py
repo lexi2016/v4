@@ -1,5 +1,6 @@
-"""Stored V4 daily research product contract used by the exact-day API."""
-from v4_core.contracts.workflows import SAFE, SHA256
+"""Stored V4 daily research product contract used by the native readers."""
+from v4_core.contracts.workflows import NATIVE_OWNER, SAFE, SHA256, aware_timestamp, timestamp
+from v4_core.runner.live_research_owner import canonical
 
 
 SCHEMA = "v3_5.research_day_product.v1"
@@ -9,6 +10,10 @@ SLOTS = tuple(f"{hour:02d}00" for hour in range(10, 18))
 COUNTS = ("raw_rows", "evidence_rows", "excluded_rows", "mention_pairs", "urls",
           "stock_rollups", "high_priority", "duplicate_pairs")
 EXCLUSIONS = ("date_mismatch", "pit_violation", "invalid_row")
+TRANSFER_WORKFLOW = "V35_DAILY_RESEARCH_AUTHORITY_V1"
+TRANSFER_PASS_SIGNAL = "V35_DAILY_RESEARCH_AUTHORITY_PASS_V1"
+HOURLY_REF_FIELDS = ("artifact_path", "artifact_sha256", "receipt_path", "receipt_sha256",
+                     "source_input_sha256")
 
 
 def _text(value):
@@ -156,3 +161,44 @@ def valid_daily_archive(payload, day: str) -> bool:
         return False
     lineage = payload.get("lineage")
     return "lineage" in payload and (_lineage(lineage) or lineage is None and state == "READY_WITH_DECLARED_GAPS")
+
+
+def bound_daily_archive(record: dict | None, day: str) -> dict | None:
+    """Read a day from a verified native record, including sealed transfers."""
+    if (not record or (record.get("trade_date"), record.get("kind"), record.get("slot"),
+                       record.get("producer")) != (day, "research", "day", NATIVE_OWNER)
+            or not _digest(record.get("input_sha256"))):
+        return None
+    archive = record["payload"]
+    if not valid_daily_archive(archive, day.replace("-", "")):
+        return None
+    if "source_transfer" not in archive:
+        return archive
+    pin = record["input_sha256"]
+    if (archive["source_transfer"] != {"workflow_name": TRANSFER_WORKFLOW, "pass_signal": TRANSFER_PASS_SIGNAL,
+                                      "archive_sha256": pin}
+            or archive.get("execution_origin") != "MANUAL_RECOVERY" or record["execution_mode"] != "BACKFILL"
+            or archive["status"] != "READY_WITH_DECLARED_GAPS" or not archive["coverage"]["complete"]
+            or not archive["counts"]["evidence_rows"] or not archive["lineage"]):
+        return None
+    try:
+        if timestamp(record["observed_at"], day) > aware_timestamp(record.get("executed_at")):
+            return None
+    except (KeyError, ValueError):
+        return None
+    refs = archive["lineage"]["source_refs"]
+    if refs != {row["slot"]: {key: row[key] for key in ("slot", *HOURLY_REF_FIELDS)}
+                for row in archive["slot_matrix"]}:
+        return None
+    original = {key: value for key, value in archive.items() if key not in {"source_transfer", "execution_origin"}}
+    original.update(workflow_name=TRANSFER_WORKFLOW, pass_signal=TRANSFER_PASS_SIGNAL)
+    return archive if canonical(original) == pin else None
+
+
+def daily_row_matches_hourly_ref(row: dict, archive: dict) -> bool:
+    slot = row["slot"]
+    lineage = archive["lineage"]
+    ref = lineage["source_refs"].get(slot) if lineage else None
+    return bool(ref and ref.get("slot") == slot and row["source_row_ref"].startswith(f"{slot}:")
+                and all(row.get(key if key == "source_input_sha256" else f"source_{key}") == ref.get(key)
+                        and ref.get(key) is not None for key in HOURLY_REF_FIELDS))

@@ -5,10 +5,14 @@ import pytest
 
 from test_v4_act032f_default_and_d1 import DAY as TARGET, PRIOR, binding
 from test_v4_act032p_d1_chain import RELEASE, admit_d1, at, config, stage_d1, stage_drop
+from test_v4_act032p_final_api_compat import _daily_archive
 from test_v4_act032p_session_calendar import pinned_calendar
 
+from v4_core.contracts.research_day import HOURLY_REF_FIELDS, PASS_SIGNAL, TRANSFER_PASS_SIGNAL, TRANSFER_WORKFLOW, WORKFLOW
 from v4_core.contracts.workflows import SAFE
 from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, KIND
+from v4_core.publication_index import _native_research
+from v4_core.runner.live_research_owner import canonical
 from v4_core.runner.native_capture import REAL_CAPTURE
 from v4_core.runner.native_market_context import _asia_quote
 from v4_core.runner.native_d1 import next_market_session_binding
@@ -292,3 +296,101 @@ def test_overnight_materials_require_security_evidence_and_preserve_upstream_gap
     assert any("PARTIAL_WITH_ROWS" in gap for gap in body["cannot_confirm"])
     assert any("REJECTED_ROWS" in gap for gap in body["cannot_confirm"])
     assert all("RESEARCH_ONLY_NO_BUY_GATE" not in gap for gap in body["cannot_confirm"])
+
+
+def test_overnight_sealed_day_uses_pair_winners_and_executed_cutoff(capture_home):
+    owner = WorkflowOwner(config(capture_home))
+    native = owner.publications
+    observed = at(PRIOR, "17:00")
+    executed = at(PRIOR, "21:49")
+    cutoff = at(TARGET, "01:00")
+    active = {"A_SHARE": PRIOR}
+    hour = "1700"
+    archive_date = PRIOR.replace("-", "")
+    original = _daily_archive(ready=True)
+    original.pop("execution_origin")
+    refs = {slot["slot"]: {key: slot[key] for key in ("slot", *HOURLY_REF_FIELDS)}
+            for slot in original["slot_matrix"]}
+
+    def source_row(code, index, *, seen=observed, source_input_sha256=refs[hour]["source_input_sha256"]):
+        return {
+            **{f"source_{key}": refs[hour][key] for key in HOURLY_REF_FIELDS if key != "source_input_sha256"},
+            "source_input_sha256": source_input_sha256, "archive_date": archive_date, "slot": hour,
+            "source_row_ref": f"{hour}:{index}", "article_id": sha256(code.encode()).hexdigest(),
+            "stock_code": code, "identity_status": "READY", "evidence_sentence": "可核对的来源材料",
+            "url": f"https://example.invalid/{code}",
+            "published_at": (observed - timedelta(minutes=1)).isoformat(),
+            "first_seen_at": seen.isoformat(), "collected_at": seen.isoformat(),
+        }
+
+    eligible = source_row("301391", 0)
+    late = source_row("300024", 1, seen=observed + timedelta(minutes=1))
+    unbound = source_row("600519", 2, source_input_sha256="d" * 64)
+    hk = source_row("HK.00700", 3)
+    covered_by_hourly = {**source_row("000001", 4), "url": "https://example.invalid/000001.SZ"}
+    duplicate = {**eligible, "source_row_ref": f"{hour}:5"}
+    evidence = [eligible, late, unbound, hk, covered_by_hourly, duplicate]
+    pairs = [
+        {"pair_key": row["stock_code"], "normalized_url": row["url"],
+         "stock_code": row["stock_code"], "stock_name": "", "duplicate_reason": "UNIQUE", "winner": row,
+         "source_refs": [], "tiebreaker": {}, "occurrence_count": 1, "variant_count": 1,
+         "source_slots": [hour], "article_ids": [row["article_id"]], "dedupe_keys": [],
+         "recommendation_status": "RESEARCH_ONLY"}
+        for row in evidence[:-1]
+    ]
+    original.update(workflow_name=TRANSFER_WORKFLOW, pass_signal=TRANSFER_PASS_SIGNAL, archive_date=archive_date,
+                    status="READY_WITH_DECLARED_GAPS", authoritative=False, cannot_confirm=["DAY_SOURCE_GAP"],
+                    evidence_rows=evidence, mention_pairs=pairs, lineage={
+                        **dict.fromkeys(("artifact_sha256", "manifest_sha256", "receipt_sha256",
+                                        "transformer_identity_sha256"), "e" * 64),
+                        "current_sha256": None, "source_refs": refs,
+                    })
+    original["counts"].update(raw_rows=len(evidence), evidence_rows=len(evidence), mention_pairs=len(pairs))
+    pin = canonical(original)
+    day_archive = {**original, "workflow_name": WORKFLOW,
+                   "pass_signal": PASS_SIGNAL, "execution_origin": "MANUAL_RECOVERY",
+                   "source_transfer": {"workflow_name": TRANSFER_WORKFLOW, "pass_signal": TRANSFER_PASS_SIGNAL,
+                                       "archive_sha256": pin}}
+    hourly = source_row("000001.SZ", 6)
+    raw_hash = "9" * 64
+    hourly_record = native.publish(PRIOR, "research", hour, {
+        "status": "PARTIAL", "source_status": "PARTIAL_WITH_ROWS", "raw_collector_sha256": raw_hash,
+        "articles": [hourly], "cannot_confirm": ["HOURLY_SOURCE_GAP"], **SAFE,
+    }, input_sha256=raw_hash, observed_at=observed.isoformat(), mode="NATURAL", run_id="hourly-fixture")
+    old_head = native.manifests.active()
+    day_record = native.publish(PRIOR, "research", "day", day_archive, input_sha256=pin,
+                                observed_at=observed.isoformat(), executed_at=executed.isoformat(),
+                                mode="BACKFILL", run_id="sealed-day-fixture")
+    for material, gaps in (owner._overnight_materials(active, TARGET, executed - timedelta(seconds=1)),
+                           owner._overnight_materials(active, TARGET, cutoff, snapshot=old_head)):
+        assert [row["publication_id"] for row in material] == [hourly_record["publication_id"]]
+        assert any("HOURLY_SOURCE_GAP" in gap for gap in gaps)
+    material, gaps = owner._overnight_materials(active, TARGET, cutoff)
+    assert [row["symbol"] for row in material] == ["000001.SZ", "301391.SZ"]
+    day_material = material[1]
+    assert day_material["publication_id"] == day_record["publication_id"]
+    assert day_material["source_input_sha256"] == pin
+    assert day_material["source_hourly_input_sha256"] == refs[hour]["source_input_sha256"]
+    assert day_material["source_row_ref"] == eligible["source_row_ref"]
+    assert f"OVERNIGHT_RESEARCH_REJECTED_ROWS:{PRIOR}/day:3" in gaps
+    assert any("HOURLY_SOURCE_GAP" in gap for gap in gaps)
+    assert any("DAY_SOURCE_GAP" in gap for gap in gaps)
+
+    research, _ = _native_research({"day": day_record, hour: hourly_record}, PRIOR)
+    assert research[0]["daily_archive_binding"]["payload_sha256"] == day_record["publication_id"]
+    assert research[0]["daily_archive_binding"]["authoritative"] is False
+    d1 = {"market": "A", "prior_session": PRIOR, "target_date": TARGET,
+          "sessions": [{"trade_date": day, "is_session": True} for day in (PRIOR, TARGET)]}
+    picks, inputs = owner._research_pool(TARGET, d1, at(TARGET, "08:30"))
+    assert [row["symbol"] for row in picks] == ["000001.SZ"]
+    assert inputs == [hourly_record["publication_id"]]
+
+    tampered = {**day_archive, "cannot_confirm": ["OTHER_UNSEALED_GAP"]}
+    invalid = native.publish(PRIOR, "research", "day", tampered, input_sha256=pin,
+                             observed_at=observed.isoformat(), executed_at=executed.isoformat(),
+                             mode="BACKFILL", run_id="invalid-day-fixture")
+    material, gaps = owner._overnight_materials(active, TARGET, cutoff)
+    assert [row["publication_id"] for row in material] == [hourly_record["publication_id"]]
+    assert f"OVERNIGHT_RESEARCH_INPUT_UNBOUND:{PRIOR}/day" in gaps
+    research, _ = _native_research({"day": invalid, hour: hourly_record}, PRIOR)
+    assert "daily_archive_binding" not in research[0]

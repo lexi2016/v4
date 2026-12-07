@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import RLock
 
 from v4_core.contracts.publication import PublicationState, SLICE_STAGE, trade_date
-from v4_core.contracts.research_day import valid_daily_archive
+from v4_core.contracts.research_day import bound_daily_archive
 from v4_core.composite_manifest import CompositeSnapshot
 from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, PRODUCTS, STAGE_CLOCKS, aware_timestamp
 from v4_core.publications import NativePublications, freeze_json, verified_record_file_sha256
@@ -391,9 +391,7 @@ def _native_archive_feed(day, archive, binding, hourly):
 
 def _native_research(records: dict, day: str) -> tuple[tuple | None, dict | None]:
     daily_record = records.get("day")
-    archive = daily_record["payload"] if daily_record else None
-    if not valid_daily_archive(archive, day.replace("-", "")):
-        archive = None
+    archive = bound_daily_archive(daily_record, day)
     records = {slot: records[slot] for slot in sorted(HOURLY_RESEARCH_SLOTS & records.keys())}
     if not records and archive is None:
         return None, None

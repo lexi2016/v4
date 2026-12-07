@@ -12,11 +12,13 @@ import json
 import os
 from pathlib import Path
 import stat
+from unicodedata import normalize
 
 from v4_core.config import V4Config, assert_disk_space
 from v4_core.contracts.a_share_instruments import a_share_instrument_rejection
 from v4_core.contracts.native_stock_evidence import native_stock_evidence, post_close_quote
 from v4_core.contracts.publication import trade_date
+from v4_core.contracts.research_day import bound_daily_archive, daily_row_matches_hourly_ref
 from v4_core.contracts.session_calendar import SessionCalendar
 from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, HK_DAILY_ROLE, HK_DAILY_SLOT, KIND as WORKBENCH_KIND
 from v4_core.contracts.workbench import SLOT as WORKBENCH_SLOT
@@ -29,7 +31,7 @@ from v4_core.read_models.workbench_native import DisplayReadbackFailure, verify_
 from v4_core.runner.a_daily_verified_backfill import BACKFILL_ROLE
 from v4_core.read_models.manager_evidence import workbench_oversold_inputs, workbench_us_issuer_lane
 from v4_core.runner.evidence import DatedInputs, EvidenceError, FileEvidence, symbol
-from v4_core.runner.main_windows import verify_native_stage7_minutes
+from v4_core.runner.main_windows import _stage_symbol, verify_native_stage7_minutes
 from v4_core.runner.native_d1 import (
     POOL_MARKETS as _POOL_MARKETS, PREPARED_MODE, STAGE7_CARRY_SCHEMA, STAGE7_POOL, authority_bound_prior, build_d1,
     available_adjacent_sessions, next_market_session_binding, next_stage7_calendar, stage7_review_pool, stage7_supplement,
@@ -961,6 +963,8 @@ class WorkflowOwner:
         for session in sessions:
             archive = session["trade_date"]
             for slot in self.publications.slots(archive, "research"):
+                if slot.removesuffix("-recovery") not in HOURLY_RESEARCH_SLOTS:
+                    continue
                 record = self.publications.read(archive, "research", slot)
                 if not record:
                     continue
@@ -1456,17 +1460,23 @@ class WorkflowOwner:
                 "publication_id": carry["publication_id"], "composite_publication_id": commit.publication_id,
                 "stage_publication_id": stage_publication_id, **SAFE}
 
-    def _available_overnight_product(self, day, kind, slot, cutoff):
-        record = self.publications.read(day, kind, slot)
+    def _available_overnight_product(self, day, kind, slot, cutoff, *, snapshot=None):
+        record = (self.publications.read_pinned(snapshot, day, kind, slot) if snapshot is not None
+                  else self.publications.read(day, kind, slot))
         if not record:
             return None
+
         def available(item):
-            return item["execution_mode"] != "RECOVERY" and aware_timestamp(
-                item.get("executed_at") or item["observed_at"]) <= cutoff
+            mode = item["execution_mode"]
+            executed = item.get("executed_at")
+            if mode == "RECOVERY" or (kind == "research" and mode == "BACKFILL" and not executed):
+                return False
+            observed = aware_timestamp(item["observed_at"])
+            return observed <= aware_timestamp(executed or item["observed_at"]) <= cutoff
         if available(record):
             return record
         inspected = {record["publication_id"]}
-        head = self.publications.manifests.active()
+        head = snapshot if snapshot is not None else self.publications.manifests.active()
         if head:
             key = f"{day}/{kind}/{slot}"
             for snapshot in self.publications.manifests.history(head):
@@ -1518,26 +1528,42 @@ class WorkflowOwner:
             base = prior
         return False
 
-    def _overnight_materials(self, active, day, cutoff):
+    def _overnight_materials(self, active, day, cutoff, *, snapshot=None):
         # Inspect only the preceding market sessions and intervening natural days.
+        snapshot = snapshot if snapshot is not None else self.publications.manifests.active()
+        if snapshot is None:
+            return [], []
         start = date.fromisoformat(min(active.values()))
         days = (start + timedelta(days=i) for i in range((date.fromisoformat(day) - start).days + 1))
-        by_identity, gaps = {}, []
+        hourly_materials, daily_materials, gaps = {}, {}, []
+        hourly_pairs = set()
         empty_digest = sha256(b"").hexdigest()
+        slots = sorted((*HOURLY_RESEARCH_SLOTS, "day"))
         for archive in days:
             source_day = archive.isoformat()
-            for slot in self.publications.slots(source_day, "research"):
-                record = self._available_overnight_product(source_day, "research", slot, cutoff)
+            for slot in slots:
+                owner = f"{source_day}/{slot}"
+                try:
+                    record = self._available_overnight_product(source_day, "research", slot, cutoff, snapshot=snapshot)
+                except PublicationUnavailable:
+                    gaps.append(f"OVERNIGHT_RESEARCH_INPUT_UNBOUND:{owner}")
+                    continue
                 if not record:
                     continue
                 body = record["payload"]
                 publication_id, input_sha = record.get("publication_id"), record.get("input_sha256")
-                owner = f"{source_day}/{slot}"
+                daily = bound_daily_archive(record, source_day) if slot == "day" else None
+                if slot == "day":
+                    input_bound = daily is not None and (
+                        record["execution_mode"] != "BACKFILL" or "source_transfer" in daily)
+                else:
+                    input_bound = body.get("raw_collector_sha256") == input_sha
                 if (not all(isinstance(value, str) and SHA256.fullmatch(value) and value != empty_digest
-                            for value in (publication_id, input_sha)) or body.get("raw_collector_sha256") != input_sha):
+                            for value in (publication_id, input_sha)) or not input_bound):
                     gaps.append(f"OVERNIGHT_RESEARCH_INPUT_UNBOUND:{owner}")
                     continue
-                for status in dict.fromkeys(str(body.get(field) or "CANNOT_CONFIRM") for field in ("status", "source_status")):
+                status_fields = ("status",) if daily is not None else ("status", "source_status")
+                for status in dict.fromkeys(str(body.get(field) or "CANNOT_CONFIRM") for field in status_fields):
                     if status not in {"READY", "READY_EMPTY"}:
                         gaps.append(f"OVERNIGHT_RESEARCH_STATUS:{owner}:{status[:40]}")
                 for issue in body.get("cannot_confirm", ()):
@@ -1545,30 +1571,60 @@ class WorkflowOwner:
                     if isinstance(reason, str) and reason.strip() and reason.strip() != "RESEARCH_ONLY_NO_BUY_GATE":
                         gaps.append(f"OVERNIGHT_RESEARCH_GAP:{owner}:{reason.strip()[:120]}")
                 rejected = 0
-                for item in body.get("articles", ()):
+                if daily is not None:
+                    archive_rows = {row["source_row_ref"]: row for row in daily["evidence_rows"]}
+                    rows = ((pair["winner"], pair["normalized_url"]) for pair in daily["mention_pairs"])
+                else:
+                    rows = ((item, None) for item in body.get("articles", ()))
+                observed = aware_timestamp(record["observed_at"])
+                for item, archive_url in rows:
                     try:
                         published = aware_timestamp(item["published_at"])
                         seen = aware_timestamp(item["first_seen_at"])
                         article_id = item["article_id"]
-                        code = symbol(item["stock_code"], "A")
+                        raw_code = item["stock_code"]
+                        url = item.get("url")
+                        url = normalize("NFKC", url.strip()) if isinstance(url, str) else ""
+                        if daily is not None:
+                            if (archive_rows.get(item["source_row_ref"]) != item
+                                    or not url or url != archive_url or not daily_row_matches_hourly_ref(item, daily)
+                                    or item.get("identity_status") != "READY"
+                                    or a_share_instrument_rejection(raw_code, item)
+                                    or seen.date() != archive
+                                    or not seen <= timestamp(item.get("collected_at"), source_day) <= observed):
+                                raise ValueError("OVERNIGHT_DAILY_MATERIAL_SOURCE_UNBOUND")
+                            if raw_code.isascii() and raw_code.isdigit():
+                                raw_code = f"A.{raw_code}"
+                        code = _stage_symbol(raw_code, "A") if daily is not None else symbol(raw_code, "A")
                         sentence = item.get("evidence_sentence")
-                        if (not published <= seen <= cutoff or not SHA256.fullmatch(article_id)
+                        if (not published <= seen <= observed or not SHA256.fullmatch(article_id)
                                 or not isinstance(sentence, str) or not sentence.strip()):
                             raise ValueError("OVERNIGHT_MATERIAL_IDENTITY_OR_EVIDENCE_INVALID")
                     except (EvidenceError, TypeError, ValueError, KeyError):
                         rejected += 1
                         continue
                     path_sha = item.get("source_path_sha256")
-                    by_identity[article_id, code] = {
+                    material = {
                         "article_id": article_id, "symbol": code, "research_date": source_day,
                         "publication_id": publication_id, "source_input_sha256": input_sha,
                         "source_path_sha256": (path_sha if isinstance(path_sha, str) and path_sha != empty_digest
                                                and SHA256.fullmatch(path_sha) else None),
                         "published_at": published.isoformat(), "first_seen_at": seen.isoformat(),
                     }
+                    if daily is not None:
+                        material.update(source_slot=item["slot"], source_row_ref=item["source_row_ref"],
+                                        source_hourly_input_sha256=item["source_input_sha256"])
+                        daily_materials[url, code] = ((article_id, code), material)
+                    else:
+                        hourly_materials[article_id, code] = material
+                        if url:
+                            hourly_pairs.add((url, code))
                 if rejected:
                     gaps.append(f"OVERNIGHT_RESEARCH_REJECTED_ROWS:{owner}:{rejected}")
-        return list(by_identity.values()), list(dict.fromkeys(gaps))
+        for pair, (identity, material) in daily_materials.items():
+            if pair not in hourly_pairs:
+                hourly_materials.setdefault(identity, material)
+        return list(hourly_materials.values()), list(dict.fromkeys(gaps))
 
     def _overnight_mapping(self, active, day, cutoff, calendar):
         if "HK_CONNECT" not in active:
