@@ -10,6 +10,8 @@ from v4_core.composite_manifest import read_json_file
 from v4_core.read_models.legacy_workbench_score_action import FLAGS, read_score_action
 
 _SCOPE = "EXACT_ORIGINAL_WORKBENCH_OWNER"
+_RULE_GROUPS = frozenset({"nav_breakout", "nav_pullback", "nav_smallk", "original"})
+_ANCHOR_CONFLICT = "OLD_DESCRIPTOR_AND_NEW_FILTER_ANCHOR_DIFFER"
 
 
 def compact(value):
@@ -87,7 +89,7 @@ class WorkbenchOwnerEvidence:
             raise ValueError("WORKBENCH_OWNER_REFERENCE_SHA_OR_SAFETY_CONFLICT")
         return value
 
-    def _product(self, record, binding):
+    def _numeric_manifest(self, record, binding):
         numeric = binding["numeric_manifest"]
         source_day = record["trade_date"]
         eval_ref = record["payload"]["source_refs"]["formula_evaluation"]
@@ -102,10 +104,74 @@ class WorkbenchOwnerEvidence:
                 or eval_ref["evaluation_date"] != source_day
                 or record["payload"]["source_refs"]["selector_close"]["sha256"] != eval_ref["numeric_selector_sha256"]):
             raise ValueError("WORKBENCH_OWNER_NATIVE_IDENTITY_CONFLICT")
+        return numeric, manifest, eval_ref
+
+    def _product(self, record, binding):
+        numeric, manifest, eval_ref = self._numeric_manifest(record, binding)
         return {"data_date": manifest["data_date"], "source_generation": manifest["source_generation"],
                 "manifest": numeric,
                 "source_identity": {"input_sha256": manifest["input_sha256"],
                                     "selector_artifact_sha256": eval_ref["numeric_selector_sha256"]}}
+
+    def rules(self, record, symbol):
+        """Read one signed numeric checkpoint and separate unresolved rules from its market data."""
+        source_day = record["trade_date"]
+        result = {"symbol": symbol, "source_date": source_day, "status": "CANNOT_CONFIRM",
+                  "cannot_confirm": ["BOUND_ORIGINAL_RULE_EVIDENCE_UNAVAILABLE"]}
+        binding = self.days.get(source_day)
+        if binding is None or not re.fullmatch(r"\d{6}[.](?:SH|SZ|BJ)", symbol):
+            return result
+        try:
+            numeric, manifest, eval_ref = self._numeric_manifest(record, binding)
+            product_ref = manifest["artifact"]
+            product = self.read(product_ref)
+            day, generation = manifest["data_date"], manifest["source_generation"]
+            identity = product["source_identity"]
+            if (product["schema_version"] != "v4.a_share.daily_product.v1" or product["sample_only"] is not False
+                    or product["data_date"] != day or product["source_generation"] != generation
+                    or product["status"] != manifest["status"]
+                    or identity["generation"] != generation or str(identity["asof"]) != day
+                    or identity["input_sha256"] != manifest["input_sha256"]
+                    or identity["selector_artifact_sha256"] != eval_ref["numeric_selector_sha256"]):
+                raise ValueError("RULE_PRODUCT_IDENTITY_CONFLICT")
+            ref = product["row_refs"].get(symbol)
+            if ref is None:
+                return {**result, "cannot_confirm": ["SYMBOL_NOT_IN_BOUND_NUMERIC_PRODUCT"]}
+            row = self.read(ref)
+            evaluation = row["evaluation"]
+            layers = evaluation["layers"]
+            if (row["symbol"] != symbol or row["data_date"] != day or evaluation["symbol"] != symbol
+                    or str(evaluation["asof"]) != day or layers.keys() != _RULE_GROUPS):
+                raise ValueError("RULE_ROW_IDENTITY_CONFLICT")
+            groups = {}
+            for key, layer in layers.items():
+                status, reasons = layer["status"], layer["reasons"]
+                if status not in {"TRUE", "FALSE", "UNKNOWN"} or not isinstance(reasons, list) or any(
+                    not isinstance(code, str) or not code for code in reasons
+                ):
+                    raise ValueError("RULE_GROUP_STATUS_INVALID")
+                groups[key] = {"status": status, "reason_codes": reasons}
+            pending = {group for group, item in groups.items() if item["status"] == "UNKNOWN"}
+            if pending != set(filter(None, row["pending_groups"].split("|"))):
+                raise ValueError("RULE_PENDING_GROUPS_CONFLICT")
+            reasons = sorted({code for group in pending for code in groups[group]["reason_codes"]})
+            if "UNKNOWN_SOURCE_ADMISSION" in reasons:
+                disposition = "SOURCE_ADMISSION_QUARANTINED"
+            elif _ANCHOR_CONFLICT in reasons:
+                disposition = "ANCHOR_APPLICABILITY_PENDING"
+            elif pending:
+                disposition = "NUMERIC_OR_RISK_EVIDENCE_PENDING"
+            else:
+                disposition = "RULES_ASSESSED"
+            return {"symbol": symbol, "source_date": source_day, "status": disposition,
+                    "numeric_manifest_sha256": numeric["sha256"], "numeric_product_sha256": product_ref["sha256"],
+                    "row_sha256": ref["sha256"], "source_generation": generation,
+                    "source_input_sha256": manifest["input_sha256"], "groups": groups,
+                    "pending_groups": sorted(pending), "cannot_confirm": reasons,
+                    **({"formal_exemption_status": "CANNOT_CONFIRM"}
+                       if disposition == "SOURCE_ADMISSION_QUARANTINED" else {})}
+        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+            return {**result, "cannot_confirm": ["BOUND_ORIGINAL_RULE_EVIDENCE_INVALID"]}
 
     def score(self, record, symbol):
         """Use the unmodified original calculation owner's readback routine."""

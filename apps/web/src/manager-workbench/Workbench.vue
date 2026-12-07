@@ -13,6 +13,8 @@ import { conditionLabel, decisionLabel, evidenceLink, firstReason, humanTime, la
 import "./workbench.css";
 
 const vm = reactive(useWorkbench());
+const nativeIssuerCatalog = computed(() =>
+  vm.catalog?.data?.source.source_scope === "DIRECT_ISSUER_OBSERVATIONS_ONLY");
 function dateInputValue(value: string): string {
   return /^\d{8}$/.test(value) ? `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}` : "";
 }
@@ -1159,7 +1161,7 @@ function revisionAssessments(value: unknown): [string, unknown][] {
     <section v-if="vm.panel === 'catalog'" class="mwb-panel" aria-label="美股映射资料库">
       <div class="mwb-heading">
         <div><h2>美股 → 港股关系资料库</h2>
-          <p>读取 2026-10-14 名单快照、旧 700 条历史记录和 2026-10-16 v2r1 逐关系研究投影；这是静态研究资料，不是当日选股结果。</p></div>
+          <p>展示当前发布件绑定的美股与港股关系证据，仅供研究参考。</p></div>
         <button type="button" class="mwb-quiet" :disabled="vm.catalogLoading" @click="vm.loadCatalog(0)">重新读取资料</button>
       </div>
       <p class="mwb-alert" role="status">
@@ -1183,20 +1185,22 @@ function revisionAssessments(value: unknown): [string, unknown][] {
       <p v-if="vm.catalogLoading" role="status">正在读取映射资料…</p>
       <p v-if="vm.catalogError" class="mwb-alert" role="alert">{{ vm.catalogError }}</p>
       <template v-if="vm.catalog?.data">
+        <p v-if="nativeIssuerCatalog" class="mwb-alert" role="status">当前仅有原生同发行人挂牌资料，旧 667 只目录未绑定。</p>
         <div class="mwb-detail-grid">
           <article><h3>来源身份</h3>
-            <p>名单快照：{{ vm.catalog.data.source.membership_snapshot }}；名单 SHA256：{{ vm.catalog.data.source.membership_sha256 }}</p>
+            <p v-if="nativeIssuerCatalog">原生观察范围：{{ showText(vm.catalog.data.source.membership_snapshot) }}</p>
+            <p v-else>名单快照：{{ vm.catalog.data.source.membership_snapshot }}；名单 SHA256：{{ vm.catalog.data.source.membership_sha256 }}</p>
             <p>研究包：{{ vm.catalog.data.source.package_name }}；SHA256：{{ vm.catalog.data.source.package_sha256 }}</p>
             <p>ZIP CRC：{{ vm.catalog.data.source.zip_crc }}；清单校验：{{ vm.catalog.data.source.manifest }}；包内文件：{{ vm.catalog.data.source.package_member_count }}</p>
             <p>目录完整性 SHA256：{{ vm.catalog.data.catalog_integrity_sha256 }}</p>
           </article>
           <article><h3>结构覆盖</h3>
-            <p>名单 {{ vm.catalog.data.coverage.membership_count }} 只；原始关系 {{ vm.catalog.data.coverage.relation_row_count }} 条；有关系记录 {{ vm.catalog.data.coverage.stocks_with_relations }} 只。</p>
+            <p>{{ nativeIssuerCatalog ? "原生样本" : "名单" }} {{ showCount(vm.catalog.data.coverage.membership_count) }} 只；原始关系 {{ vm.catalog.data.coverage.relation_row_count }} 条；有关系记录 {{ vm.catalog.data.coverage.stocks_with_relations }} 只。</p>
             <p>源文件自报进度：{{ showText(vm.catalog.data.source_claims.main_table_a_progress) }}；源文件自报预测：{{ showText(vm.catalog.data.source_claims.main_table_a_prediction_state) }}。</p>
             <p>旧 997 条关系逐边比较：{{ vm.catalog.data.source_claims.old_matrix_comparison }}；独立事实核验：{{ vm.catalog.data.source_claims.independent_fact_verification }}。</p>
           </article>
         </div>
-        <article class="mwb-evidence" aria-label="补证进度">
+        <article v-if="!nativeIssuerCatalog" class="mwb-evidence" aria-label="补证进度">
           <h3>补证记录进度</h3>
           <p>旧 700 历史 overlay SOURCE_REVIEWED：{{ vm.catalog.data.review_progress.source_reviewed_relations }} / 1003 条关系、{{ vm.catalog.data.review_progress.source_reviewed_stocks }} / 667 只股票；旧 overlay 未覆盖 {{ vm.catalog.data.review_progress.unprocessed_relations }} 条关系。</p>
           <p>全部原始关系已有记录：{{ vm.catalog.data.review_progress.all_original_relations_processed_stocks }} 只股票（不表示事实全部通过）。INDEPENDENTLY_VERIFIED：{{ vm.catalog.data.review_progress.independently_verified_relations }} 条；独立核验 {{ vm.catalog.data.review_progress.independent_verification }}。</p>
@@ -1216,16 +1220,16 @@ function revisionAssessments(value: unknown): [string, unknown][] {
             <pre>{{ showText(vm.catalog.data.recovery_v2r1.version_precedence) }}</pre>
           </details>
         </article>
-        <p class="mwb-muted">本次查询匹配 {{ vm.catalog.data.total }} 只港股。空查询可浏览全部 667 只；当前结果按港股分页，关系筛选只改变匹配展示。</p>
+        <p class="mwb-muted">本次查询匹配 {{ vm.catalog.data.total }} 只港股。空查询可浏览当前已绑定的 {{ showCount(vm.catalog.data.coverage.membership_count) }} 只；当前结果按港股分页，关系筛选只改变匹配展示。</p>
         <article v-for="item in vm.catalog.data.items" :key="item.hk_code" class="mwb-evidence">
           <details open>
-            <summary>{{ item.ordinal }} / 667 · {{ item.hk_code }} {{ item.name || "名称未提供" }} · 来源关系 {{ item.relation_count }} 条</summary>
+            <summary>{{ item.ordinal }} / {{ showCount(vm.catalog.data.coverage.membership_count) }} · {{ item.hk_code }} {{ item.name || "名称未提供" }} · 来源关系 {{ item.relation_count }} 条</summary>
             <p>英文简称：{{ item.english_name || "来源未提供" }} · 研究行业：{{ sourceValue(item.source_record["研究行业"]) }}</p>
             <p><strong>主营：</strong>{{ sourceValue(item.source_record["主营"]) }}</p>
             <p><strong>盈利驱动：</strong>{{ sourceValue(item.source_record["盈利驱动"]) }}</p>
             <p><strong>主要及辅助资产：</strong>{{ sourceValue(item.source_record["主要及辅助资产"]) }}</p>
             <p><strong>关系意义：</strong>{{ sourceValue(item.source_record["关系意义"]) }}</p>
-            <p>补证已有记录 {{ item.source_reviewed_relation_count }} 条；未处理 {{ item.unprocessed_relation_count }} 条。</p>
+            <p v-if="!nativeIssuerCatalog">补证已有记录 {{ item.source_reviewed_relation_count }} 条；未处理 {{ item.unprocessed_relation_count }} 条。</p>
             <p><strong>原表研究进度：</strong>{{ sourceValue(item.source_record["研究进度"]) }}（来源自报；本目录没有把它认作独立验收）</p>
             <div v-if="item.relations.length">
               <article v-for="relation in catalogRelations(item.relations)" :key="relation.source_row" class="mwb-research-record">
@@ -1330,7 +1334,7 @@ function revisionAssessments(value: unknown): [string, unknown][] {
         <p v-if="vm.catalogQuery && !vm.catalog.data.items.length" class="mwb-empty">没有找到匹配的港股代码、名称或美股资产。</p>
 
       </template>
-      <p v-else-if="!vm.catalogLoading && !vm.catalogError" class="mwb-empty">点击“美股映射资料库”后浏览完整名单，支持关系编号、资产查询和研究用途筛选。</p>
+      <p v-else-if="!vm.catalogLoading && !vm.catalogError" class="mwb-empty">点击“美股映射资料库”后浏览已绑定名单，支持关系编号、资产查询和研究用途筛选。</p>
     </section>
 
     <footer class="mwb-footer">

@@ -1060,9 +1060,15 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         exact, binding = a_share_binding(date, publication_id)
         if exact:
             rows = list(binding.record["payload"].get("daily_scores", {}).values()) if binding else []
+            rule_evidence = None
             if symbol:
-                rows = [row for row in rows if row.get("symbol") == normalize_symbol(symbol)]
+                canon = normalize_symbol(symbol)
+                rows = [row for row in rows if row.get("symbol") == canon]
+                if (workbench_owner_evidence and binding and binding.record["kind"] == workbench_native.KIND
+                        and binding.requested_owner_id is None):
+                    rule_evidence = workbench_owner_evidence.rules(binding.record, canon)
             return {"date": date, "count": len(rows), "rows": rows, "status": "READY" if rows else "CANNOT_CONFIRM",
+                    **({"rule_evidence": rule_evidence} if rule_evidence is not None else {}),
                     **(binding.identity() if binding else {}), **workbench_native.SAFETY_FLAGS}
         target_date = date or (store.list_workbench_dates()[0] if store.list_workbench_dates() else "")
         scores = store.get_workbench_scores(target_date) if target_date else []

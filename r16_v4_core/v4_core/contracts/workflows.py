@@ -24,7 +24,8 @@ HOURLY_RESEARCH_SLOTS = frozenset({*(f"{hour:02}00" for hour in range(7, 24)), "
 WORKFLOWS = {
     "selection": "今日选股与盘中跟踪", "stock": "单股研究", "research": "研报与证据", "review": "复盘与验证",
 }
-ALIASES = {"/v45/selection": "selection", "/v45/research": "stock", "/v45/review": "review"}
+# These paths mount dedicated read views in the web shell and retain their query strings.
+ALIASES = {"/v45/selection": "v45_selection", "/v45/research": "v45_stock", "/v45/review": "v45_review"}
 NATIVE_OWNER = "v4_core.workflow_owner"
 
 

@@ -10,7 +10,7 @@ import ResearchView from "./views/ResearchView.vue";
 import GlobalIndustryMap from "./components/research/GlobalIndustryMap.vue";
 import WechatMentionPool from "./components/research/WechatMentionPool.vue";
 import { useAppShell } from "./app_shell/useAppShell";
-import type { StageRow } from "./app_shell/types";
+import type { MarketSummary, StageRow } from "./app_shell/types";
 
 type OperatingExecutionFact = {
   status?: string;
@@ -262,6 +262,16 @@ async function loadSop(id = "overview") {
   finally { if (version === sopVersion) sopLoading.value = false; }
 }
 watch(sopActive, (active) => { if (active) void loadSop(sopDocument.value?.id || "overview"); });
+
+function partialStageSourceGaps(summary?: MarketSummary): string {
+  if (summary?.display_mode !== "PARTIAL_WITH_ROWS" && summary?.status !== "PARTIAL_WITH_ROWS") return "";
+  const reasons = [summary.display_reasons, summary.cannot_confirm].flatMap((values) =>
+    Array.isArray(values) ? values.filter((value) => typeof value === "string" && value.trim()) : [],
+  );
+  return [...new Set(reasons)].join("、");
+}
+const aPartialStageSourceGaps = computed(() => partialStageSourceGaps(aSummary.value));
+const hkPartialStageSourceGaps = computed(() => partialStageSourceGaps(stageWorkbench.value?.markets?.HK));
 
 const aEmptyResultVerified = computed(() => {
   const lane = aSummary.value;
@@ -548,6 +558,7 @@ const aEmptyStateDetails = computed(() => {
       <div class="market-columns">
         <section class="market-column" aria-label="A股候选">
           <div class="market-title"><h3>A股</h3><span>{{ aMarketStateText }}</span></div>
+          <p v-if="aPartialStageSourceGaps" class="evidence-gap">来源缺口：{{ aPartialStageSourceGaps }}</p>
           <p v-if="stageWorkbench?.markets?.A?.selection_mode === 'BACKFILL'" class="evidence-note">
             历史回补 BACKFILL · {{ stageWorkbench?.markets?.A?.backfill_run_ids?.join("、") || stageWorkbench?.markets?.A?.backfill_run_id || "run id CANNOT_CONFIRM" }} · selection {{ stageWorkbench?.markets?.A?.selection_manifest_receipt_verified ? "manifest/receipt 已验证" : "manifest/receipt CANNOT_CONFIRM" }} · runner receipt {{ stageWorkbench?.markets?.A?.runner_receipt_verified ? "已验证" : "CANNOT_CONFIRM" }}
           </p>
@@ -557,7 +568,7 @@ const aEmptyStateDetails = computed(() => {
             <ul v-if="stageWorkbench?.markets?.A?.source_evidence?.length">
               <li v-for="(item, index) in stageWorkbench.markets.A.source_evidence" :key="`a-source-${index}`">{{ item }}</li>
             </ul>
-            <ul v-if="stageWorkbench?.markets?.A?.cannot_confirm?.length">
+            <ul v-if="!aPartialStageSourceGaps && stageWorkbench?.markets?.A?.cannot_confirm?.length">
               <li v-for="(item, index) in stageWorkbench.markets.A.cannot_confirm" :key="`a-gap-${index}`">{{ item }}</li>
             </ul>
             <p v-if="!stageWorkbench?.markets?.A?.source_evidence?.length" class="evidence-gap">CANNOT_CONFIRM：A股来源证据缺失或为空。</p>
@@ -620,6 +631,7 @@ const aEmptyStateDetails = computed(() => {
         </section>
         <section class="market-column" :aria-label="stageWorkbench?.markets?.HK?.display_mode === 'OBSERVATION_UNVERIFIED' ? '港股通观察行' : '港股通候选'">
           <div class="market-title"><h3>{{ stageWorkbench?.markets?.HK?.display_mode === "OBSERVATION_UNVERIFIED" ? "港股通观察行" : `港股通${isPreopenStage ? "09:20二筛" : "二筛"}` }}</h3><span>{{ hkMarketStateText }}</span></div>
+          <p v-if="hkPartialStageSourceGaps" class="evidence-gap">来源缺口：{{ hkPartialStageSourceGaps }}</p>
           <p v-if="stageWorkbench?.markets?.HK?.display_mode === 'OBSERVATION_UNVERIFIED'" class="evidence-note">未验证原因：{{ stageWorkbench.markets.HK.display_reasons?.join("、") || "SelectionStore 或执行绑定不足" }}</p>
           <p v-if="stageWorkbench?.markets?.HK?.selection_mode === 'BACKFILL'" class="evidence-note">
             历史回补 BACKFILL · {{ stageWorkbench?.markets?.HK?.backfill_run_ids?.join("、") || stageWorkbench?.markets?.HK?.backfill_run_id || "run id CANNOT_CONFIRM" }} · selection {{ stageWorkbench?.markets?.HK?.selection_manifest_receipt_verified ? "manifest/receipt 已验证" : "manifest/receipt CANNOT_CONFIRM" }} · runner receipt {{ stageWorkbench?.markets?.HK?.runner_receipt_verified ? "已验证" : "CANNOT_CONFIRM" }}

@@ -455,11 +455,11 @@ def test_default_ui_retains_native_api_and_refuses_panel_data(tmp_path):
     assert client.get("/research-panel/data.json").status_code == 404
     retired_script = client.get("/v45/entry-nav.js")
     assert retired_script.status_code == 404 and retired_script.json() == {"detail": "Not Found"}
-    assert "Frozen shell" in client.get("/v45/selection").text
-    assert client.get("/v45/research", follow_redirects=False).headers["location"] == (
-        "/research-panel/workbench.html?mode=current"
-    )
-    assert client.get("/v45/review", follow_redirects=False).headers["location"] == "/?view=review"
+    for slug in ("selection", "research", "review"):
+        response = client.get(f"/v45/{slug}", follow_redirects=False)
+        assert response.status_code == 200
+        assert "Frozen shell" in response.text
+
 
 
 @pytest.mark.parametrize(("entry", "formal", "accepted"), [

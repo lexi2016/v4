@@ -726,6 +726,38 @@ describe("V4 legacy-compatible stage workbench", () => {
     expect(screen.getByRole("region", { name: "港股通候选" }).querySelectorAll(".candidate-card")).toHaveLength(10);
   });
 
+  it("shows each market's source gaps alongside its partial stage rows", async () => {
+    const payload = {
+      ...structuredClone(referenceStage),
+      status: "PARTIAL_WITH_ROWS",
+      selection_mode: "SHARED_STAGE_CENTER_READ_ONLY",
+      markets: {
+        A: {
+          status: "PARTIAL_WITH_ROWS", display_mode: "PARTIAL_WITH_ROWS", source_status: "PARTIAL",
+          candidate_count: 1, cannot_confirm: ["NON_FUTU_PUBLIC_QUOTE_FALLBACK_NO_FUTU_L1"],
+        },
+        HK: {
+          status: "PARTIAL_WITH_ROWS", display_mode: "PARTIAL_WITH_ROWS", source_status: "PARTIAL",
+          candidate_count: 2,
+          cannot_confirm: ["STAGE_RAW_TEMPORAL_CUTOFF_UNVERIFIED", "STAGE_RAW_COVERAGE_OR_SELECTION_COUNTS_UNVERIFIED"],
+        },
+      },
+      selected_a_rows: 1, selected_hk_rows: 2, selected_total_rows: 3,
+      unified_rows: [...referenceStage.unified_rows, { market: "A", code: "600004.SH", name: "白云机场" }],
+    };
+    useAEmptyStage(payload);
+    render(App);
+
+    const aMarket = screen.getByRole("region", { name: "A股候选" });
+    const hkMarket = screen.getByRole("region", { name: "港股通候选" });
+    await within(aMarket).findByText("白云机场");
+    expect(within(hkMarket).getByText("美图公司")).toBeTruthy();
+    expect(within(aMarket).getByText(/^来源缺口：NON_FUTU_PUBLIC_QUOTE_FALLBACK_NO_FUTU_L1$/)).toBeTruthy();
+    expect(within(hkMarket).getByText(/^来源缺口：STAGE_RAW_TEMPORAL_CUTOFF_UNVERIFIED、STAGE_RAW_COVERAGE_OR_SELECTION_COUNTS_UNVERIFIED$/)).toBeTruthy();
+    expect(aMarket.textContent).not.toContain("STAGE_RAW_TEMPORAL_CUTOFF_UNVERIFIED");
+    expect(hkMarket.textContent).not.toContain("NON_FUTU_PUBLIC_QUOTE_FALLBACK_NO_FUTU_L1");
+  });
+
   const readyZeroA = {
     status: "READY", source_status: "READY", selection_status: "READY",
     requested_rows: 20, source_rows: 20, selected_rows: 0,

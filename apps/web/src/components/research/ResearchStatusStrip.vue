@@ -16,6 +16,10 @@ const props = defineProps<{
   onWechat: () => void;
 }>();
 
+const laneStatus = computed(() => typeof props.payload.lane_status === "string" ? props.payload.lane_status : "");
+const archiveStatus = computed(() => typeof props.payload.daily_archive_status === "string"
+  ? props.payload.daily_archive_status : "");
+
 const presentation = computed(() => researchStatusPresentation(props.payload, {
   wechatArticleCount: props.wechatArticleCount,
   machineCardCount: props.machineCardCount,
@@ -37,6 +41,10 @@ function auxiliaryTitle(value: ResearchAuxCountPresentation, reason?: string) {
 </script>
 
 <template>
+  <p v-if="laneStatus || archiveStatus" class="hourly-source-states">
+    <span>决策台通道 {{ laneStatus || "未评估" }}</span>
+    <span> · 全天研究归档 {{ archiveStatus || "未评估" }}</span>
+  </p>
   <section class="hourly-status-strip" aria-label="研报状态条">
     <div class="hourly-status-cell"><span class="hourly-label">本小时新增</span><strong>{{ presentation.newItemCount }}</strong></div>
     <div class="hourly-status-cell"><span class="hourly-label">知识星球</span><strong>{{ presentation.zsxqTopicCount }}</strong></div>

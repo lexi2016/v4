@@ -150,6 +150,26 @@ describe("ResearchView (research lane)", () => {
     expect((await screen.findAllByText("知识星球")).length).toBeGreaterThan(0);
   });
 
+  it("distinguishes unknown topic counts from measured zero hourly slots", async () => {
+    const payload = { ...lane(), zsxq_hourly: { status: "CANNOT_CONFIRM", topic_count: null },
+      hourly_research: { slot_count: 0 } };
+    vi.stubGlobal("fetch", vi.fn(async () => response(payload)));
+    render(ResearchView, { props: { archiveDate: "20260804" } });
+
+    const strip = within(await screen.findByRole("region", { name: "研报状态条" }));
+    expect(strip.getByText("知识星球").nextElementSibling?.textContent).toBe("未评估");
+    expect(strip.getByText("小时线").nextElementSibling?.textContent).toBe("0");
+  });
+
+  it("shows the separate lane and daily archive evidence states", async () => {
+    const payload = { ...lane(), lane_status: "PARTIAL", daily_archive_status: "READY_WITH_DECLARED_GAPS" };
+    vi.stubGlobal("fetch", vi.fn(async () => response(payload)));
+    render(ResearchView, { props: { archiveDate: "20260804" } });
+
+    expect(await screen.findByText("决策台通道 PARTIAL")).toBeTruthy();
+    expect(screen.getByText("· 全天研究归档 READY_WITH_DECLARED_GAPS")).toBeTruthy();
+  });
+
   it("uses latest only after an explicit click", async () => {
     const latest = { ...lane("20260804"), endpoint_mode: "LATEST" };
     const fetchMock = vi.fn(async (url: string) => response(url.includes("research_date") ? lane() : latest));
