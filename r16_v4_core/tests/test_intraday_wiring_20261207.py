@@ -16,9 +16,11 @@ from infrastructure import zsxq_pdf_ingestion as zpi
 from v4_core.api.routes_research import build_research_router
 from v4_core.api.routes_stage import build_stage_router
 from v4_core.runner.a_share_intraday_quote_fallback import (
+    execute_d1_stage_fallback_selections,
     fetch_a_share_intraday_quotes,
     fetch_sina_a_share_quotes,
     fetch_tencent_a_share_quotes,
+    read_a_stage_fallback_selection,
     read_intraday_quote_fallback_receipt,
 )
 from v4_core.runner.pdf_partial_enqueue import (
@@ -261,3 +263,89 @@ def test_readonly_api_endpoints_for_pdf_queue_and_quote_fallback(tmp_path: Path)
     assert r2.json()["futu_history_calls"] == 0
     assert read_pdf_partial_enqueue_summary(iso_root, "2026-12-07") is not None
     assert read_intraday_quote_fallback_receipt(iso_root, "2026-12-07") is not None
+
+
+def test_stage_fallback_execution_and_readback(tmp_path: Path) -> None:
+    iso_root = tmp_path / "iso_data"
+    quote_receipt = {
+        "schema_version": "v4.a_share_intraday_quote_fallback.v1",
+        "trade_date": "2026-12-07",
+        "status": "READY",
+        "captured_at": "2026-12-07T15:51:00+08:00",
+        "providers_used": ["sina_hq"],
+        "rows_sha256": "1" * 64,
+        "futu_history_calls": 0,
+        "RESEARCH_ONLY": True,
+        "production_allowed": False,
+        "buy_gate_updated": False,
+        "orders_sent": False,
+        "rows": [
+            {
+                "symbol": "600004.SH",
+                "name": "白云机场",
+                "open": 8.0,
+                "pre_close": 7.9,
+                "last_price": 8.3,
+                "high": 8.35,
+                "low": 7.95,
+                "amount": 250_000_000.0,
+                "volume": 30_000_000,
+                "bid_vol1": 12000.0,
+                "ask_vol1": 8000.0,
+                "change_pct": 5.0633,
+                "provider": "sina_hq",
+                "price_mode": "UNADJUSTED_PUBLIC_INTRADAY",
+                "available_at": "2026-12-07T15:00:00+08:00",
+            },
+            {
+                "symbol": "000001.SZ",
+                "name": "平安银行",
+                "open": 12.0,
+                "pre_close": 12.0,
+                "last_price": 12.1,
+                "high": 12.2,
+                "low": 11.9,
+                "amount": 100_000_000.0,
+                "volume": 8_000_000,
+                "bid_vol1": 5000.0,
+                "ask_vol1": 5000.0,
+                "change_pct": 0.8333,
+                "provider": "tencent_qt",
+                "price_mode": "UNADJUSTED_PUBLIC_INTRADAY",
+                "available_at": "2026-12-07T15:00:00+08:00",
+            },
+        ],
+    }
+    pool_record = {
+        "publication_id": "2" * 64,
+        "payload": {
+            "pools": {
+                "a_share_fupan_observation_pool": {
+                    "market": "A",
+                    "rows": [{"symbol": "600004.SH", "pool_score": 100, "pool_rank": 1, "name": "白云机场"}],
+                }
+            }
+        },
+    }
+    q_dir = iso_root / "intraday_quotes" / "2026-12-07"
+    q_dir.mkdir(parents=True)
+    (q_dir / "a_share_fallback_latest.json").write_bytes(_canon(quote_receipt))
+
+    summaries = execute_d1_stage_fallback_selections(
+        iso_root, "2026-12-07", quote_receipt=quote_receipt, pool_record=pool_record, quote_receipt_sha256="3" * 64
+    )
+    assert set(summaries) == {
+        "STAGE_0925",
+        "STAGE_0930_0935",
+        "STAGE_0935_0940",
+        "STAGE_0940_0945",
+        "STAGE_0945_1030",
+        "STAGE_1300_1315",
+        "STAGE_1445_1500",
+    }
+    fb = read_a_stage_fallback_selection(iso_root, "2026-12-07", "STAGE_0925")
+    assert fb is not None and fb["selected_rows"] == 2
+    assert fb["rows"][0]["symbol"] == "600004.SH"
+    assert fb["rows"][0]["owner_selection_status"] == "WATCH_ONLY"
+    assert fb["rows"][0]["orders_sent"] is False
+    assert fb["rows"][0]["futu_history_calls"] == 0

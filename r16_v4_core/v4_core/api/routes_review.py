@@ -12,6 +12,7 @@ from fastapi import APIRouter, Body, HTTPException, Query, Request
 
 from v4_core.api.manager_saved import SAVED_SHA, select_archived_manager, select_current_owner_manager
 from v4_core.api.workflows import latest_materialized_day, manager_envelope, publication_day, stock_symbol, workflow_reads
+from v4_core.runner.a_share_intraday_quote_fallback import read_a_stage_fallback_selection, read_intraday_quote_fallback_receipt
 from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.contracts.http_v1 import review_v1
 from v4_core.contracts.workflows import aware_timestamp, safe_record, shanghai_request_date
@@ -256,6 +257,13 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
                     if normalized := _catalog_date(raw):
                         days[lane].add(normalized)
         stage_dates = sorted(day for day in days["stage"] if day <= today)
+        if native and today not in stage_dates:
+            native_root = getattr(publication_index.native, "root", None)
+            if native_root is not None:
+                fb = read_intraday_quote_fallback_receipt(native_root, request_day(today))
+                if fb and fb.get("status") == "READY" and read_a_stage_fallback_selection(native_root, request_day(today), "STAGE_0925"):
+                    stage_dates.append(today)
+                    stage_dates.sort()
         trading_days = days["market"] | set(stage_dates) | days["pool"] | days["review"]
         evidence_days = trading_days | days["research"]
         dates = sorted(evidence_days | days["run"] | days["stage"], reverse=True)

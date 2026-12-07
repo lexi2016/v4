@@ -21,9 +21,27 @@ SAFE = {
     "orders_sent": False,
 }
 RECEIPT_SCHEMA = "v4.a_share_intraday_quote_fallback.v1"
+STAGE_FALLBACK_SCHEMA = "v4.a_share_stage_quote_fallback_selection.v1"
+A_STAGE_IDS = (
+    "STAGE_0925",
+    "STAGE_0930_0935",
+    "STAGE_0935_0940",
+    "STAGE_0940_0945",
+    "STAGE_0945_1030",
+    "STAGE_1300_1315",
+    "STAGE_1445_1500",
+)
 _A_SYMBOL = re.compile(r"^([0-9]{6})\.(SH|SZ|BJ)$")
 _SINA_LINE = re.compile(r'^var hq_str_((?:sh|sz|bj)[0-9]{6})="(.*)";?$')
 _TENCENT_LINE = re.compile(r'^v_((?:sh|sz|bj)[0-9]{6})="(.*)";?$')
+
+
+def _opt_nonneg_float(raw: Any) -> float | None:
+    try:
+        val = float(raw)
+        return val if val >= 0 else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _sha256_bytes(raw: bytes) -> str:
@@ -100,6 +118,8 @@ def fetch_sina_a_share_quotes(
                 low = float(parts[5])
                 volume = int(float(parts[8]))
                 amount = float(parts[9])
+                bid_vol1 = _opt_nonneg_float(parts[10]) if len(parts) > 10 else None
+                ask_vol1 = _opt_nonneg_float(parts[20]) if len(parts) > 20 else None
             except (TypeError, ValueError):
                 continue
             if last <= 0 or pre_close <= 0:
@@ -124,6 +144,8 @@ def fetch_sina_a_share_quotes(
                     "change_pct": round((last - pre_close) / pre_close * 100.0, 4),
                     "volume": volume,
                     "amount": amount,
+                    "bid_vol1": bid_vol1,
+                    "ask_vol1": ask_vol1,
                     "provider": "sina_hq",
                     "price_mode": "UNADJUSTED_PUBLIC_INTRADAY",
                     "futu_history_calls": 0,
@@ -177,6 +199,10 @@ def fetch_tencent_a_share_quotes(
                 low = float(parts[34])
                 volume = int(float(parts[36]) * 100)
                 amount = float(parts[37]) * 10000.0
+                bid_vol1_lots = _opt_nonneg_float(parts[10]) if len(parts) > 10 else None
+                ask_vol1_lots = _opt_nonneg_float(parts[20]) if len(parts) > 20 else None
+                bid_vol1 = bid_vol1_lots * 100.0 if bid_vol1_lots is not None else None
+                ask_vol1 = ask_vol1_lots * 100.0 if ask_vol1_lots is not None else None
             except (TypeError, ValueError):
                 continue
             if last <= 0 or pre_close <= 0:
@@ -201,6 +227,8 @@ def fetch_tencent_a_share_quotes(
                     "change_pct": round((last - pre_close) / pre_close * 100.0, 4),
                     "volume": volume,
                     "amount": amount,
+                    "bid_vol1": bid_vol1,
+                    "ask_vol1": ask_vol1,
                     "provider": "tencent_qt",
                     "price_mode": "UNADJUSTED_PUBLIC_INTRADAY",
                     "futu_history_calls": 0,
@@ -294,6 +322,207 @@ def latest_receipt_path(isolated_data_root: Path, day: str) -> Path:
     return Path(isolated_data_root) / "intraday_quotes" / iso_day / "a_share_fallback_latest.json"
 
 
+def stage_fallback_path(isolated_data_root: Path, day: str, stage_id: str) -> Path:
+    iso_day = _normalize_iso_day(day)
+    if stage_id not in A_STAGE_IDS:
+        raise ValueError(f"UNSUPPORTED_A_STAGE_FALLBACK:{stage_id}")
+    return Path(isolated_data_root) / "intraday_quotes" / iso_day / "stages" / f"{stage_id}.json"
+
+
+def _pool_metadata_by_symbol(pool_record: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    meta: dict[str, dict[str, Any]] = {}
+    for pool_id, group in (pool_record.get("payload", {}).get("pools") or {}).items():
+        if not isinstance(group, dict) or group.get("market") != "A":
+            continue
+        for item in group.get("rows") or []:
+            sym = str(item.get("symbol") or "").upper()
+            if not sym:
+                continue
+            entry = meta.setdefault(sym, {"source_pools": [], "pool_score": 0.0, "pool_rank": 999999, "name": ""})
+            if pool_id not in entry["source_pools"]:
+                entry["source_pools"].append(pool_id)
+            ps = item.get("pool_score")
+            if isinstance(ps, (int, float)) and float(ps) > entry["pool_score"]:
+                entry["pool_score"] = float(ps)
+            pr = item.get("pool_rank") or item.get("rank")
+            if isinstance(pr, int) and 0 < pr < entry["pool_rank"]:
+                entry["pool_rank"] = pr
+            if not entry["name"] and item.get("name"):
+                entry["name"] = str(item["name"]).strip()
+    return meta
+
+
+def execute_d1_stage_fallback_selections(
+    isolated_data_root: Path,
+    day: str,
+    *,
+    quote_receipt: dict[str, Any] | None = None,
+    pool_record: dict[str, Any] | None = None,
+    quote_receipt_sha256: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Execute deterministic A-share stage ranking using non-Futu intraday fallback quotes."""
+    from v4_core.publications import NativePublications
+    from v4_core.strategies.stage_scoring import rank_a_stage_rows
+
+    iso_day = _normalize_iso_day(day)
+    data_root = Path(isolated_data_root)
+    if quote_receipt is None:
+        q_path = latest_receipt_path(data_root, iso_day)
+        raw_q = q_path.read_bytes()
+        quote_receipt = json.loads(raw_q.decode("utf-8"))
+        quote_receipt_sha256 = _sha256_bytes(raw_q)
+    elif quote_receipt_sha256 is None:
+        q_bytes = json.dumps(quote_receipt, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        quote_receipt_sha256 = _sha256_bytes(q_bytes)
+
+    if pool_record is None:
+        pubs = NativePublications(data_root, data_root.parent / "logs")
+        snapshot = pubs.manifests.active()
+        pool_record = pubs.read_pinned(snapshot, iso_day, "pool", "d1") if snapshot else None
+    pool_meta = _pool_metadata_by_symbol(pool_record) if pool_record else {}
+
+    source_rows: list[dict[str, Any]] = []
+    for q in quote_receipt.get("rows") or []:
+        sym = str(q.get("symbol") or "").upper()
+        if not sym:
+            continue
+        meta = pool_meta.get(sym, {})
+        name = str(q.get("name") or meta.get("name") or sym).strip()
+        source_rows.append(
+            {
+                "symbol": sym,
+                "name": name,
+                "stock_name": name,
+                "open_price": q.get("open"),
+                "last_price": q.get("last_price"),
+                "prev_close_price": q.get("pre_close"),
+                "high_price": q.get("high"),
+                "low_price": q.get("low"),
+                "turnover": q.get("amount"),
+                "volume": q.get("volume"),
+                "bid_vol1": q.get("bid_vol1"),
+                "ask_vol1": q.get("ask_vol1"),
+                "pool_score": meta.get("pool_score") or 0.0,
+                "pool_rank": meta.get("pool_rank") or 999999,
+                "source_pools": meta.get("source_pools") or [],
+                "current_change_pct": q.get("change_pct"),
+                "pct_chg": q.get("change_pct"),
+                "stage_window_complete": True,
+                "quote_provider": q.get("provider"),
+                "price_mode": q.get("price_mode") or "UNADJUSTED_PUBLIC_INTRADAY",
+                "data_cutoff": q.get("available_at"),
+                "source_last_bar_time": q.get("available_at"),
+                "futu_history_calls": 0,
+            }
+        )
+
+    stage_summaries: dict[str, dict[str, Any]] = {}
+    for stage_id in A_STAGE_IDS:
+        ranked = rank_a_stage_rows(source_rows, stage_id, limit=min(limit, 20))
+        out_rows = []
+        for idx, r in enumerate(ranked, start=1):
+            out_rows.append(
+                {
+                    **r,
+                    "rank": idx,
+                    "score": r["stage_score"],
+                    "owner_selection_status": "WATCH_ONLY",
+                    "selection_mode": "NON_FUTU_INTRADAY_QUOTE_FALLBACK",
+                    "futu_history_calls": 0,
+                }
+            )
+        rows_bytes = json.dumps(out_rows, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        rows_sha = _sha256_bytes(rows_bytes)
+        payload = {
+            "schema_version": STAGE_FALLBACK_SCHEMA,
+            "trade_date": iso_day,
+            "compact_date": iso_day.replace("-", ""),
+            "stage_id": stage_id,
+            "status": "READY" if out_rows else "CANNOT_CONFIRM",
+            "execution_mode": "NON_FUTU_INTRADAY_QUOTE_FALLBACK",
+            "captured_at": quote_receipt.get("captured_at"),
+            "quote_status": quote_receipt.get("status"),
+            "providers_used": quote_receipt.get("providers_used") or [],
+            "price_mode": "UNADJUSTED_PUBLIC_INTRADAY",
+            "source_rows": len(source_rows),
+            "selected_rows": len(out_rows),
+            "d1_composite_id": quote_receipt.get("d1_composite_id"),
+            "d1_pool_publication_id": quote_receipt.get("d1_pool_publication_id"),
+            "quote_receipt_sha256": quote_receipt_sha256,
+            "quote_rows_sha256": quote_receipt.get("rows_sha256"),
+            "rows_sha256": rows_sha,
+            "futu_history_calls": 0,
+            "cannot_confirm": ["NON_FUTU_PUBLIC_QUOTE_FALLBACK_NO_FUTU_L1"],
+            "rows": out_rows,
+            **SAFE,
+        }
+        out_path = stage_fallback_path(data_root, iso_day, stage_id)
+        _atomic_write_json(out_path, payload)
+        artifact_sha = _sha256_bytes(out_path.read_bytes())
+        stage_summaries[stage_id] = {
+            "selected_rows": len(out_rows),
+            "source_rows": len(source_rows),
+            "rows_sha256": rows_sha,
+            "artifact_sha256": artifact_sha,
+            "artifact_file": str(out_path),
+        }
+    return stage_summaries
+
+
+def read_a_stage_fallback_selection(isolated_data_root: Path, day: str, stage_id: str) -> dict[str, Any] | None:
+    """Read-only API helper returning verified non-Futu fallback stage selection rows."""
+    if stage_id not in A_STAGE_IDS:
+        return None
+    path = stage_fallback_path(isolated_data_root, day, stage_id)
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        raw = path.read_bytes()
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    iso_day = _normalize_iso_day(day)
+    if (
+        not isinstance(doc, dict)
+        or doc.get("schema_version") != STAGE_FALLBACK_SCHEMA
+        or doc.get("trade_date") != iso_day
+        or doc.get("stage_id") != stage_id
+        or doc.get("futu_history_calls") != 0
+        or any(doc.get(k) is not v for k, v in SAFE.items())
+    ):
+        return None
+    rows = doc.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return None
+    file_sha = _sha256_bytes(raw)
+    return {
+        "rows": rows,
+        "status": "PARTIAL",
+        "cannot_confirm": list(doc.get("cannot_confirm") or ["NON_FUTU_PUBLIC_QUOTE_FALLBACK_NO_FUTU_L1"]),
+        "captured_at": doc.get("captured_at"),
+        "source_rows": int(doc.get("source_rows") or len(rows)),
+        "selected_rows": len(rows),
+        "rows_sha256": doc.get("rows_sha256") or file_sha,
+        "receipt_sha256": doc.get("quote_receipt_sha256") or file_sha,
+        "providers_used": doc.get("providers_used") or [],
+        "source_binding": {
+            "selection": {
+                "path": str(path),
+                "sha256": file_sha,
+                "mode": "NON_FUTU_INTRADAY_QUOTE_FALLBACK",
+            },
+            "raw": {
+                "path": str(latest_receipt_path(isolated_data_root, iso_day)),
+                "sha256": doc.get("quote_receipt_sha256") or file_sha,
+                "providers_used": doc.get("providers_used") or [],
+                "price_mode": doc.get("price_mode") or "UNADJUSTED_PUBLIC_INTRADAY",
+                "futu_history_calls": 0,
+            },
+        },
+    }
+
+
 def run_d1_pool_intraday_quote_fallback(
     isolated_data_root: Path,
     day: str,
@@ -334,10 +563,19 @@ def run_d1_pool_intraday_quote_fallback(
     stamp = datetime.now(ZONE).strftime("%H%M%S")
     _atomic_write_json(data_root / "intraday_quotes" / iso_day / f"a_share_fallback_{stamp}.json", receipt)
     _atomic_write_json(latest_path, receipt)
+    receipt_sha = _sha256_bytes(latest_path.read_bytes())
+    stage_executions = execute_d1_stage_fallback_selections(
+        data_root,
+        iso_day,
+        quote_receipt=receipt,
+        pool_record=pool,
+        quote_receipt_sha256=receipt_sha,
+    )
     return {
         **{k: v for k, v in receipt.items() if k != "rows"},
         "receipt_file": str(latest_path),
-        "receipt_sha256": _sha256_bytes(latest_path.read_bytes()),
+        "receipt_sha256": receipt_sha,
+        "stage_executions": stage_executions,
     }
 
 

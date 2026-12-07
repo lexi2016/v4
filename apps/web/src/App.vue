@@ -424,6 +424,7 @@ const aEmptyStateDetails = computed(() => {
         <button type="button" :disabled="stageLoading || !selectedDate" @click="ensureStage(false)">运行 / 恢复当前阶段</button>
         <button type="button" :disabled="stageLoading || !selectedDate" @click="ensureStage(true)">强制重新物化</button>
         <span v-if="referenceMode" class="reference-label">参考快照 · WATCH_ONLY</span>
+        <span v-if="intradayQuoteFallback?.status === 'READY'" class="reference-label">非Futu回退行情 READY · {{ intradayQuoteFallback.fetched_count }}/{{ intradayQuoteFallback.requested_count }} ({{ intradayQuoteFallback.providers_used?.join('/') }} · 0 Futu)</span>
         <span v-if="stageRunStatus">最近运行：{{ stageRunStatus }}</span>
       </div>
       <section class="stage-lineage-panel" aria-label="阶段运行血缘">

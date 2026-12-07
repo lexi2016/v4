@@ -4,6 +4,10 @@ from dataclasses import replace
 from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.read_models.vertical import VerticalReads
 from v4_core.runner.evidence import EvidenceError
+from v4_core.runner.a_share_intraday_quote_fallback import (
+    latest_receipt_path as intraday_fallback_receipt_path,
+    read_a_stage_fallback_selection,
+)
 from v4_core.runner.live_research_owner import (
     ZONE, canonical, owner_read, read_hourly_publication, read_morning_news,
 )
@@ -31,12 +35,13 @@ class LiveOwnerView:
                 return None
             if head is None or head.publication_id != snapshot.publication_id:
                 return None
-        return cls(replay.root, day, now)
+        return cls(replay.root, day, now, native_root=getattr(getattr(index, "native", None), "root", None))
 
-    def __init__(self, root, day, now):
+    def __init__(self, root, day, now, *, native_root=None):
         self.root = root
         self.day = day
         self.now = now
+        self.native_root = native_root
 
     def metadata(self, **sources):
         return {
@@ -105,32 +110,50 @@ class LiveOwnerView:
             return payload
         root = self.root.parent.parent / "com.lexi.v4.local/state/stage"
         observed = owner_read(observe_stage_receipt, root, start, stage, self.now)
-        if observed is None:
-            return payload
-        receipt, owner = observed
+        receipt, owner = observed if observed is not None else (None, None)
         groups, index, bindings, gaps = {}, {}, {}, {}
-        for key in missing:
-            try:
-                material = _materialize_market(root, self.day, stage, key, owner)
-            except (OSError, ValueError, TypeError, KeyError) as exc:
-                gaps[key] = str(exc) if isinstance(exc, EvidenceError) else "STAGE_OWNER_MARKET_EVIDENCE_UNAVAILABLE"
-                continue
-            if not material["owner_rows"] or material["status"] not in {"READY", "PARTIAL"}:
-                continue
-            selection, raw = material["owner_selection"], material["source"]
-            groups[key] = {"rows": material["owner_rows"], "data_completeness": material["status"],
-                           "gaps": list(dict.fromkeys(material["cannot_confirm"] + selection["cannot_confirm"]))}
-            bindings[key] = {
-                "selection": {part: selection[part] for part in ("artifact", "manifest", "receipt")},
-                "raw": {part: raw[part] for part in ("artifact", "manifest", "receipt")},
-            }
-            index[f"{key}/{stage}"] = {
-                "execution_mode": "OWNER_NATURAL_READ_ONLY",
-                "cutoff_at": raw["cutoff_at"] if "STAGE_RAW_TEMPORAL_CUTOFF_UNVERIFIED" not in groups[key]["gaps"] else None,
-                "source_rows": raw["row_count"], "manifest_sha256": selection["manifest_canonical_sha256"],
-                "artifact_sha256": selection["artifact"]["sha256"],
-                "receipt_sha256": selection["receipt_canonical_sha256"], "source_binding": bindings[key],
-            }
+        if receipt is not None:
+            for key in missing:
+                try:
+                    material = _materialize_market(root, self.day, stage, key, owner)
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    gaps[key] = str(exc) if isinstance(exc, EvidenceError) else "STAGE_OWNER_MARKET_EVIDENCE_UNAVAILABLE"
+                    continue
+                if not material["owner_rows"] or material["status"] not in {"READY", "PARTIAL"}:
+                    continue
+                selection, raw = material["owner_selection"], material["source"]
+                groups[key] = {"rows": material["owner_rows"], "data_completeness": material["status"],
+                               "gaps": list(dict.fromkeys(material["cannot_confirm"] + selection["cannot_confirm"]))}
+                bindings[key] = {
+                    "selection": {part: selection[part] for part in ("artifact", "manifest", "receipt")},
+                    "raw": {part: raw[part] for part in ("artifact", "manifest", "receipt")},
+                }
+                index[f"{key}/{stage}"] = {
+                    "execution_mode": "OWNER_NATURAL_READ_ONLY",
+                    "cutoff_at": raw["cutoff_at"] if "STAGE_RAW_TEMPORAL_CUTOFF_UNVERIFIED" not in groups[key]["gaps"] else None,
+                    "source_rows": raw["row_count"], "manifest_sha256": selection["manifest_canonical_sha256"],
+                    "artifact_sha256": selection["artifact"]["sha256"],
+                    "receipt_sha256": selection["receipt_canonical_sha256"], "source_binding": bindings[key],
+                }
+        if "A" in missing and "A" not in groups and self.native_root is not None:
+            fb = read_a_stage_fallback_selection(self.native_root, self.day, stage)
+            if fb is not None:
+                groups["A"] = {
+                    "rows": fb["rows"],
+                    "data_completeness": fb["status"],
+                    "gaps": fb["cannot_confirm"],
+                }
+                bindings["A"] = fb["source_binding"]
+                index[f"A/{stage}"] = {
+                    "execution_mode": "NON_FUTU_INTRADAY_QUOTE_FALLBACK",
+                    "cutoff_at": fb["captured_at"],
+                    "source_rows": fb["source_rows"],
+                    "manifest_sha256": fb["receipt_sha256"],
+                    "artifact_sha256": fb["rows_sha256"],
+                    "receipt_sha256": fb["receipt_sha256"],
+                    "source_binding": bindings["A"],
+                }
+                gaps.pop("A", None)
         if not groups:
             return payload
         view = replace(
@@ -142,5 +165,12 @@ class LiveOwnerView:
         result = VerticalReads(view, stage).stage(market, limit)
         for key, reason in gaps.items():
             result["markets"][key]["cannot_confirm"] = [reason]
-        sources = {"stage": stage, "runner_receipt": receipt.identity(), "markets": bindings}
+        sources = {
+            "stage": stage,
+            "runner_receipt": receipt.identity() if receipt is not None else {
+                "mode": "NON_FUTU_INTRADAY_QUOTE_FALLBACK",
+                "path": str(intraday_fallback_receipt_path(self.native_root, self.day)),
+            },
+            "markets": bindings,
+        }
         return {**payload, **result, **self.metadata(**sources)}

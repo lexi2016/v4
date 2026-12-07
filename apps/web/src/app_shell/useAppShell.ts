@@ -69,12 +69,20 @@ watch([selectedDate, viewPublicationId], ([date], [previousDate]) => {
   if (previousDate && date !== previousDate) poolPageOffset.value = 0;
   void loadClosingStatus();
 });
+interface IntradayQuoteFallbackSummary {
+  status?: string;
+  fetched_count?: number;
+  requested_count?: number;
+  providers_used?: string[];
+  futu_history_calls?: number;
+}
 const selectedStage = ref(stageDefinitions[0].id);
 const stageWorkbench = ref<StageWorkbench | null>(null);
 const stageLoading = ref(false);
 const stageError = ref("");
 const stageSnapshots = ref<Record<string, StageTimelineSnapshot>>({});
 const stageRunStatus = ref("");
+const intradayQuoteFallback = ref<IntradayQuoteFallbackSummary | null>(null);
 const navigationStatus = ref("");
 const taskStatusActive = ref(false);
 const sopActive = ref(false);
@@ -120,7 +128,7 @@ const defaultTradingDate = computed(() => {
 });
 const defaultResearchDate = computed(() => usesPublishedDates.value ? defaultTradingDate.value : todayDate.value);
 const ownerLiveToday = computed(() => window.location.port === "18874" &&
-  usesPublishedDates.value && !fixedDate.value && selectedDate.value === todayDate.value,
+  usesPublishedDates.value && selectedDate.value === todayDate.value,
 );
 const researchDefaultLatest = computed(() =>
   !ownerLiveToday.value && usesPublishedDates.value && !fixedDate.value && Boolean(viewPublicationId.value) &&
@@ -713,7 +721,20 @@ async function loadStage(stage = selectedStage.value, preserveRunStatus = false,
   stageLoading.value = true;
   stageError.value = "";
   stageWorkbench.value = null;
+  intradayQuoteFallback.value = null;
   setStageTimelineSnapshot(stage, { date: requestedDate, loading: true });
+  if (ownerLiveToday.value) {
+    void fetch(`/api/v4/workbench/intraday-quote-fallback?date=${encodeURIComponent(requestedDate)}`, {
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: IntradayQuoteFallbackSummary | null) => {
+        if (data && version === stageRequestVersion && requestedDate === selectedDate.value && pin === viewPublicationId.value) {
+          intradayQuoteFallback.value = data;
+        }
+      })
+      .catch(() => {});
+  }
   try {
     const payload = await loadStageSnapshot(requestedDate, stage, controller.signal, pin, ownerLiveToday.value);
     if (version === stageRequestVersion && requestedDate === selectedDate.value && pin === viewPublicationId.value) {
@@ -1139,6 +1160,7 @@ onBeforeUnmount(() => {
     stageLoading,
     stageError,
     stageRunStatus,
+    intradayQuoteFallback,
     navigationStatus,
     taskStatusActive,
     sopActive,
