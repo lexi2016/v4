@@ -1,0 +1,65 @@
+{
+  "RESEARCH_ONLY": true,
+  "buy_gate_updated": false,
+  "dispatch_sha256": "fb8facfd411759632f79e32afec70a6034accc4035faaf22e887001126e26a27",
+  "fit_count": 0,
+  "frozen_dictionary_sha256": "1eb2e589369bfa145b8e2fea787d5aedfb7da56bb95e7b8711415cf27704f7ca",
+  "orders_sent": false,
+  "port_18874_access": 0,
+  "port_8873_access": 0,
+  "post_2021_rows_read_in_stage1": 0,
+  "production_allowed": false,
+  "purge_gap_trading_days": 10,
+  "real_fill_suspension_pit": "CANNOT_CONFIRM",
+  "source_commit": "4d23f0240ce3e383e01889e3114571447fd7c3eb",
+  "stage2_60bp": {
+    "B1-60": {
+      "annualized": 0.07265549018479694,
+      "calmar": 0.2094368959426401,
+      "expectancy": 0.004570266895836612,
+      "max_dd": -0.3469087424056151,
+      "sharpe": 0.40354468312555947
+    },
+    "OLD28_R1_ONLY": {
+      "annualized": 0.05833151079059167,
+      "calmar": 0.22118521643050915,
+      "expectancy": 0.01347205771482699,
+      "max_dd": -0.26372246632006696,
+      "sharpe": 0.40550732384735866
+    },
+    "TC_V2_0_R4_ONLY": {
+      "annualized": -0.024994966938101226,
+      "calmar": -0.1549194031685484,
+      "expectancy": -0.005307194730158832,
+      "max_dd": -0.16134174562309236,
+      "sharpe": -0.3171358812673275
+    },
+    "V4_DUALCORE": {
+      "annualized": 0.14849031786285644,
+      "calmar": 0.4422383793609389,
+      "expectancy": 0.009170835791779273,
+      "max_dd": -0.3357698580512933,
+      "sharpe": 0.693289175670163
+    },
+    "V4_TRICORE": {
+      "annualized": 0.15096073737648463,
+      "calmar": 0.45730203804298886,
+      "expectancy": 0.010182478956411308,
+      "max_dd": -0.33011166541596193,
+      "sharpe": 0.6838898179822694
+    }
+  },
+  "stage2_blind_run_count": 1,
+  "stage2_state": "OBSERVED_ONLY",
+  "stage2_window": [
+    "2022-01-04",
+    "2026-12-04"
+  ],
+  "task": "ACT-134B",
+  "tri_dual_verdict": "PASS_DUALCORE_TC_STOP_LOSS",
+  "untouched_holdout_attestation": false,
+  "v4_absolute_go": {
+    "V4_DUALCORE": "NO_GO",
+    "V4_TRICORE": "NO_GO"
+  }
+}
