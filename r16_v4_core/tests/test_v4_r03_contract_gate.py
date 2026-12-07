@@ -1,3 +1,5 @@
+import os
+import sys
 from urllib.error import HTTPError
 from urllib.request import Request
 
@@ -74,3 +76,14 @@ def test_early_gate_retains_observed_failures_without_calling_later_deliverables
     assert all(check["window_state"] == "CANNOT_CONFIRM" for check in checks.values())
     checks["http_79"]["status_counts"] = {"200": 77, "404": 1}
     assert gate.apply_window_expectations(checks, "16:05") == "CANNOT_CONFIRM"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin runtime contract")
+def test_rss_reads_resident_bytes_without_starting_a_child(monkeypatch):
+    def must_not_exec(*_args, **_kwargs):
+        pytest.fail("the macOS RSS read attempted to run ps")
+
+    monkeypatch.setattr(gate.subprocess, "check_output", must_not_exec)
+    runtime = {**gate.SAFETY, "production_switch": "NO_GO", "status": "VERIFIED",
+               "serving_role": "LIVE_READONLY_18874", "pid": os.getpid(), "release_manifest_sha256": SHA}
+    assert gate.rss_mib(runtime) > 0

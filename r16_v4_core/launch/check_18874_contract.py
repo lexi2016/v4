@@ -8,6 +8,7 @@ import json
 import math
 import re
 import subprocess
+import sys
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -208,10 +209,32 @@ def runtime_ok(data):
             and digest(data.get("release_manifest_sha256")))
 
 
+def darwin_rss_bytes(pid):
+    # sys/resource.h, struct rusage_info_v0. Unlike executing the setuid ps
+    # helper, this read-only libproc lookup works under the gate sandbox.
+    import ctypes
+
+    class RusageV0(ctypes.Structure):
+        _fields_ = [("uuid", ctypes.c_uint8 * 16), *[(name, ctypes.c_uint64) for name in (
+            "user_time", "system_time", "pkg_idle_wkups", "interrupt_wkups", "pageins", "wired_size",
+            "resident_size", "phys_footprint", "proc_start_abstime", "proc_exit_abstime",
+        )]]
+
+    proc_pid_rusage = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pid_rusage
+    proc_pid_rusage.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
+    proc_pid_rusage.restype = ctypes.c_int
+    usage = RusageV0()
+    if proc_pid_rusage(pid, 0, ctypes.byref(usage)) != 0 or not usage.resident_size:
+        raise OSError(ctypes.get_errno(), "18874 resident memory lookup failed")
+    return usage.resident_size
+
+
 def rss_mib(runtime):
     if not runtime_ok(runtime):
         return None
     try:
+        if sys.platform == "darwin":
+            return round(darwin_rss_bytes(runtime["pid"]) / (1024 * 1024), 2)
         rss = subprocess.check_output(("/bin/ps", "-p", str(runtime["pid"]), "-o", "rss="), text=True, timeout=4)
         return round(int(rss.strip()) / 1024, 2)
     except (OSError, ValueError, subprocess.SubprocessError):
