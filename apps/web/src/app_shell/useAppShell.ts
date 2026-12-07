@@ -900,22 +900,27 @@ onMounted(async () => {
   window.addEventListener("pageshow", onPageRestore);
   document.addEventListener("visibilitychange", onPageRestore);
   try {
-    const [dateList, laneDates] = await Promise.all([
-      fetch("/api/v1/runs/date-list").then((r) => (r.ok ? r.json() : Promise.reject(new Error("request failed")))),
-      fetch("/api/v4/research/dates")
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null),
-    ]);
+    const tradingDates = fetch("/api/v1/runs/date-list")
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error("request failed"))));
+    const supplementaryDates = fetch("/api/v4/research/dates")
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
+    const dateList = await tradingDates;
     dateData.value = {
       ...dateList,
-      // Merge the V3 research-module dates so the date picker can switch to
-      // any available research lane date even when the local stage calendar
-      // only covers the current day (e.g. a fresh V4 data root).
-      research_dates: [...new Set([...(dateList.research_dates ?? []), ...((laneDates?.research_dates as string[] | undefined) ?? [])])].sort(),
+      research_dates: [...new Set([...(dateList.research_dates ?? []), ...(dateData.value.research_dates ?? [])])].sort(),
     };
     const requestedDate = initialParams.get("date");
     const requestedStage = initialParams.get("stage");
     const requestedView = initialParams.get("view");
+    const mergeResearchDates = supplementaryDates.then((result) => {
+      if (!Array.isArray(result?.research_dates)) return;
+      dateData.value = {
+        ...dateData.value,
+        research_dates: [...new Set([...(dateData.value.research_dates ?? []), ...result.research_dates])].sort(),
+      };
+    });
+    if (requestedView === "research") await mergeResearchDates;
     const userSelectedDate = userDateIntentVersion !== dateIntentAtMount
       && isAllowedDateForView(selectedDate.value)
       ? selectedDate.value

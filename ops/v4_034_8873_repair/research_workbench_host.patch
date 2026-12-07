@@ -1,0 +1,13 @@
+--- a/infrastructure/research_workbench_host.py
++++ b/infrastructure/research_workbench_host.py
+@@ -1527,6 +1527,10 @@
+     from fastapi.responses import Response,StreamingResponse
+     from starlette.concurrency import run_in_threadpool
+     router=APIRouter(prefix='/workbench',tags=['local-research-workbench'])
++    from infrastructure.workbench_native_read_bridge import configured_exact_workbench_router
++    exact_router = configured_exact_workbench_router()
++    if exact_router is not None:
++        router.include_router(exact_router)
+     from infrastructure.perfect_pattern_radar import create_perfect_pattern_router
+     router.include_router(create_perfect_pattern_router(source._a_product_root()))
+     binding_path=os.environ.get('V4_WORKBENCH_HOST_BINDING');binding_sha=os.environ.get('V4_WORKBENCH_HOST_BINDING_SHA256')

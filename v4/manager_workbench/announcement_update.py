@@ -3603,8 +3603,19 @@ class AnnouncementUpdate:
     def read(self, target_date: str | None = None) -> dict[str, Any]:
         if target_date is not None:
             target_date = validate_date(target_date)
+        use_pinned = target_date in (None, CACHED_PRODUCT_RECOVERY_TARGET_DATE)
         try:
-            view = read_pinned_candidates()
+            view = read_pinned_candidates() if use_pinned else {
+                "state": "CANNOT_CONFIRM", "source_date": "CANNOT_CONFIRM",
+                "target_trade_date": "CANNOT_CONFIRM", "updated_at": None,
+                "stocks": [], "failures": [], "pending": [], "gaps": [],
+                "counts": {"source_catalogue_articles": None, "model_succeeded": None,
+                           "selected_model_articles": None, "model_candidate_stocks": None,
+                           "reused_reviewed_stocks": None, "failed": None, "pending": None,
+                           "body_gaps": None, "displayed_stocks": None},
+                "safety": {"RESEARCH_ONLY": True, "production_allowed": False,
+                           "buy_gate_updated": False, "orders_sent": False},
+            }
         except CandidateEvidenceError as exc:
             return {"state": "UNAVAILABLE", "source_date": "CANNOT_CONFIRM",
                     "target_trade_date": "CANNOT_CONFIRM", "updated_at": None,
@@ -3625,9 +3636,13 @@ class AnnouncementUpdate:
             if (not isinstance(item, dict) or not JOB_ID_RE.fullmatch(str(item.get("job_id", "")))
                     or (active_target and item.get("target_date") != active_target)):
                 continue
-            stored = self._read_job_artifact(item["job_id"], RESULT_REF, item.get("result_sha256"))
+            digest = item.get("result_sha256")
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                continue
+            stored = self._read_job_artifact(item["job_id"], RESULT_REF, digest)
             if (stored and stored.get("schema") == "v4.manager_workbench.announcement_flash_result.v1"
-                    and stored.get("job_id") == item["job_id"]):
+                    and stored.get("job_id") == item["job_id"]
+                    and stored.get("target_trade_date") == item.get("target_date")):
                 matching_results.append(stored)
         membership_cutoff = None
         for result in reversed(matching_results):
@@ -3639,7 +3654,8 @@ class AnnouncementUpdate:
                     and isinstance(candidate_gate.get("cutoff"), str)):
                 membership_cutoff = candidate_gate["cutoff"]
                 break
-        if membership_cutoff is None and latest and isinstance(latest.get("job_id"), str):
+        if (membership_cutoff is None and latest and latest.get("target_date") == active_target
+                and isinstance(latest.get("job_id"), str)):
             latest_input = self._read_job_artifact(latest["job_id"], "input.json")
             candidate_gate = latest_input.get("membership_gate") if isinstance(latest_input, dict) else None
             if (isinstance(candidate_gate, dict) and candidate_gate.get("target_date") == active_target
@@ -3787,7 +3803,8 @@ class AnnouncementUpdate:
             view["incremental_runs"] = [{"job_id": result.get("job_id"), "target_trade_date": result.get("target_trade_date"),
                                           "state": result.get("state"), "updated_at": result.get("updated_at"),
                                           "counts": result.get("counts")} for result in projected_results]
-        if latest and isinstance(latest.get("job_id"), str) and JOB_ID_RE.fullmatch(latest["job_id"]):
+        if (latest and latest.get("target_date") == active_target
+                and isinstance(latest.get("job_id"), str) and JOB_ID_RE.fullmatch(latest["job_id"])):
             job_id = latest["job_id"]
             try:
                 job = self.service.jobs.get(job_id)
@@ -3836,8 +3853,10 @@ class AnnouncementUpdate:
         semantic_snapshot=None
         for delivery_job_id in delivery_jobs:
             delivered, delivery_binding = read_delivery(self.service.store.io, delivery_job_id)
-            if delivered:
+            if delivered and delivered.get("target_trade_date") == active_target:
                 report, _report_sha = self._preprocessing(delivery_job_id, delivered["preprocessing_report_sha256"])
+                if report.get("target_date") != active_target:
+                    continue
                 if delivered.get("capture_product") != report.get("capture_product"):
                     raise ValueError("DELIVERY_CAPTURE_BINDING_CHANGED")
                 eligible, _out, _unknown = project_stocks(delivered.get("stocks", []), gate)
@@ -3860,8 +3879,8 @@ class AnnouncementUpdate:
             try:
                 report, report_sha = self._preprocessing(latest["job_id"])
             except FileNotFoundError:
-                pass
-            else:
+                report = None
+            if report and report.get("target_date") == active_target:
                 view["preprocessing"] = report
                 view["preprocessing_binding"] = {"sha256": report_sha}
                 view["semantic_recovery"] = semantic_snapshot if semantic_snapshot is not None else self.semantic_recovery_snapshot(latest["job_id"],report_sha)
@@ -3870,6 +3889,9 @@ class AnnouncementUpdate:
         view["counts"]["displayed_stocks"] = len(view.get("stocks", []))
         view["job"] = update
         view["requested_target_date"] = target_date
+        if not use_pinned and not matching_results and "daily_delivery" not in view:
+            view["gaps"].append({"code": "ANNOUNCEMENT_EXACT_TARGET_UNAVAILABLE", "count": None,
+                                 "detail": "请求日没有通过绑定校验的公告结果。"})
         if active_target:
             view["resume"] = self.resume_snapshot(active_target)
         return view

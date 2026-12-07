@@ -5,6 +5,7 @@ from datetime import datetime
 import json
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -194,6 +195,53 @@ def test_announcement_get_is_pure_and_returns_pinned_evidence(monkeypatch):
     assert payload["data"]["job"] is None
     assert svc.jobs.submissions == []
     assert "/private/" not in str(payload["data"])
+
+
+def test_exact_announcement_flash_does_not_reuse_unrelated_pinned_candidates():
+    app = FastAPI()
+    app.include_router(api.create_router(service()))
+    client = TestClient(app)
+
+    response = client.get(api.PREFIX + "/announcement-flash?target_date=20261208")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["state"] == "CANNOT_CONFIRM"
+    assert payload["data"]["requested_target_date"] == "20261208"
+    assert payload["data"]["source_date"] == "CANNOT_CONFIRM"
+    assert payload["data"]["updated_at"] is None
+    assert payload["data"]["stocks"] == payload["data"]["failures"] == payload["data"]["pending"] == []
+    assert payload["data"]["counts"]["source_catalogue_articles"] is None
+    assert "ANNOUNCEMENT_EXACT_TARGET_UNAVAILABLE" in {gap["code"] for gap in payload["data"]["gaps"]}
+
+
+@pytest.mark.parametrize("bind_delivery", [True, False])
+def test_exact_announcement_flash_rejects_mismatched_preprocessing_date(bind_delivery):
+    from v4.manager_workbench import announcement_delivery
+
+    svc = service()
+    update = AnnouncementUpdate(svc)
+    job_id = "d" * 32
+    report = {"job_id": job_id, "target_date": "20261016", "accounting_closed": True,
+              "capture_product": {"artifact": "other-day"}}
+    raw = json.dumps(report).encode()
+    svc.store.files[update._job_ref(job_id, "preprocessing-report.json")] = raw
+    svc.store.values["announcement_flash_latest"] = {"job_id": job_id, "target_date": "20261208"}
+    if bind_delivery:
+        announcement_delivery.publish(svc.store.io, job_id, {
+            "schema": announcement_delivery.SCHEMA, "job_id": job_id,
+            "target_trade_date": "20261208",
+            "capture_product": report["capture_product"],
+            "preprocessing_report_sha256": update_module._sha(raw),
+            "articles": [], "stocks": [],
+        })
+
+    value = update.read("20261208")
+
+    assert value["state"] == "CANNOT_CONFIRM"
+    assert "preprocessing" not in value
+    assert "daily_delivery" not in value
+    assert "ANNOUNCEMENT_EXACT_TARGET_UNAVAILABLE" in {gap["code"] for gap in value["gaps"]}
 
 
 def test_announcement_get_projects_pinned_candidates_through_target_date_membership(monkeypatch):

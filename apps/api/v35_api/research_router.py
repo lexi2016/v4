@@ -749,7 +749,13 @@ def create_research_router(
                 status_code=422,
                 detail="archive_date must be a real calendar date",
             ) from error
-        payload = daily_store.read_day_exact(selected)
+        try:
+            payload = daily_store.read_day_exact(selected)
+        except (OSError, ValueError):
+            return {
+                **consume_authoritative_research_day(None, requested_date=selected),
+                "cannot_confirm": [f"RESEARCH_DAY_EXACT_ARCHIVE_INTEGRITY_UNVERIFIED:{selected}"],
+            }
         consumed = consume_authoritative_research_day(
             payload,
             requested_date=selected,
@@ -760,6 +766,22 @@ def create_research_router(
                 endpoint_mode="EXACT",
                 requested_date=selected,
             )
+        if (payload is not None and consumed.get("resolved_date") == selected
+                and payload.get("status") == "READY_WITH_DECLARED_GAPS"):
+            return {
+                **consumed,
+                "coverage": payload["coverage"],
+                "counts": payload["counts"],
+                "authority_verdict": consumed,
+                "exact_archive": {
+                    "archive_date": selected,
+                    "status": payload["status"],
+                    "authoritative": False,
+                    "lineage": payload["lineage"],
+                    "cannot_confirm": payload["cannot_confirm"],
+                    "href": f"/api/v4/research/day?archive_date={selected}",
+                },
+            }
         return consumed
 
     return router

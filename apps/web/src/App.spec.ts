@@ -777,6 +777,29 @@ describe("V4 legacy-compatible stage workbench", () => {
     expect(screen.queryByText("参考快照 · WATCH_ONLY")).toBeNull();
   });
 
+  it("starts the current trading day while supplementary research dates are pending", async () => {
+    window.history.replaceState({}, "", "/");
+    const delayedResearchDates = deferred<ReturnType<typeof jsonResponse>>();
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url === "/api/v1/runs/date-list") {
+        return jsonResponse({
+          system_date: "20261208", navigation_date: "20261208", default_date: "20261207",
+          selected_date: "20261208", stage_dates: ["20261207", "20261208"], future_target_dates: [],
+        });
+      }
+      if (url === "/api/v4/research/dates") return delayedResearchDates.promise;
+      return jsonResponse({ ...blockedPool, trade_date: "20261208" });
+    }));
+
+    render(App);
+
+    await waitFor(() => {
+      expect((screen.getByLabelText("交易日（日历选择）") as HTMLInputElement).value).toBe("2026-12-08");
+      expectPoolRequest("20261208");
+    });
+    delayedResearchDates.resolve(jsonResponse({ research_dates: ["20261207"] }));
+  });
+
   it("keeps exact same-origin date and stage requests", async () => {
     const fetchMock = vi.mocked(fetch);
     render(App);

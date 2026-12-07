@@ -3,6 +3,10 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from apps.api.v35_api.research_router import create_research_router
 from contracts.research import DEDUPE_KEY_FIELDS, SCHEMA_VERSION
 from contracts.research_day_product import EXPECTED_RESEARCH_SLOTS
 from infrastructure.research_store import HourlyResearchStore, ResearchArchiveStore
@@ -123,6 +127,54 @@ def test_eight_exact_live_slots_publish_day_namespace(tmp_path: Path) -> None:
     assert ResearchArchiveStore(root).read_day_latest()["archive_date"] == DATE
     assert ResearchArchiveStore(root).read_day_current()["archive_date"] == DATE
     assert not (root / "research" / "archives" / f"{DATE}.json").exists()
+
+
+def test_authoritative_entry_displays_exact_archive_coverage_without_promoting_it(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    _seed(root)
+    materialize_research_day(root, DATE)
+    app = FastAPI()
+    app.include_router(create_research_router(root))
+    client = TestClient(app)
+
+    day = client.get(f"/api/v3/research/day?archive_date={DATE}").json()
+    result = client.get(f"/api/v3/research/authoritative?archive_date={DATE}").json()
+    missing = client.get("/api/v3/research/authoritative?archive_date=20260825").json()
+
+    assert result["status"] == "CANNOT_CONFIRM"
+    assert result["authoritative"] is False
+    assert result["coverage"] == day["coverage"]
+    assert result["coverage"]["ready_slots"] == 8
+    assert result["counts"] == day["counts"]
+    assert result["authority_verdict"]["coverage"]["ready_slots"] == 0
+    assert result["authority_verdict"]["authoritative"] is False
+    assert result["authority_verdict"]["status"] == "CANNOT_CONFIRM"
+    assert result["evidence_rows"] == []
+    assert result["exact_archive"]["authoritative"] is False
+    assert result["exact_archive"]["archive_date"] == DATE
+    assert result["exact_archive"]["cannot_confirm"] == day["cannot_confirm"]
+    assert missing["status"] == "CANNOT_CONFIRM"
+    assert "exact_archive" not in missing
+
+
+def test_authoritative_entry_omits_exact_archive_when_receipt_is_missing(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    _seed(root)
+    materialize_research_day(root, DATE)
+    (root / "receipts" / "research" / "day" / "archives" / f"{DATE}.json").unlink()
+    app = FastAPI()
+    app.include_router(create_research_router(root))
+
+    result = TestClient(app, raise_server_exceptions=False).get(
+        f"/api/v3/research/authoritative?archive_date={DATE}"
+    )
+
+    assert result.status_code == 200
+    assert result.json()["status"] == "CANNOT_CONFIRM"
+    assert result.json()["authoritative"] is False
+    assert result.json()["coverage"]["ready_slots"] == 0
+    assert result.json()["cannot_confirm"] == [f"RESEARCH_DAY_EXACT_ARCHIVE_INTEGRITY_UNVERIFIED:{DATE}"]
+    assert "exact_archive" not in result.json()
 
 
 def test_missing_live_slot_stays_not_materialized_without_day_pointer(tmp_path: Path) -> None:
