@@ -12,7 +12,7 @@ from v4_core.contracts.workflows import ZONE
 from v4_core.publications import NativePublications, read_json_file, verified_record_file_sha256
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workbench_authority import (
-    MANAGED_SCHEMA, read_authority_manifest, read_positive_authority_suffix,
+    MANAGED_SCHEMA, read_authority_manifest, read_authority_prefix, read_positive_authority_suffix,
 )
 from v4_core.runner.workbench_original_chart import (
     chart_checkpoint_path, chart_rows_sha256, drawable_chart_lines, original_chart_marks,
@@ -293,9 +293,12 @@ def single_research_view(record, symbol, binding=None):
 
 
 PARTIAL_POSITIVE_QFQ = "PARTIAL_TRUNCATED_NON_POSITIVE_QFQ"
+CHART_ONLY_CANARY_ROLE = "chart_only_canary"
+_CHART_ONLY_CANARY = ("2026-12-07", "600004.SH",
+                      "7a20cf5e2065fdb16c44275017a1d3b7a07850a52fe7d25b6d6d79a36a8b9c79")
 
 
-def _truncated_authority_history(data_root, record, symbol):
+def _bound_chart_authority(data_root, record):
     day, payload = record["trade_date"], record["payload"]
     input_sha = record["input_sha256"]
     path = Path("native_inputs", day, "staged", f"{input_sha}.json")
@@ -307,9 +310,42 @@ def _truncated_authority_history(data_root, record, symbol):
                 "observation_date", "source_refs", "history_price_basis", "history_volume_basis"
             ))):
         raise ValueError("WORKBENCH_TRUNCATED_QFQ_AUTHORITY_UNBOUND")
-    manifest = read_authority_manifest(data_root, day, payload["observation_date"], staged)
-    rows, truncation = read_positive_authority_suffix(data_root, day, manifest, symbol)
+    return read_authority_manifest(data_root, day, payload["observation_date"], staged), bound
+
+
+def _truncated_authority_history(data_root, record, symbol):
+    manifest, bound = _bound_chart_authority(data_root, record)
+    rows, truncation = read_positive_authority_suffix(data_root, record["trade_date"], manifest, symbol)
     return rows, {**truncation, "authority_panel": bound}
+
+
+def _chart_only_canary(data_root, record, symbol, limit, result, basis, evaluation):
+    payload = record["payload"]
+    day = record["trade_date"]
+    chart_ref = payload["source_refs"].get(CHART_ONLY_CANARY_ROLE)
+    source_generation = payload.get("authority_panel", {}).get("generation")
+    if (day, symbol, source_generation) != _CHART_ONLY_CANARY or not isinstance(chart_ref, dict):
+        return result
+    if (chart_ref.get("symbol") != symbol or chart_ref.get("source_date") != day or not evaluation
+            or payload.get("history_price_basis") != basis
+            or payload.get("history_volume_basis") != "QFQ_EVENT_VOLUME"):
+        return result
+    try:
+        manifest, _ = _bound_chart_authority(data_root, record)
+        member = manifest["members"][symbol]
+        if manifest["generation"] != source_generation or chart_ref["sha256"] != member["sha256"]:
+            return result
+        _, rows, source = read_authority_prefix(data_root, day, manifest, symbol)
+    except (OSError, ValueError, KeyError, TypeError):
+        return result
+    selector, snapshot = _source_references(record)
+    requested = max(1, min(120, limit))
+    return {**result, "schema": "V4_WORKBENCH_DAILY_K_V1", "status": "READY", "chart_only": True,
+            "chart_source_sha256": source["sha256"], "historical_PIT": False, "selector": selector, "snapshot": snapshot,
+            "formula_group_sha256": evaluation["sha256"], "price_basis": basis, "volume_basis": "QFQ_EVENT_VOLUME",
+            "rows": [{**row, "trade_date": row["trade_date"].replace("-", "")} for row in rows[-requested:]],
+            "cannot_confirm": [], "d35c_coverage": {"status": "CANNOT_CONFIRM", "groups": [],
+                                                    "reason": "WORKBENCH_PRICE_ONLY_CANARY"}}
 
 
 def native_daily_chart(data_root, record, symbol, limit, binding=None):
@@ -327,8 +363,9 @@ def native_daily_chart(data_root, record, symbol, limit, binding=None):
     basis = f"QFQ_ASOF_{record['trade_date'].replace('-', '')}"
     digest = payload["history_sha256"].get(symbol)
     evaluation = payload["source_refs"].get("formula_evaluation")
+    if "d35c_coverage" in payload and symbol not in payload["d35c_coverage"]["symbols"]:
+        return _chart_only_canary(data_root, record, symbol, limit, result, basis, evaluation)
     if (not evaluation or payload["history_price_basis"] != basis
-            or ("d35c_coverage" in payload and symbol not in payload["d35c_coverage"]["symbols"])
             or payload["history_volume_basis"] != "QFQ_EVENT_VOLUME"):
         return result
     if not digest:
@@ -424,6 +461,21 @@ def verify_staged_display(data_root, record):
                        or not isfinite(row[field]) for field in ("price", "amount_source"))
                        or row["price"] <= 0 or row["amount_source"] < 0 for symbol, row in snapshot_quotes.items())):
             raise DisplayReadbackFailure("WORKBENCH_MANAGED_DAY_CLOSE_READBACK_INVALID")
+    chart_only = payload["source_refs"].get(CHART_ONLY_CANARY_ROLE)
+    if chart_only is not None:
+        symbol = chart_only.get("symbol")
+        if (symbol in payload["d35c_coverage"]["symbols"]
+                or symbol in payload["history_sha256"]
+                or any(row["symbol"] == symbol for row in payload["rows"] + payload["top200"])):
+            raise DisplayReadbackFailure("WORKBENCH_PRICE_ONLY_CANARY_SCOPE_CONFLICT")
+        for limit in (60, 120):
+            chart = native_daily_chart(data_root, record, symbol, limit)
+            dates = [row["trade_date"] for row in chart["rows"]]
+            if (not bound(chart) or chart["status"] != "READY" or chart.get("chart_only") is not True
+                    or chart.get("chart_source_sha256") != chart_only.get("sha256")
+                    or len(dates) != limit or dates != sorted(set(dates)) or dates[-1] != marks_date
+                    or chart["d35c_coverage"]["groups"] != []):
+                raise DisplayReadbackFailure("WORKBENCH_PRICE_ONLY_CANARY_READBACK_INVALID")
     canaries = readiness["canary_symbols"]
     expected_canaries = readiness["complete_count"] if managed_snapshot else readiness["required_count"]
     if len(set(canaries)) != len(canaries) or len(canaries) < min(3, expected_canaries):

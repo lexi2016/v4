@@ -813,3 +813,137 @@ def test_managed_day_retains_exact_quotes_with_28_independent_chart_or_score_gap
         broken.write_bytes(broken.read_bytes() + b" ")
         gap = api.get(base + f"/formula-daily-k/{STOCK}", params=params).json()
         assert gap["status"] == "CANNOT_CONFIRM" and gap["rows"] == []
+
+
+@pytest.mark.parametrize("defect", ["valid", "same_identity", "replacement_unavailable", "future_delist", "notice_bad_host"])
+def test_dated_owner_backfill_keeps_alias_out_of_no_trade_stock_count(defect):
+    source = {"authority_panel": {"generation": "a" * 64, "input_sha256": "b" * 64},
+              "source_refs": {"top200_owner": {}, "selector_close": {"sha256": "a" * 64}}}
+    receipt = _verified_backfill(source, _at(TARGET, "00:12:23"))
+    existing = receipt["gap_rows"][0]
+    existing["symbol"] = "920023.BJ"
+    authority = a_daily_verified_backfill
+    alias = {"symbol": "832023.BJ", "owner_classification": "QUARANTINED",
+             "owner_reason": authority.ALIAS_REASON, "disposition": authority.ALIAS_DISPOSITION,
+             "business_status": "SUPERSEDED_IDENTITY", "evidence_code": "BSE_ALIAS_EXCLUDED",
+             "alias_proof": {"replacement_symbol": "920023.BJ", "effective_date": "2025-10-09",
+                             "crosswalk_sha256": authority.ALIAS_FACT_ASSET_SHA,
+                             "review_sha256": authority.ALIAS_FACT_REVIEW_SHA,
+                             "replacement_status": existing["disposition"]}}
+    delisted = {"symbol": "688121.SH", "owner_classification": "QUARANTINED", "owner_reason": "TARGET_DATE_MISSING",
+                "disposition": "VERIFIED_LIFECYCLE_DELISTED", "business_status": "SUSPENDED_OR_DELISTED",
+                "evidence_code": "NO_TRADE_EXEMPT", "lifecycle_effective_date": DAY.replace("-", ""),
+                "delisting_proof": {"schema": authority.DELISTING_PROOF_SCHEMA, "source_date": DAY, "symbol": "688121.SH",
+                                    "delisting_effective_date": DAY.replace("-", ""),
+                                    "notice": {"path": "/fixture/issuer.pdf", "url": "https://www.hkex.com.hk/issuer.pdf",
+                                               "sha256": "1" * 64}}}
+    receipt["identity"]["supplemental_delisting_sha256"] = "2" * 64
+    receipt.update(eligible_target_count=5575, security_eligible_count=5574,
+                   verified_no_trade_or_delisted_count=2, verified_identity_alias_count=1)
+    receipt["gap_rows"].extend((alias, delisted))
+    if defect == "valid":
+        projection = backfill_source_reference(json_bytes(receipt))
+        assert projection["eligible_target_count"] == 5575
+        assert projection["security_eligible_count"] == 5574
+        assert {row["symbol"] for row in projection["no_trade_exemptions"]} == {"920023.BJ", "688121.SH"}
+        assert [row["symbol"] for row in projection["excluded_identity_aliases"]] == ["832023.BJ"]
+    else:
+        if defect == "same_identity":
+            alias["alias_proof"]["replacement_symbol"] = alias["symbol"]
+        elif defect == "replacement_unavailable":
+            alias["alias_proof"]["replacement_symbol"] = "920024.BJ"
+        elif defect == "future_delist":
+            delisted["delisting_proof"]["delisting_effective_date"] = TARGET.replace("-", "")
+        else:
+            delisted["delisting_proof"]["notice"]["url"] = "https://mock.invalid/issuer.pdf"
+        with pytest.raises(ValueError, match="A_BACKFILL_"):
+            backfill_source_reference(json_bytes(receipt))
+
+
+@pytest.mark.parametrize("defect", ["match", "different_date", "receipt", "descriptor", "package", "real_host"])
+def test_only_reviewed_hostless_original_transport_is_adapted(defect):
+    module = a_daily_verified_backfill
+    target, receipt, descriptor, package = module._HOSTLESS_G4DAY
+    sync = {"authority": {"host": None, "official_daily_source": {
+          "source_kind": "OFFICIAL_G4DAY", "input_ref": {"sha256": descriptor}, "package": {"sha256": package}}}}
+    if defect == "different_date":
+        target -= 1
+    elif defect == "receipt":
+        receipt = "f" * 64
+    elif defect == "descriptor":
+        sync["authority"]["official_daily_source"]["input_ref"]["sha256"] = "f" * 64
+    elif defect == "package":
+        sync["authority"]["official_daily_source"]["package"]["sha256"] = "f" * 64
+    elif defect == "real_host":
+        sync["authority"]["host"] = "unrelated host"
+    original_bytes = json_bytes(sync)
+    normalized, proof = module._legacy_provider_input(sync, target, receipt, "OFFICIAL_G4DAY")
+    if defect == "match":
+        assert normalized["authority"]["host"] == "OFFICIAL_G4DAY"
+        assert proof == {"original_host": None, "verified_transport": "OFFICIAL_G4DAY",
+                         "descriptor_sha256": descriptor, "package_sha256": package}
+    else:
+        assert normalized is sync and proof is None
+    assert json_bytes(sync) == original_bytes
+
+
+@pytest.mark.parametrize("defect", ["valid", "old_date", "other_symbol", "other_generation", "staged_ref", "prefix_sha"])
+def test_chart_only_canary_uses_dated_signed_prefix_without_roster_changes(tmp_path, monkeypatch, defect):
+    from v4_core.read_models import workbench_native
+
+    source_date, code, generation = workbench_native._CHART_ONLY_CANARY
+    source_input_sha = "1" * 64
+    authority = {"generation": generation, "input_sha256": source_input_sha, "sha256": "2" * 64}
+    end = date.fromisoformat(source_date)
+    rows = [{"trade_date": int((end - timedelta(days=offset)).strftime("%Y%m%d")), "open": "10", "low": "9",
+             "high": "12", "close": "11", "vol": "1000", "amount_cny": "11000"}
+            for offset in reversed(range(120))]
+    prefix = {"schema": PREFIX_SCHEMA, "symbol": code, "market": "A", "source_date": source_date,
+              "generation": generation, "input_sha256": source_input_sha, "bars": rows, **SAFETY_FLAGS}
+    raw = json_bytes(prefix)
+    digest = sha256(raw).hexdigest()
+    folder = tmp_path / "native_inputs" / source_date / "authority" / generation
+    folder.mkdir(parents=True)
+    (folder / f"{digest}.json").write_bytes(raw)
+    price_only_ref = {"source_date": source_date, "symbol": code, "sha256": digest,
+                      "provenance": "synthetic exact selector test"}
+    refs = {workbench_native.CHART_ONLY_CANARY_ROLE: price_only_ref,
+            "formula_evaluation": {"sha256": "3" * 64}, "selector_close": {"sha256": "4" * 64}}
+    staged = {"schema": MANAGED_SCHEMA, "authority_panel": authority, "source_refs": refs,
+              "observation_date": "2026-12-08", "history_price_basis": "QFQ_ASOF_20261207",
+              "history_volume_basis": "QFQ_EVENT_VOLUME"}
+    staged_raw = json_bytes(staged)
+    staged_sha = sha256(staged_raw).hexdigest()
+    staged_folder = tmp_path / "native_inputs" / source_date / "staged"
+    staged_folder.mkdir()
+    (staged_folder / f"{staged_sha}.json").write_bytes(staged_raw)
+    engine = [{k: v for k, v in bar.items() if k != "amount_cny"} for bar in rows]
+    root = {"generation": generation, "input_sha256": source_input_sha, "members": {
+        code: {"sha256": digest, "prefix_sha256": sha256(json_bytes(engine).removesuffix(b"\n")).hexdigest(),
+               "rows": len(rows), "first_date": (end - timedelta(days=119)).isoformat()}
+    }}
+    monkeypatch.setattr(workbench_native, "read_authority_manifest", lambda *args: root)
+    record = {"trade_date": source_date, "publication_id": "5" * 64, "input_sha256": staged_sha,
+              "payload": {**staged, "d35c_coverage": {"symbols": {}}, "history_sha256": {}, "rows": [], "top200": []}}
+    requested = code
+    if defect == "old_date":
+        record["trade_date"] = "2026-12-04"
+    elif defect == "other_symbol":
+        requested = "600060.SH"
+    elif defect == "other_generation":
+        record["payload"]["authority_panel"] = {**authority, "generation": "6" * 64}
+    elif defect == "staged_ref":
+        record["payload"]["source_refs"] = {**refs, workbench_native.CHART_ONLY_CANARY_ROLE: {**price_only_ref, "sha256": "7" * 64}}
+    elif defect == "prefix_sha":
+        (folder / f"{digest}.json").write_bytes(raw + b" ")
+    before = json_bytes(record)
+    chart = workbench_native.native_daily_chart(tmp_path, record, requested, 60)
+    assert json_bytes(record) == before
+    if defect == "valid":
+        assert chart["symbol"] == requested and chart["chart_only"] is True
+        assert len(chart["rows"]) == 60 and chart["rows"][-1]["trade_date"] == "20261207"
+        assert chart["rows"][-1]["close"] == 11.0
+        assert chart["d35c_coverage"]["groups"] == [] and "original_marks" not in chart
+        assert chart["chart_source_sha256"] == digest
+    else:
+        assert chart["status"] == "CANNOT_CONFIRM" and chart["rows"] == []
