@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -96,6 +96,7 @@ class SharedMorningNewsReader:
         configured = str(os.environ.get("V3_SHARED_DATA_SOURCE_ROOT") or "").strip()
         if configured:
             roots.append(Path(configured).resolve())
+        roots.append(Path(__file__).resolve().parents[1] / "upstreams" / "v3_shared_data")
         anchors = [self.root, *self.root.parents, Path.cwd(), *Path.cwd().parents]
         for anchor in anchors:
             roots.extend((anchor, anchor.parent / "v3_shared_data"))
@@ -159,7 +160,7 @@ class SharedMorningNewsReader:
             {
                 str(item).strip()
                 for item in raw_items
-                if str(item).strip() and str(item).strip() != _RESOLVED_REGISTRY_MARKER
+                if str(item).strip() and str(item).strip() not in {_RESOLVED_REGISTRY_MARKER, "STOCK_MENTIONS_CANDIDATE_REGISTRY_MISSING"}
             }
         )
         if remaining:
@@ -171,7 +172,59 @@ class SharedMorningNewsReader:
         projected["stock_mentions_materialization"] = "SHARED_CANDIDATE_CONTRACT_BODY_MATCH"
         return projected
 
-    def read(self, trade_date: str) -> dict[str, Any] | None:
+    @staticmethod
+    def _bind_availability(
+        payload: dict[str, Any], receipt: Mapping[str, Any], receipt_path: Path,
+        payload_sha: str, as_of: datetime
+    ) -> dict[str, Any]:
+        def timestamp(value: Any) -> datetime:
+            parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                raise ValueError("MORNING_NEWS_CAPTURE_CLOCK_UNVERIFIED")
+            return parsed.astimezone(timezone.utc)
+
+        if as_of.tzinfo is None or as_of.utcoffset() is None:
+            raise ValueError("MORNING_NEWS_BOUNDARY_CLOCK_UNVERIFIED")
+        if payload.get("status") != "MORNING_NEWS_READY" or not payload["articles"]:
+            raise ValueError("MORNING_NEWS_REQUIRED_ARTICLES_NOT_READY")
+        wanted = {"开盘必读", "盘前纪要", "盘前解读"}
+        articles = payload["articles"]
+        if not wanted.issubset({row.get("category") for row in articles}):
+            raise ValueError("MORNING_NEWS_REQUIRED_ARTICLES_NOT_READY")
+        if any(
+            row.get("body_status") != "ARTICLE_BODY_READ"
+            or row.get("capture_time_source") != "SUCCESSFUL_ARTICLE_RESPONSE_BODY_READ"
+            or not row.get("capture_time_evidence_sha256")
+            or payload.get("source_hashes", {}).get(row.get("url")) != row.get("capture_time_evidence_sha256")
+            for row in articles
+        ):
+            raise ValueError("MORNING_NEWS_CAPTURE_CLOCK_UNVERIFIED")
+        publication = receipt.get("published_at")
+        published_at = timestamp(publication) if publication else datetime.fromtimestamp(
+            receipt_path.stat().st_mtime, tz=timezone.utc
+        )
+        captures = [timestamp(row.get("fetched_at")) for row in articles]
+        if any(c.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d") != payload["trade_date"] for c in captures):
+            raise ValueError("MORNING_NEWS_CAPTURE_DATE_MISMATCH")
+        available_at = max(published_at, *captures)
+        if available_at > as_of:
+            raise ValueError("MORNING_NEWS_NOT_AVAILABLE_AT_BOUNDARY")
+        return {
+            **payload,
+            "source_binding": {
+                "payload_sha256": payload_sha,
+                "manifest_sha256": receipt["manifest_sha256"],
+                "available_at": available_at.isoformat(timespec="microseconds"),
+                "bound_as_of": as_of.isoformat(timespec="microseconds"),
+                "publication_time_basis": ("PUBLISHER_RECEIPT_CLOCK" if publication
+                                           else "LOCAL_IMMUTABLE_RECEIPT_MTIME"),
+            },
+        }
+
+
+    def read(
+        self, trade_date: str, *, as_of: datetime | None = None, resolve_mentions: bool = True
+    ) -> dict[str, Any] | None:
         trade_date = _date(trade_date)
         latest_path = self._resolve("morning_news/latest.json")
         if not latest_path.is_file():
@@ -189,7 +242,8 @@ class SharedMorningNewsReader:
             raise ValueError("shared morning-news latest entry invalid")
         payload = self._read(self._resolve(str(entry.get("payload_relative") or "")))
         manifest = self._read(self._resolve(str(entry.get("manifest_relative") or "")))
-        receipt = self._read(self._resolve(str(entry.get("receipt_relative") or "")))
+        receipt_path = self._resolve(str(entry.get("receipt_relative") or ""))
+        receipt = self._read(receipt_path)
         articles = payload.get("articles")
         mentions = payload.get("stock_mentions")
         payload_sha = _sha256(payload)
@@ -210,7 +264,9 @@ class SharedMorningNewsReader:
             )
         ):
             raise ValueError("shared morning-news evidence failed verification")
-        if mentions:
+        if as_of is not None:
+            payload = self._bind_availability(payload, receipt, receipt_path, payload_sha, as_of)
+        if mentions or not resolve_mentions:
             return payload
 
         contract = self._shared_contract()
@@ -225,6 +281,17 @@ class SharedMorningNewsReader:
             return self._cannot_confirm_projection(
                 payload, "CANNOT_CONFIRM_SHARED_CANDIDATE_REGISTRY_INVALID"
             )
+        if as_of is not None:
+            # The current same-day pool may have arrived after this historic
+            # boundary. Only exact prior-session identities are admissible
+            # when rebuilding mentions from an immutable original.
+            registry = [
+                {"stock_code": row["stock_code"], "stock_name": row["stock_name"]}
+                for row in registry
+                if row.get("identity_signal_date")
+                and row["identity_signal_date"] < trade_date
+                and row.get("identity_artifact_sha256")
+            ]
         if not registry:
             return self._cannot_confirm_projection(
                 payload, "STOCK_MENTIONS_CANDIDATE_REGISTRY_MISSING"

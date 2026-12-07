@@ -65,6 +65,8 @@ def _FixedExecutorRegistry__hourly_research_materials_body(_v4_scope, /, self, r
             "--data-root", _v4_global(_v4_scope, 'str')(self.data_root),
             "--date", request.business_date,
             "--slot", request.slot,
+            *(["--morning-news-root", self.shared_data_root.as_posix()]
+              if request.slot == "0900" and self.shared_data_root is not None else []),
         ],
     )
     try:

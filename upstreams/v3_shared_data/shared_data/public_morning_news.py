@@ -4,20 +4,24 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import os
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
 import csv
+from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from scripts.live_acquisition.universe import resolve_stage_universe
 
+from .a_share_security_master import load_verified_a_share_security_master
 from .consumer import read_verified_latest
 from .hashing import sha256_json
+from .market_calendar import evaluate_a_share_trade_date
 from .morning_news import SCHEMA_VERSION, _clean_code, materialize_stock_mentions
 from .v192_selector import PREMARKET_SCORE_FORMULA, V192_ROLE
 from .paths import validate_date
@@ -65,7 +69,7 @@ def _utc_iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
-def load_shared_candidate_registry(root: Path | str, trade_date: str) -> list[dict[str, Any]]:
+def _load_pool_candidate_registry(root: Path, trade_date: str) -> list[dict[str, Any]]:
     """Read explicit V3 intersection fields from the shared candidate contracts.
 
     The stage-universe and frozen V1.9.2 pool are independent shared artifacts;
@@ -134,6 +138,43 @@ def load_shared_candidate_registry(root: Path | str, trade_date: str) -> list[di
             }
         )
     return registry
+
+
+def load_shared_candidate_registry(root: Path | str, trade_date: str) -> list[dict[str, Any]]:
+    """Use the previous session's verified A-share identities, with optional explicit pool flags."""
+    trade_date = validate_date(trade_date)
+    root = Path(root)
+    pool = {row["stock_code"]: row for row in _load_pool_candidate_registry(root, trade_date)}
+    configured = os.environ.get("V3_SHARED_A_SHARE_SECURITY_MASTER_ROOT", "").strip()
+    identity_root = Path(configured).expanduser() if configured else root
+    if not identity_root.is_absolute() and configured:
+        raise ValueError("A-share security master override must be an absolute path")
+    # A same-day closing security master may contain names not available
+    # during the morning. Use the nearest previous eligible market session.
+    day = datetime.strptime(trade_date, "%Y%m%d").date()
+    for lag in range(1, 16):
+        signal = (day - timedelta(days=lag)).strftime("%Y%m%d")
+        if not evaluate_a_share_trade_date(signal).get("eligible"):
+            continue
+        try:
+            identities, manifest = load_verified_a_share_security_master(identity_root, signal)
+        except (OSError, ValueError, StoreError):
+            break
+        names = Counter(row["name"] for row in identities.values())
+        for code, row in identities.items():
+            if names[row["name"]] != 1:
+                continue
+            pool[code] = {
+                **pool.get(code, {}),
+                "stock_code": code,
+                "stock_name": row["name"],
+                "field_provenance": "VERIFIED_PRIOR_SESSION_A_SHARE_SECURITY_MASTER",
+                "identity_signal_date": signal,
+                "identity_artifact_sha256": manifest["artifact_sha256"],
+                "source_type": "正文股票名匹配",
+            }
+        break
+    return list(pool.values())
 
 
 def _default_fetcher(url: str, *, clock: Callable[[], datetime] = _now_utc) -> _FetchedPage:
@@ -211,24 +252,22 @@ def _title(raw: str) -> str:
     return re.sub(r"[-_—]+韭研公社$", "", html.unescape(match.group(1)).strip())
 
 
+def _article_hydration(raw: str, article_id: str) -> str | None:
+    route = re.search(r'routePath:"((?:\\.|[^"\\])*)"', raw)
+    if not route or _decode_js(route.group(1)) != f"/a/{article_id}":
+        return None
+    start = re.search(r"data:\s*\[\s*\{\s*data:\s*\{\s*article_id:", raw)
+    if not start:
+        return None
+    end = re.search(r"\}\s*,\s*commendPage\s*:", raw[start.end() :])
+    return raw[start.start() : start.end() + end.start() + 1] if end else None
+
+
 def _article_publication(raw: str, article_id: str) -> dict[str, str] | None:
-    """Read only the main article's hydration create_time, never body/comments.
-
-    The current source exposes a naive create_time and an author-area label,
-    but no timezone. Keep that value as source evidence without assigning one.
-    Explicit offsets and epoch values can be normalized to UTC.
-    """
-
-    route_match = re.search(r'routePath:"((?:\\.|[^"\\])*)"', raw)
-    if not route_match or _decode_js(route_match.group(1)) != f"/a/{article_id}":
+    """Read the article hydration's own create_time, excluding comments."""
+    article_data = _article_hydration(raw, article_id)
+    if article_data is None:
         return None
-    start_match = re.search(r"data:\s*\[\s*\{\s*data:\s*\{\s*article_id:", raw)
-    if not start_match:
-        return None
-    end_match = re.search(r"\}\s*,\s*commendPage\s*:", raw[start_match.end() :])
-    if not end_match:
-        return None
-    article_data = raw[start_match.start() : start_match.end() + end_match.start() + 1]
     time_match = re.search(
         r',\s*create_time\s*:\s*(?:"(?P<string>(?:\\.|[^"\\])*)"|(?P<epoch>\d{10}|\d{13}))(?=\s*[,}])',
         article_data,
@@ -269,6 +308,24 @@ def _article_publication(raw: str, article_id: str) -> dict[str, str] | None:
     if parsed.tzinfo is not None and parsed.utcoffset() is not None:
         publication["published_at_utc"] = parsed.astimezone(timezone.utc).isoformat(timespec="microseconds")
     return publication
+
+
+def _author_stock_tags(article_data: str) -> list[dict[str, str]] | None:
+    """Read the author's explicit stock list from the same captured response."""
+    match = re.search(r",\s*(?:article_stock_list|stock_list)\s*:\s*\[([^\]]*)\]\s*\}$", article_data)
+    if match is None:
+        return None
+    tags: dict[str, dict[str, str]] = {}
+    objects = re.findall(r"\{([^{}]*)\}", match.group(1))
+    for item in objects:
+        name = re.search(r'(?:^|,)\s*(?:stock_name|name)\s*:\s*"((?:\\.|[^"\\])*)"', item)
+        code = re.search(r'(?:^|,)\s*code\s*:\s*"(sh|sz|bj)([0-9]{6})"', item, re.I)
+        if name and code:
+            symbol = f"{code.group(2)}.{code.group(1).upper()}"
+            tags[symbol] = {"stock_name": _decode_js(name.group(1)), "ts_code": symbol}
+    if match.group(1).strip() and (not objects or len(tags) != len(objects)):
+        return None
+    return list(tags.values())
 
 
 def _body(raw: str) -> str:
@@ -382,7 +439,9 @@ def _article_from_candidate(
         return None
     published_at = publication["published_at"]
     category = _slot(title, trade_date)
+    article_data = _article_hydration(raw, str(row["id"]))
     body = _body(raw)
+    author_tags = _author_stock_tags(article_data or "")
     if not category or not published_at.startswith(datetime.strptime(trade_date, "%Y%m%d").strftime("%Y-%m-%d")):
         return None
     return {
@@ -396,6 +455,7 @@ def _article_from_candidate(
         "body_status": "ARTICLE_BODY_READ" if len(body) >= 300 else "ARTICLE_BODY_PARTIAL",
         "body_excerpt_preview": body[:220],
         "body_text": body,
+        **({"author_tags": author_tags} if author_tags is not None else {}),
         "source": "韭研公社",
     }
 

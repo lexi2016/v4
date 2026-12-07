@@ -100,16 +100,23 @@ def test_hourly_empty_collector_is_not_materialized(
     ]
 
 
-def test_zsxq_0830_empty_collector_is_not_materialized(tmp_path: Path) -> None:
+def test_zsxq_collects_at_0830_then_aggregates_at_0833(tmp_path: Path) -> None:
     calls: list[list[str]] = []
     registry = FixedExecutorRegistry(
         data_root=tmp_path / "data",
         repo_root=tmp_path,
+        shared_data_root=tmp_path / "shared",
         runner=_runner_for_empty_collect(calls),
     )
 
+    source = registry(_workload("zsxq_0830"), _request("0830"))
+    assert source["dispatch_phase"] == "FETCH_0830"
+    assert [command[2] for command in calls] == ["ops.run_zsxq_hourly_delta"]
+
     with pytest.raises(WorkloadExecutionError) as raised:
-        registry(_workload("zsxq_0830"), _request("0830"))
+        registry(_workload("zsxq_0830"), _request("0833"))
+    assert calls[-1][calls[-1].index("--slot") + 1] == "0830"
+    assert calls[-1][calls[-1].index("--morning-news-root") + 1] == str(tmp_path / "shared")
 
     result = raised.value.result
     assert result["status"] == "NOT_MATERIALIZED"

@@ -1,6 +1,7 @@
 """infrastructure.scheduling.executor_registry: research_jobs (review candidate, not deployment)."""
 from __future__ import annotations
 import json
+from dataclasses import replace
 from ._namespace import read_global as _v4_global
 
 
@@ -131,66 +132,58 @@ def _FixedExecutorRegistry__hourly_research_body(_v4_scope, /, self, request):
 
 
 def _FixedExecutorRegistry__zsxq_0830_body(_v4_scope, /, self, request):
-    modules = [
-        "ops.run_zsxq_hourly_delta",
-        "ops.collect_hourly_research_input",
-        "ops.run_hourly_research",
-    ]
-    fetched = self._run(
-        modules[0],
-        [
-            "--data-root", _v4_global(_v4_scope, 'str')(self.data_root),
-            "--date", request.business_date,
-            "--slot", request.slot,
-        ],
-    )
-    if fetched["status"] == "SUCCEEDED":
-        try:
-            decoded = _v4_global(_v4_scope, 'json').loads(_v4_global(_v4_scope, 'str')(fetched.get("stdout") or "{}"))
-        except _v4_global(_v4_scope, 'json').JSONDecodeError:
-            decoded = {}
-        if decoded.get("status") not in {"READY", "READY_EMPTY"}:
-            fetched["status"] = "FAILED"
-            fetched["reason"] = "ZSXQ 08:30 did not produce a verified status"
-    if fetched["status"] != "SUCCEEDED":
-        fetched["workload_id"] = "zsxq_0830"
-        fetched["modules"] = modules
-        raise _v4_global(_v4_scope, 'WorkloadExecutionError')(fetched)
-    collected = self._run(
-        modules[1],
-        [
-            "--data-root", _v4_global(_v4_scope, 'str')(self.data_root),
-            "--date", request.business_date,
-            "--slot", request.slot,
-        ],
-    )
+    # Keep the original ZSXQ cutoff at 08:30. Dispatch the combined input
+    # later so the sibling morning-news producer can publish first.
+    slot = request.slot
+    request = replace(request, slot="0830")
+    date_and_slot = ["--data-root", str(self.data_root), "--date", request.business_date,
+                     "--slot", request.slot]
+    workload_error = _v4_global(_v4_scope, "WorkloadExecutionError")
+    if slot == "0830":
+        module = "ops.run_zsxq_hourly_delta"
+        result = self._run(module, date_and_slot)
+        if result["status"] == "SUCCEEDED":
+            try:
+                decoded = json.loads(str(result.get("stdout") or "{}"))
+            except json.JSONDecodeError:
+                decoded = {}
+            if decoded.get("status") not in {"READY", "READY_EMPTY"}:
+                result.update(status="FAILED", reason="ZSXQ 08:30 did not produce a verified status")
+        result.update(workload_id="zsxq_0830", modules=[module], dispatch_phase="FETCH_0830")
+        if result["status"] != "SUCCEEDED":
+            raise workload_error(result)
+        return result
+
+    if slot != "0833":
+        raise ValueError("morning aggregate requires the scheduled 08:33 dispatch slot")
+    from contracts.runtime_tasks import MarketScope, RunPolicy, SessionRequirement
+    from domains.runtime_policy import evaluate_run_policy
+    is_a_day = evaluate_run_policy(
+        RunPolicy.A_SHARE_TRADE_DAY, request.business_date, slot,
+        market_scope=MarketScope.A_SHARE, session_requirement=SessionRequirement.DAY_ELIGIBILITY_ONLY,
+    ).eligible
+    modules = ["ops.collect_hourly_research_input", "ops.run_hourly_research"]
+    collector_args = list(date_and_slot)
+    if is_a_day and self.shared_data_root is not None:
+        collector_args.extend(["--morning-news-root", str(self.shared_data_root)])
+    collected = self._run(modules[0], collector_args)
     try:
-        collected_payload = _v4_global(_v4_scope, 'json').loads(_v4_global(_v4_scope, 'str')(collected.get("stdout") or "{}"))
-    except _v4_global(_v4_scope, 'json').JSONDecodeError:
-        collected_payload = {}
-    collector_failure = _v4_global(_v4_scope, '_collector_not_materialized_result')(
-        collected,
-        workload_id="zsxq_0830",
-        modules=modules,
-        collector_payload=collected_payload,
+        collector_payload = json.loads(str(collected.get("stdout") or "{}"))
+    except json.JSONDecodeError:
+        collector_payload = {}
+    collector_failure = _v4_global(_v4_scope, "_collector_not_materialized_result")(
+        collected, workload_id="zsxq_0830", modules=modules, collector_payload=collector_payload
     )
     if collector_failure is not None:
-        raise _v4_global(_v4_scope, 'WorkloadExecutionError')(collector_failure)
+        raise workload_error(collector_failure)
     if collected["status"] != "SUCCEEDED":
-        collected["workload_id"] = "zsxq_0830"
-        collected["modules"] = modules
-        raise _v4_global(_v4_scope, 'WorkloadExecutionError')(collected)
+        collected.update(workload_id="zsxq_0830", modules=modules)
+        raise workload_error(collected)
     result = self._run(
-        modules[2],
-        [
-            "--data-root", _v4_global(_v4_scope, 'str')(self.data_root),
-            "--date", request.business_date,
-            "--target-date", request.business_date,
-            "--slot", request.slot,
-            "--mode", request.mode.value,
-        ],
+        modules[1],
+        [*date_and_slot, "--target-date", request.business_date, "--mode", request.mode.value]
     )
-    result["modules"] = modules
+    result.update(modules=modules, dispatch_phase="AGGREGATE_0833")
     result = _refresh_opening_research_pool(self, request, result)
     return _zsxq_pdf_post_success(self, request, result)
 

@@ -15,7 +15,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from shared_data.market_calendar import evaluate_a_share_trade_date
-from shared_data.morning_news import publish_morning_news, read_morning_news
+from shared_data.morning_news import materialize_stock_mentions, publish_morning_news, read_morning_news
 from shared_data.public_morning_news import (
     collect_public_morning_news,
     load_shared_candidate_registry,
@@ -71,11 +71,21 @@ def run(root: Path, trade_date: str) -> dict[str, Any]:
                     ok = False
                     status = "NOT_READY_RETRY_ALLOWED"
         else:
+            mention_count = existing["mention_count"]
+            projection = None
+            if not mention_count:
+                candidate_registry = load_shared_candidate_registry(root, trade_date)
+                if candidate_registry:
+                    projected = materialize_stock_mentions(existing["articles"], candidate_registry)
+                    mention_count = len(projected)
+                    projection = "RECOMPUTED_FROM_IMMUTABLE_ARTICLES"
             capture = {
                 "ok": True,
                 "already_exists": True,
                 "article_count": existing["article_count"],
-                "mention_count": existing["mention_count"],
+                "mention_count": mention_count,
+                "stored_mention_count": existing["mention_count"],
+                **({"mention_projection": projection} if projection else {}),
             }
             ok = True
             status = str(existing["status"])

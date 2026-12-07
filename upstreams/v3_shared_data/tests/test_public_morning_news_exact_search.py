@@ -405,3 +405,44 @@ def test_body_shorter_than_300_is_not_readable_and_fails_closed() -> None:
 
     with pytest.raises(MorningNewsNotReady, match="2/3|missing required"):
         collect_public_morning_news("20260824", fetcher=mapping.__getitem__)
+
+
+def test_full_security_master_fallback_is_previous_session_and_identity_only(tmp_path: Path) -> None:
+    from pyarrow import table
+    from pyarrow.parquet import write_table
+    from shared_data.a_share_security_master import publish_a_share_security_master
+    from shared_data.public_morning_news import load_shared_candidate_registry
+
+    path = tmp_path / "source_projection.parquet"
+    write_table(table({
+        "trade_date": ["20261204", "20261204", "20261207"],
+        "ts_code": ["000555.SZ", "603232.SH", "000555.SZ"],
+        "name": ["神州信息", "格尔软件", "不允许当日名称"],
+    }), path)
+    for signal_date in ("20261204", "20261207"):
+        publish_a_share_security_master(tmp_path, signal_date=signal_date, selector_path=path)
+    results = load_shared_candidate_registry(tmp_path, "20261207")
+    assert [(row["stock_code"], row["stock_name"]) for row in results] == [
+        ("000555", "神州信息"), ("603232", "格尔软件")
+    ]
+    assert all(row["identity_signal_date"] == "20261204" for row in results)
+    assert all("formal_pool_hit" not in row for row in results)
+
+
+def test_author_stock_tag_from_article_hydration_is_persisted_and_traced() -> None:
+    from shared_data.morning_news import materialize_stock_mentions
+    from shared_data.public_morning_news import _article_from_candidate, _search_title
+
+    article_id = "example1"
+    title = _search_title("开盘必读", "20260824")
+    html = _article_html(title, "2026-08-24 07:00:00", "注释和正文" * 70, article_id)
+    html = html.replace("},commendPage:", ',stock_list:[{name:"格尔软件",code:"sh603232"}]},commendPage:')
+    parsed = _article_from_candidate({"id": article_id, "title": title}, "20260824",
+                                     lambda _: html, {}, set(), lambda: datetime.now(timezone.utc))
+    assert parsed is not None
+    assert parsed["author_tags"] == [{"stock_name": "格尔软件", "ts_code": "603232.SH"}]
+    mentions = materialize_stock_mentions([parsed], [{"stock_code": "603232", "stock_name": "格尔软件"}])
+    assert len(mentions) == 1
+    assert mentions[0]["trigger_basis"] == "作者证券标签"
+    assert mentions[0]["formal_pool_hit"] == "N"
+    assert mentions[0]["research_quality_score"] == 0

@@ -448,6 +448,7 @@ def run_hourly_research_file(
         cutoff=stage_cutoff,
         allow_late_observations=verified_late_recovery,
         allow_manual_materialization=manual_empty_time_allowed,
+        validating_logical_archive_slot=True,
     )
     store = HourlyResearchStore(data_root)
     transformer_identity_sha = _research_transformer_identity_sha256()
