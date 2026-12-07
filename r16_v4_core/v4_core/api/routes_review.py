@@ -554,21 +554,27 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             preopen = None
         plan = None
         owner_plan = None
+        owner_scope = False
         date_readback = {}
         if native:
             logs = request.app.state.config.logs_dir
             seal = facts.get("release_manifest_sha256")
-            if bound and same_source_replay is not None and iso_date <= plan_now.date().isoformat():
+            owner_scope = bool(bound and same_source_replay is not None and iso_date <= plan_now.date().isoformat())
+            if owner_scope:
                 owner_plan = read_isolated_owner_plan_source(publication_index)
                 if owner_plan is not None:
                     logs, seal = owner_plan
-            plan = read_plan_status(logs, iso_date, publication_index.native, bound, seal, asof=plan_now)
+                else:
+                    seal = None
+            read_evidence = not owner_scope or owner_plan is not None
+            plan = read_plan_status(logs, iso_date, publication_index.native, bound, seal, asof=plan_now,
+                                    read_evidence=read_evidence)
             date_readback = {"plan_date_scope": "EXACT" if date is not None else "TODAY",
                              "native_plan": plan_readback(plan)}
             if date is None:
                 recent, status = read_latest_completed_plan(
-                    logs, iso_date, publication_index.native, bound, seal, asof=plan_now, today_plan=plan,
-                )
+                    logs, iso_date, publication_index.native, bound, seal, asof=plan_now,
+                ) if read_evidence else (None, "CANNOT_CONFIRM")
                 date_readback.update(latest_completed_native_plan=recent, latest_completed_native_plan_status=status)
         if needs_cross_day_proof and not any(
             evidence["role"] == "PREPARED_D1"
@@ -618,7 +624,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             )
         historical = schedule_registrations(
             request.app.state.config.logs_dir, iso_date, publication_index, snapshot=bound
-        ) if native and not plan_owned else {}
+        ) if native and not plan_owned and not owner_scope else {}
         historical_count = len(historical.get("timeline", {}))
         historical_rows = historical.get("registrations", [])
         plan_observation = plan_owned or bool(plan and bound and not historical_count)

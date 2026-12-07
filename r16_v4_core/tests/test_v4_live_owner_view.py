@@ -387,7 +387,8 @@ def test_native_task_date_scope_separates_today_recent_raw_empty_and_failed_sour
                     status="FAILED", reason="FIXTURE_SOURCE_NOT_AVAILABLE")
 
     current_event = next(x for x in plan_for_date(today) if x.key == "fixed:1900:evening")
-    ledger.register(today, (current_event,), at=current_clock)
+    early_event = next(x for x in plan_for_date(today) if x.scheduled_for.hour == 1)
+    ledger.register(today, (current_event, early_event), at=current_clock)
     head = SimpleNamespace(publication_id=HEAD)
     def snapshot_records(day, **_):
         if day not in {historic, today}:
@@ -421,10 +422,34 @@ def test_native_task_date_scope_separates_today_recent_raw_empty_and_failed_sour
         waiting = next(row for row in default["groups"]["logical"] if row["workload_id"] == current_event.key)
         assert waiting["status"] == "SCHEDULED" and waiting["declared_plan_state"] == "NOT_DUE"
 
+        current_clock = early_event.scheduled_for
+        early_attempt = ledger.claim(today, early_event.key, at=current_clock, release_sha256=release)
+        ledger.complete(today, early_event.key, early_attempt["attempt_id"], at=current_clock,
+                        status="FAILED", reason="FIXTURE_SOURCE_NOT_AVAILABLE")
+        after_first_attempt = client.get(url).json()
+        assert after_first_attempt["native_plan"]["recorded_attempt_count"] == 1
+        assert after_first_attempt["native_plan"]["recorded_attempts"][0]["execution_date"] == today
+        assert after_first_attempt["latest_completed_native_plan"] == historical["native_plan"]
+
         ledger._path(today).write_text("{")
         failed = client.get(url).json()
         assert failed["native_plan"]["status"] == "CANNOT_CONFIRM"
         assert failed["native_plan"]["recorded_attempt_count"] is None
         assert failed["scheduler_observation"]["receipt_count"] is None
-        assert failed["latest_completed_native_plan_status"] == "CANNOT_CONFIRM"
-        assert failed["latest_completed_native_plan"] is None
+        assert failed["latest_completed_native_plan_status"] == "READY"
+        assert failed["latest_completed_native_plan"] == historical["native_plan"]
+
+        ledger._path(historic).write_text("{")
+        failed_recent = client.get(url).json()
+        assert failed_recent["latest_completed_native_plan_status"] == "CANNOT_CONFIRM"
+        assert failed_recent["latest_completed_native_plan"] is None
+
+        # A plausible plan in the web logs must not replace the configured native owner.
+        untrusted = PlanLedger(app.state.config.logs_dir / "plan_ledger", origin="NATURAL_ADMITTED_OWNER")
+        untrusted.register(today, (current_event,), at=current_clock)
+        manifest.write_text("{")
+        bad_seal = client.get(url).json()
+        assert bad_seal["native_plan"]["status"] == "CANNOT_CONFIRM"
+        assert bad_seal["native_plan"]["recorded_attempt_count"] is None
+        assert bad_seal["native_plan"]["owner_release_sha256"] is None
+        assert bad_seal["latest_completed_native_plan_status"] == "CANNOT_CONFIRM"
