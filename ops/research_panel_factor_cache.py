@@ -554,6 +554,46 @@ def _provider_original(item: dict, code: str) -> dict:
     return item
 
 
+
+def _inherited_official_cash(prior: dict, previous: dict, code: str, prior_date: int, identity: dict):
+    """Keep previously admitted issuer cash evidence through an unchanged carry."""
+    from decimal import Decimal
+
+    dated_status = "RESEARCH_OFFICIAL_TDX_CASH_APPEND"
+    inherited = prior.get("historical_official_cash")
+    if prior.get("status") == dated_status:
+        if prior.get("offline_scope") != previous.get("offline_scope"):
+            raise QfqGateError("CACHE_PRIOR_OFFICIAL_SCOPE_DRIFT:" + code)
+        inherited = dict(scope=prior["offline_scope"], notice=prior["official_cash_notice"],
+                         event=prior["official_cash_event"], provider_valid_through=prior["prior_valid_through"])
+    if inherited is None:
+        return None
+    if (not isinstance(inherited, dict) or set(inherited) != {"scope", "notice", "event", "provider_valid_through"}
+            or prior.get("schema") != RESEARCH_CARRY_SCHEMA or prior.get("ts_code") != code
+            or prior.get("target_date") != prior_date or prior.get("configuration") != previous.get("configuration")
+            or prior.get("identity_binding") != identity
+            or prior.get("verification", {}).get("current_detector_binding") != previous.get("detector_binding")
+            or prior.get("provider_queried_for_this_record") is not False or prior.get("historical_PIT") is not False
+            or prior.get("provider_revision_coverage") != "CANNOT_CONFIRM"):
+        raise QfqGateError("CACHE_PRIOR_OFFICIAL_CASH_PROOF_INVALID:" + code)
+    scope = json.loads(_source(inherited["scope"], owner="prior admitted official cash scope").read_bytes())
+    dividend = scope["cash_dividends"][code]
+    until = inherited["provider_valid_through"]
+    ex_date = dividend["ex_date"]
+    cash = Decimal(dividend["cash_per_10"])
+    if (scope["schema"] != "a_qfq_offline_research_scope_v1" or scope["target_date"] != ex_date
+            or scope["prior_date"] != until or type(until) is not int or type(ex_date) is not int
+            or not until < ex_date <= prior_date
+            or code not in scope["refresh_codes"] or inherited["notice"] != dividend["notice"]
+            or scope.get("RESEARCH_ONLY") is not True
+            or any(scope.get(k) is not False for k in ("production_allowed", "buy_gate_updated", "orders_sent"))
+            or not cash.is_finite() or not 0 < cash <= Decimal("100000")
+            or inherited["event"] != dict(ex_date=ex_date, a=1.0, b=float(-cash / 10), volume_a=1.0)):
+        raise QfqGateError("CACHE_PRIOR_OFFICIAL_CASH_TERMS_DRIFT:" + code)
+    _source(inherited["notice"], owner="prior admitted official cash notice")
+    return inherited
+
+
 def research_cache_plan(codes: list[str], *, target: int, config_ref: dict,
                         offline_scope_ref: dict | None = None) -> dict:
     """Bound explicit research-only opt-in. No provider/default writes or I/O."""
@@ -615,11 +655,15 @@ def research_cache_plan(codes: list[str], *, target: int, config_ref: dict,
         if code in exceptional:
             reasons.append("OBSERVED_PROVIDER_ONLY_REVISION")
         original = prior
-        if prior.get("status") == RESEARCH_CARRY_LABEL:
+        inherited_cash = None
+        if prior.get("status") in (RESEARCH_CARRY_LABEL, "RESEARCH_OFFICIAL_TDX_CASH_APPEND"):
             # Carry-of-carry may use only a completed, bound prior proof. Its
             # original observation remains untouched; parent is independently
             # pinned in today's receipt/config.
-            if (previous.get("status") != "READY_RESEARCH_CACHE" or prior.get("schema") != RESEARCH_CARRY_SCHEMA
+            complete_parent = (previous.get("status") == "READY_RESEARCH_CACHE"
+                               or (previous.get("status") == QUALIFIED_NO_PROVIDER_CACHE
+                                   and previous.get("no_provider_refresh") is True))
+            if (not complete_parent or prior.get("schema") != RESEARCH_CARRY_SCHEMA
                     or prior.get("target_date") != start or prior.get("identity_binding") != identity
                     or prior.get("provider_revision_coverage") != "CANNOT_CONFIRM"
                     or prior.get("verification", {}).get("current_detector_binding") != before["binding"]
@@ -630,6 +674,10 @@ def research_cache_plan(codes: list[str], *, target: int, config_ref: dict,
                     or prior.get("historical_PIT") is not False):
                 reasons.append("PRIOR_CARRY_PROOF_INVALID")
             original = prior.get("original_provider_receipt", {})
+            try:
+                inherited_cash = _inherited_official_cash(prior, previous, code, start, identity)
+            except (KeyError, TypeError, ValueError, ArithmeticError, OSError, QfqGateError):
+                reasons.append("PRIOR_OFFICIAL_CASH_EVIDENCE_INVALID")
         try:
             _provider_original(original, code)
             if original["asof_date"] > start or original["capture_date"] > start:
@@ -682,6 +730,8 @@ def research_cache_plan(codes: list[str], *, target: int, config_ref: dict,
             if resolved["event"] is not None:
                 receipt.update(status=OFFLINE_CASH, label=OFFLINE_CASH, official_cash_event=resolved["event"],
                                official_cash_notice=offline.dividends[code]["notice"])
+        if inherited_cash is not None:
+            receipt["historical_official_cash"] = inherited_cash
         plans[code] = dict(route=receipt["status"], receipt=receipt)
     result = dict(symbols=plans, detector_binding=after["binding"], configuration=config_ref)
     if offline is not None:
@@ -790,8 +840,19 @@ def _same_asof_metadata_records(ref: dict, codes: list[str], target: int, config
                           invocation_network_requests=0, invocation_price_bars_fetched=0)
 
 
+NO_APPROVED_FACTOR_SOURCE = "NO_APPROVED_SAME_DAY_FACTOR_SOURCE"
+QUALIFIED_NO_PROVIDER_CACHE = "QUALIFIED_RESEARCH_CACHE_WITH_FACTOR_GAPS"
+
+
+def no_provider_factor_gap(code, target, config_ref, item, plan_sha):
+    return dict(status=NO_APPROVED_FACTOR_SOURCE, ts_code=code, target_date=target,
+                configuration=config_ref, plan_sha256=plan_sha, refresh_reasons=item["reasons"],
+                provider_queried_for_this_record=False, historical_PIT=False)
+
+
 def collect_research_metadata(codes: list[str], *, cache_root: Path, target: int,
-                              config_ref: dict, with_plan: bool = False, same_asof_metadata_ref: dict | None = None, **options):
+                              config_ref: dict, with_plan: bool = False, same_asof_metadata_ref: dict | None = None,
+                              no_provider_refresh: bool = False, **options):
     """Separate research output; original collector sees only refresh identities.
 
     Uses the existing owner lock. Default collect_metadata and _fresh are
@@ -811,6 +872,9 @@ def collect_research_metadata(codes: list[str], *, cache_root: Path, target: int
             plan = research_cache_plan(codes, target=target, config_ref=config_ref, offline_scope_ref=offline_scope_ref)
             cache_identity = (dict(configuration=config_ref, offline_scope=offline_scope_ref)
                               if offline_scope_ref is not None else config_ref)
+            if no_provider_refresh and offline_scope_ref is None:
+                cache_identity = dict(configuration=config_ref, no_provider_refresh=True,
+                                      same_asof_metadata_ref=same_asof_metadata_ref)
             destination = cache_root / "research_carry" / str(target) / (canonical_sha(cache_identity) + ".json")
             plan_sha = canonical_sha(plan)
             same_rows, same_provenance = (_same_asof_metadata_records(same_asof_metadata_ref, codes, target, config_ref)
@@ -819,13 +883,20 @@ def collect_research_metadata(codes: list[str], *, cache_root: Path, target: int
                 existing = json.loads(destination.read_text())
                 if existing.get("plan_sha256") != plan_sha or existing.get("requested_codes") != sorted(set(codes)):
                     raise QfqGateError("CACHE_RESTART_PLAN_CONFLICT")
-                if existing.get("status") == "READY_RESEARCH_CACHE":
+                if (existing.get("status") == "READY_RESEARCH_CACHE" or (no_provider_refresh
+                        and existing.get("status") == QUALIFIED_NO_PROVIDER_CACHE)):
                     for code, row in existing["symbols"].items():
                         if code in same_rows:
                             if row != same_rows[code]:
                                 raise QfqGateError("CACHE_RESTART_SAME_ASOF_RECORD_CHANGED:" + code)
                         elif row.get("status") in ("OK", "EMPTY"):
+                            if no_provider_refresh:
+                                raise QfqGateError("CACHE_RESTART_NO_PROVIDER_UNBOUND_RECEIPT:" + code)
                             _provider_original(row, code)
+                        elif (no_provider_refresh and row.get("status") == NO_APPROVED_FACTOR_SOURCE
+                              and plan["symbols"][code]["route"] == "REFRESH_REQUIRED"):
+                            if row != no_provider_factor_gap(code, target, config_ref, plan["symbols"][code], plan_sha):
+                                raise QfqGateError("CACHE_RESTART_FACTOR_GAP_DRIFT:" + code)
                         elif plan["symbols"][code].get("receipt") != {k: v for k, v in row.items() if k != "checked_at"}:
                             raise QfqGateError("CACHE_RESTART_PROOF_CONFLICT:" + code)
                     result = dict(existing, reused_completed_proof=True, invocation_provider_call_count=0,
@@ -835,19 +906,25 @@ def collect_research_metadata(codes: list[str], *, cache_root: Path, target: int
             # No detector error is caught here and no full-list fallback exists.
             if offline_scope_ref is not None and refresh:
                 raise QfqGateError("OFFLINE_RESEARCH_PROVIDER_DISPATCH_FORBIDDEN")
-            actual = _collect_metadata_owned(refresh, cache_root=cache_root, target=target, **options) if refresh else {}
+            actual = (_collect_metadata_owned(refresh, cache_root=cache_root, target=target, **options)
+                      if refresh and not no_provider_refresh else {})
             symbols = {}
             for code, item in plan["symbols"].items():
                 symbols[code] = (dict(same_rows[code]) if code in same_rows and item["route"] == "REFRESH_REQUIRED"
+                    else no_provider_factor_gap(code, target, config_ref, item, plan_sha)
+                    if no_provider_refresh and item["route"] == "REFRESH_REQUIRED"
                     else dict(actual["symbols"][code]) if item["route"] == "REFRESH_REQUIRED"
                     else dict(item["receipt"], checked_at=_now()))
             counts = {s: sum(r["status"] == s for r in symbols.values()) for s in sorted({r["status"] for r in symbols.values()})}
             accepted = {"OK", "EMPTY", RESEARCH_CARRY_LABEL, "SOP_SKIPPED", "UNSUPPORTED_MARKET"}
             if offline_scope_ref is not None:
                 accepted.update((OFFLINE_CASH, OFFLINE_UNBOUND))
+            if no_provider_refresh and offline_scope_ref is None:
+                accepted.add(NO_APPROVED_FACTOR_SOURCE)
             ready = all(row["status"] in accepted for row in symbols.values())
+            mode = QUALIFIED_NO_PROVIDER_CACHE if no_provider_refresh and refresh else "READY_RESEARCH_CACHE"
             output = dict(schema=RESEARCH_CARRY_SCHEMA, asof_date=target, symbols=symbols,
-                status="READY_RESEARCH_CACHE" if ready else "FAILED", requested_codes=sorted(set(codes)),
+                status=mode if ready else "FAILED", requested_codes=sorted(set(codes)),
                 requested_count=len(set(codes)), counts=counts, refresh_required_codes=refresh,
                 plan_sha256=plan_sha, configuration=config_ref, detector_binding=plan["detector_binding"],
                 provider_call_count=actual.get("provider_call_count", 0), provider_identity_count=actual.get("provider_identity_count", 0),
@@ -861,6 +938,8 @@ def collect_research_metadata(codes: list[str], *, cache_root: Path, target: int
                 output["same_asof_metadata_reuse"] = same_provenance
             if offline_scope_ref is not None:
                 output.update(offline_scope=offline_scope_ref, offline_refresh_codes=plan["offline_refresh_codes"])
+            elif no_provider_refresh:
+                output["no_provider_refresh"] = True
             _json(destination, output)
             return (output, plan) if with_plan else output
         finally:
@@ -880,4 +959,9 @@ def research_carry_events(receipt: dict, code: str, target: int, start: int, *, 
         return offline_events(receipt, code, target, start), method + "; provider_revision_coverage=CANNOT_CONFIRM; historical_PIT=false"
     original = _provider_original(receipt["original_provider_receipt"], code)
     response = json.loads(Path(original["response"]["path"]).read_text())
-    return _event_rows(response["rows"], target, start), RESEARCH_CARRY_LABEL + "; provider_revision_coverage=CANNOT_CONFIRM; historical_PIT=false"
+    inherited = receipt.get("historical_official_cash")
+    through = min(target, inherited["provider_valid_through"]) if inherited else target
+    events = _event_rows(response["rows"], through, start)
+    if inherited and start < inherited["event"]["ex_date"] <= target:
+        events.append(inherited["event"])
+    return events, RESEARCH_CARRY_LABEL + "; provider_revision_coverage=CANNOT_CONFIRM; historical_PIT=false"

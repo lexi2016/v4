@@ -743,6 +743,11 @@ class FixedExecutorRegistry:
                         if not selector_pointer_is_ready(selector, request.business_date):
                             raise WorkloadExecutionError(self._failure_result("research_panel_daily_a", [],
                                 "SOP_MIGRATION_REBIND_REQUIRED:paired receipt exists but generation is not ready"))
+                        if status == "PARTIAL_WITH_ROWS":
+                            from ops.research_panel_qfq import daily_factor_retry_due, input_path
+                            snapshot = input_path(Path(selector).resolve().parent.parent)
+                            if daily_factor_retry_due(snapshot, int(request.business_date)):
+                                return self._research_panel_daily(request, lane="A")
                         path = Path(root) / f"a-{request.business_date}.json"
                         return {"status": "SUCCEEDED", "lane": "A", "lane_status": status,
                                 "target_date": request.business_date, "modules": [], "exit_code": 0,

@@ -1019,7 +1019,7 @@ def run_windows_a_formula_authority(
     checkpoint_resume: dict | None = None,
     retained_native_recovery: dict | None = None,
 ) -> dict[str, Any]:
-    from ops.research_panel_qfq import input_path, pointer_ready, run_daily_rebuild
+    from ops.research_panel_qfq import daily_factor_retry_due, input_path, pointer_ready, run_daily_rebuild
     from ops.research_storage_retention import run_with_retention
     # Keep the original entry, native sync and artifact envelope. The original
     # native full-history root is distinct from sync's accepted-only tail view.
@@ -1030,8 +1030,9 @@ def run_windows_a_formula_authority(
     _ensure_pointer_seed(selector_ptr, selector_seed)
     _ensure_pointer_seed(backtest_ptr, backtest_seed)
     pinned_driver = Path(__file__).resolve().parent / "vendor/data_layer_daily_formula_increment_update_v1.py"
+    snapshot = input_path(data)
     result = run_with_retention(run_daily_rebuild,
-        ready_check=lambda: pointer_ready(selector_ptr, target, input_path(data)),
+        ready_check=lambda: pointer_ready(selector_ptr, target, snapshot) and not daily_factor_retry_due(snapshot, target),
         driver_path=pinned_driver, formula_path=Path(canonical_formula_path).resolve(),
         tdx_root=tdx, data_root=data, pointers={"selector": selector_ptr, "backtest": backtest_ptr},
         contract_csv=Path(contract_csv).resolve(), return_root=Path(return_root).resolve(), target=target,
@@ -1044,6 +1045,9 @@ def run_windows_a_formula_authority(
     current_rows = result.get("counts", {}).get("selector", {}).get("target_date_symbols")
     if current_rows is not None:
         result["authority"]["selector_increment_rows"] = int(current_rows)
+    coverage = result.get("daily_symbol_coverage")
+    if coverage is not None and coverage["factor_excluded_target_codes"]:
+        result["authority"]["authority_status"] = "REBUILD_REQUIRED"
     return {**result, **artifact, "legacy_cli_formula_source": str(Path(script_path).resolve()),
             "formula_authority_driver": str(pinned_driver), "qfq_original_tdx_root": str(tdx)}
 

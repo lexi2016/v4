@@ -1010,7 +1010,9 @@
       "session_requirement": "POST_CLOSE",
       "signal_date_role": "BUSINESS_DATE",
       "slots": [
-        "1610"
+        "1540",
+        "1610",
+        "1640"
       ],
       "target_date_role": "BUSINESS_DATE",
       "workload_id": "research_panel_daily_a"

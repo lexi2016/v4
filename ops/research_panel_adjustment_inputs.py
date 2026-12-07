@@ -389,7 +389,10 @@ def prepare_snapshot(*, tdx_root: Path, data_root: Path, target: int, driver,
                      required_start: dict[str, int] | None = None,
                      history_extension: dict | None = None, retained_history: dict | None = None,
                      research_cache_config_ref: dict | None = None,
+                     daily_symbol_isolation: bool = False,
                      **query_options) -> dict:
+    if daily_symbol_isolation and (research_cache_config_ref is None or history_extension is not None or force_refresh):
+        raise QfqGateError("DAILY_NO_PROVIDER_REQUIRES_BOUND_SOURCE_PLAN")
     root = input_path(data_root).parent
     sync_ref, eligible, floor = original_sync_contract(tdx_root, target)
     for code, status in eligible.items():
@@ -401,6 +404,10 @@ def prepare_snapshot(*, tdx_root: Path, data_root: Path, target: int, driver,
     legacy = legacy_preservation(legacy_ref)
     legacy_codes = set(legacy.get("codes", []))
     summary = json.loads(Path(sync_ref["path"]).read_text())
+    admission_inputs = (_official_admission_inputs(summary, research_cache_config_ref, target)
+                        if research_cache_config_ref is not None else None)
+    if daily_symbol_isolation and admission_inputs is None:
+        raise QfqGateError("DAILY_OFFICIAL_INPUT_UNBOUND")
     markets = {0: "SZ", 1: "SH", 2: "BJ"}
     current_codes = {str(r["symbol"]).zfill(6) + "." + markets[int(r["market"])]
                      for r in summary.get("symbol_reconciliation", []) + summary.get("target_keys", [])}
@@ -434,7 +441,8 @@ def prepare_snapshot(*, tdx_root: Path, data_root: Path, target: int, driver,
             raise QfqGateError("RESEARCH_CACHE_WITH_HISTORY_OR_FORCE_CONFLICT")
         from ops.research_panel_factor_cache import collect_research_metadata
         metadata, research_plan = collect_research_metadata(list(bindings), cache_root=factor_cache_root, target=target,
-                    config_ref=research_cache_config_ref, with_plan=True, client_factory=client_factory, **query_options)
+                    config_ref=research_cache_config_ref, with_plan=True, client_factory=client_factory,
+                    no_provider_refresh=daily_symbol_isolation, **query_options)
     elif history_extension is None:
         metadata = collect_metadata(list(bindings), cache_root=factor_cache_root, target=target,
                                     client_factory=client_factory, force_refresh=force_refresh, prequery_sync_ref=sync_ref, **query_options)
@@ -457,8 +465,6 @@ def prepare_snapshot(*, tdx_root: Path, data_root: Path, target: int, driver,
         fallback = build_fallback(root, unsupported, target, refresh_stale_capture=True, capture_ref=captured)
     else:
         fallback = json.loads(fallback_file.read_text()) if fallback_file.is_file() else {}
-    admission_inputs = (_official_admission_inputs(summary, research_cache_config_ref, target)
-                        if research_cache_config_ref is not None and observed_ends else None)
     sources, symbols, missing = {sync_ref["path"]: sync_ref}, {}, []
     if history_extension is not None:
         for ref in [history_extension["binding_ref"], history_extension["source_config"], history_extension["source_policy"],
@@ -479,6 +485,28 @@ def prepare_snapshot(*, tdx_root: Path, data_root: Path, target: int, driver,
     from ops.research_panel_qfq_offline import OFFLINE_CASH, OFFLINE_UNBOUND
     offline_scope = metadata.get("offline_scope")
     factor_excluded_ready = set()
+    daily_sync_ref = None
+    if daily_symbol_isolation and offline_scope is None:
+        from ops.research_panel_qfq import (DAILY_FACTOR_GAP, DAILY_RAW_GAP, DAILY_SYMBOL_COVERAGE,
+                                           _research_cache_semantics, daily_sync_coverage)
+        from ops.research_panel_factor_cache import NO_APPROVED_FACTOR_SOURCE
+
+        metadata = {key: value for key, value in metadata.items() if key != "reused_completed_proof"}
+        config = json.loads(_source(research_cache_config_ref, owner="daily symbol collection config").read_bytes())
+        daily_sync_ref = config["prequery_sync_ref"]
+        frozen, daily_rows, daily_accepted = daily_sync_coverage(daily_sync_ref, target)
+        if history_extension is not None or frozen != summary or len(daily_accepted) != floor:
+            raise QfqGateError("DAILY_SYMBOL_CENSUS_SOURCE_DRIFT")
+        sources[daily_sync_ref["path"]] = daily_sync_ref
+        package = admission_inputs[1]
+        for ref in (package.input_ref, package.package_ref):
+            sources[ref["path"]] = ref
+        for code in sorted(daily_accepted):
+            if code not in bindings or not _official_symbol_admission(
+                    code, bindings[code], observed_ends.get(code), target, admission_inputs, [package.input_ref]):
+                raise QfqGateError("DAILY_OFFICIAL_RAW_LINEAGE_UNBOUND:" + code)
+        for code in sorted(daily_rows.keys() & eligible.keys()):
+            quarantine.setdefault(code, dict(reason=DAILY_RAW_GAP, original_status=eligible[code]))
     if offline_scope is not None:
         from ops.research_panel_factor_cache import _sync_prequery_rows
         from ops import research_panel_qfq_offline
@@ -490,6 +518,8 @@ def prepare_snapshot(*, tdx_root: Path, data_root: Path, target: int, driver,
     for code, binding in bindings.items():
         receipt = metadata["symbols"][code]
         if code in quarantine:
+            if daily_sync_ref is not None and receipt.get("status") == NO_APPROVED_FACTOR_SOURCE:
+                quarantine[code]["factor_evidence"] = receipt
             continue
         response_scope = None
         factor_refs = []
@@ -520,6 +550,11 @@ def prepare_snapshot(*, tdx_root: Path, data_root: Path, target: int, driver,
             sources[research_cache_config_ref["path"]] = research_cache_config_ref
             method = receipt["status"]
             factor_refs = [ref]
+            inherited = receipt.get("historical_official_cash")
+            if inherited is not None:
+                for ref in (inherited["scope"], inherited["notice"]):
+                    sources[ref["path"]] = ref
+                    factor_refs.append(ref)
             if receipt.get("offline_scope") is not None:
                 for extra in [receipt["offline_scope"], receipt["parent_metadata"],
                               *([receipt["official_cash_notice"]] if method == OFFLINE_CASH else [])]:
@@ -537,13 +572,28 @@ def prepare_snapshot(*, tdx_root: Path, data_root: Path, target: int, driver,
             # Official TDX terms may cover Futu-unsupported symbols only when
             # the original source/category and conversion decision are bound.
             if (fallback.get("asof_date") != target or item.get("event_coverage_complete") is not True
+                    or (daily_sync_ref is not None and receipt["status"] != "UNSUPPORTED_MARKET")
                     or item.get("unsupported_categories") != [] or not item.get("conversion_receipt")
                     or "events" not in item or not item.get("source_files")
                     or (history_extension is not None and not history_event_coverage_bound(item, binding["history_start_date"], target))):
                 gap = dict(ts_code=code, status=receipt["status"], reason=receipt.get("error", receipt.get("reason")), needed=str(fallback_file))
                 error = str(receipt.get("error", ""))
                 unknown_stock = error.startswith("FUTU_GET_REHAB_RETURN_-1:未知股票 ")
-                if code in eligible and (receipt["status"] != "ERROR" or unknown_stock):
+                if daily_sync_ref is not None and code in daily_accepted:
+                    if receipt.get("status") not in {NO_APPROVED_FACTOR_SOURCE, "UNSUPPORTED_MARKET"}:
+                        raise QfqGateError("DAILY_SYMBOL_FACTOR_COLLECTION_UNBOUND:" + code)
+                    original = daily_rows[code]
+                    raw = dict(path=original["path"], sha256=original["source_sha256_after"])
+                    _source(raw, owner="factor gap original accepted raw bar")
+                    sources[raw["path"]] = raw
+                    if receipt.get("response"):
+                        ref = receipt["response"]
+                        _source(ref, owner=code)
+                        sources[ref["path"]] = ref
+                    factor_excluded_ready.add(code)
+                    quarantine[code] = dict(reason=DAILY_FACTOR_GAP, factor_only=True, accepted_raw=raw,
+                                            detail=gap, factor_evidence=receipt)
+                elif code in eligible and (receipt["status"] != "ERROR" or unknown_stock):
                     quarantine[code] = dict(reason="ADJUSTMENT_INPUT_UNAVAILABLE", detail=gap, original_status=eligible[code], factor_evidence=receipt)
                     evidence = root / "quarantine_factor_evidence" / (canonical_sha(receipt) + ".json")
                     if not evidence.exists():
@@ -605,6 +655,14 @@ def prepare_snapshot(*, tdx_root: Path, data_root: Path, target: int, driver,
         snapshot.update(offline_factor_scope=offline_scope, original_raw_accepted_target_date_floor=floor,
                         offline_factor_excluded_target_codes=sorted(factor_excluded_ready),
                         offline_factor_implementation=implementation_ref)
+    if daily_sync_ref is not None:
+        snapshot["daily_symbol_coverage"] = dict(schema=DAILY_SYMBOL_COVERAGE, target_date=target,
+            original_sync=daily_sync_ref, official_daily_input=package.input_ref,
+            official_daily_package=package.package_ref, raw_accepted_count=floor,
+            raw_quarantined_target_codes=sorted(daily_rows.keys() & eligible.keys()),
+            factor_excluded_target_codes=sorted(factor_excluded_ready),
+            accepted_target_codes=sorted(daily_accepted - factor_excluded_ready))
+        _research_cache_semantics(snapshot, target)
     if retained_history is not None:
         snapshot["history_retention_binding"] = retained_history
         snapshot["retained_history_codes"] = retained_codes

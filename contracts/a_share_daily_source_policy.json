@@ -2,7 +2,7 @@
   "schema": "a_daily_source_policy.v1",
   "enabled": true,
   "source_kind": "TDX_OFFICIAL_G4DAY",
-  "earliest_slot": "1610",
+  "earliest_slot": "1540",
   "calendar": {
     "path": "/Users/lexi/Library/Application Support/com.lexi.v4.local/releases/a-chain-natural-repair-20261029-r3-main/app/contracts/market_calendar_2026.json",
     "sha256": "9e2638b69e25495478cecb6ed551713178fcb989a63ebb4ecfd59689615f0acb"

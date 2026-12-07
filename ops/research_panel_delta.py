@@ -668,6 +668,8 @@ def _run_delta(q, c, stock_failures):
         counts[role]['target_date_symbols'] = len(current_symbols[role])
         if len(current_symbols[role]) < snapshot.get('accepted_target_date_floor', 1):
             raise ValueError('ORIGINAL_ACCEPTED_FLOOR_FAILED:' + role)
+        if snapshot.get('daily_symbol_coverage') is not None:
+            q['verify_daily_target_symbols'](snapshot, current_symbols[role], role)
         schema = schemas[role].with_metadata({**(schemas[role].metadata or {}), logical.META:json.dumps(meta).encode()})
         payload = logical.anchor_bytes(schema, prior[role] + deltas[role], rows=counts[role]['panel_rows'],
                                        excluded_symbols=quarantine,
@@ -714,6 +716,8 @@ def _run_delta(q, c, stock_failures):
         counts=counts, storage_layout='ARROW_BLOCKS_V1', dependency_classifications=classifications,
         reused_delta_checkpoints=resumed, new_delta_file_bytes=logical_written,
         reused_delta_file_bytes=reused_bytes, **meta)
+    if snapshot.get('daily_symbol_coverage') is not None:
+        receipt['daily_symbol_coverage'] = snapshot['daily_symbol_coverage']
     q['_json'](run / 'candidate_receipt.json', receipt)
     if c['publish']:
         q['verify_release_gate'](c['snapshot_file'].parent,c['candidates']['selector'],c['identity'],target,snapshot['convention'])

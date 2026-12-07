@@ -19,7 +19,7 @@ def source_policy() -> dict:
     value = json.loads(POLICY_PATH.read_text())
     if (value.get("schema") != "a_daily_source_policy.v1" or value.get("enabled") is not True
             or value.get("source_kind") != "TDX_OFFICIAL_G4DAY"
-            or value.get("earliest_slot") != "1610" or value.get("RESEARCH_ONLY") is not True
+            or value.get("earliest_slot") != "1540" or value.get("RESEARCH_ONLY") is not True
             or any(value.get(k) is not False for k in ("production_allowed", "buy_gate_updated", "orders_sent"))):
         raise QfqGateError("A_DAILY_SOURCE_POLICY_UNBOUND")
     return value
@@ -129,7 +129,41 @@ def _detector(root: Path, target: int, *, current: bool) -> dict:
         observed_at=capture["observed_at"], coverage_end_date=target)
 
 
-def build_cache_configuration(*, data_root: Path, tdx_root: Path, target: int, codes: list[str]) -> dict:
+def _admitted_cache_parent(pointers, target):
+    """Use the published pair, never an arbitrary same-day cache candidate."""
+    if pointers is None:
+        return None
+    from ops.research_panel_qfq import panel_contract
+
+    contracts = {role: panel_contract(Path(path.read_text(encoding="utf-8-sig").strip()))
+                 for role, path in pointers.items()}
+    if not any(contract.get("adjustment_snapshot") for contract in contracts.values()):
+        return None  # Legacy seed that has no admitted QFQ metadata.
+    before, after = contracts["selector"], contracts["backtest"]
+    keys = ("asof_date", "generation_id", "input_sha256", "adjustment_snapshot", "snapshot_file_sha256")
+    if (any(not before.get(key) or before[key] != after.get(key) for key in keys)
+            or type(before["asof_date"]) is not int or before["asof_date"] > target
+            or before["adjustment_snapshot"].get("sha256") != before["snapshot_file_sha256"]):
+        raise QfqGateError("CACHE_ADMITTED_PAIR_IDENTITY_CONFLICT")
+    snapshot = json.loads(_source(before["adjustment_snapshot"], owner="admitted selector and backtest adjustment").read_bytes())
+    if snapshot.get("asof_date") != before["asof_date"] or canonical_sha(snapshot) != before["input_sha256"]:
+        raise QfqGateError("CACHE_ADMITTED_PAIR_INPUT_CONFLICT")
+    metadata = snapshot.get("research_factor_receipts")
+    if metadata is None:
+        return None  # Admitted original provider generation, before the research cache schema.
+    config = json.loads(_source(snapshot["research_cache_configuration"], owner="admitted factor cache configuration").read_bytes())
+    if (config.get("target_date") != before["asof_date"] or metadata.get("asof_date") != before["asof_date"]
+            or metadata.get("configuration") != snapshot["research_cache_configuration"]):
+        raise QfqGateError("CACHE_ADMITTED_FACTOR_PARENT_CONFLICT")
+    if before["asof_date"] < target:
+        return metadata, config["current_detector"], config["current_identities"]
+    previous = json.loads(_source(config["previous_metadata"], owner="admitted same-day retry parent").read_bytes())
+    if type(previous.get("asof_date")) is not int or previous["asof_date"] >= target:
+        raise QfqGateError("CACHE_ADMITTED_RETRY_PARENT_DATE_CONFLICT")
+    return previous, config["prior_detector"], config["previous_identities"]
+
+
+def build_cache_configuration(*, data_root: Path, tdx_root: Path, target: int, codes: list[str], pointers=None) -> dict:
     """Bind actual same-date sync, one previous complete proof and original captures."""
     policy = source_policy()
     from ops.research_panel_qfq import input_path
@@ -153,30 +187,35 @@ def build_cache_configuration(*, data_root: Path, tdx_root: Path, target: int, c
     pinned_sync = _immutable(config_root / "sync" / (canonical_sha(sync) + ".json"), sync)
     cache = tdx_root.parent / "adjustment_inputs/futu_rehab"
     candidates = []
-    for path in (cache / "research_carry").glob("*/*.json"):
-        value = json.loads(path.read_text())
-        if value.get("status") == "READY_RESEARCH_CACHE" and type(value.get("asof_date")) is int and value["asof_date"] < target:
-            candidates.append((value["asof_date"], path, value))
-    for path in cache.glob("*/checkpoint.json"):
-        value = json.loads(path.read_text())
-        states = value.get("symbols", {})
-        if (type(value.get("asof_date")) is int and value["asof_date"] < target
-                and value.get("finished_at") and states
-                and all(r.get("status") in {"OK", "EMPTY", "ERROR", "UNSUPPORTED_MARKET", "SOP_SKIPPED"}
-                        for r in states.values())
-                and sum(value.get("counts", {}).values()) == len(states)):
-            candidates.append((value["asof_date"], path, value))
-    if not candidates:
-        raise QfqGateError("CACHE_PREVIOUS_COMPLETE_PROOF_MISSING")
-    prior_date, prior_path, previous = max(candidates, key=lambda x: (x[0], x[2].get("schema") == "research_factor_cache_carry_forward.v1"))
-    prior_ref = _immutable(config_root / "previous" / (canonical_sha(previous) + ".json"), previous)
-    if previous.get("schema") == "research_factor_cache_carry_forward.v1":
-        prior_config = json.loads(_source(previous["configuration"], owner="prior completed carry config").read_text())
-        prior_detector = prior_config["current_detector"]
-        prior_ids = prior_config["current_identities"]
+    admitted = _admitted_cache_parent(pointers, target)
+    if admitted is None:
+        for path in (cache / "research_carry").glob("*/*.json"):
+            value = json.loads(path.read_text())
+            if value.get("status") == "READY_RESEARCH_CACHE" and type(value.get("asof_date")) is int and value["asof_date"] < target:
+                candidates.append((value["asof_date"], path, value))
+        for path in cache.glob("*/checkpoint.json"):
+            value = json.loads(path.read_text())
+            states = value.get("symbols", {})
+            if (type(value.get("asof_date")) is int and value["asof_date"] < target
+                    and value.get("finished_at") and states
+                    and all(r.get("status") in {"OK", "EMPTY", "ERROR", "UNSUPPORTED_MARKET", "SOP_SKIPPED"}
+                            for r in states.values())
+                    and sum(value.get("counts", {}).values()) == len(states)):
+                candidates.append((value["asof_date"], path, value))
+        if not candidates:
+            raise QfqGateError("CACHE_PREVIOUS_COMPLETE_PROOF_MISSING")
+        prior_date, _, previous = max(candidates, key=lambda x: (x[0], x[2].get("schema") == "research_factor_cache_carry_forward.v1", str(x[1])))
     else:
-        prior_detector = _detector(root, prior_date, current=False)
-        prior_ids = _immutable(config_root / "identities" / (str(prior_date) + ".json"), _identity(list(previous["symbols"]), prior_date))
+        previous, prior_detector, prior_ids = admitted
+    prior_ref = _immutable(config_root / "previous" / (canonical_sha(previous) + ".json"), previous)
+    if admitted is None:
+        if previous.get("schema") == "research_factor_cache_carry_forward.v1":
+            prior_config = json.loads(_source(previous["configuration"], owner="prior completed carry config").read_text())
+            prior_detector = prior_config["current_detector"]
+            prior_ids = prior_config["current_identities"]
+        else:
+            prior_detector = _detector(root, prior_date, current=False)
+            prior_ids = _immutable(config_root / "identities" / (str(prior_date) + ".json"), _identity(list(previous["symbols"]), prior_date))
     identity = _identity(codes, target)
     identity_path = config_root / "identities" / (str(target) + ".json")
     if identity_path.is_file() and json.loads(identity_path.read_text()) != identity:

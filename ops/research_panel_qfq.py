@@ -505,9 +505,117 @@ def required_a_history(pointers: dict[str, Path]) -> dict[str, int]:
     return result
 
 
+DAILY_SYMBOL_COVERAGE = "a_share_qfq_daily_symbol_coverage.v1"
+DAILY_FACTOR_GAP = "DAILY_ADJUSTMENT_INPUT_UNAVAILABLE"
+DAILY_RAW_GAP = "ORIGINAL_RAW_TARGET_QUARANTINE"
+
+
+def daily_sync_coverage(ref: dict, target: int) -> tuple[dict, dict, set[str]]:
+    from ops.research_panel_factor_cache import _sync_prequery_rows
+
+    summary = json.loads(_source(ref, owner="daily symbol census").read_bytes())
+    rows = _sync_prequery_rows(ref, target)
+    accepted = {code for code, row in rows.items() if row.get("classification") == "ACCEPTED"}
+    quarantined = {code for code, row in rows.items() if row.get("classification") == "QUARANTINED"
+                   and row.get("quarantine") is True and row.get("target_date_ready") is False}
+    floor = summary.get("accepted_target_date_file_count")
+    if (summary.get("dry_run") is not False or type(floor) is not int or floor <= 0 or len(accepted) != floor
+            or len(rows) != len(summary["target_keys"]) or (accepted | quarantined) != rows.keys()):
+        raise QfqGateError("DAILY_SYMBOL_RAW_CENSUS_UNBOUND")
+    for code in accepted:
+        raw = rows[code]
+        if ((raw.get("quarantine"), raw.get("target_date_ready"), raw.get("last_date_after")) != (False, True, target)
+                or not isinstance(raw.get("path"), str) or not Path(raw["path"]).is_absolute()
+                or not re.fullmatch(r"[a-f0-9]{64}", str(raw.get("source_sha256_after", "")))):
+            raise QfqGateError("DAILY_SYMBOL_RAW_ACCEPTANCE_UNBOUND:" + code)
+    return summary, rows, accepted
+
+
+def _validate_daily_symbol_coverage(snapshot: dict, target: int, metadata: dict, config: dict) -> None:
+    from ops.research_panel_factor_cache import (NO_APPROVED_FACTOR_SOURCE, QUALIFIED_NO_PROVIDER_CACHE,
+                                                no_provider_factor_gap, research_cache_plan, research_carry_events)
+
+    coverage = snapshot["daily_symbol_coverage"]
+    sync_ref = config["prequery_sync_ref"]
+    if (coverage.get("schema") != DAILY_SYMBOL_COVERAGE or coverage.get("target_date") != target
+            or metadata.get("offline_scope") is not None or metadata.get("no_provider_refresh") is not True
+            or any(type(metadata.get(key)) is not int or metadata[key] != 0 for key in (
+                "provider_call_count", "provider_identity_count", "invocation_provider_call_count",
+                "invocation_provider_identity_count")) or coverage.get("original_sync") != sync_ref
+            or sync_ref not in snapshot["source_files"]):
+        raise QfqGateError("DAILY_SYMBOL_COVERAGE_BINDING_INVALID")
+    sync, rows, accepted = daily_sync_coverage(sync_ref, target)
+    official = sync.get("official_daily_source")
+    if (not isinstance(official, dict) or official.get("source_kind") != "TDX_OFFICIAL_G4DAY"
+            or any(not isinstance(official.get(key), dict) or coverage.get(field) != official[key]
+                   or official[key] not in snapshot["source_files"] for key, field in (
+                       ("input_ref", "official_daily_input"), ("package", "official_daily_package")))):
+        raise QfqGateError("DAILY_OFFICIAL_INPUT_UNBOUND")
+    quarantined = snapshot.get("quarantine_symbols", {})
+    eligible = snapshot.get("original_quarantine_eligible", {})
+    factor_gaps = {code for code, item in quarantined.items() if item.get("factor_only") is True}
+    remaining = accepted - factor_gaps
+    if (not remaining or not factor_gaps <= accepted or not remaining <= snapshot["symbols"].keys()
+            or set(quarantined) & snapshot["symbols"].keys()
+            or coverage.get("raw_accepted_count") != len(accepted)
+            or coverage.get("factor_excluded_target_codes") != sorted(factor_gaps)
+            or coverage.get("accepted_target_codes") != sorted(remaining)
+            or snapshot.get("accepted_target_date_floor") != len(remaining)):
+        raise QfqGateError("DAILY_SYMBOL_COVERAGE_RECONCILIATION_INVALID")
+    source_refs = {r["path"]: r for r in snapshot["source_files"]}
+    for code in factor_gaps:
+        item, original = quarantined[code], rows[code]
+        proof = dict(path=original["path"], sha256=original["source_sha256_after"])
+        receipt = metadata["symbols"].get(code, {})
+        if (item.get("reason") != DAILY_FACTOR_GAP or item.get("accepted_raw") != proof
+                or source_refs.get(proof["path"], {}).get("sha256") != proof["sha256"] or item.get("factor_evidence") != receipt
+                or receipt.get("status") not in {NO_APPROVED_FACTOR_SOURCE, "UNSUPPORTED_MARKET"}):
+            raise QfqGateError("DAILY_SYMBOL_FACTOR_PROOF_INVALID:" + code)
+    raw_gaps = {code for code, row in rows.items() if row.get("classification") == "QUARANTINED"
+                and row.get("quarantine") is True and row.get("target_date_ready") is False}
+    if (coverage.get("raw_quarantined_target_codes") != sorted(raw_gaps)
+            or any(code not in eligible or code not in quarantined or quarantined[code].get("original_status") != eligible[code]
+                   or not eligible[code].get("reason_code")
+                   or any(rows[code].get(key) != value for key, value in eligible[code].items()) for code in raw_gaps)):
+        raise QfqGateError("DAILY_SYMBOL_RAW_QUARANTINE_INVALID")
+    config_ref = snapshot["research_cache_configuration"]
+    plan = research_cache_plan(metadata["requested_codes"], target=target, config_ref=config_ref)
+    plan_sha = canonical_sha(plan)
+    cached = (metadata.get("same_asof_metadata_reuse") or {}).get("records", {})
+    missing = {code for code, item in plan["symbols"].items() if item["route"] == "REFRESH_REQUIRED" and code not in cached}
+    if (metadata.get("plan_sha256") != plan_sha or metadata.get("refresh_required_codes") != sorted(missing)
+            or metadata.get("status") != (QUALIFIED_NO_PROVIDER_CACHE if missing else "READY_RESEARCH_CACHE")
+            or not missing <= (raw_gaps | factor_gaps)):
+        raise QfqGateError("DAILY_SYMBOL_FACTOR_PLAN_UNBOUND")
+    for code, receipt in metadata["symbols"].items():
+        if code in missing:
+            if (receipt != no_provider_factor_gap(code, target, config_ref, plan["symbols"][code], plan_sha)
+                    or quarantined[code].get("factor_evidence") != receipt):
+                raise QfqGateError("DAILY_SYMBOL_FACTOR_PLAN_GAP_DRIFT:" + code)
+        elif code not in cached and plan["symbols"][code].get("receipt") != {
+                key: value for key, value in receipt.items() if key != "checked_at"}:
+            raise QfqGateError("DAILY_SYMBOL_FACTOR_PLAN_RECEIPT_DRIFT:" + code)
+        if receipt.get("historical_official_cash") is not None and code in snapshot["symbols"]:
+            fact = receipt["historical_official_cash"]
+            item = snapshot["symbols"][code]
+            reconstruction, _ = research_carry_events(receipt, code, target, item["compute_start_date"], plan=plan)
+            if (any(source_refs.get(ref["path"]) != ref for ref in (fact["scope"], fact["notice"]))
+                    or reconstruction != item["events"]):
+                raise QfqGateError("DAILY_SYMBOL_INHERITED_CASH_DRIFT:" + code)
+
+
+def verify_daily_target_symbols(snapshot: dict, symbols: set[str], role: str) -> None:
+    coverage = snapshot.get("daily_symbol_coverage")
+    if coverage is None:
+        return
+    expected = set(coverage["accepted_target_codes"])
+    if symbols != expected:
+        raise QfqGateError(f"DAILY_SYMBOL_PUBLISHED_CENSUS_DRIFT:{role}:missing={sorted(expected-symbols)}:extra={sorted(symbols-expected)}")
+
+
 def _research_cache_semantics(snapshot: dict, target: int) -> str:
     """Verify typed proof without relabelling an old provider observation."""
-    from ops.research_panel_factor_cache import RESEARCH_CARRY_SCHEMA, RESEARCH_CARRY_LABEL
+    from ops.research_panel_factor_cache import QUALIFIED_NO_PROVIDER_CACHE, RESEARCH_CARRY_SCHEMA, RESEARCH_CARRY_LABEL
     metadata = snapshot.get("research_factor_receipts", {})
     config_ref = snapshot.get("research_cache_configuration")
     if (snapshot.get("schema") != "a_share_qfq_adjustment_input_research_cache_v1"
@@ -515,7 +623,9 @@ def _research_cache_semantics(snapshot: dict, target: int) -> str:
             or snapshot.get("provider_revision_coverage") != "CANNOT_CONFIRM"
             or snapshot.get("historical_PIT") is not False or snapshot.get("RESEARCH_ONLY") is not True
             or any(snapshot.get(k) is not False for k in ("production_allowed", "buy_gate_updated", "orders_sent"))
-            or metadata.get("schema") != RESEARCH_CARRY_SCHEMA or metadata.get("status") != "READY_RESEARCH_CACHE"
+            or metadata.get("schema") != RESEARCH_CARRY_SCHEMA
+            or (metadata.get("status") != "READY_RESEARCH_CACHE" and not (
+                snapshot.get("daily_symbol_coverage") and metadata.get("status") == QUALIFIED_NO_PROVIDER_CACHE))
             or metadata.get("asof_date") != target or metadata.get("configuration") != config_ref
             or metadata.get("provider_revision_coverage") != "CANNOT_CONFIRM"
             or metadata.get("historical_PIT") is not False or metadata.get("RESEARCH_ONLY") is not True
@@ -538,6 +648,8 @@ def _research_cache_semantics(snapshot: dict, target: int) -> str:
         rows, expected_provenance = _same_asof_metadata_records(provenance["input"], metadata["requested_codes"], target, config_ref)
         if provenance != expected_provenance or any(metadata["symbols"].get(code) != row for code, row in rows.items()):
             raise QfqGateError("SAME_ASOF_METADATA_TYPED_RECORD_DRIFT")
+    if snapshot.get("daily_symbol_coverage") is not None:
+        _validate_daily_symbol_coverage(snapshot, target, metadata, config)
     source_hashes = {r["sha256"] for r in snapshot["source_files"]}
     offline_scope = metadata.get("offline_scope")
     offline_codes = set()
@@ -704,7 +816,8 @@ def load_snapshot(path: Path, target: int) -> dict:
     if value.get("schema") not in {"a_share_qfq_adjustment_input_v1", "a_share_qfq_adjustment_input_research_cache_v1"}:
         raise QfqGateError("ADJUSTMENT_SCHEMA_INVALID")
     if value.get("schema") == "a_share_qfq_adjustment_input_v1" and (
-            "research_factor_receipts" in value or any(x.get("source_method") == "RESEARCH_CACHE_CARRY_FORWARD"
+            "research_factor_receipts" in value or "daily_symbol_coverage" in value
+            or any(x.get("source_method") == "RESEARCH_CACHE_CARRY_FORWARD"
                                                        for x in value.get("symbols", {}).values())):
         raise QfqGateError("RESEARCH_CACHE_REQUIRES_TYPED_SCHEMA")
     if value.get("schema") == "a_share_qfq_adjustment_input_research_cache_v1":
@@ -727,8 +840,8 @@ def load_snapshot(path: Path, target: int) -> dict:
         raise QfqGateError("LEGACY_PRESERVATION_OUTSIDE_EXACT_NON_TARGET_POLICY")
     for code, item in value.get("quarantine_symbols", {}).items():
         status = item.get("original_status", {})
-        if (value.get("schema") == "a_share_qfq_adjustment_input_research_cache_v1"
-                and value.get("offline_factor_scope") is not None and item.get("factor_only") is True):
+        if (value.get("schema") == "a_share_qfq_adjustment_input_research_cache_v1" and item.get("factor_only") is True
+                and (value.get("offline_factor_scope") is not None or value.get("daily_symbol_coverage") is not None)):
             # Typed validation above verifies exact original raw acceptance
             # and a separate source-bound, symbol-level factor exclusion.
             continue
@@ -1446,6 +1559,14 @@ def refresh_due(data_root: Path, target: int, max_age_hours: int = 6) -> bool:
         return True
 
 
+def daily_factor_retry_due(snapshot_path: Path, target: int) -> bool:
+    """A readable qualified generation may still have symbol factors to retry."""
+    value = json.loads(snapshot_path.read_bytes())
+    coverage = value.get("daily_symbol_coverage", {})
+    return (coverage.get("schema") == DAILY_SYMBOL_COVERAGE and coverage.get("target_date") == target
+            and bool(coverage.get("factor_excluded_target_codes")))
+
+
 def panel_contract(path: Path) -> dict:
     raw = (pq.ParquetFile(path).schema_arrow.metadata or {}).get(META_KEY)
     return json.loads(raw) if raw else {}
@@ -1785,6 +1906,50 @@ def _convention_tuple_accepted(accepted: dict, binding: dict) -> bool:
     return False
 
 
+def _daily_isolation_tuple_accepted(accepted: dict, output: Path, identity: dict, target: int) -> bool:
+    entry = accepted.get("approved_daily_symbol_isolation")
+    if not isinstance(entry, dict) or entry.get("status") != "PASS" or not entry.get("reviewer_id"):
+        return False
+    baseline, binding = entry.get("baseline_code_binding"), _code_binding(identity)
+    if (not isinstance(baseline, dict) or entry.get("code_binding") != binding
+            or not _convention_tuple_accepted(accepted, baseline)
+            or {key for key in binding if binding[key] != baseline[key]} != {
+                "adapter_sha256", "input_adapter_sha256", "factor_cache_sha256"}):
+        return False
+    proof = json.loads(_source(entry["equivalence_receipt"], owner="daily isolation independent convention review").read_bytes())
+    if (proof.get("schema") != "qfq_daily_symbol_isolation_equivalence.v1"
+            or proof.get("status") != "PASS_INPUT_EVENT_VOLUME_EQUIVALENCE"
+            or proof.get("code_binding") != binding or proof.get("baseline_code_binding") != baseline
+            or proof.get("reviewer_id") != entry["reviewer_id"] or not proof.get("author_id")
+            or proof.get("author_id") == proof.get("reviewer_id") or proof.get("provider_calls") != 0
+            or any(proof.get(key) is not value for key, value in FLAGS.items())
+            or not all(proof.get("assertions", {}).get(key) is True for key in (
+                "events_parity", "volume_math_parity", "original_provider_dates_preserved",
+                "source_and_code_pins_verified", "exact_accepted_census_and_gap_ledger_verified"))):
+        return False
+    baseline_ref = proof["baseline_adapter"]
+    baseline_adapter = _source(baseline_ref, owner="daily isolation previously accepted adapter")
+    running = Path(__file__).resolve()
+    sources = {"adapter_sha256": running, "input_adapter_sha256": running.with_name("research_panel_adjustment_inputs.py"),
+               "factor_cache_sha256": running.with_name("research_panel_factor_cache.py"),
+               "delta_owner_sha256": running.with_name("research_panel_delta.py")}
+    if (baseline_ref.get("sha256") != baseline["adapter_sha256"]
+            or set(proof["candidate_sources"]) != set(sources)
+            or computation_kernel_sha(baseline_adapter) != computation_kernel_sha(running)):
+        return False
+    for key, path in sources.items():
+        ref = proof["candidate_sources"][key]
+        _source(ref, owner="daily isolation current source proof")
+        if ref.get("sha256") != identity.get(key) or sha(path) != ref["sha256"]:
+            return False
+    contract = panel_contract(output)
+    snapshot = json.loads(_source(contract["adjustment_snapshot"], owner="daily isolation staged input").read_bytes())
+    coverage = snapshot.get("daily_symbol_coverage", {})
+    return (contract.get("asof_date") == target and contract.get("input_sha256") == identity["input_sha256"]
+            and canonical_sha(snapshot) == identity["input_sha256"] and coverage.get("schema") == DAILY_SYMBOL_COVERAGE
+            and coverage.get("target_date") == target)
+
+
 def verify_release_gate(root: Path, output: Path, identity: dict, target: int, convention: str) -> None:
     acceptance_path = root / "qfq_convention_acceptance.json"
     configured = os.environ.get("V4_QFQ_CONVENTION_ACCEPTANCE_PATH")
@@ -1802,9 +1967,10 @@ def verify_release_gate(root: Path, output: Path, identity: dict, target: int, c
     if acceptance_path.is_file():
         accepted = json.loads(acceptance_path.read_text())
         if (accepted.get("status") == "PASS" and accepted.get("reviewer_id")
-                and _convention_tuple_accepted(accepted, _code_binding(identity))
                 and accepted.get("convention") == convention and isinstance(accepted.get("initial_asof_date"), int)
-                and target > accepted["initial_asof_date"]):
+                and target > accepted["initial_asof_date"]
+                and (_convention_tuple_accepted(accepted, _code_binding(identity))
+                     or (configured and _daily_isolation_tuple_accepted(accepted, output, identity, target)))):
             receipt_path = _source(accepted["initial_oracle_receipt"], owner="independent convention acceptance")
             receipt = json.loads(receipt_path.read_text())
             if (receipt.get("status") == "PASS_FUTU_DISPLAY_ORACLE" and receipt.get("asof_date") == accepted["initial_asof_date"]
@@ -3067,10 +3233,11 @@ def run_daily_rebuild(*, driver_path: Path, formula_path: Path, tdx_root: Path, 
             from ops.research_panel_adjustment_inputs import prepare_snapshot
             from ops.research_panel_daily_source import build_cache_configuration
             research_config = (build_cache_configuration(data_root=data_root, tdx_root=tdx_root, target=target,
-                codes=list(required_start)) if history is None else None)
+                codes=list(required_start), pointers=pointers) if history is None else None)
             prepare_snapshot(tdx_root=tdx_root, data_root=data_root, target=target, driver=driver, required_start=required_start,
                              force_refresh=False, research_cache_config_ref=research_config,
                              history_extension=history, retained_history=retained_history,
+                             daily_symbol_isolation=history is None,
                              **({"same_asof_metadata_ref": same_asof_ref} if same_asof_ref is not None and target != 20261110 else {}))
         snapshot = (delta_resume_control.pop('_validated_snapshot') if delta_resume_control is not None else load_snapshot(snapshot_file, target))
         if tail_delta is None and archive_additions is None and snapshot.get("history_retention_binding") != retained_history:
@@ -3448,6 +3615,7 @@ def run_daily_rebuild(*, driver_path: Path, formula_path: Path, tdx_root: Path, 
                 floor = int(snapshot.get("accepted_target_date_floor", 1))
                 if len(latest_codes) < floor:
                     raise QfqGateError(f"ORIGINAL_ACCEPTED_FLOOR_FAILED:{role}:{len(latest_codes)}<{floor}")
+                verify_daily_target_symbols(snapshot, latest_codes, role)
                 quarantine_artifacts[role] = dict(path=str(quarantine_path), sha256=sha(quarantine_path), rows=quarantined_rows,
                     original_path=str(currents[role]), original_sha256=baseline_hashes[role],
                     old_keys_preservation="REBUILT_A_OR_RETAINED_NON_A_OR_EXACT_LEGACY_QUARANTINE_DISJOINT")
@@ -3510,6 +3678,8 @@ def run_daily_rebuild(*, driver_path: Path, formula_path: Path, tdx_root: Path, 
             receipt = dict(status="CANDIDATE_READY", target_date=target, run_dir=str(run_dir), candidates={r: str(p) for r, p in candidates.items()},
                            quarantine_manifest=dict(path=str(run_dir / "quarantine_manifest.json"), sha256=sha(run_dir / "quarantine_manifest.json")),
                            counts=role_counts, candidate_sha256={r: sha(p) for r, p in candidates.items()}, **meta)
+            if snapshot.get("daily_symbol_coverage") is not None:
+                receipt["daily_symbol_coverage"] = snapshot["daily_symbol_coverage"]
             _json(run_dir / "candidate_receipt.json", receipt)
             if publish:
                 verify_release_gate(snapshot_file.parent, candidates["selector"], identity, target, snapshot["convention"])

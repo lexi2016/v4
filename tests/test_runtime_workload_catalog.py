@@ -64,6 +64,16 @@ def test_catalog_has_one_owner_per_workload() -> None:
     assert all(row.status == "CANNOT_CONFIRM" for row in catalog.task_registrations)
 
 
+def test_a_daily_starts_before_the_one_hour_target_and_keeps_recovery_slots() -> None:
+    daily = next(row for row in load_workload_catalog().workloads if row.workload_id == "research_panel_daily_a")
+    assert daily.enabled is True
+    assert daily.owner_id == "v35_dispatcher.research_panel_daily_a"
+    assert daily.run_policy is RunPolicy.A_SHARE_TRADE_DAY
+    assert daily.market_scope is MarketScope.A_SHARE
+    assert daily.session_requirement is SessionRequirement.POST_CLOSE
+    assert daily.slots == ("1540", "1610", "1640")
+
+
 @pytest.mark.parametrize(
     "mutate",
     [
