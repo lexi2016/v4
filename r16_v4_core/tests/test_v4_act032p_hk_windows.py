@@ -14,6 +14,7 @@ from v4_core.composite_manifest import CompositeManifests, PublicationConflict
 from v4_core.config import V4Config
 from v4_core.contracts.workflows import HK_CLOSE_ROLES, SAFE
 from v4_core.runner.cache_lanes import HK_CACHE_ROLE, read_hk_cache
+from v4_core.runner import hk_original_owner as hk_owner
 from v4_core.runner.hk_original_owner import (
     CACHE_STORE, CAPTURE_OWNER, LEGACY_RELEASE, OriginalOwnerPending, active_cache_claim,
     dispatch_receipt_digest, panel_fields, stage_original,
@@ -38,15 +39,15 @@ def at(clock, day=DAY):
     return datetime.fromisoformat(f"{day}T{clock}+08:00")
 
 
-def staged_bars(day=DAY, *, finished="17:20:05"):
-    data_date = DAY.replace("-", "")
+def staged_bars(day=DAY, *, bars_day=None, finished="17:20:05", release=LEGACY_RELEASE):
+    data_date = day.replace("-", "")
     panel = json_bytes({"schema_version": "v3.macos.research_panel_receipt.v1", "target_date": data_date, "lane": "HK", "status": "READY", "row_count": 1,
                         "source_sha256": "c" * 64,
-                        "rows": [{"code": "HK.00700", "trade_date": day.replace("-", ""), "open": 100,
+                        "rows": [{"code": "HK.00700", "trade_date": (bars_day or day).replace("-", ""), "open": 100,
                                   "high": 120, "low": 90, "close": 110, "turnover": 1000, "volume": 100}],
                         **SAFE})
-    observed = at(finished).isoformat()
-    dispatch = {"release_id": LEGACY_RELEASE, "slot": "1720", "mode": "LIVE", "status": "SUCCEEDED",
+    observed = at(finished, day).isoformat()
+    dispatch = {"release_id": release, "slot": "1720", "mode": "LIVE", "status": "SUCCEEDED",
                            "business_date": data_date, "scheduled_date": data_date, "target_date": data_date,
                            "finished_at": observed, "prev_ledger_sha256": "", "run_id": "d" * 32, **SAFE,
                            "workload_results": [{"workload_id": "research_panel_daily_hk", "status": "SUCCEEDED",
@@ -56,6 +57,59 @@ def staged_bars(day=DAY, *, finished="17:20:05"):
     dispatch["ledger_sha256"] = dispatch_receipt_digest(dispatch)
     return {"observed_at": observed, "source_timestamp": observed,
             "original_owner": panel_fields(json_bytes(dispatch), panel)}
+
+
+def test_shared_scheduler_successor_is_verified_only_with_its_signed_manifest(monkeypatch):
+    day = "2026-12-08"
+    valid = json_bytes({"release_id": hk_owner.DAILY_SPLIT_RELEASE, "RESEARCH_ONLY": True, **SAFE})
+    captured, changed = [], [valid]
+
+    def read(root, relative):
+        captured.append((root, relative))
+        return changed[0]
+
+    monkeypatch.setattr(hk_owner, "_read", read)
+    monkeypatch.setattr(hk_owner, "DAILY_SPLIT_RELEASE_SHA256", sha256(valid).hexdigest())
+    current = staged_bars(day, release=hk_owner.DAILY_SPLIT_RELEASE)
+    observed, rows = hk_owner.verified_original_bars(day, at("17:20:00", day), at("17:20:06", day), current)
+    assert observed == at("17:20:05", day) and rows[0]["symbol"] == "00700.HK"
+    assert captured == [(Path.home(), hk_owner.DAILY_SPLIT_MANIFEST)]
+    changed[0] = valid.replace(b"false", b"true")
+    with pytest.raises(ValueError, match="HK_ORIGINAL_1720_DISPATCH_UNBOUND"):
+        hk_owner.verified_original_bars(day, at("17:20:00", day), at("17:20:06", day), current)
+    earlier = "2026-12-07"
+    with pytest.raises(ValueError, match="HK_ORIGINAL_1720_DISPATCH_UNBOUND"):
+        hk_owner.verified_original_bars(earlier, at("17:20:00", earlier), at("17:20:06", earlier),
+                                       staged_bars(earlier, release=hk_owner.DAILY_SPLIT_RELEASE))
+    assert hk_owner.verified_original_bars(earlier, at("17:20:00", earlier), at("17:20:06", earlier),
+                                           staged_bars(earlier))[1][0]["symbol"] == "00700.HK"
+
+
+def test_hk_original_packed_partition_retains_only_the_unquarantined_bars():
+    source = staged_bars()
+    authority = source["original_owner"]
+    panel = json.loads(authority["panel_receipt"])
+    dispatch = json.loads(authority["dispatch_receipt"])
+    day = DAY.replace("-", "")
+    panel["rows"].append({**panel["rows"][0], "code": "HK.03033", "turnover": 2**65})
+    panel.update(packed_codes=["HK.00700"], packed_code_count=1, expected_code_count=2,
+                 expected_price_codes=["HK.00700", "HK.03033"], quarantined_code_count=1,
+                 quarantine=[{"code": "HK.03033", "trade_date": day, "reason": "PACK_RANGE"}])
+
+    def reseal():
+        panel_raw = json_bytes(panel)
+        cited = dispatch["workload_results"][0]["_authoritative_payload"]["lanes"]["HK"]
+        cited.update(receipt_bytes=len(panel_raw), receipt_sha256=sha256(panel_raw).hexdigest())
+        dispatch["ledger_sha256"] = dispatch_receipt_digest(dispatch)
+        source["original_owner"] = panel_fields(json_bytes(dispatch), panel_raw)
+
+    reseal()
+    _, rows = hk_owner.verified_original_bars(DAY, at("17:20:00"), at("17:20:06"), source)
+    assert [row["symbol"] for row in rows] == ["00700.HK"]
+    panel["quarantine"][0]["code"] = "HK.00700"
+    reseal()
+    with pytest.raises(ValueError, match="HK_ORIGINAL_1720_PANEL_PARTITION_INVALID"):
+        hk_owner.verified_original_bars(DAY, at("17:20:00"), at("17:20:06"), source)
 
 
 def staged_cache(target=NEXT_DAY, *, finished="17:30:05"):
@@ -217,7 +271,7 @@ def test_cache_read_retries_only_composite_cas(chain, monkeypatch):
 ])
 def test_invalid_hk_ingest_is_not_published(chain, mutation, reason):
     owner, _, run, _ = chain
-    payload = staged_bars(day="2026-12-02" if mutation == "stale-bars" else DAY,
+    payload = staged_bars(bars_day="2026-12-02" if mutation == "stale-bars" else DAY,
                           finished="15:59:00" if mutation == "pre-close-original" else "17:20:05")
     if mutation == "pre-close-original":
         payload["observed_at"] = payload["source_timestamp"] = at("17:20:05").isoformat()

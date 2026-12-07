@@ -12,7 +12,7 @@ from v4_core.contracts.workflows import SAFE
 from v4_core.runner import plan_ledger
 from v4_core.runner.native_d1 import next_market_session_binding
 from v4_core.runner.plan import plan_for_date
-from v4_core.runner.plan_dispatch import PlanDispatcher
+from v4_core.runner.plan_dispatch import PlanDispatcher, SourceDecision
 from v4_core.runner.plan_ledger import PlanConflict, PlanLedger
 from v4_core.runner.plan_native_owner import NativePlanOwners
 from v4_core.runner.workflow_owner import WorkflowOwner
@@ -74,6 +74,42 @@ def test_plan_apis_bind_actual_cross_day_prepared_d1_without_legacy_journal(capt
     assert slot["status"] == "PARTIAL" and slot["publication_bound_window_count"] == 1
 
 
+@pytest.mark.parametrize("late", [False, True], ids=["arrives-before-cutoff", "late-refresh-only"])
+def test_evening_waits_for_exact_source_without_claiming_a_failed_attempt(capture_home, pinned_calendar, late):
+    cfg = config(capture_home)
+    moment = [at(PRIOR, "19:00")]
+    clock = lambda: moment[0]
+    ledger = PlanLedger(cfg.logs_dir / "plan_ledger", origin="NATURAL_ADMITTED_OWNER")
+    key = "fixed:1900:evening"
+    later_key = "fixed:2200:d1_late_refresh"
+    events = tuple(event for event in plan_for_date(PRIOR) if event.key in {key, later_key})
+    ledger.register(PRIOR, events, at=clock())
+    adapters = NativePlanOwners(cfg, calendar=pinned_calendar, clock=clock, ledger=ledger)
+    dispatch = PlanDispatcher(ledger, clock=clock, release_sha256=RELEASE,
+                              resolve_source=adapters.resolve_source, owners=adapters.tasks)
+    assert dispatch.run_due(PRIOR, key)["status"] == "WAITING_INPUT"
+    waiting = ledger.read(PRIOR)["events"][key]
+    assert waiting["attempts"] == []
+    assert waiting["history"][-1]["reason"].endswith("NATIVE_D1_EXACT_STAGED_SOURCE_UNAVAILABLE")
+
+    if late:
+        moment[0] = at(PRIOR, "19:02")
+        assert ledger.reconcile(PRIOR, at=clock())[key] == "MISSED"
+    moment[0] = at(PRIOR, "20:34" if late else "19:01")
+    authority = binding()
+    authority["calendars"] = {
+        "A": {**next_market_session_binding(PRIOR, "A", pinned_calendar), "source_sha256": "8" * 64},
+        "HK": {**next_market_session_binding(PRIOR, "HK_CONNECT", pinned_calendar), "source_sha256": "9" * 64},
+    }
+    stage_d1(WorkflowOwner(cfg), TARGET, clock(), authority)
+    if late:
+        assert dispatch.run_due(PRIOR, key)["status"] == "MISSED"
+        moment[0] = at(PRIOR, "22:00")
+    passed = dispatch.run_due(PRIOR, later_key if late else key)
+    assert passed["status"] == "PARTIAL" and passed["execution_mode"] == "NATURAL"
+    assert len(ledger.read(PRIOR)["events"][key]["attempts"]) == (0 if late else 1)
+
+
 @pytest.mark.parametrize("replace_product", [False, True], ids=["unrelated-head-change", "replacement-rejected"])
 def test_evening_manual_recovery_reuses_exact_prepared_d1_and_retains_natural_failure(
     capture_home, pinned_calendar, monkeypatch, replace_product,
@@ -87,8 +123,13 @@ def test_evening_manual_recovery_reuses_exact_prepared_d1_and_retains_natural_fa
     event = next(event for event in plan_for_date(PRIOR) if event.key == key)
     ledger.register(PRIOR, (event,), at=clock())
     adapters = NativePlanOwners(cfg, calendar=pinned_calendar, clock=clock, ledger=ledger)
+    def historic_scope(spec, now, mode):
+        real = adapters.resolve_source(spec, now, mode)
+        # Reproduce the legacy unconditional claim as the historical failure
+        # this recovery test is designed to retain.
+        return SourceDecision("READY", "HISTORIC_CLAIM_WITHOUT_SOURCE_PROBE", real.session_scopes)
     dispatch = PlanDispatcher(ledger, clock=clock, release_sha256=RELEASE,
-                              resolve_source=adapters.resolve_source, owners=adapters.tasks)
+                              resolve_source=historic_scope, owners=adapters.tasks)
 
     assert dispatch.run_due(PRIOR, key)["status"] == "FAILED"
     before = ledger.read(PRIOR)["events"][key]

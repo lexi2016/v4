@@ -16,6 +16,9 @@ from v4_core.runner.state import json_bytes, publish_bytes
 
 CAPTURE_OWNER = "v4_core.hk_original_owner_export"
 LEGACY_RELEASE = "v4-r2-20261201-workbench-perfect-pattern-scheduler-r1"
+DAILY_SPLIT_RELEASE = "v4-a-daily-symbol-isolation-20261207-4a3f65d50"
+DAILY_SPLIT_RELEASE_SHA256 = "d689d5f4033e8f708c33290ea7eb87ecb7571bf050cf933b5cc4a3053e4aeb95"
+DAILY_SPLIT_MANIFEST = Path("Library/Application Support/com.lexi.v4.local/candidates") / DAILY_SPLIT_RELEASE / "startup-manifest.json"
 OWNER_STATE = Path("Library/Application Support/com.lexi.v35.local/state")
 CACHE_STORE = Path("workspace/v3_shared_data/.runtime/data")
 CACHE_FILES = {"artifact": "artifact.csv", "manifest": "manifest.json", "receipt": "receipt.json"}
@@ -63,6 +66,47 @@ def panel_fields(dispatch_raw, panel_raw):
             "dispatch_sha256": sha256(dispatch_raw).hexdigest(), "panel_sha256": sha256(panel_raw).hexdigest()}
 
 
+def verified_dispatch_release(dispatch, day):
+    if dispatch.get("release_id") == LEGACY_RELEASE:
+        return True
+    # The original HK producer remains shared with the A-daily-isolation
+    # scheduler. Verify the one reviewed successor's sealed manifest before
+    # accepting its dated receipts, without opening an arbitrary receipt path.
+    if dispatch.get("release_id") != DAILY_SPLIT_RELEASE or day < "2026-12-08":
+        return False
+    raw = _read(Path.home(), DAILY_SPLIT_MANIFEST)
+    if sha256(raw).hexdigest() != DAILY_SPLIT_RELEASE_SHA256:
+        return False
+    seal = mapping(json.loads(raw), "HK_ORIGINAL_1720_SHARED_RELEASE_UNBOUND")
+    return seal.get("release_id") == DAILY_SPLIT_RELEASE and seal.get("RESEARCH_ONLY") is True and _safe(seal)
+
+
+def _packed_codes(panel, raw_codes, day):
+    """Verify the original owner partition when raw and packed row counts differ."""
+    count = panel.get("row_count")
+    require(type(count) is int and count > 0, "HK_ORIGINAL_1720_PANEL_ROWS_INVALID")
+    if "packed_codes" not in panel and "quarantine" not in panel:
+        require(len(raw_codes) == count, "HK_ORIGINAL_1720_PANEL_ROWS_INVALID")
+        return raw_codes
+    packed = panel.get("packed_codes")
+    expected = panel.get("expected_price_codes")
+    quarantine = panel.get("quarantine")
+    require(isinstance(packed, list) and isinstance(expected, list) and isinstance(quarantine, list)
+            and all(isinstance(code, str) for code in (*packed, *expected))
+            and all(isinstance(row, dict) and isinstance(row.get("code"), str)
+                    and row.get("trade_date") == day.replace("-", "") for row in quarantine),
+            "HK_ORIGINAL_1720_PANEL_PARTITION_INVALID")
+    packed_set = set(packed)
+    isolated = {row["code"] for row in quarantine}
+    require(len(packed) == len(packed_set) == count == panel.get("packed_code_count")
+            and len(quarantine) == len(isolated) == panel.get("quarantined_code_count")
+            and not packed_set & isolated
+            and len(expected) == panel.get("expected_code_count") == len(raw_codes)
+            and set(expected) == raw_codes == packed_set | isolated,
+            "HK_ORIGINAL_1720_PANEL_PARTITION_INVALID")
+    return packed_set
+
+
 def verified_original_bars(day, start, now, source):
     authority = mapping(source.get("original_owner"), "HK_ORIGINAL_PANEL_OWNER_UNBOUND")
     dispatch_raw = authority["dispatch_receipt"].encode("utf-8")
@@ -73,7 +117,7 @@ def verified_original_bars(day, start, now, source):
     require(dispatch.get("ledger_sha256") == dispatch_receipt_digest(dispatch),
             "HK_ORIGINAL_1720_DISPATCH_LEDGER_SHA_MISMATCH")
     require(dispatch.get("slot") == "1720" and dispatch.get("mode") == "LIVE"
-            and dispatch.get("release_id") == LEGACY_RELEASE and dispatch.get("status") == "SUCCEEDED"
+            and dispatch.get("status") == "SUCCEEDED" and verified_dispatch_release(dispatch, day)
             and all(dispatch.get(key) == compact for key in ("business_date", "scheduled_date", "target_date"))
             and _safe(dispatch),
             "HK_ORIGINAL_1720_DISPATCH_UNBOUND")
@@ -94,18 +138,18 @@ def verified_original_bars(day, start, now, source):
             and _safe(panel) and SHA256.fullmatch(str(panel.get("source_sha256", ""))),
             "HK_ORIGINAL_1720_PANEL_SOURCE_UNBOUND")
     originals = panel["rows"]
-    require(isinstance(originals, list) and originals and panel.get("row_count") == len(originals),
-            "HK_ORIGINAL_1720_PANEL_ROWS_INVALID")
-    rows = []
-    codes = set()
+    require(isinstance(originals, list) and originals, "HK_ORIGINAL_1720_PANEL_ROWS_INVALID")
+    candidates = {}
     for item in originals:
         record = mapping(item, "HK_ORIGINAL_1720_PANEL_ROWS_INVALID")
         code = str(record.get("code", ""))
-        require(re.fullmatch(r"HK\.[0-9]{5}", code) and code not in codes
+        require(re.fullmatch(r"HK\.[0-9]{5}", code) and code not in candidates
                 and record.get("trade_date") == compact, "HK_ORIGINAL_1720_PANEL_ROWS_INVALID")
-        codes.add(code)
-        rows.append({"symbol": f"{code[3:]}.HK", "trade_date": day, "market": "HK", "amount": record["turnover"],
-                     **{key: record[key] for key in ("open", "high", "low", "close", "volume")}})
+        candidates[code] = record
+    packed = _packed_codes(panel, set(candidates), day)
+    rows = [{"symbol": f"{code[3:]}.HK", "trade_date": day, "market": "HK", "amount": record["turnover"],
+             **{key: record[key] for key in ("open", "high", "low", "close", "volume")}}
+            for code, record in candidates.items() if code in packed]
     return finished, rows
 
 

@@ -162,6 +162,21 @@ class NativePlanOwners:
             markets = ("A",) if task == "stage7_carry" else ("A", "HK_CONNECT")
             sessions, gaps = available_adjacent_sessions(self.calendar, day, markets)
             scopes = tuple(SessionScope(market, day, target) for market, target in sessions.items())
+            if task == "evening" and mode == "NATURAL" and scopes:
+                cutoff = replay_asof(day, now)
+                owner = self.owner_factory(self.config)
+                missing = []
+                targets = sorted(set(sessions.values()))
+                for target in targets:
+                    try:
+                        self.require_scope(self.config, target, roles=frozenset({"pool/d1"}))
+                        if (owner.source_digest(target, "pool/d1", asof=cutoff) is None
+                                and owner.staged_d1_source(target, asof=cutoff, calendar=self.calendar) is None):
+                            missing.append(f"d1/{target}:NATIVE_D1_EXACT_STAGED_SOURCE_UNAVAILABLE")
+                    except (OSError, TypeError, ValueError, KeyError) as exc:
+                        missing.append(f"d1/{target}:{bounded_error_reason(exc)}")
+                if len(missing) == len(targets):
+                    return SourceDecision("WAITING_INPUT", "|".join(missing)[:500], scopes)
             reason = "NATIVE_D1_FUTURE_SESSION_SCOPED" if scopes else "NATIVE_D1_SOURCE_MARKETS_CLOSED"
             return SourceDecision("READY" if scopes else "BLOCKED", "|".join((reason, *gaps)), scopes)
         if task in {"formal_preopen_publish", "preopen_pool_freeze"} or task in _OVERNIGHT_SLOTS:
