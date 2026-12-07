@@ -1,0 +1,369 @@
+--- a/infrastructure/manager_input_attestation.py
++++ b/infrastructure/manager_input_attestation.py
+@@ -355,27 +355,8 @@
+     return {**record, 'completion_witness': witness}
+ 
+ 
+-def _scheduler_completion_witness(record: dict, *, data_root: Path, owner_root: Path,
+-                                  ledger_root: Path, as_of: datetime,
+-                                  transition_0830_witness: bool = False,
+-                                  owner_manifest_path: str | None = None,
+-                                  owner_manifest_sha256: str | None = None) -> dict:
++def _dispatch_receipts(ledger_root: Path, date: str, slot: str) -> list[tuple[dict, bytes]]:
+     from infrastructure.owned_io import SafeRoot
+-    date, slot, mode = record['trade_date'], record['slot'], record['mode']
+-    if mode != 'LIVE':
+-        raise PublicationError('HOURLY_COMPLETION_MODE_INVALID')
+-    from ops.run_scheduled_slot import NEXT_TARGET_SLOTS, next_trade_day
+-    from contracts.trading_calendar import load_market_calendar
+-    # Slot/target semantics come from the fixed owner slot set + frozen calendar, never stale ALL_SLOTS.
+-    expected_target = next_trade_day(date, calendar=load_market_calendar()) if slot in NEXT_TARGET_SLOTS else date
+-    if transition_0830_witness and (date != '20261102' or slot != '0830'):
+-        raise PublicationError('HOURLY_TRANSITION_WITNESS_SCOPE_INVALID')
+-    if transition_0830_witness:
+-        raw_manifest = SafeRoot(owner_root.parent).read_bytes('release-manifest.json')
+-        if (digest(raw_manifest) != '3f9a184c28884411bfc79872b44e6b2189cd33a44bc8413da0f79b9644a83388'
+-            or json.loads(raw_manifest).get('release_id') != 'f10-daily-20261101-c94609b4e5fff848-main'):
+-            raise PublicationError('HOURLY_TRANSITION_WITNESS_OWNER_INVALID')
+-    workload_id = 'zsxq_0830' if transition_0830_witness else 'hourly_research'
+     ledger = SafeRoot(ledger_root)
+     folder = f'receipts/live/{date}/{slot}'
+     files = ledger.files(folder, suffix='.dispatch-receipt.json')
+@@ -412,10 +393,106 @@
+         current = successors[current]
+     if len(seen) != len(by_sha):
+         raise PublicationError('HOURLY_COMPLETION_LEDGER_CHAIN_INVALID')
++    return receipts
++
++
++def _morning_fetch_witness(record: dict, *, data_root: Path, ledger_root: Path,
++                           release_id: str, aggregate_start: datetime) -> dict:
++    from infrastructure.owned_io import SafeRoot
++
++    date = record['trade_date']
++    evidence = read_zsxq_slot_evidence(data_root, date, '0830')
++    if evidence is None:
++        raise PublicationError('HOURLY_SPLIT_MORNING_SOURCE_MISSING')
++    source = evidence.status
++    cutoff = collector_source_cutoff(date, '0830')
++    fetched = aware(source.get('fetched_at'))
++    completed = aware(source.get('source_completed_at'))
++    source_ref = source.get('status_path')
++    input_raw = SafeRoot(data_root).read_bytes(f'research/incoming/{date}/0830.json.publication.json')
++    if digest(input_raw) != record.get('input_publication_sha256'):
++        raise PublicationError('HOURLY_SPLIT_MORNING_INPUT_PUBLICATION_DRIFT')
++    source_attestation = json.loads(input_raw)
++    if (source_attestation.get('source_bindings') != [
++            {'artifact_ref': source_ref, 'sha256': evidence.status_sha256},
++        ]
++        or source.get('schema_version') != 'v3_5.zsxq_hourly_delta.v1'
++        or source.get('trade_date') != date or source.get('slot') != '0830'
++        or source.get('collection_timing') != 'ORIGINAL_COLLECTION'
++        or source.get('reused') is not False or source.get('resumed_from_run_id') is not None
++        or any(source.get(key) is not False for key in ('production_allowed', 'buy_gate_updated', 'orders_sent'))
++        or aware(source.get('source_cutoff')) != cutoff
++        or not cutoff.replace(second=0) <= fetched <= cutoff
++        or not fetched <= completed < aggregate_start):
++        raise PublicationError('HOURLY_SPLIT_MORNING_SOURCE_IDENTITY_OR_CLOCK_INVALID')
++    for receipt, raw in _dispatch_receipts(ledger_root, date, '0830'):
++        if (receipt.get('status') not in {'SUCCEEDED', 'FAILED', 'DUPLICATE_WORKLOAD_SKIPPED'}
++            or receipt.get('release_id') != release_id or receipt.get('scheduled_date') != date
++            or receipt.get('target_date') != date
++            or any(receipt.get(key) is not False for key in ('production_allowed', 'buy_gate_updated', 'orders_sent'))
++            or any('zsxq_0830' not in receipt.get(key, []) for key in (
++                'selected_workload_ids', 'invoked_workload_ids', 'started_workload_ids', 'succeeded_workload_ids',
++            ))):
++            continue
++        matches = [item for item in receipt.get('workload_results', [])
++                   if isinstance(item, dict) and item.get('workload_id') == 'zsxq_0830']
++        if len(matches) != 1:
++            continue
++        fetch = matches[0]
++        if (fetch.get('status') != 'SUCCEEDED' or fetch.get('exit_code') != 0
++            or fetch.get('dispatch_phase') != 'FETCH_0830'
++            or fetch.get('modules') != ['ops.run_zsxq_hourly_delta']
++            or any(fetch.get(key) is not False for key in ('production_allowed', 'buy_gate_updated', 'orders_sent'))
++            or encoded(fetch.get('_authoritative_payload')) != encoded(source)):
++            continue
++        finished = aware(receipt.get('finished_at'))
++        if not completed <= finished < aggregate_start:
++            raise PublicationError('HOURLY_SPLIT_MORNING_FETCH_CLOCK_INVALID')
++        return {
++            'receipt_ref': receipt['receipt_path'], 'receipt_sha256': digest(raw),
++            'ledger_sha256': receipt['ledger_sha256'], 'source_status_ref': source_ref,
++            'source_status_sha256': evidence.status_sha256, 'source_cutoff': source['source_cutoff'],
++            'source_completed_at': source['source_completed_at'], 'finished_at': receipt['finished_at'],
++        }
++    raise PublicationError('HOURLY_SPLIT_MORNING_FETCH_WITNESS_MISSING')
++
++
++def _scheduler_completion_witness(record: dict, *, data_root: Path, owner_root: Path,
++                                  ledger_root: Path, as_of: datetime,
++                                  transition_0830_witness: bool = False,
++                                  owner_manifest_path: str | None = None,
++                                  owner_manifest_sha256: str | None = None) -> dict:
++    from infrastructure.owned_io import SafeRoot
++    date, slot, mode = record['trade_date'], record['slot'], record['mode']
++    if mode != 'LIVE':
++        raise PublicationError('HOURLY_COMPLETION_MODE_INVALID')
++    from ops.run_scheduled_slot import NEXT_TARGET_SLOTS, next_trade_day
++    from contracts.trading_calendar import load_market_calendar
++    # Slot/target semantics come from the fixed owner slot set + frozen calendar, never stale ALL_SLOTS.
++    expected_target = next_trade_day(date, calendar=load_market_calendar()) if slot in NEXT_TARGET_SLOTS else date
++    if transition_0830_witness and (date != '20261102' or slot != '0830'):
++        raise PublicationError('HOURLY_TRANSITION_WITNESS_SCOPE_INVALID')
++    if transition_0830_witness:
++        raw_manifest = SafeRoot(owner_root.parent).read_bytes('release-manifest.json')
++        if (digest(raw_manifest) != '3f9a184c28884411bfc79872b44e6b2189cd33a44bc8413da0f79b9644a83388'
++            or json.loads(raw_manifest).get('release_id') != 'f10-daily-20261101-c94609b4e5fff848-main'):
++            raise PublicationError('HOURLY_TRANSITION_WITNESS_OWNER_INVALID')
++    workload_id = 'zsxq_0830' if transition_0830_witness else 'hourly_research'
+     manifest = json.loads(_owner_release_manifest_bytes(owner_root, owner_manifest_path, owner_manifest_sha256))
++    split_morning = (
++        slot == '0830' and date >= '20261208'
++        and manifest.get('release_id') == 'v4-v5-128-morning-data-20261208-43438c39'
++        and manifest.get('source_commit') == '43438c396615632c7083521af6eaf9717cdd36f0'
++        and owner_manifest_sha256 is not None
++    )
++    physical_slot = '0833' if split_morning else slot
++    if split_morning:
++        workload_id = 'zsxq_0830'
++    receipts = _dispatch_receipts(ledger_root, date, physical_slot)
+     payload = json.loads(SafeRoot(data_root).read_bytes(record['artifact_ref']))
+     payload_sha = digest(encoded(payload)[:-1])
+     late = False
++    expected_modules = ['ops.collect_hourly_research_input', 'ops.run_hourly_research']
+     for value, raw in receipts:
+         # A sibling's failure/busy claim cannot erase an independently
+         # successful hourly publication. All hourly membership, authority,
+@@ -448,7 +525,13 @@
+             and workload.get('retryable_sources') == ['external_finance']
+         )
+         if (not (normal_completion or external_finance_retry) or workload.get('exit_code') != 0
+-            or not {'ops.run_zsxq_hourly_delta', 'ops.collect_hourly_research_input', 'ops.run_hourly_research'}.issubset(workload.get('modules', []))
++            or not (
++                (normal_completion and workload.get('modules') == expected_modules
++                 and workload.get('dispatch_phase') == 'AGGREGATE_0833'
++                 and workload.get('aggregate_source_slot') == '0830')
++                if split_morning else
++                {'ops.run_zsxq_hourly_delta', *expected_modules}.issubset(workload.get('modules', []))
++            )
+             or any(workload.get(key) is not False for key in ('production_allowed', 'buy_gate_updated', 'orders_sent'))
+             or not isinstance(authority, dict)
+             or authority.get('schema_version') != 'v3_5.hourly_research_run.v1'
+@@ -468,11 +551,26 @@
+             raise PublicationError('HOURLY_COMPLETION_CLOCK_INVALID')
+         if finished > as_of:
+             late = True;continue
++        morning_witness = {}
++        if split_morning:
++            aggregate_start = collector_source_cutoff(date, '0830').replace(minute=33, second=0)
++            if aware(record['input_available_at']) < aggregate_start or finished < aggregate_start:
++                raise PublicationError('HOURLY_SPLIT_MORNING_AGGREGATE_CLOCK_INVALID')
++            if authority.get('capture_origin') != 'ORIGINAL_SLOT':
++                raise PublicationError('HOURLY_SPLIT_MORNING_AGGREGATE_ORIGIN_INVALID')
++            morning_witness = {
++                'physical_slot': physical_slot, 'logical_slot': slot,
++                'source_fetch': _morning_fetch_witness(
++                    record, data_root=data_root, ledger_root=ledger_root,
++                    release_id=manifest['release_id'], aggregate_start=aggregate_start,
++                ),
++            }
+         return {'kind': 'ORIGINAL_SCHEDULER_LOCAL_COMPLETION_UPPER_BOUND',
+                 'receipt_ref': value['receipt_path'], 'receipt_sha256': digest(raw),
+                 'ledger_sha256': value['ledger_sha256'], 'run_id': value['run_id'],
+                 'finished_at': value['finished_at'], 'release_id': value['release_id'],
+                 'whole_ledger_malicious_rewrite_authenticated': False,
++                **morning_witness,
+                 **({'peripheral_retry_sources': ['external_finance']} if external_finance_retry else {})}
+     raise PublicationError('HOURLY_COMPLETION_AFTER_AS_OF' if late else 'HOURLY_COMPLETION_WITNESS_MISSING')
+ 
+--- a/domains/research_source_validation.py
++++ b/domains/research_source_validation.py
+@@ -1,6 +1,7 @@
+ """Pure timestamp and point-in-time checks for hourly research sources."""
+ from __future__ import annotations
+ 
++import re
+ from datetime import datetime
+ from typing import Any, Mapping
+ from zoneinfo import ZoneInfo
+@@ -195,8 +196,105 @@
+                     raise ValueError(
+                         "hourly research source is not point-in-time safe"
+                     )
++
++
++MORNING_AGGREGATE_TIME_BASIS = "ACTUAL_MORNING_AGGREGATE_COMPANION_BOUND"
++
++
++def _morning_aggregate_publication(
++    source: Mapping[str, Any], *, trade_date: str, slot: str,
++    stage_cutoff: datetime | None = None,
++) -> datetime | None:
++    """Validate the aggregate clock independently of its optional companion."""
++    manifest = source["source_manifest"]
++    if manifest.get("publication_time_basis") != MORNING_AGGREGATE_TIME_BASIS:
++        return None
++    if slot not in {"0830", "0900"} or manifest.get("producer") != "ops.collect_hourly_research_input":
++        raise ValueError("MORNING_AGGREGATE_PUBLICATION_IDENTITY")
++    published = strict_source_receipt_time(manifest.get("published_at"))
++    if (
++        published is None or published.strftime("%Y%m%d") != trade_date
++        or any(published != strict_source_receipt_time(manifest.get(field))
++               for field in ("generated_at", "available_at"))
++        or any(strict_source_receipt_time(manifest.get(field)) != collector_source_cutoff(trade_date, slot)
++               for field in ("pit_cutoff", "source_cutoff"))
++    ):
++        raise ValueError("MORNING_AGGREGATE_PUBLICATION_CLOCK")
++    first = datetime.strptime(
++        trade_date + ("0833" if slot == "0830" else slot), "%Y%m%d%H%M"
++    ).replace(tzinfo=_SHANGHAI)
++    last = first.replace(hour=9, minute=15)
++    if not first <= published < last or (stage_cutoff is not None and published > stage_cutoff):
++        raise ValueError("MORNING_AGGREGATE_PUBLICATION_OUTSIDE_STAGE_WINDOW")
++
++    morning = source.get("morning_news")
++    if not isinstance(morning, Mapping):
++        raise ValueError("MORNING_AGGREGATE_COMPANION_MISSING")
++    if manifest.get("morning_news_status") == "CANNOT_CONFIRM":
++        reasons = morning.get("cannot_confirm_items")
++        if (
++            morning.get("status") != "CANNOT_CONFIRM"
++            or morning.get("articles_count") != 0 or morning.get("articles") != []
++            or morning.get("mention_count") != 0 or morning.get("stock_mentions") != []
++            or "source_binding" in morning or "morning_news_payload_sha256" in manifest
++            or not isinstance(reasons, list) or not reasons
++            or any(not isinstance(reason, str) or not reason.startswith("MORNING_NEWS_BIND_FAILED:")
++                   for reason in reasons)
++        ):
++            raise ValueError("MORNING_AGGREGATE_DEGRADED_COMPANION_INVALID")
++        return published
++    if (
++        manifest.get("morning_news_status") not in {None, "MORNING_NEWS_READY"}
++        or morning.get("status") != "MORNING_NEWS_READY"
++    ):
++        raise ValueError("MORNING_AGGREGATE_COMPANION_MISSING")
++    binding = morning.get("source_binding")
++    if not isinstance(binding, Mapping) or any(
++        re.fullmatch(r"[0-9a-f]{64}", str(binding.get(key) or "")) is None
++        for key in ("payload_sha256", "manifest_sha256")
++    ):
++        raise ValueError("MORNING_AGGREGATE_COMPANION_IDENTITY")
++    if manifest.get("morning_news_payload_sha256") != binding["payload_sha256"]:
++        raise ValueError("MORNING_AGGREGATE_COMPANION_IDENTITY")
++    articles = morning.get("articles")
++    if (
++        not isinstance(articles, list) or morning.get("articles_count") != len(articles)
++        or any(not isinstance(row, Mapping) or row.get("body_status") != "ARTICLE_BODY_READ" for row in articles)
++        or not {"开盘必读", "盘前纪要", "盘前解读"}.issubset({row.get("category") for row in articles})
++    ):
++        raise ValueError("MORNING_AGGREGATE_COMPANION_INCOMPLETE")
++    available = strict_source_receipt_time(binding.get("available_at"))
++    bound = strict_source_receipt_time(binding.get("bound_as_of"))
++    if (
++        available is None or bound is None or not available < bound <= published
++        or any(value.strftime("%Y%m%d") != trade_date for value in (available, bound))
++    ):
++        raise ValueError("MORNING_AGGREGATE_PUBLICATION_CLOCK")
++    article_captures = [strict_source_receipt_time(row.get("fetched_at")) for row in articles]
++    if any(c is None or c.strftime("%Y%m%d") != trade_date or c > available for c in article_captures):
++        raise ValueError("MORNING_AGGREGATE_COMPANION_CAPTURE_CLOCK")
++    return published
+ 
+ 
++def _morning_partial_observation_bound(
++    manifest: Mapping[str, Any], attested_at: datetime | None,
++) -> datetime | None:
++    """Keep only the active V4's already-attested partial observation lane."""
++    if manifest.get("zsxq_source_completeness") != "PARTIAL" or attested_at is None:
++        return None
++    completed = strict_source_receipt_time(manifest.get("zsxq_source_completed_at"))
++    fetched = strict_source_receipt_time(manifest.get("zsxq_fetched_at"))
++    if (
++        completed is None or fetched is None or not fetched <= completed <= attested_at
++        or completed.strftime("%Y%m%d") != manifest.get("trade_date")
++        or manifest.get("capture_origin") != "ORIGINAL_SLOT"
++        or any(re.fullmatch(r"[0-9a-f]{64}", str(manifest.get(name) or "")) is None
++               for name in ("zsxq_status_sha256", "zsxq_summary_sha256", "zsxq_fetch_result_sha256"))
++    ):
++        raise ValueError("MORNING_AGGREGATE_PARTIAL_OBSERVATION_PROVENANCE")
++    return completed
++
++
+ def validate_hourly_stage_source(
+     source: Mapping[str, Any],
+     *,
+@@ -206,6 +304,7 @@
+     allow_late_observations: bool = False,
+     allow_manual_materialization: bool = False,
+     manifest_pit_cutoff: datetime | None = None,
++    split_0833_source_completed_at: datetime | None = None,
+ ) -> None:
+     """Validate stage input and the times omitted by archive projection.
+ 
+@@ -252,6 +351,19 @@
+                 and manifest.get("generated_at") == materialized
+                 and manifest.get("published_at") == materialized
+             )
++    row_cutoff = cutoff
++    partial_observation_bound = None
++    if split_0833_source_completed_at is not None:
++        if slot != "0830" or _morning_aggregate_publication(
++            source, trade_date=trade_date, slot=slot, stage_cutoff=cutoff,
++        ) is None:
++            raise ValueError("HOURLY_SPLIT_MORNING_PUBLICATION_IDENTITY_INVALID")
++        row_cutoff = min(collector_source_cutoff(trade_date, slot), cutoff)
++        partial_observation_bound = _morning_partial_observation_bound(
++            manifest, split_0833_source_completed_at,
++        )
++        if partial_observation_bound is not None and partial_observation_bound != split_0833_source_completed_at:
++            raise ValueError("HOURLY_SPLIT_MORNING_PARTIAL_SOURCE_CLOCK_MISMATCH")
+     for name in ("generated_at", "published_at"):
+         if manifest.get(name) not in (None, ""):
+             value = legacy_source_time(manifest[name])
+@@ -277,8 +389,12 @@
+                 for field in _HOURLY_SOURCE_TIMES:
+                     if value.get(field) in (None, ""):
+                         continue
+-                    if legacy_source_time(value[field]) > cutoff and not (
++                    bound = row_cutoff
++                    if partial_observation_bound is not None and field in _HOURLY_OBSERVATION_TIMES:
++                        bound = partial_observation_bound
++                    if legacy_source_time(value[field]) > bound and not (
+                         allow_late_observations
++                        and split_0833_source_completed_at is None
+                         and field in _HOURLY_OBSERVATION_TIMES
+                     ):
+                         raise ValueError(
+--- a/stage_center/research_context.py
++++ b/stage_center/research_context.py
+@@ -601,8 +601,27 @@
+             raise
+         if publication['source_input_sha256'] != paths['source_input_sha256']:
+             raise ValueError('HOURLY_PUBLICATION_WITNESS_SHA_MISMATCH')
++        witness = publication['completion_witness']
++        fetch = witness.get('source_fetch')
++        split_evidence = ()
++        if fetch is not None:
++            from domains.research_source_validation import validate_hourly_stage_source as validate_split_source
++
++            completed_at = datetime.fromisoformat(fetch['source_completed_at'])
++            validate_split_source(
++                source, trade_date=trade_date, slot=slot, cutoff=source_cutoff,
++                manifest_pit_cutoff=manifest_pit_cutoff,
++                split_0833_source_completed_at=completed_at,
++            )
++            split_evidence = (
++                f"v4_hourly_physical_dispatch_slot={witness['physical_slot']}",
++                f"v4_hourly_original_fetch_receipt_sha256={fetch['receipt_sha256']}",
++                f"v4_hourly_original_fetch_source_status_sha256={fetch['source_status_sha256']}",
++                f"v4_hourly_original_fetch_event_cutoff={fetch['source_cutoff']}",
++                f"v4_hourly_original_fetch_completed_at={fetch['finished_at']}",
++            )
+         publication_evidence = (
+-            *owner_evidence,
++            *owner_evidence, *split_evidence,
+             f"v4_hourly_input_available_at={publication['input_available_at']}",
+             f"v4_hourly_materialization_available_at={publication['completion_witness']['finished_at']}",
+             f"v4_hourly_completion_receipt_sha256={publication['completion_witness']['receipt_sha256']}",
