@@ -1,0 +1,39 @@
+:root {
+  color-scheme: light dark;
+  font: 15px / 1.6 system-ui, sans-serif;
+}
+
+body {
+  margin: 0 auto;
+  max-width: 90rem;
+  padding: 1rem;
+}
+
+form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  align-items: center;
+  margin-block: .75rem;
+}
+
+main {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  gap: 1rem;
+}
+
+section {
+  border: 1px solid currentColor;
+  border-radius: .5rem;
+  padding: 1rem;
+  overflow-wrap: anywhere;
+}
+
+h1, h2, li > p {
+  margin: 0;
+}
+
+li + li {
+  margin-top: .75rem;
+}

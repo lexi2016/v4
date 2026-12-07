@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>V4 研报决策台预览</title>
+  <link rel="stylesheet" href="research-lane.css">
+</head>
+<body>
+  <header>
+    <h1>V4 研报决策台预览</h1>
+    <a href="/?view=research">打开研报决策台</a>
+    <form id="choose-date">
+      <label for="date">研究日期</label>
+      <input id="date" type="date">
+      <button>加载</button>
+    </form>
+    <p id="status" role="status">正在读取研究资料</p>
+  </header>
+  <main>
+    <section><h2>股票主线</h2><ol id="stocks"></ol></section>
+    <section><h2>研究情报</h2><ol id="feed"></ol></section>
+    <section><h2>来源状态</h2><ol id="sources"></ol></section>
+  </main>
+  <script type="module">
+    const element = id => document.getElementById(id);
+    const form = element("choose-date");
+    const dateInput = element("date");
+    const status = element("status");
+    const query = new URLSearchParams(location.search);
+    const requestedDate = query.get("research_date") || query.get("date") || "";
+    dateInput.value = requestedDate
+      .replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
+
+    const records = value => Array.isArray(value) ? value.filter(row => row && typeof row === "object") : [];
+    const usableText = value => typeof value === "string" ? value : "";
+    let latestRequest = 0;
+
+    function renderList(id, items, emptyText) {
+      const list = element(id);
+      list.replaceChildren();
+      for (const item of items.length ? items : [{ title: emptyText }]) {
+        const entry = document.createElement("li");
+        const title = document.createElement("strong");
+        title.textContent = item.title;
+        entry.append(title);
+        if (item.detail) {
+          const detail = document.createElement("p");
+          detail.textContent = item.detail;
+          entry.append(detail);
+        }
+        list.append(entry);
+      }
+    }
+
+    function story(row) {
+      return {
+        title: usableText(row.title || row.stock_name || row.stock_code || row.source_title) || "研究条目",
+        detail: usableText(row.evidence_sentence || row.summary || row.body_excerpt_preview).slice(0, 240),
+      };
+    }
+
+    async function load() {
+      const request = ++latestRequest;
+      status.textContent = "正在读取研究资料";
+      const path = new URL("/api/v4/research/lane", location.origin);
+      if (dateInput.value) path.searchParams.set("research_date", dateInput.value);
+      try {
+        const response = await fetch(path, { credentials: "same-origin", cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const lane = await response.json();
+        if (request !== latestRequest) return;
+        const readOnly = lane.RESEARCH_ONLY === true && lane.orders_sent === false && lane.production_allowed === false;
+        if (!readOnly) throw new Error("只读研究身份未确认");
+        status.textContent = [lane.research_date, lane.lane_status || lane.status, "只读研究"].filter(Boolean).join(" · ");
+        renderList("stocks", records(lane.stock_research_daily).slice(0, 12).map(story), "该日暂无已发布股票主线");
+        const feed = [
+          ...records(lane.key_investment_messages), ...records(lane.stock_research_timeline),
+          ...records(lane.machine_cards), ...records(lane.morning_news?.articles),
+        ];
+        renderList("feed", feed.slice(0, 24).map(story), "该日暂无已发布研究情报");
+        const sources = [
+          ["研究日包", lane.daily_archive_status], ["知识星球", lane.zsxq_hourly?.status],
+          ["酒馆", lane.jyg_coverage?.status], ["外部财经", lane.external_finance?.status],
+        ];
+        renderList("sources", [
+          ...sources.map(([title, detail]) => ({ title, detail: usableText(detail) || "待核" })),
+          ...(Array.isArray(lane.cannot_confirm) ? lane.cannot_confirm : []).slice(0, 10).map(row => ({
+            title: "未确认", detail: usableText(row?.description || row?.reason || row),
+          })),
+        ], "来源状态未确认");
+      } catch (error) {
+        if (request !== latestRequest) return;
+        status.textContent = `研究资料未确认 · ${error.message}`;
+        for (const id of ["stocks", "feed", "sources"]) element(id).replaceChildren();
+      }
+    }
+
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      load();
+    });
+    if (requestedDate && !dateInput.value) status.textContent = "研究日期无效，请选择有效日期";
+    else load();
+  </script>
+</body>
+</html>

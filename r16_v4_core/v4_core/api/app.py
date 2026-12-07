@@ -9,9 +9,9 @@ import re
 from pathlib import Path
 from urllib.parse import urlencode
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from v4_core.api.routes_research import build_research_router
@@ -240,6 +240,20 @@ def create_app(
             "<!doctype html><html><head><meta charset='utf-8'><title>全天研究指挥台</title></head><body><h1>全天研究指挥台</h1></body></html>",
         )
         return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
+
+    if default_ui_compat and cfg.api_host == "127.0.0.1" and cfg.api_port == 18874:
+        @app.api_route("/preview/research-lane.html", methods=["GET", "HEAD"], include_in_schema=False)
+        @app.api_route("/preview/research-lane.css", methods=["GET", "HEAD"], include_in_schema=False)
+        def research_lane_preview(request: Request):
+            if dist_dir is None:
+                raise HTTPException(404, "RESEARCH_LANE_PREVIEW_ASSET_UNAVAILABLE")
+            root = dist_dir.absolute()
+            asset = root / request.url.path.lstrip("/")
+            try:
+                sealed_file_identity(root, asset)
+            except (OSError, PublicationUnavailable) as error:
+                raise HTTPException(404, "RESEARCH_LANE_PREVIEW_ASSET_UNAVAILABLE") from error
+            return FileResponse(asset, headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"})
 
     # Register the two fixed dashboard paths before the grouped routes.
     # Their first request then avoids materializing unrelated route contexts.

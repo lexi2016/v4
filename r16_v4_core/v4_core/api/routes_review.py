@@ -677,4 +677,30 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
             "orders_sent": False,
         }
 
+    if native and default_ui_compat:
+        @router.get("/api/v4/runtime-graph/status")
+        def get_runtime_graph_status(request: Request, date: str | None = None, publication_id: str | None = None):
+            if request.app.state.config.api_host != "127.0.0.1" or request.app.state.config.api_port != 18874:
+                raise HTTPException(404, "RUNTIME_GRAPH_REQUIRES_ISOLATED_18874")
+            facts = get_tasks_status(request, date=request_day(date) if date is not None else None,
+                                     backfill=None, slot="all", publication_id=publication_id)
+            return {
+                "schema_version": "v4.runtime_graph.status.v1",
+                "status": facts["scheduler_observation"]["status"],
+                "business_date": facts["business_date"],
+                "source": "/api/v4/tasks/status",
+                "publication_id": facts.get("publication_id"),
+                "runtime_observation_scope": "CURRENT_RUNTIME_NOT_PUBLICATION_BOUND",
+                "publication_diagnostics": facts.get("publication_diagnostics"),
+                "runtime_identity": facts["runtime_identity"],
+                "scheduler_observation": facts["scheduler_observation"],
+                "scheduler_registration": facts["scheduler_registration"],
+                "nodes": facts["timeline_nodes"],
+                "cannot_confirm": facts["cannot_confirm"],
+                "RESEARCH_ONLY": True,
+                "production_allowed": False,
+                "buy_gate_updated": False,
+                "orders_sent": False,
+            }
+
     return router

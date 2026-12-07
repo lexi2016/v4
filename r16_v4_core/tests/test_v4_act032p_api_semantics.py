@@ -880,6 +880,53 @@ def test_remaining_runtime_and_static_contracts(exact_app, tmp_path):
         assert unsealed.get("/api/v4/runtime-graph/frontend-build").json()["status"] == "CANNOT_CONFIRM"
 
 
+def test_r03_runtime_graph_and_research_preview_use_v4_sources(exact_app, tmp_path):
+    cfg, native = exact_app
+    workbench(native)
+    pin = native.manifests.active().publication_id
+    preview = "research-lane.html"
+    css = "research-lane.css"
+    assets = Path(__file__).resolve().parents[2] / "apps/web/public/preview"
+    dist = tmp_path / "dist"
+    (dist / "preview").mkdir(parents=True)
+    for name in (preview, css):
+        (dist / "preview" / name).write_bytes((assets / name).read_bytes())
+    status_path = "/api/v4/runtime-graph/status"
+    preview_path = f"/preview/{preview}"
+    runtime = {"status": "MANIFEST_EXECUTION_FILES_VERIFIED", "pid": os.getpid(),
+               "candidate_commit_sha": "a" * 40, "process_started_at": "2026-01-01T00:00:00+08:00"}
+    with TestClient(create_app(cfg, web_dist=dist, default_ui_compat=True, runtime_identity=runtime)) as client:
+        query = {"date": DAY, "publication_id": pin}
+        graph = client.get(status_path, params=query)
+        assert graph.status_code == 200
+        body = graph.json()
+        tasks = client.get("/api/v4/tasks/status", params=query).json()
+        assert body["publication_id"] == tasks["publication_id"] == pin
+        assert body["nodes"] == tasks["timeline_nodes"]
+        assert body["runtime_identity"]["candidate_commit_sha"] == "a" * 40
+        assert body["runtime_observation_scope"] == "CURRENT_RUNTIME_NOT_PUBLICATION_BOUND"
+        assert body["status"] == tasks["scheduler_observation"]["status"] == "CANNOT_CONFIRM"
+        assert body["orders_sent"] is False
+        assert client.get(status_path, params={"date": "20260231"}).status_code == 422
+        assert client.get(status_path, params={**query, "publication_id": "0" * 64}).status_code == 404
+        assert client.post(status_path).status_code == 405
+
+        html = client.get(preview_path)
+        assert html.content == (assets / preview).read_bytes()
+        assert html.headers["content-type"].startswith("text/html")
+        assert "/api/v4/research/lane" in html.text and "/api/v3/" not in html.text
+        assert client.get(f"/preview/{css}").content == (assets / css).read_bytes()
+        assert client.head(preview_path).status_code == 200
+        assert client.get("/preview/other.html").status_code == 404
+        (dist / "preview" / preview).unlink()
+        (dist / "preview" / preview).symlink_to(assets / preview)
+        assert client.get(preview_path).status_code == 404
+
+    with TestClient(create_app(cfg, web_dist=dist)) as client:
+        assert client.get(status_path).status_code == 404
+        assert client.get(preview_path).status_code == 404
+
+
 def test_hourly_owner_status_survives_exact_and_latest(exact_app, monkeypatch):
     from datetime import datetime
 
