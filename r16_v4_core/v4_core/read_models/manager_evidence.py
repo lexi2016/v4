@@ -4,8 +4,10 @@ import math
 import re
 import unicodedata
 
-from v4_core.contracts.workflows import SAFE, timestamp
+from v4_core.contracts.publication import trade_date
+from v4_core.contracts.workflows import SAFE, aware_timestamp, timestamp
 from v4_core.read_models.workbench_native import read_hk_checkpoint
+from v4_core.runner.native_d1 import PREPARED_MODE
 from v4_core.strategies.manager_oversold import PRICE40_RULES_VERSION
 
 _RULE = "HKEX_FF301_ROUTINE_DISCLOSURE_V1"
@@ -93,18 +95,41 @@ def _compact_text(value: str) -> str:
     return "".join(unicodedata.normalize("NFKC", value).split())
 
 
+def _positive_d1_members(record: dict, pool: dict | None) -> set[str]:
+    day = record["trade_date"]
+    if not pool or pool.get("trade_date") != day:
+        return set()
+    payload = pool.get("payload") or {}
+    group = payload.get("pools", {}).get("hk_connect_pool", {})
+    binding = group.get("source_binding") or {}
+    if (group.get("status") != "READY" or group.get("cannot_confirm")
+            or binding.get("role") != "HK_CONNECT_D1_TOP100_0_2"):
+        return set()
+    try:
+        cutoff = timestamp(record["observed_at"], day)
+        if pool.get("execution_mode") == PREPARED_MODE:
+            observed = aware_timestamp(pool.get("observed_at"))
+            signal = trade_date(binding.get("signal_date"))
+            if (trade_date(payload.get("target_date")) != day or signal >= day
+                    or not signal <= observed.date().isoformat() <= day
+                    or not payload.get("calendar_sha256")
+                    or payload["calendar_sha256"] != binding.get("calendar_sha256")
+                    or aware_timestamp(payload.get("prepared_evidence_asof")) != observed):
+                return set()
+        else:
+            observed = timestamp(pool.get("observed_at"), day)
+        if observed > cutoff:
+            return set()
+    except (KeyError, TypeError, ValueError):
+        return set()
+    return {row["symbol"] for row in group["rows"] if row.get("target_date") in {day, day.replace("-", "")}}
+
+
 def screen_disclosures(record: dict, positive_pool: dict | None, authority_record: dict | None = None) -> dict:
     """Apply only the verified document-type exclusion and scoped membership evidence."""
     payload = record["payload"]
     day = record["trade_date"]
-    group = (positive_pool or {}).get("payload", {}).get("pools", {}).get("hk_connect_pool", {})
-    binding = group.get("source_binding") or {}
-    positive = set()
-    if (positive_pool and positive_pool["trade_date"] == day
-            and timestamp(positive_pool["observed_at"], day) <= timestamp(record["observed_at"], day)
-            and group.get("status") == "READY" and not group.get("cannot_confirm")
-            and binding.get("role") == "HK_CONNECT_D1_TOP100_0_2"):
-        positive = {row["symbol"] for row in group["rows"] if row.get("target_date") in {day, day.replace("-", "")}}
+    positive = _positive_d1_members(record, positive_pool)
 
     providers = {}
     if authority_record and authority_record["trade_date"] == day:

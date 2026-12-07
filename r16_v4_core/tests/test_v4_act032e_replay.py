@@ -244,6 +244,40 @@ def test_ff301_screen_joins_both_same_day_exchange_publications(cfg):
     assert data["counts"]["model_succeeded"] is None
 
 
+def test_disclosure_screen_accepts_the_prepared_prior_session_and_preserves_bodies():
+    from v4_core.read_models.manager_evidence import screen_disclosures
+
+    day, prior = "2026-12-07", "2026-12-04"
+    observed = f"{prior}T21:04:06+08:00"
+    symbol = "07688.HK"
+    document = {"event_id": "official", "title": "盈利预告", "body_text": "正文核验材料",
+                "stock_symbols": [symbol], "published_at": f"{day}T12:00:00+08:00",
+                "document_sha256": "a" * 64, "body_sha256": "b" * 64,
+                "source_url": "https://www.hkexnews.hk/test.pdf"}
+    disclosure = {"trade_date": day, "observed_at": f"{day}T18:00:00+08:00", "payload": {"documents": [document]}}
+    calendar_pin = "c" * 64
+    binding = {"role": "HK_CONNECT_D1_TOP100_0_2", "signal_date": prior, "calendar_sha256": calendar_pin}
+    pool = {"status": "READY", "cannot_confirm": [], "source_binding": binding,
+            "rows": [{"target_date": "20261207", "symbol": symbol}]}
+    payload = {"target_date": day, "prepared_evidence_asof": observed,
+               "calendar_sha256": calendar_pin, "pools": {"hk_connect_pool": pool}}
+    publication = {"trade_date": day, "execution_mode": "PREPARED_D1", "observed_at": observed,
+                   "publication_id": "d" * 64, "payload": payload}
+    output = screen_disclosures(disclosure, publication)
+    item, = output["articles"]
+    assert item["article_id"] == document["event_id"] and item["body_sha256"] == document["body_sha256"]
+    assert item["state"] == "NOT_ASSESSED" and item["membership_by_symbol"] == {symbol: "IN"}
+    assert output["membership_evidence"]["status"] == "CANNOT_CONFIRM"
+
+    for bad in ({**publication, "observed_at": prior}, {**publication, "execution_mode": "BACKFILL"},
+                {**publication, "payload": dict(payload, target_date="2026-12-08")},
+                {**publication, "payload": dict(payload, calendar_sha256="e" * 64)},
+                {**publication, "payload": dict(payload, prepared_evidence_asof=f"{day}T22:00:00+08:00")}):
+        item, = screen_disclosures(disclosure, bad)["articles"]
+        assert item["body_sha256"] == document["body_sha256"]
+        assert item["membership_by_symbol"] == {symbol: "UNKNOWN"}
+
+
 def test_bound_manager_review_preserves_saved_decisions_and_partial_coverage():
     from v4_core.read_models.manager_evidence import manager_close_review
 
