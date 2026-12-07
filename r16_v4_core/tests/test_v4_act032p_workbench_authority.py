@@ -933,6 +933,37 @@ def test_exact_stock_detail_resolves_positive_suffix_outside_formula_and_rank_ro
             assert "original_marks" not in chart
 
 
+def test_pinned_price_only_canary_can_acquire_derived_detail_without_joining_rosters(tmp_path, monkeypatch):
+    from v4_core.read_models import workbench_native
+
+    symbol, prefix = "600004.SH", "a" * 64
+    record = {"payload": {
+        "source_refs": {workbench_native.CHART_ONLY_CANARY_ROLE: {"symbol": symbol, "sha256": prefix},
+                        STOCK_DETAIL_ROLE: {"members": {symbol: prefix}}},
+        "history_sha256": {symbol: "b" * 64},
+        "d35c_coverage": {"symbols": {}}, "rows": [], "top200": [],
+    }}
+
+    def chart(_root, _record, requested, limit):
+        days = [day.strftime("%Y%m%d") for day in _dates(limit)]
+        return {"symbol": requested, "status": "READY", "identity": "same",
+                "rows": [{"trade_date": day} for day in days], "d35c_coverage": {"groups": []},
+                "original_marks": {"identity": "same", "status": "READY",
+                                   "lines": {name: [{"trade_date": day, "y": "5.0"} for day in days]
+                                             for name in ("白线", "黄线")}}}
+
+    monkeypatch.setattr(workbench_native, "native_daily_chart", chart)
+    bound = lambda value: value.get("identity") == "same"
+    workbench_native._verify_price_only_canary(tmp_path, record, bound, DAY.replace("-", ""))
+    record["payload"]["rows"].append({"symbol": symbol})
+    with pytest.raises(workbench_native.DisplayReadbackFailure, match="SCOPE_CONFLICT"):
+        workbench_native._verify_price_only_canary(tmp_path, record, bound, DAY.replace("-", ""))
+    record["payload"]["rows"].clear()
+    record["payload"]["source_refs"][STOCK_DETAIL_ROLE]["members"][symbol] = "c" * 64
+    with pytest.raises(workbench_native.DisplayReadbackFailure, match="SCOPE_CONFLICT"):
+        workbench_native._verify_price_only_canary(tmp_path, record, bound, DAY.replace("-", ""))
+
+
 @pytest.mark.parametrize("defect", ["valid", "old_date", "other_symbol", "other_generation", "staged_ref", "prefix_sha"])
 def test_chart_only_canary_uses_dated_signed_prefix_without_roster_changes(tmp_path, monkeypatch, defect):
     from v4_core.read_models import workbench_native

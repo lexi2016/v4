@@ -436,6 +436,37 @@ class DisplayReadbackFailure(PublicationUnavailable):
     """The staged record failed the projections shared with the default UI routes."""
 
 
+def _verify_price_only_canary(data_root, record, bound, marks_date):
+    payload = record["payload"]
+    refs = payload["source_refs"]
+    chart_only = refs.get(CHART_ONLY_CANARY_ROLE)
+    if chart_only is None:
+        return
+    symbol = chart_only.get("symbol")
+    detail = refs.get(STOCK_DETAIL_ROLE, {}).get("members", {}).get(symbol)
+    has_checkpoint = symbol in payload["history_sha256"]
+    if (symbol in payload["d35c_coverage"]["symbols"]
+            or any(row["symbol"] == symbol for row in payload["rows"] + payload["top200"])
+            or has_checkpoint and (detail is None or detail != chart_only.get("sha256"))):
+        raise DisplayReadbackFailure("WORKBENCH_PRICE_ONLY_CANARY_SCOPE_CONFLICT")
+    for limit in (60, 120):
+        chart = native_daily_chart(data_root, record, symbol, limit)
+        dates = [row["trade_date"] for row in chart["rows"]]
+        if (not bound(chart) or chart["symbol"] != symbol or chart["status"] != "READY"
+                or len(dates) != limit or dates != sorted(set(dates)) or dates[-1] != marks_date
+                or chart["d35c_coverage"]["groups"] != []):
+            raise DisplayReadbackFailure("WORKBENCH_PRICE_ONLY_CANARY_READBACK_INVALID")
+        if has_checkpoint:
+            original = chart.get("original_marks", {})
+            lines = original.get("lines")
+            if (chart.get("chart_only") is True or not bound(original)
+                    or original.get("status") not in {"READY", "PARTIAL_WITH_UNKNOWN"}
+                    or not valid_chart_lines(lines, dates) or not drawable_chart_lines(lines)):
+                raise DisplayReadbackFailure("WORKBENCH_EXACT_DETAIL_CANARY_READBACK_INVALID")
+        elif chart.get("chart_only") is not True or chart.get("chart_source_sha256") != chart_only.get("sha256"):
+            raise DisplayReadbackFailure("WORKBENCH_PRICE_ONLY_CANARY_READBACK_INVALID")
+
+
 def verify_staged_display(data_root, record):
     """Check the candidate's actual page reads while its composite commit is still private."""
     payload = record["payload"]
@@ -472,21 +503,7 @@ def verify_staged_display(data_root, record):
                        or not isfinite(row[field]) for field in ("price", "amount_source"))
                        or row["price"] <= 0 or row["amount_source"] < 0 for symbol, row in snapshot_quotes.items())):
             raise DisplayReadbackFailure("WORKBENCH_MANAGED_DAY_CLOSE_READBACK_INVALID")
-    chart_only = payload["source_refs"].get(CHART_ONLY_CANARY_ROLE)
-    if chart_only is not None:
-        symbol = chart_only.get("symbol")
-        if (symbol in payload["d35c_coverage"]["symbols"]
-                or symbol in payload["history_sha256"]
-                or any(row["symbol"] == symbol for row in payload["rows"] + payload["top200"])):
-            raise DisplayReadbackFailure("WORKBENCH_PRICE_ONLY_CANARY_SCOPE_CONFLICT")
-        for limit in (60, 120):
-            chart = native_daily_chart(data_root, record, symbol, limit)
-            dates = [row["trade_date"] for row in chart["rows"]]
-            if (not bound(chart) or chart["status"] != "READY" or chart.get("chart_only") is not True
-                    or chart.get("chart_source_sha256") != chart_only.get("sha256")
-                    or len(dates) != limit or dates != sorted(set(dates)) or dates[-1] != marks_date
-                    or chart["d35c_coverage"]["groups"] != []):
-                raise DisplayReadbackFailure("WORKBENCH_PRICE_ONLY_CANARY_READBACK_INVALID")
+    _verify_price_only_canary(data_root, record, bound, marks_date)
     canaries = readiness["canary_symbols"]
     expected_canaries = readiness["complete_count"] if managed_snapshot else readiness["required_count"]
     if len(set(canaries)) != len(canaries) or len(canaries) < min(3, expected_canaries):
