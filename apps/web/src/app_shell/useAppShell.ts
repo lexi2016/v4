@@ -721,15 +721,15 @@ async function loadStage(stage = selectedStage.value, preserveRunStatus = false,
   stageLoading.value = true;
   stageError.value = "";
   stageWorkbench.value = null;
-  intradayQuoteFallback.value = null;
+  if (!ownerLiveToday.value) {
+    intradayQuoteFallback.value = null;
+  }
   setStageTimelineSnapshot(stage, { date: requestedDate, loading: true });
   if (ownerLiveToday.value) {
-    void fetch(`/api/v4/workbench/intraday-quote-fallback?date=${encodeURIComponent(requestedDate)}`, {
-      signal: controller.signal,
-    })
+    void fetch(`/api/v4/workbench/intraday-quote-fallback?date=${encodeURIComponent(requestedDate)}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data: IntradayQuoteFallbackSummary | null) => {
-        if (data && version === stageRequestVersion && requestedDate === selectedDate.value && pin === viewPublicationId.value) {
+        if (data && requestedDate === selectedDate.value && ownerLiveToday.value) {
           intradayQuoteFallback.value = data;
         }
       })

@@ -107,6 +107,7 @@ const {
   stageLoading,
   stageError,
   stageRunStatus,
+  intradayQuoteFallback,
   navigationStatus,
   taskStatusActive,
   sopActive,
