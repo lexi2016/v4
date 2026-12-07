@@ -1,0 +1,1446 @@
+{
+  "FIT": 0,
+  "PIT_certified": false,
+  "RESEARCH_ONLY": true,
+  "T1_gate": {
+    "brick_reversal": "prior brick green and >=1 green among D-1..D-3; current red and red height>=2/3 prior green height",
+    "elasticity": "MA((H-L)/REF(C,1),20)>=0.03 and positive valid quote/volume",
+    "prior_pullback": "REF(C,1)<=0.97*REF(HHV(H,10),1) and C/REF(C,20)-1<0.40",
+    "retest": "0.94*YELLOW<=LLV(L,5)<=1.03*YELLOW and C>=0.995*YELLOW",
+    "trend": "WHITE>=YELLOW and YELLOW>=REF(YELLOW,5)",
+    "up": "C>O and C/REF(C,1)-1>=0.015",
+    "veto": "(H-max(O,C))/max(H-L,1e-8)<=0.35 and O/REF(C,1)-1<=0.04 and H>L"
+  },
+  "brick": {
+    "BRICK": "max(VAR6A-4,0)",
+    "SMA": "(X[t]+(N-1)*Y[t-1])/N",
+    "VAR1A": "(HHV(H,4)-C)/max(HHV(H,4)-LLV(L,4),1e-8)*100-90",
+    "VAR2A": "SMA(VAR1A,4,1)+100",
+    "VAR3A": "(C-LLV(L,4))/max(HHV(H,4)-LLV(L,4),1e-8)*100",
+    "VAR4A": "SMA(VAR3A,6,1)",
+    "VAR5A": "SMA(VAR4A,6,1)+100",
+    "VAR6A": "VAR5A-VAR2A",
+    "green": "BRICK[t-1]-BRICK[t]>0",
+    "red": "BRICK[t]-BRICK[t-1]>0"
+  },
+  "brick_formula_source": "STD_TDX_BRICK_4_6",
+  "buy_gate_updated": false,
+  "cash_path": {
+    "delays": "unsettled rank slots remain unavailable until settled; known D+1 blocked tickets leave their allocation in cash",
+    "mechanics": "H equal revolving sleeves with five rank slots each; d mod H sleeve, fixed selected ranks, exits settle before open entry",
+    "missing": "unknown entry is skipped and path flagged; unknown exit ties principal at cost and path flagged; end-censored entries and open trades separate",
+    "sizing": "prior post-settlement sleeve wealth divided by five; cash-limited by free slots",
+    "tracks": [
+      "ALL_WEATHER",
+      "R1_ONLY",
+      "NO_R5"
+    ]
+  },
+  "execution": {
+    "board": "pinned PK10 code mapping and ChiNext 2020-08-24 reform",
+    "fills": "OHLCV-based proxy, not exchange or broker execution evidence",
+    "hit": "positive net / (complete open-to-open fills + verified D+1 blocks)",
+    "return": "adjusted exit open / adjusted entry open - 1 - float(round-trip bps)/10000",
+    "schedule": "signal at D close; entry D+1 open; initial exit D+1+H open; delay through proven down-limit/suspension only",
+    "suspension": "delay/deny only with verified suspension; signed panel has no such historical label; absent/invalid/zero-volume bars are missing",
+    "tickets": "raw one-price at stable-factor previous-close nominal board band rounded half-up to cents; 4.8% screens ambiguous flat bars",
+    "unknown": "absent/invalid quote (DATA_MISSING); ambiguous one-price or an ordinary open at a calculable adverse band (UNKNOWN_TICKET)"
+  },
+  "feature_clock": "TDX per-security preceding observed valid volume/OHLC bars; do not synthesize missing observations",
+  "fees_bp": [
+    0,
+    40,
+    60
+  ],
+  "formula_authority": {
+    "dispatch": "/Users/lexi/Desktop/学习/agents调试/_active_runs/ACT133_TC_V2_1_GOLD_BRICK_YELLOW_20Y_PK_20261207/controller/dispatch.md",
+    "section": "3.2",
+    "section_utf8_sha256": "b78ffd9da5021cbc237247d85f9ea4b2ec7b8aebef44ab2b64778a9d06c27dcf"
+  },
+  "horizons": [
+    2,
+    3,
+    4,
+    5,
+    10
+  ],
+  "industry": "SW_L1_FIELD_ABSENT_DEGRADED",
+  "industry_evidence": {
+    "current_only_snapshot_rejected": {
+      "path": "/Users/lexi/Desktop/学习/agents调试/DOT_TO_LOCAL_QWEN_MIGRATION_V1_20261101/industry_mapping_sw_l1.csv",
+      "producer": {
+        "path": "/Users/lexi/Desktop/学习/agents调试/DOT_TO_LOCAL_QWEN_MIGRATION_V1_20261101/scripts/fetch_sw_industry.py",
+        "sha256": "451e1b5263f78f231e9d5c95395d2153edaa202bae441096e4f34f909ae639cd"
+      },
+      "sha256": "76833bee6cd608d667b978a50d05d1dffd2b0b06473187f4e0f7c537771e833c",
+      "source_requires_historical_lookahead": true
+    },
+    "dispatch_section": "3.3(4)",
+    "historic_interval_archive": "Only README and archive SHA256 at local known package path",
+    "historic_official_sample_rows": 0,
+    "mode": "SW_L1_FIELD_ABSENT_DEGRADED",
+    "same_day_sector_gate_applied": false,
+    "signed_common_pool_has_sw_l1": false,
+    "signed_daily_base_has_sw_l1": false,
+    "warning": "SW L1 per-day cap is unavailable because all supported stage inputs lack a historical industry field; do not claim industry diversification was validated."
+  },
+  "input_pins": {
+    "CHECKPOINT_PRE2006_WARMUP.parquet": {
+      "bytes": 3085114,
+      "sha256": "c251483e0fb6c42ffea5fdff44e75c3f8564de3708ed656d66b2d13dad5e807e"
+    },
+    "PK20Y_PROP_QFQ_BREADTH.csv": {
+      "bytes": 127798,
+      "sha256": "5f27b2bdca6177e16e7e95f7c9ab430327cbb7c12749f1f43d1f2bcd8f183cf2"
+    },
+    "PK20Y_PROP_QFQ_COMMON_POOL_2006_2026.parquet": {
+      "bytes": 10734219,
+      "sha256": "0b90b21cfde5ffb065dd8110a997172f633e779ee83ed7ef82431e9282696c72"
+    },
+    "PK20Y_PROP_QFQ_DAILY_BASE_2006_2026.parquet": {
+      "bytes": 707972333,
+      "sha256": "31320677beb5bf2de8925d57f03318d1f0218a3727680f860f13dc849f0dc868"
+    },
+    "TC20Y_PROP_QFQ_DAILY_ROUTING.csv": {
+      "bytes": null,
+      "sha256": "cf2b0308da5cffbfebec349a7a0ea11090750db2bcd384bfa4898949b9ba6a12"
+    },
+    "TC_ACT129_V15_PROP_QFQ_DAILY_SCORES_2006_2026.parquet": {
+      "bytes": 104047598,
+      "sha256": "09406d83435fae4f625ef77fd7a2d69aaa7e1d94b345f35335c98a0722325af3"
+    },
+    "dispatch.md": {
+      "bytes": 10312,
+      "sha256": "1fb6c325042d39d451cc6beb73c98539b698b36826916b36910a1beaba13395b"
+    }
+  },
+  "main_horizons": [
+    4,
+    5
+  ],
+  "max_seats": 5,
+  "model_tag": "TC_V2_1_GOLD_BRICK_YELLOW",
+  "orders_sent": false,
+  "paired_excess_must_be_positive": true,
+  "paired_significance": {
+    "block_sessions": 40,
+    "confidence_familywise": 0.95,
+    "family_size": 4,
+    "method": "circular block bootstrap of signal calendar with missing pairs retained",
+    "min_pair_days": 80,
+    "note": "Both sides pay identical cost, so paired net excess equals paired gross excess.",
+    "one_sided_lower_quantile": 0.0125,
+    "pairing": "signal date; usable seat EW against usable same-day exact pool EW",
+    "replications": 4999,
+    "seed": 133
+  },
+  "parquet_metadata_note": "pread 8-byte trailer and exactly the declared footer; future dates from group bounds only; disjoint excluded payload chunks",
+  "port_18874_requests": 0,
+  "port_8873_requests": 0,
+  "priority_windows": [
+    "2006-2026",
+    "2022-2026"
+  ],
+  "production_allowed": false,
+  "ranking": {
+    "inputs": [
+      "red_height/max(prior_green_height,1e-6)",
+      "-abs(LLV(L,5)/YELLOW-1)",
+      "V/max(REF(MA(V,5),1),1e-8)"
+    ],
+    "percentile": "average rank / number of finite T1 rows; exact rational score comparison",
+    "rank_in_pool": "1-based T1 rank; null for non-T1",
+    "tie": "ascending ts_code",
+    "unselected": "no substitution/no forced fill",
+    "weights": [
+      0.4,
+      0.3,
+      0.3
+    ]
+  },
+  "stage1": {
+    "FIT": 0,
+    "RESEARCH_ONLY": true,
+    "buy_gate_updated": false,
+    "canary_result": {
+      "candidate_t1": 0,
+      "first_warm_pool_session": null,
+      "max_observations_per_security": 69,
+      "pool_rows_warmup_complete": 0,
+      "rows": 9937,
+      "selected_seats": 0,
+      "sessions": 10,
+      "signal_days": 0,
+      "structural_violations": 0
+    },
+    "canary_sha256": "16944fbd7044a64c740c32cbe0cb66b92b3117d564883ef6e83c5990c978a5c3",
+    "finished_utc": "2026-12-07T01:03:14.196869+00:00",
+    "formula_and_industry_sha256": "8889ceace6b30ec85fd39b5bdbf86c09d2e2a5b4e516ebade4ef597bc35130da",
+    "network_attempts": [],
+    "orders_sent": false,
+    "phase": "stage1",
+    "physical_reads": {
+      "CHECKPOINT_PRE2006_WARMUP.parquet": {
+        "admitted_payload_byte_spans": [
+          [
+            0,
+            1892612
+          ],
+          [
+            2294034,
+            2648640
+          ]
+        ],
+        "allowed_groups": [
+          {
+            "index": 0,
+            "max": "2005-12-30",
+            "min": "2004-03-23",
+            "rows": 69030
+          }
+        ],
+        "decoded_max": "2005-12-30",
+        "decoded_min": "2004-03-23",
+        "decoded_rows": 69030,
+        "denied_groups": 0,
+        "excluded_payload_column_spans": 0,
+        "file_identity": {
+          "after": [
+            16777229,
+            97204476,
+            3085114,
+            1796572911543630246,
+            1796572911543630246
+          ],
+          "before": [
+            16777229,
+            97204476,
+            3085114,
+            1796572911543630246,
+            1796572911543630246
+          ]
+        },
+        "metadata_footer": [
+          3076815,
+          3085114
+        ],
+        "payload_bytes_read": 2247214,
+        "payload_read_blocked_violations": 0,
+        "payload_reads": [
+          [
+            4,
+            7363,
+            1
+          ],
+          [
+            7363,
+            11562,
+            1
+          ],
+          [
+            11562,
+            483181,
+            1
+          ],
+          [
+            483181,
+            954446,
+            1
+          ],
+          [
+            954446,
+            1419683,
+            1
+          ],
+          [
+            1419683,
+            1892612,
+            1
+          ],
+          [
+            2294034,
+            2648640,
+            1
+          ]
+        ],
+        "post_2021_rows_read": 0
+      },
+      "PK20Y_PROP_QFQ_COMMON_POOL_2006_2026.parquet": {
+        "admitted_payload_byte_spans": [
+          [
+            0,
+            4617203
+          ]
+        ],
+        "allowed_groups": [
+          {
+            "index": 0,
+            "max": "2006-12-29",
+            "min": "2006-01-04",
+            "rows": 238843
+          },
+          {
+            "index": 1,
+            "max": "2007-12-28",
+            "min": "2007-01-04",
+            "rows": 271778
+          },
+          {
+            "index": 2,
+            "max": "2008-12-31",
+            "min": "2008-01-02",
+            "rows": 305783
+          },
+          {
+            "index": 3,
+            "max": "2009-12-31",
+            "min": "2009-01-05",
+            "rows": 319414
+          },
+          {
+            "index": 4,
+            "max": "2010-12-31",
+            "min": "2010-01-04",
+            "rows": 366164
+          },
+          {
+            "index": 5,
+            "max": "2011-12-30",
+            "min": "2011-01-04",
+            "rows": 436935
+          },
+          {
+            "index": 6,
+            "max": "2012-12-31",
+            "min": "2012-01-04",
+            "rows": 486352
+          },
+          {
+            "index": 7,
+            "max": "2013-12-31",
+            "min": "2013-01-04",
+            "rows": 488522
+          },
+          {
+            "index": 8,
+            "max": "2014-12-31",
+            "min": "2014-01-02",
+            "rows": 493951
+          },
+          {
+            "index": 9,
+            "max": "2015-12-31",
+            "min": "2015-01-05",
+            "rows": 496741
+          },
+          {
+            "index": 10,
+            "max": "2016-12-30",
+            "min": "2016-01-04",
+            "rows": 559511
+          },
+          {
+            "index": 11,
+            "max": "2017-12-29",
+            "min": "2017-01-03",
+            "rows": 654562
+          },
+          {
+            "index": 12,
+            "max": "2018-12-28",
+            "min": "2018-01-02",
+            "rows": 730129
+          },
+          {
+            "index": 13,
+            "max": "2019-12-31",
+            "min": "2019-01-02",
+            "rows": 785797
+          },
+          {
+            "index": 14,
+            "max": "2020-12-31",
+            "min": "2020-01-02",
+            "rows": 820372
+          },
+          {
+            "index": 15,
+            "max": "2021-12-31",
+            "min": "2021-01-04",
+            "rows": 894367
+          }
+        ],
+        "decoded_max": "2021-12-31",
+        "decoded_min": "2006-01-04",
+        "decoded_rows": 8349221,
+        "denied_groups": 6,
+        "excluded_payload_column_spans": 12,
+        "file_identity": {
+          "after": [
+            16777229,
+            97204475,
+            10734219,
+            1796572924181721860,
+            1796572924182385239
+          ],
+          "before": [
+            16777229,
+            97204475,
+            10734219,
+            1796572924181721860,
+            1796572924182385239
+          ]
+        },
+        "metadata_footer": [
+          10728266,
+          10734219
+        ],
+        "payload_bytes_read": 4617199,
+        "payload_read_blocked_violations": 0,
+        "payload_reads": [
+          [
+            4,
+            2127,
+            1
+          ],
+          [
+            2127,
+            171012,
+            1
+          ],
+          [
+            171012,
+            173285,
+            1
+          ],
+          [
+            173285,
+            361888,
+            1
+          ],
+          [
+            361888,
+            364304,
+            1
+          ],
+          [
+            364304,
+            584803,
+            1
+          ],
+          [
+            584803,
+            587247,
+            1
+          ],
+          [
+            587247,
+            816577,
+            1
+          ],
+          [
+            816577,
+            819168,
+            1
+          ],
+          [
+            819168,
+            1107113,
+            1
+          ],
+          [
+            1107113,
+            1109921,
+            1
+          ],
+          [
+            1109921,
+            1483688,
+            1
+          ],
+          [
+            1483688,
+            1486741,
+            1
+          ],
+          [
+            1486741,
+            1773535,
+            1
+          ],
+          [
+            1773535,
+            1776532,
+            1
+          ],
+          [
+            1776532,
+            1954598,
+            1
+          ],
+          [
+            1954598,
+            1957634,
+            1
+          ],
+          [
+            1957634,
+            2142821,
+            1
+          ],
+          [
+            2142821,
+            2145845,
+            1
+          ],
+          [
+            2145845,
+            2346990,
+            1
+          ],
+          [
+            2346990,
+            2350257,
+            1
+          ],
+          [
+            2350257,
+            2580997,
+            1
+          ],
+          [
+            2580997,
+            2584577,
+            1
+          ],
+          [
+            2584577,
+            2884908,
+            1
+          ],
+          [
+            2884908,
+            2888764,
+            1
+          ],
+          [
+            2888764,
+            3248720,
+            1
+          ],
+          [
+            3248720,
+            3252806,
+            1
+          ],
+          [
+            3252806,
+            3657022,
+            1
+          ],
+          [
+            3657022,
+            3661233,
+            1
+          ],
+          [
+            3661233,
+            4096529,
+            1
+          ],
+          [
+            4096529,
+            4100955,
+            1
+          ],
+          [
+            4100955,
+            4617203,
+            1
+          ]
+        ],
+        "post_2021_rows_read": 0
+      },
+      "PK20Y_PROP_QFQ_DAILY_BASE_2006_2026.parquet": {
+        "admitted_payload_byte_spans": [
+          [
+            0,
+            7356048
+          ],
+          [
+            8843544,
+            10216311
+          ],
+          [
+            12262319,
+            21808498
+          ],
+          [
+            23749169,
+            25304859
+          ],
+          [
+            27573123,
+            38137081
+          ],
+          [
+            40333104,
+            41986864
+          ],
+          [
+            44438614,
+            55153606
+          ],
+          [
+            57350402,
+            59043981
+          ],
+          [
+            61575653,
+            73968842
+          ],
+          [
+            76667764,
+            78575277
+          ],
+          [
+            81421040,
+            96110585
+          ],
+          [
+            99347548,
+            101488561
+          ],
+          [
+            104789582,
+            120658648
+          ],
+          [
+            124035388,
+            126346354
+          ],
+          [
+            129919580,
+            145493419
+          ],
+          [
+            148856887,
+            151189518
+          ],
+          [
+            154705638,
+            170450277
+          ],
+          [
+            173938091,
+            176314127
+          ],
+          [
+            179875325,
+            196385950
+          ],
+          [
+            200092863,
+            202547217
+          ],
+          [
+            206298378,
+            224524923
+          ],
+          [
+            228702367,
+            231351487
+          ],
+          [
+            235538885,
+            256542323
+          ],
+          [
+            261424354,
+            264404403
+          ],
+          [
+            269313036,
+            292228638
+          ],
+          [
+            297551094,
+            300757581
+          ],
+          [
+            306163358,
+            330452652
+          ],
+          [
+            336149562,
+            339623437
+          ],
+          [
+            345431067,
+            371559720
+          ],
+          [
+            378018442,
+            381751474
+          ],
+          [
+            387996054,
+            417836277
+          ],
+          [
+            425363780,
+            429492428
+          ]
+        ],
+        "allowed_groups": [
+          {
+            "index": 0,
+            "max": "2006-12-29",
+            "min": "2006-01-04",
+            "rows": 252135
+          },
+          {
+            "index": 1,
+            "max": "2007-12-28",
+            "min": "2007-01-04",
+            "rows": 287549
+          },
+          {
+            "index": 2,
+            "max": "2008-12-31",
+            "min": "2008-01-02",
+            "rows": 322603
+          },
+          {
+            "index": 3,
+            "max": "2009-12-31",
+            "min": "2009-01-05",
+            "rows": 336932
+          },
+          {
+            "index": 4,
+            "max": "2010-12-31",
+            "min": "2010-01-04",
+            "rows": 389884
+          },
+          {
+            "index": 5,
+            "max": "2011-12-30",
+            "min": "2011-01-04",
+            "rows": 464800
+          },
+          {
+            "index": 6,
+            "max": "2012-12-31",
+            "min": "2012-01-04",
+            "rows": 515535
+          },
+          {
+            "index": 7,
+            "max": "2013-12-31",
+            "min": "2013-01-04",
+            "rows": 514736
+          },
+          {
+            "index": 8,
+            "max": "2014-12-31",
+            "min": "2014-01-02",
+            "rows": 521924
+          },
+          {
+            "index": 9,
+            "max": "2015-12-31",
+            "min": "2015-01-05",
+            "rows": 526312
+          },
+          {
+            "index": 10,
+            "max": "2016-12-30",
+            "min": "2016-01-04",
+            "rows": 593173
+          },
+          {
+            "index": 11,
+            "max": "2017-12-29",
+            "min": "2017-01-03",
+            "rows": 695696
+          },
+          {
+            "index": 12,
+            "max": "2018-12-28",
+            "min": "2018-01-02",
+            "rows": 767657
+          },
+          {
+            "index": 13,
+            "max": "2019-12-31",
+            "min": "2019-01-02",
+            "rows": 831693
+          },
+          {
+            "index": 14,
+            "max": "2020-12-31",
+            "min": "2020-01-02",
+            "rows": 896409
+          },
+          {
+            "index": 15,
+            "max": "2021-12-31",
+            "min": "2021-01-04",
+            "rows": 1012109
+          }
+        ],
+        "decoded_max": "2021-12-31",
+        "decoded_min": "2006-01-04",
+        "decoded_rows": 8929147,
+        "denied_groups": 10,
+        "excluded_payload_column_spans": 150,
+        "file_identity": {
+          "after": [
+            16777229,
+            97204474,
+            707972333,
+            1796572924182094112,
+            1796572924182322988
+          ],
+          "before": [
+            16777229,
+            97204474,
+            707972333,
+            1796572924182094112,
+            1796572924182322988
+          ]
+        },
+        "metadata_footer": [
+          707923644,
+          707972333
+        ],
+        "payload_bytes_read": 311335351,
+        "payload_read_blocked_violations": 0,
+        "payload_reads": [
+          [
+            4,
+            2197,
+            1
+          ],
+          [
+            2197,
+            186942,
+            1
+          ],
+          [
+            186942,
+            1978266,
+            1
+          ],
+          [
+            1978266,
+            3782664,
+            1
+          ],
+          [
+            3782664,
+            5541042,
+            1
+          ],
+          [
+            5541042,
+            7356048,
+            1
+          ],
+          [
+            8843544,
+            10216311,
+            1
+          ],
+          [
+            12262319,
+            12264655,
+            1
+          ],
+          [
+            12264655,
+            12469640,
+            1
+          ],
+          [
+            12469640,
+            14799696,
+            1
+          ],
+          [
+            14799696,
+            17132859,
+            1
+          ],
+          [
+            17132859,
+            19454814,
+            1
+          ],
+          [
+            19454814,
+            21808498,
+            1
+          ],
+          [
+            23749169,
+            25304859,
+            1
+          ],
+          [
+            27573123,
+            27575616,
+            1
+          ],
+          [
+            27575616,
+            27812787,
+            1
+          ],
+          [
+            27812787,
+            30381429,
+            1
+          ],
+          [
+            30381429,
+            32967267,
+            1
+          ],
+          [
+            32967267,
+            35534012,
+            1
+          ],
+          [
+            35534012,
+            38137081,
+            1
+          ],
+          [
+            40333104,
+            41986864,
+            1
+          ],
+          [
+            44438614,
+            44441121,
+            1
+          ],
+          [
+            44441121,
+            44692667,
+            1
+          ],
+          [
+            44692667,
+            47308501,
+            1
+          ],
+          [
+            47308501,
+            49924819,
+            1
+          ],
+          [
+            49924819,
+            52522220,
+            1
+          ],
+          [
+            52522220,
+            55153606,
+            1
+          ],
+          [
+            57350402,
+            59043981,
+            1
+          ],
+          [
+            61575653,
+            61578317,
+            1
+          ],
+          [
+            61578317,
+            61887592,
+            1
+          ],
+          [
+            61887592,
+            64908382,
+            1
+          ],
+          [
+            64908382,
+            67929185,
+            1
+          ],
+          [
+            67929185,
+            70928988,
+            1
+          ],
+          [
+            70928988,
+            73968842,
+            1
+          ],
+          [
+            76667764,
+            78575277,
+            1
+          ],
+          [
+            81421040,
+            81423990,
+            1
+          ],
+          [
+            81423990,
+            81782068,
+            1
+          ],
+          [
+            81782068,
+            85366277,
+            1
+          ],
+          [
+            85366277,
+            88956660,
+            1
+          ],
+          [
+            88956660,
+            92518728,
+            1
+          ],
+          [
+            92518728,
+            96110585,
+            1
+          ],
+          [
+            99347548,
+            101488561,
+            1
+          ],
+          [
+            104789582,
+            104792713,
+            1
+          ],
+          [
+            104792713,
+            104998304,
+            1
+          ],
+          [
+            104998304,
+            108916807,
+            1
+          ],
+          [
+            108916807,
+            112837770,
+            1
+          ],
+          [
+            112837770,
+            116732403,
+            1
+          ],
+          [
+            116732403,
+            120658648,
+            1
+          ],
+          [
+            124035388,
+            126346354,
+            1
+          ],
+          [
+            129919580,
+            129922649,
+            1
+          ],
+          [
+            129922649,
+            130117847,
+            1
+          ],
+          [
+            130117847,
+            133970844,
+            1
+          ],
+          [
+            133970844,
+            137820434,
+            1
+          ],
+          [
+            137820434,
+            141629498,
+            1
+          ],
+          [
+            141629498,
+            145493419,
+            1
+          ],
+          [
+            148856887,
+            151189518,
+            1
+          ],
+          [
+            154705638,
+            154708811,
+            1
+          ],
+          [
+            154708811,
+            154913442,
+            1
+          ],
+          [
+            154913442,
+            158803118,
+            1
+          ],
+          [
+            158803118,
+            162697672,
+            1
+          ],
+          [
+            162697672,
+            166547485,
+            1
+          ],
+          [
+            166547485,
+            170450277,
+            1
+          ],
+          [
+            173938091,
+            176314127,
+            1
+          ],
+          [
+            179875325,
+            179878488,
+            1
+          ],
+          [
+            179878488,
+            180104680,
+            1
+          ],
+          [
+            180104680,
+            184170517,
+            1
+          ],
+          [
+            184170517,
+            188242296,
+            1
+          ],
+          [
+            188242296,
+            192303459,
+            1
+          ],
+          [
+            192303459,
+            196385950,
+            1
+          ],
+          [
+            200092863,
+            202547217,
+            1
+          ],
+          [
+            206298378,
+            206301786,
+            1
+          ],
+          [
+            206301786,
+            206559720,
+            1
+          ],
+          [
+            206559720,
+            211047698,
+            1
+          ],
+          [
+            211047698,
+            215536295,
+            1
+          ],
+          [
+            215536295,
+            220013181,
+            1
+          ],
+          [
+            220013181,
+            224524923,
+            1
+          ],
+          [
+            228702367,
+            231351487,
+            1
+          ],
+          [
+            235538885,
+            235542603,
+            1
+          ],
+          [
+            235542603,
+            235877891,
+            1
+          ],
+          [
+            235877891,
+            241057514,
+            1
+          ],
+          [
+            241057514,
+            246226234,
+            1
+          ],
+          [
+            246226234,
+            251369431,
+            1
+          ],
+          [
+            251369431,
+            256542323,
+            1
+          ],
+          [
+            261424354,
+            264404403,
+            1
+          ],
+          [
+            269313036,
+            269317031,
+            1
+          ],
+          [
+            269317031,
+            269716269,
+            1
+          ],
+          [
+            269716269,
+            275350196,
+            1
+          ],
+          [
+            275350196,
+            280979842,
+            1
+          ],
+          [
+            280979842,
+            286589407,
+            1
+          ],
+          [
+            286589407,
+            292228638,
+            1
+          ],
+          [
+            297551094,
+            300757581,
+            1
+          ],
+          [
+            306163358,
+            306167586,
+            1
+          ],
+          [
+            306167586,
+            306617753,
+            1
+          ],
+          [
+            306617753,
+            312587552,
+            1
+          ],
+          [
+            312587552,
+            318552343,
+            1
+          ],
+          [
+            318552343,
+            324481905,
+            1
+          ],
+          [
+            324481905,
+            330452652,
+            1
+          ],
+          [
+            336149562,
+            339623437,
+            1
+          ],
+          [
+            345431067,
+            345435490,
+            1
+          ],
+          [
+            345435490,
+            345957206,
+            1
+          ],
+          [
+            345957206,
+            352361426,
+            1
+          ],
+          [
+            352361426,
+            358765047,
+            1
+          ],
+          [
+            358765047,
+            365143642,
+            1
+          ],
+          [
+            365143642,
+            371559720,
+            1
+          ],
+          [
+            378018442,
+            381751474,
+            1
+          ],
+          [
+            387996054,
+            388000900,
+            1
+          ],
+          [
+            388000900,
+            389158196,
+            1
+          ],
+          [
+            389158196,
+            396335260,
+            1
+          ],
+          [
+            396335260,
+            403512823,
+            1
+          ],
+          [
+            403512823,
+            410649571,
+            1
+          ],
+          [
+            410649571,
+            417836277,
+            1
+          ],
+          [
+            425363780,
+            429492428,
+            1
+          ]
+        ],
+        "post_2021_rows_read": 0
+      }
+    },
+    "pid": 52700,
+    "port_18874_requests": 0,
+    "port_8873_requests": 0,
+    "post_2021_rows_read": 0,
+    "production_allowed": false,
+    "result": {
+      "candidate_t1": 85944,
+      "first_warm_pool_session": "2006-03-30",
+      "max_observations_per_security": 3941,
+      "pool_rows_warmup_complete": 8037496,
+      "rows": 8349221,
+      "selected_seats": 15682,
+      "sessions": 3890,
+      "signal_days": 3547,
+      "structural_violations": 0
+    },
+    "sandbox_profile_sha256": "095181d61e2ee238d1b585c78a4633ee46fc863cc54fdb3f6718472e3c76cb45",
+    "sha256_source": {
+      "act133.py": "196c58a862c23de5f3923e91b5bb5a1b908ef00ded284f41694d66dc292aa4cd",
+      "execution.py": "2315ecf72c4ddbfdbb07a477eacb6d938b269ed239217b4bc37a003291a8afc8",
+      "metrics.py": "f229027e75b99982b6a6a2934956b150813a0af6579a2b5bf7e4ad32674ba246",
+      "ohlcv_proxy.py": "a6b56f3a7d8db37327f7dcecc54625c1ae64d54fe60a9e80952c7aca68cacdf7",
+      "prior_bounded.py": "a8f2f1928b1ebd395b01b2112e78a14f7a56c981ad9825e0fbc4c878ab86b8a0",
+      "referee.py": "3ea76401114fcc17bcdd6652c369451ba609cfe55108d8da069d7908f3de073e",
+      "run_isolated.sh": "0d89e3d80ccff01f5c06f490d6507d36409ac0dab650a8fdd965c08ae75e7fc7",
+      "signals.py": "96198fdb12b75d9c05916a1aecb649b9fc49febe1374d30c89b0343ef634b63b"
+    },
+    "stage0_sha256": "8910af49f9b38f177fcb442625ad8282084cabe0b765e648aac976a414143dd5",
+    "started_utc": "2026-12-07T01:03:04.126558+00:00",
+    "status": "PASS",
+    "tests": {
+      "brick_scalar_cases": 227,
+      "causal_prefix_cases": 4,
+      "delay_and_missing_slots_tested": true,
+      "five_slot_cases": 2,
+      "oracle_label_cases": 50,
+      "positive_t1_with_tie_cases": 6,
+      "raw_classification_cases": 10,
+      "sparse_gate_cases": 4,
+      "zero_overflow": true
+    },
+    "untouched_holdout_attestation": false,
+    "wall_seconds": 10.070245082490146
+  },
+  "strict_min_net_40bp": 15,
+  "strict_min_net_60bp": 0,
+  "sweep_count": 0,
+  "universe": "signed common pool, retrospective latest-name/ST qualification, no historical PIT claim",
+  "untouched_holdout_attestation": false,
+  "warmup": {
+    "brick_sma_init": "first finite x after complete HHV/LLV4",
+    "min_observed_bars": 114,
+    "warmup_pin": "c251483e0fb6c42ffea5fdff44e75c3f8564de3708ed656d66b2d13dad5e807e",
+    "white_init": "first close"
+  },
+  "white": "EMA(EMA(C,10),10)",
+  "white_yellow_authority": {
+    "path": "/Users/lexi/Desktop/学习/Z哥方法论/llm_wiki/sources/ten_charts/formula/ACTIVE_MA_USER_20261021.txt",
+    "sha256": "924ab78f0adb0ee0705e41d7824282f40ec275a97da532ffee5b61e29d2925e6"
+  },
+  "yellow": "(MA(C,14)+MA(C,28)+MA(C,57)+MA(C,114))/4"
+}

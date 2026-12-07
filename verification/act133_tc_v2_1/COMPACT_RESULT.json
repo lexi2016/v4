@@ -1,0 +1,78 @@
+{
+  "FIT": 0,
+  "RESEARCH_ONLY": true,
+  "base_commit": "505b61a616f0973b26ab3f3947ed356231436731",
+  "curve_paths_with_data_gaps": 45,
+  "curve_rows": 228690,
+  "curve_total_paths": 45,
+  "dictionary_sha256": "ba9eb0cceaa0985e70a6eb71d1fa1e4d1f1e39d1da2e692cbd640e9607cd4770",
+  "economic_gates": [
+    {
+      "economic_pass": false,
+      "horizon": 4,
+      "lower_bp": -88.16657021458906,
+      "net40_bp": -78.1825067632915,
+      "net60_bp": -98.1825067632915,
+      "paired_excess_bp": -72.70772706563389,
+      "window": "2006-2026"
+    },
+    {
+      "economic_pass": false,
+      "horizon": 5,
+      "lower_bp": -112.04455772901784,
+      "net40_bp": -88.61952675741102,
+      "net60_bp": -108.61952675741102,
+      "paired_excess_bp": -93.36791209060203,
+      "window": "2006-2026"
+    },
+    {
+      "economic_pass": false,
+      "horizon": 4,
+      "lower_bp": -129.4818376280531,
+      "net40_bp": -120.15806564727038,
+      "net60_bp": -140.15806564727038,
+      "paired_excess_bp": -94.28116215614774,
+      "window": "2022-2026"
+    },
+    {
+      "economic_pass": false,
+      "horizon": 5,
+      "lower_bp": -152.9898670250445,
+      "net40_bp": -131.0673447745754,
+      "net60_bp": -151.0673447745754,
+      "paired_excess_bp": -110.31396958637752,
+      "window": "2022-2026"
+    }
+  ],
+  "economic_verdict": "FAIL_ECONOMIC_GATE_NO_PROMOTION",
+  "independent_output_audit": "Exact scores and baseline against common pool, frozen source and gates verified in read-only reviewer handoff. Detailed independent review remains with the local research package.",
+  "orders_sent": false,
+  "port_18874_requests": 0,
+  "port_8873_requests": 0,
+  "source_sha256": {
+    "act133.py": "196c58a862c23de5f3923e91b5bb5a1b908ef00ded284f41694d66dc292aa4cd",
+    "execution.py": "2315ecf72c4ddbfdbb07a477eacb6d938b269ed239217b4bc37a003291a8afc8",
+    "metrics.py": "f229027e75b99982b6a6a2934956b150813a0af6579a2b5bf7e4ad32674ba246",
+    "ohlcv_proxy.py": "a6b56f3a7d8db37327f7dcecc54625c1ae64d54fe60a9e80952c7aca68cacdf7",
+    "prior_bounded.py": "a8f2f1928b1ebd395b01b2112e78a14f7a56c981ad9825e0fbc4c878ab86b8a0",
+    "referee.py": "3ea76401114fcc17bcdd6652c369451ba609cfe55108d8da069d7908f3de073e",
+    "run_isolated.sh": "0d89e3d80ccff01f5c06f490d6507d36409ac0dab650a8fdd965c08ae75e7fc7",
+    "signals.py": "96198fdb12b75d9c05916a1aecb649b9fc49febe1374d30c89b0343ef634b63b"
+  },
+  "stage1_post_2021_rows_read": 0,
+  "stage2_dimensions": {
+    "candidate_t1": 129292,
+    "first_warm_pool_session": "2006-03-30",
+    "max_observations_per_security": 5133,
+    "pool_rows_warmup_complete": 13014297,
+    "rows": 13385077,
+    "selected_seats": 21439,
+    "sessions": 5082,
+    "signal_days": 4733,
+    "structural_violations": 0
+  },
+  "stage2_invocations": 1,
+  "status": "COMPLETE_RESEARCH_ONLY",
+  "summary_rows": 5040,
+  "task": "ACT-133"
+}
