@@ -1,6 +1,8 @@
 from base64 import b64encode
 from datetime import datetime
 from hashlib import sha256
+import json
+import shutil
 
 import pytest
 from fastapi.testclient import TestClient
@@ -143,6 +145,7 @@ def test_exact_live_home_derives_roles_from_pinned_calendar(monkeypatch, tmp_pat
                                "production_switch": "NO_GO", "roles_by_date": {TARGET: ["pool/d1"]}})
     for name, body in [(scope._LIVE_API_PIN, config), (scope.NATIVE_CAPTURE_ROLES_PIN, legacy_roles),
                        (scope._CALENDAR_PIN, native_calendar.raw),
+                       (scope.RESEARCH_DAY_BACKFILL_MEMBER, b"sealed-operator"),
                        *((name, b"fixture") for name in scope._LIVE_OWNER_FILES)]:
         path = runtime / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -188,6 +191,82 @@ def test_exact_live_home_derives_roles_from_pinned_calendar(monkeypatch, tmp_pat
         scope.require_capture_home(home, "2026-12-05", roles=regular)
     Clock.current = datetime.fromisoformat("2026-12-07T17:20:00+08:00")
     assert scope.require_capture_home(home, next_session, roles=regular) == home
+
+    archive_pin = "e" * 64
+    archive_role = frozenset({scope.RESEARCH_DAY_BACKFILL_ROLE})
+    with pytest.raises(ValueError, match="CAPTURE_LIVE_ROLE_SCOPE_UNAUTHORIZED"):
+        scope.require_capture_home(home, next_session, roles=archive_role, research_day_archive_sha256=archive_pin)
+
+    policy_path = runtime / scope.NATIVE_CAPTURE_ROLES_PIN
+    policy = {
+        "schema": scope.NATIVE_CAPTURE_ROLES_SCHEMA, "home": str(home), "production_switch": "NO_GO",
+        "roles_by_date": {TARGET: ["pool/d1"], next_session: [scope.RESEARCH_DAY_BACKFILL_ROLE]},
+        "research_day_archive_sha256_by_date": {next_session: archive_pin},
+    }
+    policy_path.write_bytes(json_bytes(policy))
+
+    refreshed = json.loads(manifest)
+    refreshed["files"][scope.NATIVE_CAPTURE_ROLES_PIN] = sha256(policy_path.read_bytes()).hexdigest()
+    sealed = json_bytes(refreshed)
+    (runtime / "release_manifest.json").write_bytes(sealed)
+    monkeypatch.setenv("V4_RELEASE_MANIFEST_SHA256", sha256(sealed).hexdigest())
+
+    assert scope.require_capture_home(home, next_session, roles=archive_role,
+                                      research_day_archive_sha256=archive_pin) == home
+    assert scope.RESEARCH_DAY_BACKFILL_ROLE not in scope._calendar_roles(native_calendar, next_session, Clock.current)
+    for day, roles, pin in (
+        (next_session, archive_role, None),
+        (next_session, archive_role, HASH),
+        (next_session, archive_role | {"research/0900"}, archive_pin),
+        (next_session, frozenset(), archive_pin),
+        (today, archive_role, archive_pin),
+    ):
+        with pytest.raises(ValueError, match="CAPTURE_LIVE_ROLE_SCOPE_UNAUTHORIZED"):
+            scope.require_capture_home(home, day, roles=roles, research_day_archive_sha256=pin)
+    Clock.current = datetime.fromisoformat("2026-12-08T10:00:00+08:00")
+    assert scope.require_capture_home(home, next_session, roles=archive_role,
+                                      research_day_archive_sha256=archive_pin) == home
+    with pytest.raises(ValueError, match="CAPTURE_LIVE_ROLE_SCOPE_UNAUTHORIZED"):
+        scope.require_capture_home(home, next_session, roles=regular)
+    sibling = tmp_path / "one-shot" / "runtime_source"
+    shutil.copytree(runtime, sibling)
+    owner_policy = json_bytes({
+        "schema": scope.RESEARCH_DAY_BACKFILL_OWNER_SCHEMA,
+        "home": str(home), "release_sha256": sha256(sealed).hexdigest(),
+        "live_api_sha256": refreshed["files"][scope._LIVE_API_PIN],
+        "marker_sha256": sha256(marker.read_bytes()).hexdigest(),
+    })
+    (sibling / scope.RESEARCH_DAY_BACKFILL_OWNER_PIN).write_bytes(owner_policy)
+    sibling_release = json.loads(sealed)
+    sibling_release["research_day_backfill_owner"] = scope.RESEARCH_DAY_BACKFILL_OWNER_PIN
+    sibling_release["files"][scope.RESEARCH_DAY_BACKFILL_OWNER_PIN] = sha256(owner_policy).hexdigest()
+    sibling_seal = json_bytes(sibling_release)
+    (sibling / "release_manifest.json").write_bytes(sibling_seal)
+    with monkeypatch.context() as one_shot:
+        one_shot.setattr(scope, "__file__", str(sibling / "v4_core/runner/native_capture_scope.py"))
+        one_shot.setenv("V4_RELEASE_MANIFEST_SHA256", sha256(sibling_seal).hexdigest())
+        assert scope.require_capture_home(home, next_session, roles=archive_role,
+                                          research_day_archive_sha256=archive_pin) == home
+        with pytest.raises(ValueError, match="CAPTURE_LIVE_ROLE_SCOPE_UNAUTHORIZED"):
+            scope.require_capture_home(home, next_session, roles=regular)
+        with pytest.raises(ValueError, match="CAPTURE_LIVE_API_BINDING_INVALID"):
+            scope.require_capture_home(tmp_path / "other-candidate" / "home", next_session, roles=archive_role,
+                                       research_day_archive_sha256=archive_pin)
+        marker_original = marker.read_bytes()
+        marker.write_bytes(marker_original + b" ")
+        with pytest.raises(ValueError, match="CAPTURE_RESEARCH_DAY_OWNER_MARKER_MISMATCH"):
+            scope.require_capture_home(home, next_session, roles=archive_role, research_day_archive_sha256=archive_pin)
+        marker.write_bytes(marker_original)
+        live_api = runtime / scope._LIVE_API_PIN
+        live_api.write_bytes(config + b" ")
+        with pytest.raises(ValueError, match="CAPTURE_LIVE_FILE_DIGEST_MISMATCH"):
+            scope.require_capture_home(home, next_session, roles=archive_role, research_day_archive_sha256=archive_pin)
+        live_api.write_bytes(config)
+
+    (runtime / scope.RESEARCH_DAY_BACKFILL_MEMBER).write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="CAPTURE_LIVE_FILE_DIGEST_MISMATCH"):
+        scope.require_capture_home(home, next_session, roles=archive_role, research_day_archive_sha256=archive_pin)
+    Clock.current = datetime.fromisoformat("2026-12-07T17:20:00+08:00")
 
     (runtime / scope._CALENDAR_PIN).write_bytes(b"tampered")
     with pytest.raises(ValueError, match="CAPTURE_LIVE_FILE_DIGEST_MISMATCH"):
