@@ -78,12 +78,20 @@ describe("V4.5 dedicated read surfaces", () => {
     expect(fetchMock.mock.calls.length).toBe(1);
   });
 
-  it("keeps A/HK reviews separate and gives unbound maturity its own status", async () => {
+  it.each([
+    ["READY", "已就绪"],
+    ["READY_EMPTY", "已核验，无条目"],
+    ["PARTIAL_STAGE_EVIDENCE", "阶段证据不全"],
+    ["PARTIAL_REVIEW", "复盘资料不全"],
+  ])("shows Chinese review status for %s and keeps the maturity gaps", async (status, label) => {
     setUrl("/v45/review/?date=20261207");
     const fetchMock = vi.fn(async (url: string) => {
       if (url === "/api/v4/review?date=20261207") return readReply({
         trade_date: "20261207",
-        market_reviews: { A: { status: "PARTIAL_REVIEW", headline: "A 股已保存复盘" }, HK: { status: "CANNOT_CONFIRM" } },
+        market_reviews: {
+          A: { status, headline: "A 股已保存复盘" },
+          HK: { status: "CANNOT_CONFIRM", model_selection_review: { close_top20: [{ code: "00700" }] } },
+        },
       });
       throw new Error(url);
     });
@@ -92,8 +100,16 @@ describe("V4.5 dedicated read surfaces", () => {
     expect(await screen.findByText("A 股已保存复盘")).toBeTruthy();
     const a = screen.getByRole("heading", { name: "A 股收盘验证" }).parentElement!;
     const hk = screen.getByRole("heading", { name: "港股通收盘验证" }).parentElement!;
-    expect(within(a).getByText("PARTIAL_REVIEW")).toBeTruthy();
-    expect(within(hk).getByText("CANNOT_CONFIRM")).toBeTruthy();
-    expect(within(hk).getByText("D+5 成熟度").nextElementSibling?.textContent).toContain("CANNOT_CONFIRM");
+    expect(within(a).getByText(label).getAttribute("title")).toBe(status);
+    expect(within(a).queryByText(status)).toBeNull();
+    expect(within(hk).getByText("证据不足，未确认").getAttribute("title")).toBe("CANNOT_CONFIRM");
+    expect(within(hk).getByText("已绑定 Top20 原件 1 条。")).toBeTruthy();
+    for (const market of [a, hk]) {
+      for (const term of ["D+2 成熟度", "D+5 成熟度"]) {
+        const maturity = within(market).getByText(term).nextElementSibling;
+        expect(maturity?.textContent).toBe("证据不足，未确认 · 原件未绑定");
+        expect(maturity?.getAttribute("title")).toBe("CANNOT_CONFIRM");
+      }
+    }
   });
 });

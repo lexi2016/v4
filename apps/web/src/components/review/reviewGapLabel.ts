@@ -1,6 +1,10 @@
 const GAP_LABELS: Readonly<Record<string, string>> = {
   CANNOT_CONFIRM: "证据不足，未确认",
   NOT_MATERIALIZED: "尚未生成",
+  READY: "已就绪",
+  READY_EMPTY: "已核验，无条目",
+  PARTIAL_STAGE_EVIDENCE: "阶段证据不全",
+  PARTIAL_REVIEW: "复盘资料不全",
   SOURCE_GAP: "缺少可核验来源",
   EXACT_REVIEW_SOURCE_UNAVAILABLE: "所选日期没有可核验的复盘来源",
   DAILY_RESEARCH_REVIEW_NOT_AVAILABLE: "所选日期的研究复盘尚不可读",

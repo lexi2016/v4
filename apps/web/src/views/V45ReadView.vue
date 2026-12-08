@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { reviewGapLabel } from "../components/review/reviewGapLabel";
 
 type Surface = "selection" | "stock" | "review";
 type Identity = { source_date: string; observation_date: string; revision: string; generation: string; input_sha256: string };
@@ -41,6 +42,8 @@ const review = ref<Review | null>(null);
 const loading = ref(false);
 const error = ref("");
 const evidenceGap = "CANNOT_CONFIRM · 原件未绑定";
+const unconfirmedReview = "CANNOT_CONFIRM";
+const reviewEvidenceGap = `${reviewGapLabel(unconfirmedReview)} · 原件未绑定`;
 let inFlight: AbortController | undefined;
 
 const groupsWithCounts = new Set(["READY", "READY_EMPTY"]);
@@ -207,12 +210,12 @@ onBeforeUnmount(() => inFlight?.abort());
     <template v-else>
       <section v-for="{ label, item } in marketCards" :key="label">
         <h2>{{ label }}收盘验证</h2>
-        <p>{{ item?.status ?? evidenceGap }}</p>
+        <p :title="item?.status || unconfirmedReview">{{ item?.status ? reviewGapLabel(item.status) : reviewEvidenceGap }}</p>
         <p v-if="item?.headline">{{ item.headline }}</p>
         <p v-if="item?.model_selection_review?.close_top20?.length">已绑定 Top20 原件 {{ item.model_selection_review.close_top20.length }} 条。</p>
         <dl>
-          <dt>D+2 成熟度</dt><dd>{{ evidenceGap }}</dd>
-          <dt>D+5 成熟度</dt><dd>{{ evidenceGap }}</dd>
+          <dt>D+2 成熟度</dt><dd :title="unconfirmedReview">{{ reviewEvidenceGap }}</dd>
+          <dt>D+5 成熟度</dt><dd :title="unconfirmedReview">{{ reviewEvidenceGap }}</dd>
         </dl>
       </section>
     </template>
