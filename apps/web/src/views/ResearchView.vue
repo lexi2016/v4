@@ -140,6 +140,7 @@ const {
   stockMainline,
   stockTimeline,
   feedCards,
+  feedEmptyMessage,
   sourceColumns,
   timelineRows,
   cannotItems,
@@ -334,6 +335,7 @@ watch([pin, position25Symbol], clearPosition25, { flush: "sync" });
         <ResearchFeedPane
           :feed-cards="[]"
           :feed-filter="feedFilter"
+          :empty-message="feedFilter === 'finance' ? feedEmptyMessage : undefined"
           :archive-date="actualResearchDate"
           :on-filter="(f: string) => (feedFilter = f)"
           :columns="[]"
@@ -366,6 +368,7 @@ watch([pin, position25Symbol], clearPosition25, { flush: "sync" });
           <ResearchFeedPane
             :feed-cards="feedCards"
             :feed-filter="feedFilter"
+            :empty-message="feedFilter === 'finance' ? feedEmptyMessage : undefined"
             :archive-date="actualResearchDate"
             :on-filter="(f: string) => (feedFilter = f)"
             :columns="sourceColumns"

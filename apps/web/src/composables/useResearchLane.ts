@@ -34,6 +34,7 @@ export interface ResearchStatusPresentation {
   zsxqTopicCount: ResearchCountPresentation;
   ocr: string;
   externalFinanceCount: ResearchCountPresentation;
+  externalFinanceRawCount: ResearchCountPresentation;
   aiNewsCount: ResearchCountPresentation;
   wechatArticleCount: number;
   machineCardCount: ResearchAuxCountPresentation;
@@ -76,6 +77,23 @@ function aiReadyEmptyMessage(ai: Record<string, unknown>): string {
     return `AI 新闻 0 条；当前无可展示文章。仅公开页面发现，内容完整性无法确认（${AI_DISCOVERY_ONLY_REASON}）。`;
   }
   return "AI 新闻 0 条；当前无可展示文章（READY_EMPTY）。";
+}
+
+function financeEmptyMessage(finance: Record<string, unknown>): string {
+  const count = assessedCount(finance.item_count);
+  const raw = assessedCount(finance.raw_item_count);
+  const captured = typeof raw === "number" && raw > 0 ? `原始抓取 ${raw} 条` : "";
+  if (typeof count !== "number") {
+    return ["外部财经来源待核，可展示条数未知", captured].filter(Boolean).join("；") + "。";
+  }
+  if (count > 0) return `外部财经已核验 ${count} 条，当前概览未生成。`;
+
+  const reasons = [
+    hasReasonCode(finance.cannot_confirm, "EXTERNAL_FINANCE_ITEM_STALE") ? "部分条目超过时效" : "",
+    hasReasonCode(finance.cannot_confirm, "EXTERNAL_FINANCE_ORIGINAL_URL_UNRESOLVED")
+      || hasReasonCode(finance.cannot_confirm, "ORIGINAL_URL_INCOMPLETE") ? "部分条目未确认原文链接" : "",
+  ];
+  return ["外部财经可展示 0 条", captured, ...reasons].filter(Boolean).join("；") + "。";
 }
 
 function assessedCount(value: unknown): ResearchCountPresentation {
@@ -135,7 +153,8 @@ export function researchStatusPresentation(
     newItemCount: assessedCount(quality.new_item_count),
     zsxqTopicCount: assessedCount(zsxq.topic_count ?? zsxq.zsxq_topic_count_0800_0900),
     ocr: ocrStatusText(ocr),
-    externalFinanceCount: assessedCount(finance.raw_item_count),
+    externalFinanceCount: assessedCount(finance.item_count),
+    externalFinanceRawCount: assessedCount(finance.raw_item_count),
     aiNewsCount: assessedCount(ai.item_count),
     wechatArticleCount: counts.wechatArticleCount,
     machineCardCount: counts.machineCardCount,
@@ -373,6 +392,9 @@ export function useResearchState(
     if (feedCards.value.length === 0 && feedFilter.value === "ai") {
       return aiReadyEmptyMessage(ai.value) || "当前情报日无 feed 条目。";
     }
+    if (feedCards.value.length === 0 && feedFilter.value === "finance") {
+      return financeEmptyMessage(finance.value);
+    }
     if (feedCards.value.length === 0 && feedFilter.value === "key" && payload.value && keyMessagesNotMaterialized(payload.value)) {
       return `重点消息未生成（${KEY_MESSAGES_NOT_MATERIALIZED_REASON}）。`;
     }
@@ -383,7 +405,7 @@ export function useResearchState(
     const aiItems = Array.isArray(ai.value.items) ? ai.value.items as Array<Record<string, unknown>> : [];
     const columns: Array<{ name: string; rows: Array<Record<string, unknown>>; emptyMessage?: string }> = [
       { name: "知识星球", rows: (Array.isArray(zsxq.value.items) ? zsxq.value.items as Array<Record<string, unknown>> : []).slice(0, 8) },
-      { name: "外部财经", rows: (Array.isArray(finance.value.overview) ? finance.value.overview as Array<Record<string, unknown>> : []).slice(0, 8) },
+      { name: "外部财经", rows: (Array.isArray(finance.value.overview) ? finance.value.overview as Array<Record<string, unknown>> : []).slice(0, 8), emptyMessage: financeEmptyMessage(finance.value) },
       { name: "AI新闻", rows: aiItems.slice(0, 8), emptyMessage: aiReadyEmptyMessage(ai.value) },
     ];
     const morningArticles = (morning.value.articles ?? []) as Array<Record<string, unknown>>;

@@ -371,6 +371,50 @@ describe("ResearchView (research lane)", () => {
     expect(links.some((href) => href.includes("user:pass@"))).toBe(false);
   });
 
+  it("reports verified finance zero separately from the raw capture and exposes the admission reason", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => response({
+      ...lane("20261208"),
+      external_finance: {
+        status: "CANNOT_CONFIRM",
+        item_count: 0,
+        raw_item_count: 70,
+        overview: [],
+        details: [],
+        cannot_confirm: ["EXTERNAL_FINANCE_ITEM_STALE", "EXTERNAL_FINANCE_ORIGINAL_URL_UNRESOLVED"],
+      },
+    })));
+
+    const { container } = render(ResearchView, { props: { archiveDate: "20261208" } });
+    await screen.findByText("情报阅读");
+    const status = within(screen.getByLabelText("研报状态条"));
+    const finance = status.getByText("外部财经").parentElement;
+    expect(finance?.querySelector("strong")?.textContent).toBe("0");
+    expect(finance?.textContent).toContain("原始抓取 70 条");
+    await fireEvent.click(screen.getByRole("button", { name: "财经" }));
+
+    const feed = container.querySelector(".hourly-feed-list");
+    expect(feed?.textContent).toContain("外部财经可展示 0 条");
+    expect(feed?.textContent).toContain("原始抓取 70 条");
+    expect(feed?.textContent).toContain("超过时效");
+    expect(feed?.textContent).toContain("未确认原文链接");
+  });
+
+  it("keeps finance count unknown when no verified count was published", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => response({
+      ...lane("20261208"),
+      external_finance: { status: "CANNOT_CONFIRM", overview: [] },
+    })));
+
+    const { container } = render(ResearchView, { props: { archiveDate: "20261208" } });
+    await screen.findByText("情报阅读");
+    const status = within(screen.getByLabelText("研报状态条"));
+    const finance = status.getByText("外部财经").parentElement;
+    expect(finance?.querySelector("strong")?.textContent).toBe("未评估");
+    await fireEvent.click(screen.getByRole("button", { name: "财经" }));
+    expect(container.querySelector(".hourly-feed-list")?.textContent).toContain("外部财经来源待核，可展示条数未知");
+    expect(container.querySelector(".hourly-feed-list")?.textContent).not.toContain("0 条");
+  });
+
   it("keeps the frozen 25-stock lookup separate from the current 191-row research lane", async () => {
     const rows = Array.from({ length: 191 }, (_, index) => ({
       stock_code: `OTHER-${index + 1}`,
