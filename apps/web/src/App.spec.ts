@@ -855,7 +855,7 @@ describe("V4 legacy-compatible stage workbench", () => {
       status: "PARTIAL_WITH_ROWS",
       display_status: "PARTIAL_WITH_ROWS",
     };
-    postOpenStage.unified_rows = [{
+    const scoredRow = {
       market: "A",
       code: "A.002353",
       name: "杰瑞股份",
@@ -872,11 +872,23 @@ describe("V4 legacy-compatible stage workbench", () => {
       trade_date: "20260730",
       stage_id: "STAGE_0930_0935",
       trade_status: "WATCH_ONLY",
-    }];
-    postOpenStage.selected_a_rows = 1;
+    };
+    postOpenStage.unified_rows = [
+      scoredRow,
+      { ...scoredRow, code: "A.000001", name: "已核无匹配", rank: 2,
+        news_quality_score: null, news_evidence_status: "VERIFIED_NO_MATCH",
+        news_missing_reason: "截至该阶段的新闻正文未匹配到该股票" },
+      { ...scoredRow, code: "A.000002", name: "来源待核样本", rank: 3,
+        news_quality_score: null, news_evidence_status: "CANNOT_CONFIRM",
+        news_missing_reason: "STAGE_NEWS_SOURCE_OR_NAME_UNVERIFIED" },
+      { ...scoredRow, code: "A.000004", name: "补关联样本", rank: 4,
+        news_quality_score: null, news_evidence_status: "VERIFIED_READ_ONLY_SUPPLEMENT",
+        news_link: { score: 42, article_count: 1 } },
+    ];
+    postOpenStage.selected_a_rows = 4;
     postOpenStage.selected_hk_rows = 0;
-    postOpenStage.selected_total_rows = 1;
-    postOpenStage.markets.A.candidate_count = 1;
+    postOpenStage.selected_total_rows = 4;
+    postOpenStage.markets.A.candidate_count = 4;
     postOpenStage.markets.HK.candidate_count = 0;
     const poolWithProvenance = {
       data_status: "PARTIAL_WITH_ROWS",
@@ -905,9 +917,13 @@ describe("V4 legacy-compatible stage workbench", () => {
 
     await screen.findByText("杰瑞股份");
     const aRegion = await screen.findByRole("region", { name: "A股候选" });
-    expect(within(aRegion).getByText("新闻分")).toBeTruthy();
-    expect(within(aRegion).getByText("研报分")).toBeTruthy();
-    expect(within(aRegion).getByText("84")).toBeTruthy();
+    const scoredCard = screen.getByText("杰瑞股份").closest("article")!;
+    expect(within(scoredCard).getByText("新闻分").nextElementSibling?.textContent).toBe("0");
+    expect(within(scoredCard).getByText("研报分").nextElementSibling?.textContent).toBe("84");
+    expect(within(aRegion).getByText("未匹配相关新闻")).toBeTruthy();
+    expect(within(aRegion).getByText("新闻证据待核")).toBeTruthy();
+    expect(within(aRegion).getByText("42 · 补关联（1篇）")).toBeTruthy();
+    expect(aRegion.textContent).not.toContain("STAGE_NEWS_SOURCE_OR_NAME_UNVERIFIED");
     const baimaoRegion = screen.getByRole("region", { name: "白毛卡点研究池" });
     expect(within(baimaoRegion).getByText("20260729")).toBeTruthy();
     expect(container.textContent).not.toContain("缺证");

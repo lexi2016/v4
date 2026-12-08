@@ -146,6 +146,17 @@ export function rowScore(row: StageRow) {
 export function qualityScore(value?: number) {
   return typeof value === "number" ? Number(value.toFixed(3)) : "该时段未提供";
 }
+export function newsScoreLabel(row: StageRow) {
+  if (typeof row.news_quality_score === "number" && Number.isFinite(row.news_quality_score)) {
+    return qualityScore(row.news_quality_score);
+  }
+  if (row.news_link) {
+    return `${qualityScore(row.news_link.score)} · 补关联（${row.news_link.article_count}篇）`;
+  }
+  if (row.news_evidence_status === "VERIFIED_NO_MATCH") return "未匹配相关新闻";
+  const reason = row.news_missing_reason?.trim();
+  return reason && !/^[A-Z0-9_]+$/.test(reason) ? reason : "新闻证据待核";
+}
 export function stageCountText(value?: number | null) {
   return typeof value === "number" && Number.isFinite(value) ? String(value) : "—";
 }

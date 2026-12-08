@@ -10,6 +10,7 @@ import ResearchView from "./views/ResearchView.vue";
 import GlobalIndustryMap from "./components/research/GlobalIndustryMap.vue";
 import WechatMentionPool from "./components/research/WechatMentionPool.vue";
 import { useAppShell } from "./app_shell/useAppShell";
+import { newsScoreLabel } from "./app_shell/formatters";
 import type { MarketSummary, StageRow } from "./app_shell/types";
 
 type OperatingExecutionFact = {
@@ -590,7 +591,7 @@ const aEmptyStateDetails = computed(() => {
               <dl>
                 <div><dt>涨幅</dt><dd>{{ formatPercent(aShareChangePct(row)) }}</dd></div>
                 <div><dt>阶段分</dt><dd>{{ rowScore(row) }}</dd></div>
-                <div><dt>新闻分</dt><dd>{{ typeof row.news_quality_score === 'number' ? qualityScore(row.news_quality_score) : row.news_link ? `${qualityScore(row.news_link.score)} · 补关联（${row.news_link.article_count}篇）` : row.news_missing_reason || '新闻评分来源未确认' }}</dd></div>
+                <div><dt>新闻分</dt><dd>{{ newsScoreLabel(row) }}</dd></div>
                 <div><dt>研报分</dt><dd>{{ typeof row.research_quality_score === 'number' ? qualityScore(row.research_quality_score) : row.research_link ? `${qualityScore(row.research_link.score)} · 盘前研报补充（${row.research_link.slot}）` : row.research_missing_reason || '该时段未提供可核验的研报质量分' }}</dd></div>
                 <div><dt>支撑位</dt><dd>{{ evidenceValue(rowSupport(row)) }}</dd></div>
                 <div><dt>压力位</dt><dd>{{ evidenceValue(rowPressure(row)) }}</dd></div>
@@ -614,7 +615,7 @@ const aEmptyStateDetails = computed(() => {
             <dl>
               <div><dt>涨幅</dt><dd>{{ formatPercent(aShareChangePct(row)) }}</dd></div>
               <div><dt>阶段分</dt><dd>{{ rowScore(row) }}</dd></div>
-              <div><dt>新闻分</dt><dd>{{ typeof row.news_quality_score === 'number' ? qualityScore(row.news_quality_score) : row.news_link ? `${qualityScore(row.news_link.score)} · 补关联（${row.news_link.article_count}篇）` : row.news_missing_reason || '新闻评分来源未确认' }}</dd></div>
+              <div><dt>新闻分</dt><dd>{{ newsScoreLabel(row) }}</dd></div>
               <div><dt>研报分</dt><dd>{{ typeof row.research_quality_score === 'number' ? qualityScore(row.research_quality_score) : row.research_link ? `${qualityScore(row.research_link.score)} · 盘前研报补充（${row.research_link.slot}）` : row.research_missing_reason || '该时段未提供可核验的研报质量分' }}</dd></div>
               <div><dt>支撑位</dt><dd>{{ evidenceValue(rowSupport(row)) }}</dd></div>
               <div><dt>压力位</dt><dd>{{ evidenceValue(rowPressure(row)) }}</dd></div>

@@ -58,7 +58,7 @@ export type StageRow = {
   status?: string; source_mode?: string; stage_id?: string; trade_date?: string;
   trade_status?: string; candidate_lanes?: string[];
   latest_research_slot?: string; news_quality_score?: number; research_quality_score?: number;
-  news_research_reason?: string; source_health?: string;
+  news_research_reason?: string; news_evidence_status?: string; source_health?: string;
   news_missing_reason?: string; research_missing_reason?: string;
   news_link?: { score: number; article_count: number; mode: string; cutoff?: string;
     articles?: { source_title?: string; source_url?: string; published_at?: string; logic_excerpt?: string }[] };
