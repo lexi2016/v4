@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 from .v5_xiaoniu_d1 import SAFETY, SEALED_END, SEALED_START, XIAONIU_GROUP, topic_time
@@ -323,7 +324,279 @@ def _commit_event(db_path, raw, window_raw, analysis_raw, rows, queue_sha, revis
         return receipt
 
 
+A11_FOLDER = "1MnbcnmryNtVie6vt_mjWJwWaBUs34qcH"
+A11_SCHEMA = "v5.d1_incremental_queue_manifest.v1"
+A11_DIRECT = "STANDARD_CODE_MENTION_REVIEW"
+A11_CONTEXT = "ISSUER_NAME_CONTEXT_REVIEW_ONLY"
+A11_ISOLATED = "ISOLATED_NO_AUTO_ENQUEUE"
+A11_ROUTES = {A11_DIRECT, A11_CONTEXT, A11_ISOLATED}
+
+
+def a11_clock(row, time_key, id_key):
+    stamp = allowed_time(row[time_key])
+    require(allowed_time(row["published_at_bjt"]) == stamp, "A11 timezones disagree")
+    return topic_key({"create_time": stamp.isoformat(), "topic_id": row[id_key]})
+
+
+def canonical_a11(manifest):
+    return (json.dumps({k: v for k, v in manifest.items() if k != "sha256"}, ensure_ascii=False,
+                       sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+
+
+def verify_a11(raw, pin, drive):
+    """Verify an operator/connector-bound A11 artifact, independently of owner-signature mode."""
+    require(isinstance(raw, bytes) and 0 < len(raw) <= 9_000_000, "invalid A11 file size")
+    require(drive["id"] == pin["file_id"] and drive["parents"] == [A11_FOLDER]
+            and drive["sha256"] == pin["file_sha256"] == digest(raw)
+            and int(drive["size"]) == len(raw), "A11 folder, ID, size, or whole-file SHA mismatch")
+    manifest = decode(raw)
+    require(manifest["schema"] == A11_SCHEMA and flags_ok(manifest)
+            and manifest["selection_eligible"] is False, "unsupported A11 contract")
+    require(manifest["batch_id"] == pin["batch_id"]
+            and manifest["watermark_start"] == pin["watermark_start"]
+            and manifest["watermark_end"] == pin["watermark_end"]
+            and digest(canonical_a11(manifest)) == manifest["sha256"] == pin["manifest_sha256"],
+            "A11 batch, watermark, or canonical SHA mismatch")
+    start, end = manifest["watermark_start"], manifest["watermark_end"]
+    first = a11_clock(start, "published_at_utc", "topic_id")
+    last = a11_clock(end, "published_at_utc", "topic_id")
+    batch_ends = f"-D1-{start['topic_id']}-{end['topic_id']}"
+    require(start["group_id"] == end["group_id"] == XIAONIU_GROUP
+            and manifest["window"] == "(start,end]" and first < last
+            and re.fullmatch(r"V5-[0-9]+" + re.escape(batch_ends), manifest["batch_id"]),
+            "A11 window or group mismatch")
+    posts = {}
+    for row in manifest["posts"]:
+        key = a11_clock(row, "published_at_utc", "post_id")
+        ident = row["post_id"]
+        require(row["group_id"] == XIAONIU_GROUP and ident not in posts and first < key <= last,
+                "duplicate or out-of-window A11 post")
+        posts[ident] = key
+    require(len(posts) == manifest["post_count"] and max(posts.values(), default=first) == last
+            and sum(manifest["source_batch_counts"].values()) == len(posts),
+            "A11 row count or last watermark mismatch")
+    symbol_routes = {}
+    ids, missing, counts = set(), set(), Counter()
+    for row in manifest["stock_mentions"]:
+        ident, mentions = row["post_id"], row["mentions"]
+        require(ident in posts and ident not in ids, "A11 mentions lost their post binding")
+        ids.add(ident)
+        symbols = set()
+        for mention in mentions:
+            symbol, route = mention["symbol"], mention["route"]
+            require(CODE.fullmatch(symbol) and route in A11_ROUTES, "invalid A11 symbol or route")
+            symbols.add(symbol)
+            counts[route] += 1
+            route_posts = symbol_routes.setdefault(symbol, {}).setdefault(route, set())
+            route_posts.add(ident)
+        require(len(row["symbols"]) == len(symbols) and set(row["symbols"]) == symbols,
+                "A11 per-post symbol projection mismatch")
+        if row["status"] == "SOURCE_POST_NOT_RETRIEVED":
+            require(not mentions, "missing A11 body cannot carry mentions")
+            missing.add(ident)
+    require(ids == posts.keys() and counts == manifest["stock_mention_route_counts"]
+            and len(symbol_routes) == manifest["unique_stock_count"]
+            and len(posts) == manifest["mapping_coverage"]["native_post_identities_verified"]
+            and missing == set(manifest["mapping_coverage"]["source_post_missing_ids"]),
+            "A11 projected coverage mismatch")
+    return manifest, symbol_routes
+
+
+def a11_outbox(manifest, routes, queue_rows, directory):
+    """Preserve all existing cards, and restrict initial eligibility to direct evidence."""
+    sidecar_hard = {x["symbol"] for x in manifest.get("priority_review", [])
+                    if x["event_type"] == "HARD_RISK" and x["status"] == "VERIFIED_ISSUER_PDF"}
+    groups = {name: [] for name in ("new_direct", "review_direct", "context_only", "isolated",
+                                    "blocked_identity", "already_queued")}
+    for code, evidence in sorted(routes.items()):
+        previous = queue_rows.get(code)
+        name = directory.get(code)
+        item = {"symbol": code, "name": name, "topic_ids": sorted(set().union(*evidence.values()))}
+        if A11_ISOLATED in evidence or code in sidecar_hard or (
+            previous and previous["card_state"] != "DONE" and
+            (previous["risk"]["hard"] or previous["card_state"] == "FAILED_TIMEOUT")
+        ):
+            group = "isolated"
+        elif A11_DIRECT not in evidence:
+            group = "context_only"
+        elif not isinstance(name, str) or len(name.strip()) < 2:
+            group = "blocked_identity"
+        elif previous:
+            group = "review_direct" if previous["card_state"] == "DONE" else "already_queued"
+        else:
+            group = "new_direct"
+        groups[group].append(item)
+    return groups
+
+
+def a11_canary_transaction(raw, pin, drive, stop_raw, queue_raw, shards, directory):
+    manifest, routes = verify_a11(raw, pin, drive)
+    original_sha = digest(queue_raw)
+    queue, rows = check_queue(stop_raw, queue_raw, original_sha, shards)
+    outbox = a11_outbox(manifest, routes, rows, directory)
+    prior_intake = queue.get("a11_intake")
+    identity = manifest["batch_id"], digest(raw)
+    if prior_intake and prior_intake["batch_id"] == identity[0]:
+        require(prior_intake["file_sha256"] == identity[1], "A11 batch replay with changed content")
+        return queue_raw, {"status": "REPLAY_NO_NEW", "new_entries": 0,
+                           "queue_sha256": original_sha, "outbox": outbox}
+    require(queue["revision"] == 265 and original_sha == BASE_SHA, "canary must start at exact STOP predecessor")
+    canary = outbox["new_direct"][:5]
+    require(len(canary) == 5, "five eligible A11 direct names are required")
+    queue = preview_queue(queue, {"enqueue": canary})
+    queue["last_commit"] = {"task": "V5-137-A11", "mode": "CONTROLLED_A11_CANARY",
+                            "source_file_id": pin["file_id"], "source_payload_sha256": identity[1],
+                            "affected_symbols": [x["symbol"] for x in canary]}
+    queue["a11_intake"] = {"batch_id": identity[0], "file_sha256": identity[1],
+                           "manifest_sha256": manifest["sha256"], "canary_symbols": [x["symbol"] for x in canary],
+                           "watermark_end": manifest["watermark_end"], "phase": "CANARY_ONLY"}
+    candidate = encode(queue)
+    receipt = SAFETY | {"status": "STAGED_NOT_PUBLISHED", "queue_revision": queue["revision"],
+                        "queue_sha256": digest(candidate), "previous_queue_sha256": original_sha,
+                        "new_entries": len(canary), "canary": queue["a11_intake"]["canary_symbols"],
+                        "outbox": outbox}
+    return candidate, receipt
+
+
+def a11_release_transaction(raw, pin, drive, stop_raw, queue_raw, shards, directory, context_proof):
+    manifest, routes = verify_a11(raw, pin, drive)
+    previous_sha = digest(queue_raw)
+    queue, rows = check_queue(stop_raw, queue_raw, previous_sha, shards)
+    intake = queue.get("a11_intake")
+    require(intake and intake["batch_id"] == manifest["batch_id"] and intake["file_sha256"] == digest(raw),
+            "full release requires this exact A11 canary")
+    if intake["phase"] == "FULL_RELEASED":
+        return queue_raw, {"status": "REPLAY_NO_NEW", "new_entries": 0, "queue_sha256": previous_sha}
+    require(intake["phase"] == "CANARY_ONLY" and len(set(intake["canary_symbols"])) == 5,
+            "invalid A11 canary phase")
+    canary = set(intake["canary_symbols"])
+    active_cards = {row["stock"]: row for data in shards.values() for row in map(decode, data.splitlines())
+                    if row["stock"] in canary}
+    require(set(active_cards) == canary and all(
+        any(item.get("source_card_id") == f"264:{code}" and item.get("source_file_id")
+            and HEX.fullmatch(item.get("source_payload_sha256", ""))
+            for item in card["imported_sources"]) for code, card in active_cards.items()
+    ), "all five original V5-117 canary card IDs must be present")
+    outbox = a11_outbox(manifest, routes, rows, directory)
+    context = {x["symbol"] for x in outbox["context_only"] if x["symbol"] not in rows}
+    approved, blocked = context_proof["approved"], context_proof["blocked"]
+    approved_keys = {x["symbol"] for x in approved}
+    blocked_keys = {x["symbol"] for x in blocked}
+    source_context = {code for code, evidence in routes.items() if A11_DIRECT not in evidence
+                      and A11_ISOLATED not in evidence and code not in rows}
+    require(flags_ok(context_proof) and len(approved_keys) == len(approved) and len(blocked_keys) == len(blocked)
+            and not approved_keys & blocked_keys and approved_keys <= context
+            and approved_keys | blocked_keys == source_context
+            and context_proof["local_original_sha256"] == "413409485cef91e4f688d6b11fcfc7229cda0e8162473de4a84f46066f75ebf0"
+            and len(approved) + len(blocked) == context_proof["input_count"],
+            "missing or ineligible A11 contextual-route disposition")
+    for x in approved:
+        require(x["name"] == directory[x["symbol"]] and
+                x["identity_basis"] == "EXACT_DELIMITED_UNIQUE_DISPLAY_NAME_AND_NATIVE_TIME"
+                and set(x["topic_ids"]) <= routes[x["symbol"]][A11_CONTEXT] and x["topic_ids"],
+                "A11 context proof differs from manifest or directory")
+    direct = outbox["new_direct"]
+    reviews = [x for x in outbox["review_direct"] if x["symbol"] not in canary]
+    ordinary = direct + approved
+    queue = preview_queue(queue, {"enqueue": ordinary})
+    queue["previous_queue_sha256"] = previous_sha
+    queue["last_commit"] = {"task": "V5-137-A11", "mode": "AFTER_VERIFIED_CANARY",
+                            "source_file_id": pin["file_id"], "source_payload_sha256": digest(raw),
+                            "affected_symbols": [x["symbol"] for x in ordinary]}
+    queue["a11_intake"] = intake | {"phase": "FULL_RELEASED", "direct_new": [x["symbol"] for x in direct],
+                                    "context_approved": sorted(approved_keys), "context_blocked": sorted(blocked_keys)}
+    queue["a11_isolated_symbols"] = sorted(set(queue.get("a11_isolated_symbols", ()))
+                                            | {x["symbol"] for x in outbox["isolated"]})
+    queue["a11_review_work"] = queue.get("a11_review_work", []) + [
+        {"batch_id": manifest["batch_id"], "symbol": x["symbol"], "topic_ids": x["topic_ids"],
+         "state": "REVIEW_PENDING", "original_card": rows[x["symbol"]]["card_shard_ref"]} for x in reviews]
+    data = encode(queue)
+    return data, SAFETY | {"status": "STAGED_NOT_PUBLISHED", "queue_revision": queue["revision"],
+                           "queue_sha256": digest(data), "previous_queue_sha256": previous_sha,
+                           "new_entries": len(ordinary), "direct_new": [x["symbol"] for x in direct],
+                           "review_direct": [x["symbol"] for x in reviews],
+                           "context_approved_n": len(approved), "context_blocked_n": len(blocked),
+                           "isolated_n": len(queue["a11_isolated_symbols"])}
+
+
+def a11_pending_work(rows, pending, isolated):
+    return [x for x in pending if x["state"] == "REVIEW_PENDING" and x["symbol"] not in isolated
+            and rows[x["symbol"]]["card_state"] == "DONE"]
+
+
+def a11_followon_transaction(raw, pin, drive, stop_raw, queue_raw, shards, directory):
+    """Stage the next contiguous A11 input against the actual frozen portfolio of research cards."""
+    manifest, routes = verify_a11(raw, pin, drive)
+    previous_sha = digest(queue_raw)
+    queue, rows = check_queue(stop_raw, queue_raw, previous_sha, shards)
+    initial = queue["a11_intake"]
+    require(initial["phase"] == "FULL_RELEASED", "initial A11 must be released before polling")
+    batches = queue.get("a11_followon_batches", [])
+    old = {x["batch_id"]: x for x in batches}
+    require(len(old) == len(batches), "corrupt A11 batch ledger")
+    if manifest["batch_id"] in old or manifest["batch_id"] == initial["batch_id"]:
+        matching = old.get(manifest["batch_id"], initial)
+        require(matching["file_sha256"] == digest(raw), "A11 batch identity conflict")
+        return queue_raw, {"status": "REPLAY_NO_NEW", "new_entries": 0, "queue_sha256": previous_sha}
+    preceding = batches[-1] if batches else initial
+    require(manifest["watermark_start"] == preceding["watermark_end"], "A11 watermark is not next and contiguous")
+    outbox = a11_outbox(manifest, routes, rows, directory)
+    blocked = set(queue.get("a11_isolated_symbols", []))
+    incoming_isolated = {x["symbol"] for x in outbox["isolated"]}
+    blocked |= incoming_isolated
+    new = [x for x in outbox["new_direct"] if x["symbol"] not in blocked]
+    reviews = [x for x in outbox["review_direct"] if x["symbol"] not in blocked]
+    batch = {"batch_id": manifest["batch_id"], "file_sha256": digest(raw), "file_id": pin["file_id"],
+             "manifest_sha256": manifest["sha256"], "watermark_end": manifest["watermark_end"],
+             "post_count": manifest["post_count"], "new": [x["symbol"] for x in new],
+             "review": [x["symbol"] for x in reviews],
+             "context_held": [x["symbol"] for x in outbox["context_only"]],
+             "isolated": sorted(incoming_isolated)}
+    queue = preview_queue(queue, {"enqueue": new})
+    queue["previous_queue_sha256"] = previous_sha
+    queue["last_commit"] = {"task": "V5-A11-AUTOMATIC", "mode": "CONTROLLED_A11_FOLLOWON",
+                            "source_file_id": pin["file_id"], "source_payload_sha256": digest(raw),
+                            "affected_symbols": [x["symbol"] for x in new]}
+    queue["a11_isolated_symbols"] = sorted(blocked)
+    queue["a11_followon_batches"] = batches + [batch]
+    pending = queue.get("a11_review_work", [])
+    pending_symbols = {x["symbol"] for x in a11_pending_work(rows, pending, blocked)}
+    queue["a11_review_work"] = pending + [
+        {"batch_id": batch["batch_id"], "symbol": x["symbol"], "topic_ids": x["topic_ids"],
+         "state": "REVIEW_PENDING", "original_card": rows[x["symbol"]]["card_shard_ref"]}
+        for x in reviews if x["symbol"] not in pending_symbols]
+    data = encode(queue)
+    return data, SAFETY | {"status": "STAGED_NOT_PUBLISHED", "queue_revision": queue["revision"],
+                           "queue_sha256": digest(data), "previous_queue_sha256": previous_sha,
+                           "new_entries": len(new), "new_review_entries": len(queue["a11_review_work"]) - len(pending),
+                           "batch": batch}
+
+
+def a11_main(argv, *, full=False, followon=False):
+    parser = argparse.ArgumentParser(description="Stage an A11 checksum-bound pilot.")
+    for name in ("manifest", "pin", "drive-proof", "queue", "stop", "directory", "output"):
+        parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--shard", type=Path, action="append", required=True)
+    parser.add_argument("--context-proof", type=Path, required=full)
+    a = parser.parse_args(argv)
+    directory = decode(a.directory.read_bytes())
+    inputs = (a.manifest.read_bytes(), decode(a.pin.read_bytes()), decode(a.drive_proof.read_bytes()),
+              a.stop.read_bytes(), a.queue.read_bytes(), {p.name: p.read_bytes() for p in a.shard}, directory)
+    if full:
+        candidate, proof = a11_release_transaction(*inputs, decode(a.context_proof.read_bytes()))
+    elif followon:
+        candidate, proof = a11_followon_transaction(*inputs)
+    else:
+        candidate, proof = a11_canary_transaction(*inputs)
+    if proof["status"] == "STAGED_NOT_PUBLISHED":
+        with a.output.open("xb") as f:
+            f.write(candidate)
+    print(encode(proof).decode(), end="")
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in {"a11-canary", "a11-release", "a11-followon"}:
+        return a11_main(sys.argv[2:], full=sys.argv[1] == "a11-release", followon=sys.argv[1] == "a11-followon")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("preview", "commit"))
     for name in ("window", "analysis", "queue", "stop"):
