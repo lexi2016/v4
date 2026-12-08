@@ -39,7 +39,7 @@ def _sha(raw: bytes) -> str:
     return sha256(raw).hexdigest()
 
 
-def _seed_partial_owner_and_staged(tmp_path: Path) -> tuple[Path, Path]:
+def _seed_partial_owner_and_staged(tmp_path: Path, *, extra_pdf: bool = False) -> tuple[Path, Path]:
     owner_root = tmp_path / "owner_data"
     iso_root = tmp_path / "iso_data"
     day = "20261207"
@@ -72,6 +72,9 @@ def _seed_partial_owner_and_staged(tmp_path: Path) -> tuple[Path, Path]:
             }
         ],
     }
+    if extra_pdf:
+        files = recent_doc["topics_brief"][0]["files"]
+        files.append({**files[0], "file_id": "99887767", "name": "other.pdf"})
     fetch_doc = {
         "success": True,
         "count": 1,
@@ -354,3 +357,24 @@ def test_stage_fallback_execution_and_readback(tmp_path: Path) -> None:
     assert fb["rows"][0]["owner_selection_status"] == "WATCH_ONLY"
     assert fb["rows"][0]["orders_sent"] is False
     assert fb["rows"][0]["futu_history_calls"] == 0
+
+
+def test_scoped_partial_pdf_admission_reads_back_only_registered_documents(tmp_path):
+    owner, isolated = _seed_partial_owner_and_staged(tmp_path, extra_pdf=True)
+
+    result = enqueue_staged_partial_pdfs(isolated, owner, "20261207", owner_slot="0900", file_id="99887766")
+    assert result["total_unique_enqueued_documents"] == 1
+    assert result["slots"][0]["pdf_reference_count"] == 2
+    assert result["by_slot"] == {"0900": 1}
+    assert read_pdf_partial_enqueue_summary(isolated, "20261207")["queue_accounting"]["pending"] == 1
+
+    again = enqueue_staged_partial_pdfs(isolated, owner, "20261207", owner_slot="0900", file_id="99887766")
+    assert again["by_slot"] == {"0900": 1}
+    with pytest.raises(ValueError, match="PDF_ENQUEUE_OWNER_SLOT_NOT_UNIQUE"):
+        enqueue_staged_partial_pdfs(isolated, owner, "20261207", owner_slot="0830", file_id="99887767")
+
+    second = enqueue_staged_partial_pdfs(isolated, owner, "20261207", owner_slot="0900", file_id="99887767")
+    assert second["by_slot"] == {"0900": 2}
+    accounting = read_pdf_partial_enqueue_summary(isolated, "20261207")["queue_accounting"]
+    assert (accounting["status"], accounting["pending"], accounting["accounted"]) == ("READY", 2, 2)
+    assert not (owner / "external_sources" / "zsxq_hourly" / "zsxq_pdf_ingestion_index.json").exists()

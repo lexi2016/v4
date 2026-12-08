@@ -129,23 +129,32 @@ def enqueue_staged_partial_pdfs(
     day: str,
     *,
     now: Any = None,
+    owner_slot: str | None = None,
+    file_id: str | None = None,
 ) -> dict[str, Any]:
-    """Enqueue PDF document keys from verified staged PARTIAL research manifests into isolated_data_root."""
+    """Enqueue verified staged PARTIAL research material, optionally for one file."""
     repo_root = Path(__file__).resolve().parents[3]
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
     from infrastructure import zsxq_pdf_ingestion as zpi
+    from infrastructure.owned_io import SafeRoot
 
     iso_day = _normalize_iso_day(day)
     compact_day = iso_day.replace("-", "")
     manifests = discover_staged_partial_research_manifests(isolated_data_root, iso_day)
     if not manifests:
         raise ValueError(f"NO_STAGED_PARTIAL_RESEARCH_MANIFESTS:{iso_day}")
+    if (owner_slot is None) != (file_id is None):
+        raise ValueError("PDF_ENQUEUE_SCOPE_REQUIRES_SLOT_AND_FILE_ID")
+    selected_manifests = manifests
+    if owner_slot is not None:
+        selected_manifests = [item for item in manifests if item["owner_slot"] == owner_slot]
+        if len(selected_manifests) != 1:
+            raise ValueError("PDF_ENQUEUE_OWNER_SLOT_NOT_UNIQUE")
 
     slot_results: list[dict[str, Any]] = []
-    by_slot: dict[str, dict[str, Any]] = {}
     clock_fn = now if now is not None else (lambda: datetime.now(ZONE))
-    for item in manifests:
+    for item in selected_manifests:
         batch = zpi.process_pdf_batch(
             data_root=Path(owner_data_root),
             queue_data_root=Path(isolated_data_root),
@@ -154,6 +163,7 @@ def enqueue_staged_partial_pdfs(
             source_run_id=item["source_run_id"],
             staged_manifest_path=item["manifest_path"],
             enqueue_only=True,
+            file_id=file_id,
             now=clock_fn,
         )
         slot_record = {
@@ -164,43 +174,57 @@ def enqueue_staged_partial_pdfs(
             "status": batch["status"],
             "source_coverage": batch["source_coverage"],
             "pdf_reference_count": batch["pdf_reference_count"],
-            "enqueued_document_keys": batch["pdf_reference_count"],
             "processing_run_id": batch["processing_run_id"],
             "receipt_path": batch["receipt_path"],
             "cannot_confirm": batch.get("cannot_confirm", []),
         }
         slot_results.append(slot_record)
-        by_slot[item["owner_slot"]] = slot_record
 
-    index_path = Path(isolated_data_root) / "external_sources" / "zsxq_hourly" / "zsxq_pdf_ingestion_index.json"
+    with SafeRoot(isolated_data_root).kernel_lock(f"external_sources/zsxq_hourly/.pdf-enqueue-{iso_day}.lock"):
+        return _write_enqueue_summary(isolated_data_root, iso_day, manifests, slot_results, recorded_at=clock_fn())
+
+
+def _write_enqueue_summary(isolated_data_root, iso_day, manifests, slot_results, *, recorded_at):
+    root = Path(isolated_data_root).resolve()
+    index_path = root / "external_sources" / "zsxq_hourly" / "zsxq_pdf_ingestion_index.json"
     index_raw = index_path.read_bytes()
     index_doc = json.loads(index_raw.decode("utf-8"))
-    docs = index_doc.get("documents", {})
-    day_docs = {
-        k: v
-        for k, v in docs.items()
-        if isinstance(v, dict)
-        and isinstance(v.get("source"), dict)
-        and v["source"].get("trade_date") == compact_day
+    compact_day = iso_day.replace("-", "")
+    prior = read_pdf_partial_enqueue_summary(root, iso_day) or {}
+    valid = {(item["source_run_id"], item["owner_slot"], item["manifest_sha256"]) for item in manifests}
+    slots = {
+        rec["source_run_id"]: rec
+        for rec in prior.get("slots", [])
+        if prior.get("queue_data_root") == str(root) and prior.get("trade_date") == iso_day
+        and isinstance(rec, dict)
+        and (rec.get("source_run_id"), rec.get("owner_slot"), rec.get("staged_manifest_sha256")) in valid
     }
-    pending_docs = sum(1 for v in day_docs.values() if v.get("engine_binding_pending") is True)
+    slots.update({rec["source_run_id"]: rec for rec in slot_results})
+    day_docs = [row for row in index_doc.get("documents", {}).values()
+                if isinstance(row, dict) and isinstance(row.get("source"), dict)
+                and row["source"].get("trade_date") == compact_day and row["source"].get("source_run_id") in slots]
+    counts = Counter(row["source"]["source_run_id"] for row in day_docs)
+    by_slot: Counter[str] = Counter()
+    for source_run_id, rec in slots.items():
+        rec["enqueued_document_keys"] = counts[source_run_id]
+        by_slot[rec["owner_slot"]] += counts[source_run_id]
     receipt = {
         "schema_version": RECEIPT_SCHEMA,
         "trade_date": iso_day,
         "compact_date": compact_day,
-        "recorded_at": datetime.now(ZONE).isoformat(),
+        "recorded_at": recorded_at.isoformat(),
         "status": "PARTIAL_ENQUEUED" if day_docs else "EMPTY",
         "owner_data_root_mutated": False,
-        "queue_data_root": str(Path(isolated_data_root).resolve()),
-        "queue_index_path": str(index_path.resolve()),
+        "queue_data_root": str(root),
+        "queue_index_path": str(index_path),
         "queue_index_sha256": _sha256_bytes(index_raw),
         "total_unique_enqueued_documents": len(day_docs),
-        "engine_binding_pending_count": pending_docs,
-        "slots": slot_results,
-        "by_slot": {slot: rec["enqueued_document_keys"] for slot, rec in by_slot.items()},
+        "engine_binding_pending_count": sum(row.get("engine_binding_pending") is True for row in day_docs),
+        "slots": list(slots.values()),
+        "by_slot": dict(by_slot),
         **SAFE,
     }
-    out_path = receipt_path_for_day(isolated_data_root, iso_day)
+    out_path = receipt_path_for_day(root, iso_day)
     _atomic_write_json(out_path, receipt)
     return receipt
 
@@ -289,8 +313,11 @@ def main() -> None:
     parser.add_argument("--isolated-data-root", type=Path, required=True)
     parser.add_argument("--owner-data-root", type=Path, required=True)
     parser.add_argument("--date", required=True)
+    parser.add_argument("--owner-slot")
+    parser.add_argument("--file-id")
     args = parser.parse_args()
-    result = enqueue_staged_partial_pdfs(args.isolated_data_root, args.owner_data_root, args.date)
+    result = enqueue_staged_partial_pdfs(args.isolated_data_root, args.owner_data_root, args.date,
+                                        owner_slot=args.owner_slot, file_id=args.file_id)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 

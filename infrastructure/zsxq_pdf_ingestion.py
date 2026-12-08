@@ -1869,7 +1869,7 @@ def process_pdf_batch(
         raise ZsxqPdfError("PDF_DOCUMENT_KEY_INVALID")
     if file_id is not None and document_key is not None:
         raise ZsxqPdfError("PDF_DOCUMENT_SELECTOR_CONFLICT")
-    if enqueue_only and (file_id is not None or document_key is not None):
+    if enqueue_only and document_key is not None:
         raise ZsxqPdfError("PDF_ENQUEUE_SELECTOR_CONFLICT")
     if (
         (_recovery_authorization_id is None) != (document_key is None)
@@ -1905,7 +1905,7 @@ def process_pdf_batch(
     try:
         documents = enumerate_pdf_documents(recent, trade_date=trade_date, source_run_id=source_run_id)
     except ZsxqPdfError as error:
-        if error.code != "PDF_SOURCE_ENUMERATION_INCOMPLETE":
+        if error.code != "PDF_SOURCE_ENUMERATION_INCOMPLETE" or (enqueue_only and file_id is not None):
             raise
         source_signature = _sha256(
             json.dumps(
@@ -1943,6 +1943,8 @@ def process_pdf_batch(
                 "enumeration_complete": False,
                 "enumeration_scope": "topics_brief.files_all_topics_including_noise",
                 "enumeration_error": error.code,
+                **({"document_registration_scope": prior_source["document_registration_scope"]}
+                   if prior_source and "document_registration_scope" in prior_source else {}),
                 "fetch_count": fetch_result.get("count"),
                 "source_fetched_at": status.get("fetched_at"),
                 **({"staged_manifest_path": str(Path(staged_manifest_path))} if staged_manifest_path is not None else {}),
@@ -1956,8 +1958,12 @@ def process_pdf_batch(
             "cannot_confirm": [error.code],
             **SAFETY,
         }
-    if file_id is not None and not any(row["file_id"] == str(file_id) for row in documents):
+    requested = [row for row in documents if row["file_id"] == str(file_id)] if file_id is not None else []
+    if file_id is not None and not requested:
         raise ZsxqPdfError("REQUESTED_FILE_NOT_IN_SOURCE_RUN")
+    single_admission = enqueue_only and file_id is not None
+    if single_admission and len(requested) != 1:
+        raise ZsxqPdfError("PDF_ENQUEUE_FILE_ID_AMBIGUOUS")
     engine_identity = engine_descriptor = None
     if not enqueue_only:
         if engine_info is None:
@@ -2072,6 +2078,19 @@ def process_pdf_batch(
             prior_source = index["sources"].get(source_run_id)
             if prior_source and prior_source.get("source_signature") != source_signature:
                 raise ZsxqPdfError("SOURCE_RUN_MUTATED_SINCE_ENQUEUE")
+            previously_scoped = (prior_source or {}).get("document_registration_scope") == "SELECTED_DOCUMENTS"
+            roster_already_registered = single_admission and all(
+                row["document_key"] in index["documents"] for row in documents
+            )
+            scoped = ((single_admission and not roster_already_registered) or
+                      (previously_scoped and (single_admission or not enqueue_only)))
+            registration_documents = documents
+            if single_admission:
+                registration_documents = requested
+            elif scoped:
+                registration_documents = [row for row in documents if row["document_key"] in index["documents"]]
+                if file_id is not None and not any(row["file_id"] == str(file_id) for row in registration_documents):
+                    raise ZsxqPdfError("PDF_DOCUMENT_NOT_ADMITTED")
             index["sources"][source_run_id] = {
                 "trade_date": trade_date,
                 "slot": slot,
@@ -2083,6 +2102,7 @@ def process_pdf_batch(
                 "enumeration_complete": source_coverage == "SOURCE_WINDOW_COMPLETE",
                 "enumeration_scope": "topics_brief.files_all_topics_including_noise",
                 "source_coverage": source_coverage,
+                "document_registration_scope": "SELECTED_DOCUMENTS" if scoped else "ALL_DOCUMENTS",
                 "fetch_count": fetch_result.get("count"),
                 "source_fetched_at": status.get("fetched_at"),
                 "processing_run_id": (
@@ -2090,7 +2110,7 @@ def process_pdf_batch(
                 ),
                 **({"staged_manifest_path": str(Path(staged_manifest_path))} if staged_manifest_path is not None else {}),
             }
-            for source in documents:
+            for source in registration_documents:
                 source["source_fetched_at"] = status.get("fetched_at")
                 row = index["documents"].setdefault(
                     source["document_key"],
@@ -2123,7 +2143,7 @@ def process_pdf_batch(
 
             chosen = []
             if _recovery_authorization_id is not None:
-                selected = next((row for row in documents if row["document_key"] == document_key), None)
+                selected = next((row for row in registration_documents if row["document_key"] == document_key), None)
                 if selected is None:
                     raise ZsxqPdfError("SOURCE_DOCUMENT_NOT_ENUMERATED")
                 engine_run = index["documents"][selected["document_key"]]["engine_runs"][engine_identity]
@@ -2135,9 +2155,10 @@ def process_pdf_batch(
                 ):
                     raise ZsxqPdfError("PDF_RECOVERY_TARGET_STATE_MISMATCH")
                 chosen = [selected]
-            elif file_id is not None:
+            elif file_id is not None and not enqueue_only:
                 selected = next(
-                    (row for row in documents if row["file_id"] == str(file_id) and row["document_key"] not in blocked),
+                    (row for row in registration_documents
+                     if row["file_id"] == str(file_id) and row["document_key"] not in blocked),
                     None,
                 )
                 if selected is not None:
@@ -2227,7 +2248,7 @@ def process_pdf_batch(
             else:
                 chosen = []
                 if not enqueue_only:
-                    for source in documents:
+                    for source in registration_documents:
                         if source["document_key"] in blocked:
                             continue
                         engine_run = index["documents"][source["document_key"]]["engine_runs"][engine_identity]
@@ -2411,6 +2432,7 @@ def process_pdf_batch(
             batch_receipt.update(
                 status=result_status,
                 source_coverage=source_coverage,
+                admitted_document_count=len(registration_documents),
                 engine_binding="DEFERRED_TO_WORKER" if engine_identity is None else "BOUND",
                 deterministic_circuit_open_document_count=len(blocked),
             )
@@ -2426,6 +2448,7 @@ def process_pdf_batch(
             "slot": slot,
             "topic_count": len(recent.get("topics_brief") or []),
             "pdf_reference_count": len(documents),
+            "admitted_document_count": len(registration_documents),
             "source_coverage": source_coverage,
             "engine_binding": batch_receipt["engine_binding"],
             "deterministic_circuit_open_document_count": len(blocked),

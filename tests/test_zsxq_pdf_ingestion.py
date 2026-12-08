@@ -2134,3 +2134,63 @@ def test_upstream_13607_metadata_failure_persists_pause_and_blocks_next_metadata
     assert second_calls == []
     assert second["status"] in {"CANNOT_CONFIRM", "PARTIAL", "FAILED"}
 
+
+
+@pytest.mark.parametrize("prior_metadata_only", [False, True])
+def test_pdf_single_admission_remains_bounded_during_worker_processing(tmp_path, monkeypatch, prior_metadata_only):
+    from infrastructure import zsxq_pdf_ingestion as pdf_module
+
+    root, files = _fixture(tmp_path)
+    store, _ = _bounded_033b_source(root)
+    options = dict(data_root=root, trade_date=DATE, slot=SLOT, source_run_id=RUN_ID)
+
+    if prior_metadata_only:
+        *_, hashes = pdf_module._source_binding(store, trade_date=DATE, slot=SLOT, source_run_id=RUN_ID)
+        signature = hashlib.sha256(json.dumps({"trade_date": DATE, "slot": SLOT, "source_run_id": RUN_ID,
+                                                "input_hashes": hashes}, sort_keys=True,
+                                               separators=(",", ":")).encode()).hexdigest()
+        previous = pdf_module._read_index(store)
+        previous["sources"][RUN_ID] = {"source_signature": signature, "enumeration_complete": False}
+        store._write(STATE_RELATIVE, previous)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("enqueue-only loaded an engine or invoked an upstream provider")
+
+    with monkeypatch.context() as enqueue_guard:
+        enqueue_guard.setattr(pdf_module, "_load_vision_module", forbidden)
+        enqueue_guard.setattr(pdf_module, "_renderer_version", forbidden)
+        queued = process_pdf_batch(**options, enqueue_only=True, file_id=FILE_ID,
+                                   metadata_lookup=forbidden, url_lookup=forbidden, downloader=forbidden)
+        duplicate = process_pdf_batch(**options, enqueue_only=True, file_id=FILE_ID)
+        with pytest.raises(ZsxqPdfError, match="REQUESTED_FILE_NOT_IN_SOURCE_RUN"):
+            process_pdf_batch(**options, enqueue_only=True, file_id="42")
+    assert queued["admitted_document_count"] == duplicate["admitted_document_count"] == 1
+    assert queued["source_coverage"] == "BOUNDED_PARTIAL" and queued["pdf_reference_count"] == 3
+    assert queued["processed_this_batch"] == []
+    index = store._read(STATE_RELATIVE)
+    assert index["sources"][RUN_ID]["enumeration_complete"] is False
+    assert index["sources"][RUN_ID]["pdf_reference_count"] == 3
+    assert len(index["documents"]) == 1
+    assert [task["file_id"] for task in pending_pdf_tasks(root)] == [FILE_ID]
+
+    with pytest.raises(ZsxqPdfError, match="PDF_DOCUMENT_NOT_ADMITTED"):
+        _process(root, files, target="181515482484553")
+    _process(root, files, target=FILE_ID)
+    after = store._read(STATE_RELATIVE)
+    assert list(after["documents"]) == list(index["documents"])
+    assert after["sources"][RUN_ID]["pdf_reference_count"] == 3
+
+
+def test_pdf_single_admission_rejects_one_file_id_attached_to_two_topics(tmp_path):
+    root, files = _fixture(tmp_path)
+    store = NativeDataStore(root)
+    path = f"external_sources/zsxq_hourly/{RUN_ID}/zsxq_recent_topics.json"
+    recent = store._read(path)
+    recent["topics_brief"][1]["files"].append(files[FILE_ID])
+    store._write(path, recent)
+    _bounded_033b_source(root)
+
+    with pytest.raises(ZsxqPdfError, match="PDF_ENQUEUE_FILE_ID_AMBIGUOUS"):
+        process_pdf_batch(data_root=root, trade_date=DATE, slot=SLOT, source_run_id=RUN_ID,
+                          enqueue_only=True, file_id=FILE_ID)
+    assert not (root / STATE_RELATIVE).exists()
