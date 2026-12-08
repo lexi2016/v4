@@ -7,12 +7,6 @@ const markColors = {COLORRED:'#ff7c82',COLORGREEN:'#6bd3a0',COLORYELLOW:'#fbcd2d
 const originalLineColors = {'白线':'#FFFFFF','黄线':'#FBCD2D'};
 const mainLineColors = {...originalLineColors, BBI:'#71B8FF'};
 const kdjColors = {K:'#71B8FF', D:'#FBCD2D', J:'#E3A2FF'};
-const originalDisplaySha = 'c17a3e4301ffd2acab3d66f66627d783abcc272342233eb96c279bf2eed9c0c2';
-const originalDisplayAuthority = {
-  sha256:'e1983b31819fdc633d79543491868f31d3854726bb64c202a62ca883e7262e06',
-  generation:'7a20cf5e2065fdb16c44275017a1d3b7a07850a52fe7d25b6d6d79a36a8b9c79',
-  input_sha256:'20c6196298b7c51455f2947b8950e8821136a3217da6dab579c0c2396357740e',
-};
 const decimalString = value => {
   if (typeof value!=='string' || value.length>64 || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.trim())) return false;
   const number=Number(value);
@@ -200,14 +194,16 @@ function verifiedSignedPrefixOverlay(chart, prefix, authority) {
     marks.sidecar.sha256 === binding.sidecar && marks.source_sha256 === prefix.prefix_sha256 && Boolean(marks.lines);
 }
 
-function verifiedOriginalDisplay(chart, authority) {
+function verifiedOriginalDisplay(chart, day) {
   const projection = chart.original_display;
-  if (projection?.schema !== 'v4.workbench_bound_original_display.v1' || projection.sha256 !== originalDisplaySha ||
-      chart.source_date !== '2026-12-07' ||
-      chart.input_sha256 !== '4e2009341fee913bf9c2e946a18a800729fd34a89edc630c9d3fa07a3869b590' ||
-      chart.selector?.sha256 !== 'b8f78a4d0d57803801d6098e3c4bd5255a4e07b74dd85d3e549970f706e38900' ||
-      Object.entries(originalDisplayAuthority).some(([key, value]) =>
-        projection.authority_panel?.[key] !== value || (authority && authority[key] !== value)) ||
+  const ref = day?.original_display_asset;
+  const authority = day?.authority_panel;
+  if (projection?.schema !== 'v4.workbench_bound_original_display.v1' || projection.schema !== ref?.schema ||
+      !/^[a-f0-9]{64}$/.test(ref.sha256 ?? '') || projection.sha256 !== ref.sha256 ||
+      chart.source_date !== day.source_date || chart.input_sha256 !== day.input_sha256 ||
+      chart.selector?.sha256 !== day.source_selector_sha256 ||
+      ['sha256','generation','input_sha256'].some(key =>
+        !/^[a-f0-9]{64}$/.test(authority?.[key] ?? '') || projection.authority_panel?.[key] !== authority[key]) ||
       !/^[a-f0-9]{64}$/.test(projection.prefix_file_sha256 ?? '') ||
       !/^[a-f0-9]{64}$/.test(projection.source_sha256 ?? '')) return null;
   const marks = verifiedOriginalMarks(chart);
@@ -238,8 +234,8 @@ export function validateDailyChart(chart, day, symbol) {
         row.low > Math.min(row.open, row.close) || row.high < Math.max(row.open, row.close))) {
     throw Error('日K来源身份或行情字段不一致');
   }
-  const display = verifiedOriginalDisplay(chart, day.authority_panel);
-  if (chart.original_display !== undefined && (!day.authority_panel || !display)) {
+  const display = verifiedOriginalDisplay(chart, day);
+  if (chart.original_display !== undefined && !display) {
     throw Error('原主图指标来源待核');
   }
   if (chart.status === PARTIAL_POSITIVE_QFQ) {
@@ -266,7 +262,7 @@ export function validateDailyChart(chart, day, symbol) {
   return chart;
 }
 
-export function renderDailyChart(host, chart, onWindowChange = () => {}) {
+export function renderDailyChart(host, chart, onWindowChange = () => {}, day = null) {
   const make = (tag, label) => Object.assign(document.createElement(tag), {textContent: label});
   const toolbar = make('div', '');
   toolbar.className = 'chart-toolbar';
@@ -277,7 +273,7 @@ export function renderDailyChart(host, chart, onWindowChange = () => {}) {
     return button;
   });
   const original = verifiedOriginalMarks(chart);
-  const display = verifiedOriginalDisplay(chart);
+  const display = verifiedOriginalDisplay(chart, day);
   const mainLines = display ? {...original.lines, BBI:display.indicators.BBI} : original?.lines;
   const lineColors = display ? mainLineColors : originalLineColors;
   const markDates = new Map();

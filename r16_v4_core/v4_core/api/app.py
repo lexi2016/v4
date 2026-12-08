@@ -27,6 +27,7 @@ from v4_core.composite_manifest import PublicationUnavailable, sealed_file_ident
 from v4_core.config import V4Config
 from v4_core.contracts.workflows import ALIASES, SHA256
 from v4_core.read_models.same_source_replay import SameSourceReplay
+from v4_core.read_models.workbench_native import WorkbenchReleaseProjections
 from v4_core.read_models.workbench_owner_evidence import WorkbenchOwnerEvidence
 from v4_core.storage.db import V4Store
 from v4_core.publication_index import PublicationIndex
@@ -124,6 +125,7 @@ def create_app(
     same_source_replay: SameSourceReplay | None = None,
     read_only_replay: bool = False,
     workbench_owner_evidence: WorkbenchOwnerEvidence | None = None,
+    workbench_release_projections: WorkbenchReleaseProjections | None = None,
     mapping_catalog: FrozenMappingCatalog | None = None,
     owner_research_peripherals: bool = False,
 ) -> FastAPI:
@@ -138,6 +140,8 @@ def create_app(
         raise ValueError("SAME_SOURCE_REPLAY_REQUIRES_EXPLICIT_READ_ONLY_18874")
     if workbench_owner_evidence is not None and not replay_allowed:
         raise ValueError("WORKBENCH_OWNER_EVIDENCE_REQUIRES_EXPLICIT_READ_ONLY_18874")
+    if workbench_release_projections is not None and not replay_allowed:
+        raise ValueError("WORKBENCH_RELEASE_PROJECTIONS_REQUIRE_EXPLICIT_READ_ONLY_18874")
     if mapping_catalog is not None and not replay_allowed:
         raise ValueError("FROZEN_MAPPING_CATALOG_REQUIRES_EXPLICIT_READ_ONLY_18874")
     if owner_research_peripherals and not replay_allowed:
@@ -272,7 +276,8 @@ def create_app(
 
     # Four consolidated pure-V4 domain routers (92 kept URLs; pure V4 namespace only; 6 pruned routes excluded)
     app.include_router(build_workbench_router(store, index, native=native, default_ui_compat=default_ui_compat,
-                                              workbench_owner_evidence=workbench_owner_evidence))
+                                              workbench_owner_evidence=workbench_owner_evidence,
+                                              workbench_release_projections=workbench_release_projections))
     app.include_router(build_top200_router(store, index if default_ui_compat else None))
     app.include_router(build_sse_router(event_bus, store=store, publication_index=index if native else None))
     docs = sop_root or Path(os.environ.get("V4_SOP_ROOT", Path(__file__).resolve().parents[3] / "docs"))

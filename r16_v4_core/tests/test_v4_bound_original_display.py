@@ -60,14 +60,19 @@ def test_original_display_requires_a_bound_full_viewport(tmp_path, monkeypatch, 
     elif defect == "invalid_mark":
         item["marks"] = [{"trade_date": "20261207", "id": 23}]
     raw = json_bytes(asset)
-    digest = "0" * 64 if defect == "wrong_sha" else sha256(raw).hexdigest()
-    monkeypatch.setattr(reader, "_CLOSE_ORIGINAL_DISPLAY_SHA256", digest, raising=False)
-    monkeypatch.setattr(reader, "__file__", str(tmp_path / "workbench_native.py"))
+    digest = sha256(raw).hexdigest()
     monkeypatch.setattr(reader, "_native_daily_chart", lambda root, record, symbol, limit, binding=None: {
         **chart, "rows": bars[-limit:],
     })
-    (tmp_path / "workbench-original-display-20261207.json").write_bytes(raw)
-    result = reader.native_daily_chart(tmp_path, record, symbol, 60)
+    path = tmp_path / "assets/original-display.json"
+    path.parent.mkdir()
+    path.write_bytes(raw)
+    projections = reader.WorkbenchReleaseProjections(tmp_path, {
+        "original_display": {"path": "assets/original-display.json", "sha256": digest},
+    })
+    if defect == "wrong_sha":
+        path.write_bytes(raw + b"\n")
+    result = reader.native_daily_chart(tmp_path, record, symbol, 60, release_projections=projections)
     baseline = {**chart, "rows": bars[-60:]}
     if defect is not None:
         assert result == baseline

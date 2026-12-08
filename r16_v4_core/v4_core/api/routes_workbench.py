@@ -270,7 +270,7 @@ def _native_workbench_day(record: dict, executions: list[dict]) -> dict[str, Any
 
 
 def build_workbench_router(store: V4Store, publication_index=None, *, native=False, default_ui_compat=False,
-                           workbench_owner_evidence=None) -> APIRouter:
+                           workbench_owner_evidence=None, workbench_release_projections=None) -> APIRouter:
     router = APIRouter(prefix="/api/v4/research", tags=["research-workbench"])
     formula_root = store.db_path.parent / "workbench_formula_groups"
     shared_pattern_root = perfect_pattern.root_path(os.environ.get(perfect_pattern.ROOT_ENV)) if default_ui_compat else None
@@ -317,10 +317,13 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         return {"context": context, "length": 0, "rows": [], "status": "CANNOT_CONFIRM",
                 "cannot_confirm": [reason], **(binding.identity() if binding else {}), **workbench_native.SAFETY_FLAGS}
 
+    def release_projections(binding):
+        return workbench_release_projections if binding.requested_owner_id is None else None
+
     def bound_day(binding):
         record = binding.record
         if record["kind"] == workbench_native.KIND:
-            return workbench_native.day_view(record, binding)
+            return workbench_native.day_view(record, binding, release_projections(binding))
         # A D-1 pool may verify a date without materializing formula data.
         return {**_native_workbench_day(record, []), **binding.identity()}
 
@@ -336,7 +339,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             return None, None
         real = workbench_native.read_workbench(publication_index, source_date, revision)
         if real is not None:
-            return workbench_native.day_view(real), None
+            return workbench_native.day_view(real, release_projections=workbench_release_projections), None
         prior = publication_index.native.read(source_date, "pool", "d1", publication_id=revision)
         return (_native_workbench_day(prior, store.get_slot_executions(source_date)) if prior else None), None
 
@@ -348,7 +351,7 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
         if default_ui_compat:
             native_record = workbench_native.read_workbench(publication_index, source_date, revision)
             if native_record is not None:
-                return workbench_native.day_view(native_record)
+                return workbench_native.day_view(native_record, release_projections=workbench_release_projections)
         formula_day = read_formula_day(formula_root, source_date)
         if formula_day is not None:
             if revision is not None and revision != formula_day["revision"]:
@@ -601,10 +604,11 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                     raise workbench_revision_unavailable(source_date, revision) from exc
             if binding := composite_binding(source_date, revision):
                 return workbench_native.native_daily_chart(publication_index.native.root, daily_product(binding, source_date),
-                                                          canon, limit, binding)
+                                                          canon, limit, binding, release_projections(binding))
             record = workbench_native.read_workbench(publication_index, source_date, revision)
             if record is not None:
-                return workbench_native.native_daily_chart(publication_index.native.root, record, canon, limit)
+                return workbench_native.native_daily_chart(publication_index.native.root, record, canon, limit,
+                                                          release_projections=workbench_release_projections)
         current_revision = require_current_workbench_revision(source_date, revision)
         payload = _build_chart_response(store, symbol, market, source_date, limit)
         payload["revision"] = current_revision
@@ -638,11 +642,12 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                 return {**identity, **original, "schema": "v4.workbench.daily_kb_research.v1",
                         "symbol": canon, "name": record["payload"]["security_names"].get(canon),
                         "historical_PIT": False, **workbench_native.SAFETY_FLAGS}
-            return workbench_native.single_research_view(record, canon, binding)
+            return workbench_native.single_research_view(record, canon, binding, release_projections(binding))
         if default_ui_compat and _canonical_source_date(source_date):
             record = workbench_native.read_workbench(publication_index, source_date, revision)
             if record is not None:
-                return workbench_native.single_research_view(record, stock_symbol(symbol))
+                return workbench_native.single_research_view(record, stock_symbol(symbol),
+                                                             release_projections=workbench_release_projections)
         if native:
             exact = bound_stock(source_date, symbol, revision)
             identity = exact["publication_id"]

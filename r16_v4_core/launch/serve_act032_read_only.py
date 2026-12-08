@@ -18,6 +18,7 @@ from v4_core.api.mapping_catalog import FrozenMappingCatalog
 from v4_core.config import V4Config
 from v4_core.read_models.same_source_replay import SameSourceReplay
 from v4_core.read_models.scheduler_registration import SchedulerRegistration
+from v4_core.read_models.workbench_native import WorkbenchReleaseProjections
 from v4_core.read_models.workbench_owner_evidence import WorkbenchOwnerEvidence
 
 
@@ -38,6 +39,10 @@ _OWNER_RESEARCH_PERIPHERAL_SOURCE_FILES = {
     "r16_v4_core/v4_core/api/routes_research.py",
     "r16_v4_core/v4_core/read_models/live_owner_view.py",
     "r16_v4_core/v4_core/runner/live_research_owner.py",
+}
+_WORKBENCH_RELEASE_PROJECTION_SOURCE_FILES = {
+    "r16_v4_core/v4_core/api/routes_workbench.py",
+    "r16_v4_core/v4_core/read_models/workbench_native.py",
 }
 _NETWORK_GUARD_INSTALLED = False
 _WORKER_MANIFEST = "V4_ACT032_WORKER_MANIFEST"
@@ -141,6 +146,8 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
         expected_files.update(_SCHEDULER_SOURCE_FILES)
     if "mapping_catalog" in inputs:
         expected_files.update(_MAPPING_SOURCE_FILES)
+    if "workbench_release_projections" in inputs:
+        expected_files.update(_WORKBENCH_RELEASE_PROJECTION_SOURCE_FILES)
     owner_research_peripherals = inputs.get("owner_research_peripherals", False)
     if type(owner_research_peripherals) is not bool:
         raise ValueError("ACT032_OWNER_RESEARCH_PERIPHERALS_FLAG_INVALID")
@@ -188,6 +195,10 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
     mapping_catalog = FrozenMappingCatalog(inputs["mapping_catalog"]) if "mapping_catalog" in inputs else None
     if mapping_catalog is not None:
         protected_paths += (mapping_catalog.root,)
+    release_projections = (WorkbenchReleaseProjections(manifest_dir, inputs["workbench_release_projections"])
+                           if "workbench_release_projections" in inputs else None)
+    if release_projections is not None:
+        protected_paths += (manifest_dir / "assets",)
     if any(path == private_root or path in private_root.parents or private_root in path.parents
            for path in protected_paths):
         raise ValueError("ACT032_PRIVATE_STATE_OVERLAPS_READ_ONLY_INPUT")
@@ -200,7 +211,7 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
         SchedulerRegistration(inputs["scheduler_registration"]) if "scheduler_registration" in inputs else None
     )
     return (config, commit, release_sha, publication_root, frontend_root, identity, replay,
-            workbench_owner, scheduler_registration, mapping_catalog, owner_research_peripherals)
+            workbench_owner, scheduler_registration, mapping_catalog, owner_research_peripherals, release_projections)
 
 
 def build_app(manifest_path: Path, expected_sha: str | None = None):
@@ -209,7 +220,7 @@ def build_app(manifest_path: Path, expected_sha: str | None = None):
     from v4_core.publication_index import PublicationIndex
 
     (config, commit, release_sha, publication_root, frontend_root, identity, replay,
-     workbench_owner, scheduler_registration, mapping_catalog, owner_research_peripherals) = _verified_release(
+     workbench_owner, scheduler_registration, mapping_catalog, owner_research_peripherals, release_projections) = _verified_release(
         manifest_path, expected_sha)
     publication_index = PublicationIndex(publication_root, publication_root.parent / "logs")
     runtime = {
@@ -240,6 +251,7 @@ def build_app(manifest_path: Path, expected_sha: str | None = None):
         same_source_replay=replay,
         read_only_replay=True,
         workbench_owner_evidence=workbench_owner,
+        workbench_release_projections=release_projections,
         mapping_catalog=mapping_catalog,
         owner_research_peripherals=owner_research_peripherals,
     )

@@ -23,6 +23,56 @@ from v4_core.runner.workbench_original_chart import (
 )
 
 
+class WorkbenchReleaseProjections:
+    """Read optional, immutable Web display assets from a verified release."""
+
+    _SCHEMAS = {
+        "original_display": "v4.workbench_bound_original_display.v1",
+        "original_scores": "v4.workbench_bound_original_score_projection.v1",
+    }
+
+    def __init__(self, root: Path, registrations: dict):
+        if not isinstance(registrations, dict) or not registrations.keys() <= self._SCHEMAS.keys():
+            raise ValueError("WORKBENCH_RELEASE_PROJECTION_REGISTRATION_INVALID")
+        self.root = root.resolve(strict=True)
+        self.entries = {}
+        for role, ref in registrations.items():
+            if (not isinstance(ref, dict) or ref.keys() != {"path", "sha256"}
+                    or not isinstance(ref["path"], str) or not isinstance(ref["sha256"], str)
+                    or not SHA256.fullmatch(ref["sha256"])):
+                raise ValueError("WORKBENCH_RELEASE_PROJECTION_REFERENCE_INVALID")
+            relative = Path(ref["path"])
+            if (relative.is_absolute() or relative.as_posix() != ref["path"] or len(relative.parts) < 2
+                    or relative.parts[0] != "assets" or ".." in relative.parts or relative.suffix != ".json"):
+                raise ValueError("WORKBENCH_RELEASE_PROJECTION_PATH_INVALID")
+            bundle = self._read(relative, ref["sha256"])
+            if (bundle.get("schema") != self._SCHEMAS[role] or trade_date(bundle.get("source_date")) != bundle["source_date"]
+                    or not isinstance(bundle.get("members"), dict)):
+                raise ValueError("WORKBENCH_RELEASE_PROJECTION_SCHEMA_INVALID")
+            self.entries[role] = (relative, ref["sha256"], {key: value for key, value in bundle.items() if key != "members"})
+
+    def _read(self, relative, expected):
+        payload, digest = read_json_file(self.root, relative)
+        if digest != expected:
+            raise ValueError("WORKBENCH_RELEASE_PROJECTION_SHA_MISMATCH")
+        return payload
+
+    def reference(self, role, expected):
+        entry = self.entries.get(role)
+        if entry is None or expected is None:
+            return None
+        relative, digest, header = entry
+        if any(header.get(key) != value for key, value in expected.items()):
+            return None
+        return {"sha256": digest, "path": f"v4_core://release/{relative.as_posix()}", "schema": header["schema"]}
+
+    def read(self, role, expected):
+        if self.reference(role, expected) is None:
+            return None
+        relative, digest, _ = self.entries[role]
+        return self._read(relative, digest)
+
+
 def read_workbench(index, source_date, revision=None):
     record = index.native.read(source_date, KIND, SLOT, publication_id=revision) if index is not None else None
     return record if record is not None and record["payload"].get("schema") == "v4.native_workbench_day.v1" else None
@@ -116,7 +166,7 @@ def _source_references(record):
     return selector, snapshot
 
 
-def day_view(record, binding=None):
+def day_view(record, binding=None, release_projections=None):
     payload, identity = record["payload"], day_identity(record, binding)
     refs = payload["source_refs"]
     selector, snapshot = _source_references(record)
@@ -148,8 +198,11 @@ def day_view(record, binding=None):
                            "status": "BOUND_SOURCE_CLOSE", "quote_role": "SOURCE_DATE_CLOSE_REFERENCE",
                            "currency": "CNY", "source_asof": None, "source_asof_precision": "DATE_ONLY",
                            "price_basis": price_basis, "amount_basis": "RAW_TURNOVER", "rows": prices, **SAFETY_FLAGS}
+    original_display_asset = (release_projections.reference("original_display", _original_display_header(record))
+                              if release_projections is not None else None)
     return {"schema": "RESEARCH_SYSTEM_DAY_V1", **identity, "source_selector_sha256": selector["sha256"],
             "count": len(rows), "scope_count": len(rows), "rows": rows,
+            **({"original_display_asset": original_display_asset} if original_display_asset is not None else {}),
             **({"stock_detail_names": detail_names} if detail_names else {}),
             "observation_date_basis": "PINNED_NATIVE_SESSION_INPUT", "formula_review": "PENDING",
             "chart_review": "UNKNOWN_NOT_REVIEWED",
@@ -284,18 +337,23 @@ def _display_gap(payload, symbol, artifact):
     return payload.get("display_readiness", {}).get("reasons_by_symbol", {}).get(symbol, {}).get(artifact)
 
 
-def single_research_view(record, symbol, binding=None):
+def single_research_view(record, symbol, binding=None, release_projections=None):
     payload = record["payload"]
     identity = {**day_identity(record, binding), "schema": "v4.workbench.daily_kb_research.v1", "symbol": symbol,
                 "name": payload["security_names"].get(symbol), "historical_PIT": False, **SAFETY_FLAGS}
     row = payload.get("daily_scores", {}).get(symbol)
+    projection = {}
     if not row or row["cache_identity"]["history_sha256"] != payload["history_sha256"].get(symbol):
-        return {**identity, "status": "CANNOT_CONFIRM", "row": None,
-                "reason": _display_gap(payload, symbol, "five_score") or "BOUND_SINGLE_STOCK_RESEARCH_UNAVAILABLE"}
+        recovered = _bound_original_score(record, symbol, release_projections)
+        if recovered is None:
+            return {**identity, "status": "CANNOT_CONFIRM", "row": None,
+                    "reason": _display_gap(payload, symbol, "five_score") or "BOUND_SINGLE_STOCK_RESEARCH_UNAVAILABLE"}
+        row, ref = recovered
+        projection = {"score_projection": ref}
     rules = row["cache_identity"]["rules"]
     return {**identity, "status": "MATERIALIZED", "row": row, "action_contract_sha256": rules["a_share_kb_action_v1.json"],
             "hold_score_contract_sha256": rules["a_share_kb_hold_score_v1.json"],
-            "score_row_sha256": sha256(json_bytes(row)).hexdigest()}
+            "score_row_sha256": sha256(json_bytes(row)).hexdigest(), **projection}
 
 
 PARTIAL_POSITIVE_QFQ = "PARTIAL_TRUNCATED_NON_POSITIVE_QFQ"
@@ -513,6 +571,63 @@ _CLOSE_CHART_PROJECTION_HEADER = {
 }
 
 
+def _bound_original_score(record, symbol, release_projections):
+    """Read a gap-only score artifact produced by the dated original scorer."""
+    header = _original_display_header(record) if release_projections is not None else None
+    if header is None:
+        return None
+    day = header["source_date"]
+    panel = header["authority_panel"]
+    payload = record["payload"]
+    refs = payload.get("source_refs", {})
+    formula = refs.get("formula_evaluation", {})
+    numeric = formula.get("numeric_manifest_sha256")
+    if (not SHA256.fullmatch(str(numeric)) or formula.get("numeric_input_sha256") != panel["input_sha256"]
+            or formula.get("numeric_selector_sha256") != header["selector_sha256"]
+            or not any(row["symbol"] == symbol and row.get("eligible_candidate") is True for row in payload.get("rows", ()))):
+        return None
+    day_number = day.replace("-", "")
+    basis = {"asof_date": int(day_number), "price_basis": "QFQ_ASOF", "volume_basis": header["history_volume_basis"],
+             "amount_basis": "RAW_TURNOVER"}
+    expected = {
+        "schema": "v4.workbench_bound_original_score_projection.v1", "source_date": day,
+        "observation_date": header["observation_date"], "source_input_sha256": header["source_input_sha256"],
+        "source_generation": panel["generation"], "authority_input_sha256": panel["input_sha256"],
+        "numeric_manifest_sha256": numeric, "selector_sha256": header["selector_sha256"], "price_basis": basis,
+    }
+    try:
+        ref = release_projections.reference("original_scores", expected)
+        bundle = release_projections.read("original_scores", expected)
+        if (bundle is None or bundle.keys() != expected.keys() | SAFETY_FLAGS.keys() | {"rules", "members"}
+                or any(bundle[key] is not value for key, value in SAFETY_FLAGS.items())):
+            return None
+        rules, row = bundle["rules"], bundle["members"][symbol]
+        cache, action, hold = row["cache_identity"], row["action"], row["hold_score"]
+        qualification = cache["qualification"]
+        writer = row["writer_provenance"]
+        if (row["trade_date"] != day_number or row["symbol"] != symbol or row["historical_PIT"] is not False
+                or row["status"] != "MATERIALIZED" or writer["module"] != "materialize_workbench_score_action.py"
+                or not SHA256.fullmatch(writer["sha256"])
+                or any(row.get(key) is not value for key, value in SAFETY_FLAGS.items())
+                or cache["trade_date"] != day_number or cache["symbol"] != symbol or cache["price_basis"] != basis
+                or cache["rules"] != rules or not SHA256.fullmatch(cache["prefix_sha256"])
+                or not all(SHA256.fullmatch(digest) for digest in rules.values())
+                or not {"a_share_kb_hold_score_v1.json", "a_share_kb_action_v1.json"} <= rules.keys()
+                or qualification["status"] != "CURRENT_PRODUCER_ACCEPTED_FOR_REQUESTED_RESEARCH"
+                or not SHA256.fullmatch(qualification["evidence_sha256"])
+                or action["kb_action_rule_sha256"] != rules["a_share_kb_action_v1.json"]):
+            return None
+        score, low, high = (hold[f"kb_hold_score{suffix}"] for suffix in ("", "_min", "_max"))
+        status = hold["kb_hold_score_status"]
+        if (type(low) is not int or type(high) is not int or not 0 <= low <= high <= 5
+                or not ((status == "COMPLETE" and type(score) is int and low == high == score)
+                        or (status == "PARTIAL_UNKNOWN" and score is None and low < high))):
+            return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return row, {**ref, "numeric_manifest_sha256": numeric}
+
+
 def _bound_close_chart_projection(record, symbol, limit, result):
     """Read a release-pinned price projection without modifying the owner record."""
     from v4_core.runner.native_workbench import _validated_history
@@ -575,14 +690,26 @@ def _daily_chart_with_prices(data_root, record, symbol, limit, binding=None):
     return result if result["rows"] else _bound_close_chart_projection(record, symbol, limit, result)
 
 
-_CLOSE_ORIGINAL_DISPLAY_SHA256 = "c17a3e4301ffd2acab3d66f66627d783abcc272342233eb96c279bf2eed9c0c2"
-_CLOSE_ORIGINAL_DISPLAY_HEADER = {
-    **_CLOSE_CHART_PROJECTION_HEADER,
-    "schema": "v4.workbench_bound_original_display.v1",
-    "formula_sha256": ORIGINAL_FORMULA_SHA256,
-    "engine_sha256": ORIGINAL_ENGINE_SHA256,
-}
 _ORIGINAL_INDICATOR_NAMES = frozenset({"BBI", "K", "D", "J"})
+
+
+def _original_display_header(record):
+    day, payload = record["trade_date"], record["payload"]
+    panel = payload.get("authority_panel", {})
+    authority = {key: panel.get(key) for key in ("generation", "input_sha256", "sha256")}
+    selector = payload.get("source_refs", {}).get("selector_close", {}).get("sha256")
+    basis = f"QFQ_ASOF_{day.replace('-', '')}"
+    if (not all(SHA256.fullmatch(str(value)) for value in (*authority.values(), selector, record["input_sha256"]))
+            or payload.get("history_price_basis") != basis or payload.get("history_volume_basis") != "QFQ_EVENT_VOLUME"
+            or any(payload.get(key) is not value for key, value in SAFETY_FLAGS.items())):
+        return None
+    return {
+        "schema": "v4.workbench_bound_original_display.v1", "source_date": day,
+        "observation_date": payload["observation_date"], "source_input_sha256": record["input_sha256"],
+        "authority_panel": authority, "selector_sha256": selector,
+        "history_price_basis": basis, "history_volume_basis": "QFQ_EVENT_VOLUME",
+        "formula_sha256": ORIGINAL_FORMULA_SHA256, "engine_sha256": ORIGINAL_ENGINE_SHA256,
+    }
 
 
 def _valid_original_indicators(indicators, rows):
@@ -598,23 +725,18 @@ def _valid_original_indicators(indicators, rows):
     )
 
 
-def _bound_original_display(data_root, record, result, binding):
-    header = _CLOSE_ORIGINAL_DISPLAY_HEADER
-    payload, symbol = record["payload"], result["symbol"]
-    panel = header["authority_panel"]
-    identity = ("observation_date", "history_price_basis", "history_volume_basis")
-    if (not result["rows"] or record["trade_date"] != header["source_date"]
-            or record["input_sha256"] != header["source_input_sha256"]
-            or any(payload.get(key) != header[key] for key in identity)
-            or any(payload.get("authority_panel", {}).get(key) != value for key, value in panel.items())
-            or payload["source_refs"].get("selector_close", {}).get("sha256") != header["selector_sha256"]
-            or any(payload.get(key) is not value for key, value in SAFETY_FLAGS.items())):
+def _bound_original_display(data_root, record, result, binding, release_projections):
+    if release_projections is None or not result["rows"]:
         return result
+    header = _original_display_header(record)
+    if header is None:
+        return result
+    symbol = result["symbol"]
+    panel = header["authority_panel"]
     try:
-        file_name = "workbench-original-display-20261207.json"
-        bundle, digest = read_json_file(Path(__file__).resolve().parent, Path(file_name))
-        if (digest != _CLOSE_ORIGINAL_DISPLAY_SHA256 or bundle.keys() != header.keys() | SAFETY_FLAGS.keys() | {"members"}
-                or any(bundle[key] != value for key, value in header.items())
+        ref = release_projections.reference("original_display", header)
+        bundle = release_projections.read("original_display", header)
+        if (bundle is None or bundle.keys() != header.keys() | SAFETY_FLAGS.keys() | {"members"}
                 or any(bundle[key] is not value for key, value in SAFETY_FLAGS.items())):
             return result
         member = bundle["members"][symbol]
@@ -638,7 +760,7 @@ def _bound_original_display(data_root, record, result, binding):
                 or item["source_sha256"] != prefix["prefix_sha256"] or not valid_original_item(item, full_rows)
                 or not drawable_chart_lines(item["lines"]) or not _valid_original_indicators(indicators, full_rows)):
             return result
-        sidecar = {"path": f"v4_core://read_models/{file_name}", "sha256": digest}
+        sidecar = {key: ref[key] for key in ("path", "sha256")}
         marks = project_chart_marks(sidecar, item, display_rows)
         if marks is None:
             return result
@@ -654,15 +776,15 @@ def _bound_original_display(data_root, record, result, binding):
             "formula_group_sha256", "price_basis", "volume_basis") if key in result}
         result = {**result, "original_marks": {**chart_bindings, **marks}}
     return {**result, "original_display": {
-        "schema": header["schema"], "sha256": digest, "authority_panel": panel,
+        "schema": header["schema"], "sha256": ref["sha256"], "authority_panel": panel,
         "source_sha256": member["prefix_sha256"], "prefix_file_sha256": member["prefix_file_sha256"],
         "indicators": {name: points[-len(display_rows):] for name, points in indicators.items()},
     }}
 
 
-def native_daily_chart(data_root, record, symbol, limit, binding=None):
+def native_daily_chart(data_root, record, symbol, limit, binding=None, release_projections=None):
     result = _daily_chart_with_prices(data_root, record, symbol, limit, binding)
-    return _bound_original_display(data_root, record, result, binding)
+    return _bound_original_display(data_root, record, result, binding, release_projections)
 
 
 class DisplayReadbackFailure(PublicationUnavailable):

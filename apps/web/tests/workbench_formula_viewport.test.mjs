@@ -89,7 +89,10 @@ test.each([false, true])('retains D35C anchors and viewport readings with comple
   }
   const host = element('section');
   const viewports = [];
-  const clear = renderDailyChart(host, chart, count => viewports.push(count));
+  const day = useProjection ? {source_date:chart.source_date,input_sha256:chart.input_sha256,
+    source_selector_sha256:chart.selector.sha256,authority_panel:chart.original_display.authority_panel,
+    original_display_asset:{sha256:chart.original_display.sha256,schema:chart.original_display.schema}} : null;
+  const clear = renderDailyChart(host, chart, count => viewports.push(count), day);
   const [toolbar, markSummary, canvas, status, , marksReadout, kdjReadout, kdjCanvas] = host.children;
   const [short, long, dateSelect, mode] = toolbar.children;
 
