@@ -64,7 +64,7 @@ export function feedFetchTimeLabel(row: Record<string, unknown>): string {
     if (validTimestamp(fetchedRaw)) return `获取时间：${formatFeedTimestamp(fetchedRaw)}`;
     const collected = validTimestamp(row.collected_at);
     return collected
-      ? `获取时间：无法核验（抓取时间字段格式无法核验） · 采集时间：${formatFeedTimestamp(collected)} · 抓取时间：未提供`
+      ? `抓取时间：无法核验 · 采集时间：${formatFeedTimestamp(collected)}`
       : "获取时间：无法核验（抓取时间字段格式无法核验）";
   }
   const collectedRaw = text(row.collected_at);

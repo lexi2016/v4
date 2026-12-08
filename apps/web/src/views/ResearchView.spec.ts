@@ -254,8 +254,8 @@ describe("ResearchView (research lane)", () => {
       "时间缺失来源",
     ]);
     expect(cards[0].textContent).toContain("采集时间：2026-08-04 11:00:00+08:00 · 抓取时间：未提供");
-    expect(cards[1].textContent).toContain("获取时间：无法核验（抓取时间字段格式无法核验）");
-    expect(cards[1].textContent).toContain("采集时间：2026-08-04 10:00:00+08:00 · 抓取时间：未提供");
+    expect(cards[1].textContent).toContain("抓取时间：无法核验 · 采集时间：2026-08-04 10:00:00+08:00");
+    expect(cards[1].textContent).not.toContain("抓取时间：未提供");
     expect(cards[2].textContent).toContain("获取时间：2026-08-04 09:30:00 +08:00");
     expect(cards[4].textContent).toContain("获取时间：无法核验");
     expect(cards[5].textContent).toContain("获取时间：无法核验");
@@ -309,7 +309,7 @@ describe("ResearchView (research lane)", () => {
       zsxq_hourly: {
         status: "LIVE_HOURLY",
         items: [
-          { article_id: "entity-e1", source_title: "车规芯片概念股 车规芯片概念股...", stock_code: "688380.SH", stock_name: "中微半导", entity_role: "NONREPORT_EXISTING_ENTITY", evidence_level: "L2_MEDIUM", recommendation_status: "RESEARCH_ONLY", evidence_sentence: "原文证据甲", url: "https://example.test/topic/1", published_at: "2026-12-08T11:27:22+08:00", collected_at: "2026-12-08T12:00:12+08:00" },
+          { article_id: "entity-e1", source_title: "车规芯片概念股 车规芯片概念股...", stock_code: "688380.SH", stock_name: "中微半导", entity_role: "NONREPORT_EXISTING_ENTITY", evidence_level: "L2_MEDIUM", recommendation_status: "RESEARCH_ONLY", evidence_sentence: "原文证据甲", url: "https://example.test/topic/1", fetched_at: "2026-12-08T12:01:00+08:00", published_at: "2026-12-08T11:27:22+08:00", collected_at: "2026-12-08T12:00:12+08:00" },
           { article_id: "entity-e2", source_title: "车规芯片概念股 车规芯片概念股...", stock_code: "603986.SH", stock_name: "兆易创新", entity_role: "NONREPORT_EXISTING_ENTITY", evidence_level: "L2_MEDIUM", recommendation_status: "RESEARCH_ONLY", evidence_sentence: "原文证据乙", url: "https://example.test/topic/1", published_at: "2026-12-08T11:27:22+08:00", collected_at: "2026-12-08T12:00:12+08:00" },
           { article_id: "entity-e3", source_title: "国芯科技", stock_code: "688262.SH", stock_name: "国芯科技", url: "https://example.test/topic/2", published_at: "2026-12-08T10:59:57+08:00", collected_at: "not-a-time" },
           { article_id: "unbound-e1", source_title: "研究主题 研究主题", stock_code: "000001.SZ", stock_name: "证券甲" },
@@ -341,12 +341,19 @@ describe("ResearchView (research lane)", () => {
     expect(evidenceDetails?.textContent).toContain("关联的非研报实体");
     expect(evidenceDetails?.textContent).toContain("增强证据");
     expect(evidenceDetails?.textContent).toContain("只读研究");
+    expect(evidenceDetails?.textContent).toContain("获取时间：2026-12-08 12:01:00+08:00");
     expect(evidenceDetails?.querySelector('[title="NONREPORT_EXISTING_ENTITY"]')).toBeTruthy();
     expect(evidenceDetails?.querySelector('[title="L2_MEDIUM"]')).toBeTruthy();
     expect(evidenceDetails?.querySelector('[title="RESEARCH_ONLY"]')).toBeTruthy();
     expect(cards[1].querySelector("[data-associated-evidence]")?.textContent).toContain("采集时间：无法核验");
     expect(cards[0].textContent).toContain("采集时间：2026-12-08 12:00:12+08:00");
     expect(cards[0].textContent).toContain("抓取时间：未提供");
+
+    await fireEvent.click(screen.getByRole("button", { name: "早盘" }));
+    const zsxqPreview = Array.from(container.querySelectorAll<HTMLElement>(".hourly-source-column"))
+      .find((column) => column.querySelector("h4")?.textContent === "知识星球");
+    expect(zsxqPreview?.querySelector(".hourly-feed-title")?.textContent).toBe("车规芯片概念股");
+    expect(zsxqPreview?.querySelector(".hourly-feed-title")?.getAttribute("title")).toBe("车规芯片概念股 车规芯片概念股...");
   });
 
   it("does not render absent research quality counters as zero in a live hourly lane", async () => {

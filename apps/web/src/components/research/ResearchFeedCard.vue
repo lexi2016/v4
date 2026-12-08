@@ -104,8 +104,12 @@ const associatedStockSummary = computed(() => {
   return Array.from(stocks.values());
 });
 function associatedCollectionTimeLabel(entity: Record<string, unknown>): string {
-  if (text(entity.collected_at)) return feedFetchTimeLabel({ collected_at: entity.collected_at });
-  if (text(entity.first_seen_at)) return feedFetchTimeLabel({ first_seen_at: entity.first_seen_at });
+  const captureEvidence = {
+    fetched_at: entity.fetched_at,
+    collected_at: entity.collected_at,
+    first_seen_at: entity.first_seen_at,
+  };
+  if (Object.values(captureEvidence).some((value) => text(value))) return feedFetchTimeLabel(captureEvidence);
   return "采集时间：未提供 · 抓取时间：未提供";
 }
 </script>
