@@ -10,7 +10,36 @@ WT_ROOT = Path(__file__).resolve().parents[1]
 if str(WT_ROOT) not in sys.path:
     sys.path.insert(0, str(WT_ROOT))
 
+from ops import research_panel_f10 as f10
 from ops import research_storage_retention as ret
+
+
+def test_f10_source_identity_matches_relocated_proof_triplet_and_rejects_tamper():
+    base = {
+        "input_sha256": "a" * 64,
+        "selector_artifact_sha256": "b" * 64,
+        "reader_provenance": {
+            "mode": "logical",
+            "transport_equivalence": {
+                "before_source_snapshot": {"path": "/orig/run/before.json", "sha256": "c" * 64},
+                "equivalence_proof": {"path": "/orig/run/equiv.json", "sha256": "d" * 64},
+                "oracle": {"path": "/orig/run/oracle.json", "sha256": "e" * 64},
+            },
+        },
+    }
+    relocated = json.loads(json.dumps(base))
+    for k in ("before_source_snapshot", "equivalence_proof", "oracle"):
+        name = Path(relocated["reader_provenance"]["transport_equivalence"][k]["path"]).name
+        relocated["reader_provenance"]["transport_equivalence"][k]["path"] = f"/relocated/archive/{name}"
+    assert f10._source_identity_matches(base, relocated) is True
+
+    bad_sha = json.loads(json.dumps(relocated))
+    bad_sha["reader_provenance"]["transport_equivalence"]["oracle"]["sha256"] = "0" * 64
+    assert f10._source_identity_matches(base, bad_sha) is False
+
+    bad_name = json.loads(json.dumps(relocated))
+    bad_name["reader_provenance"]["transport_equivalence"]["oracle"]["path"] = "/relocated/archive/other.json"
+    assert f10._source_identity_matches(base, bad_name) is False
 
 
 def test_storage_retention_ignores_retired_relocation_missing_manifest_and_blocks_existing(tmp_path):

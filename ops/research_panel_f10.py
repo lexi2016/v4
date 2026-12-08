@@ -33,6 +33,47 @@ def _sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+_RELOCATABLE_PROOF_KEYS = ("before_source_snapshot", "equivalence_proof", "oracle")
+
+
+def _source_identity_matches(product_identity, runtime_identity):
+    """Compare product vs runtime source_identity while allowing relocated proof directories with identical SHA+filename."""
+    if product_identity == runtime_identity:
+        return True
+    if not isinstance(product_identity, dict) or not isinstance(runtime_identity, dict):
+        return False
+    if set(product_identity) != set(runtime_identity):
+        return False
+    for key in product_identity:
+        if key != "reader_provenance":
+            if product_identity[key] != runtime_identity[key]:
+                return False
+    p_prov = product_identity.get("reader_provenance")
+    r_prov = runtime_identity.get("reader_provenance")
+    if not isinstance(p_prov, dict) or not isinstance(r_prov, dict) or set(p_prov) != set(r_prov):
+        return False
+    for key in p_prov:
+        if key != "transport_equivalence":
+            if p_prov[key] != r_prov[key]:
+                return False
+    p_eq = p_prov.get("transport_equivalence")
+    r_eq = r_prov.get("transport_equivalence")
+    if not isinstance(p_eq, dict) or not isinstance(r_eq, dict) or set(p_eq) != set(r_eq):
+        return False
+    for key in p_eq:
+        if key in _RELOCATABLE_PROOF_KEYS:
+            pa_item, ra_item = p_eq[key], r_eq[key]
+            if not isinstance(pa_item, dict) or not isinstance(ra_item, dict):
+                return False
+            if pa_item.get("sha256") != ra_item.get("sha256") or not pa_item.get("sha256"):
+                return False
+            if Path(str(pa_item.get("path") or "")).name != Path(str(ra_item.get("path") or "")).name:
+                return False
+        elif p_eq[key] != r_eq[key]:
+            return False
+    return True
+
+
 def _read_ref(ref):
     path = Path(ref['path'])
     if not path.is_absolute() or path.is_symlink() or path.resolve(strict=True) != path:

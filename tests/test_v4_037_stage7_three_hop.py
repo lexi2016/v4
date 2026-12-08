@@ -138,3 +138,65 @@ def test_stage7_hop3_export_verified_and_fail_closed(tmp_path):
     fail_out = bridge.export_stage7_preselection_input(stage7_store, preselection_root, target)
     assert fail_out["status"] == "CANNOT_CONFIRM"
     assert "SHA_MISMATCH" in fail_out["reason"]
+
+
+def test_stage7_coexistence_fupan_only_and_csv_sha256_verification(tmp_path):
+    from domains.d1_review_lane_producer import ensure_preopen_lane_artifacts
+    from domains.preselection_materializer import build_stage7_review_pool
+
+    target, signal = "20261209", "20261208"
+    out_dir = tmp_path / "preselection_inputs"
+    target_dir = out_dir / target
+    target_dir.mkdir(parents=True)
+    csv_path = target_dir / "stage7.csv"
+    man_path = target_dir / "stage7.manifest.json"
+    csv_bytes = (
+        "rank,market,code,symbol,name,signal_date,target_date,bar_time,window_end,last_price,volume,source_merge_role\n"
+        f"1,A,300750.SZ,300750.SZ,宁德时代,{signal},{target},15:00:00,15:00:00,265.4,120000,SOURCE_ONLY\n"
+    ).encode("utf-8")
+    csv_path.write_bytes(csv_bytes)
+    csv_sha = hashlib.sha256(csv_bytes).hexdigest()
+    stage7_man = {
+        "schema_version": "v4.preselection_stage7_input_manifest.v1",
+        "status": "STAGE7_TAIL_POOL_READY",
+        "target_date": target,
+        "signal_date": signal,
+        "source_role": "real_d1_stage7_tail_replay",
+        "row_count": 1,
+        "csv_sha256": csv_sha,
+        "upstream_manifest": {
+            "trade_date": signal,
+            "stage_id": "STAGE_1445_1500",
+            "production_allowed": False,
+            "buy_gate_updated": False,
+            "orders_sent": False,
+        },
+        "production_allowed": False,
+        "buy_gate_updated": False,
+        "orders_sent": False,
+    }
+    man_path.write_text(json.dumps(stage7_man), encoding="utf-8")
+
+    # 1. Consumer verifies csv_sha256 positively, then fails closed when CSV tampers
+    pool_art = build_stage7_review_pool(csv_path, man_path, trade_date=target, signal_date=signal)
+    assert pool_art["source_role"] == "VERIFIED_D1_STAGE7_REPLAY"
+    csv_path.write_bytes(csv_bytes.replace(b"265.4", b"999.9"))
+    try:
+        build_stage7_review_pool(csv_path, man_path, trade_date=target, signal_date=signal)
+        raise AssertionError("Expected ValueError on tampered stage7.csv csv_sha256")
+    except ValueError as exc:
+        assert "csv_sha256" in str(exc)
+
+    # 2. fupan_only coexistence accepts v4.preselection_stage7_input_manifest.v1 without conflict
+    src_dir = tmp_path / "fupan_src"
+    src_dir.mkdir(parents=True)
+    for fn in ("anchor_role.csv", "theme_stocks.csv", "prior_plan.csv", "intraday_handoff.csv"):
+        (src_dir / fn).write_text("symbol,name\n", encoding="utf-8")
+    res_coexist = ensure_preopen_lane_artifacts(target, signal_date=signal, source_dir=src_dir, output_dir=target_dir, fupan_only=True)
+    assert res_coexist["status"] != "FUPAN_ONLY_STAGE7_OUTPUT_CONFLICT"
+
+    # 3. Non-preselection stage7 manifest schema must still trigger FUPAN_ONLY_STAGE7_OUTPUT_CONFLICT
+    bad_man = dict(stage7_man, schema_version="legacy.stage7.v0")
+    man_path.write_text(json.dumps(bad_man), encoding="utf-8")
+    res_conflict = ensure_preopen_lane_artifacts(target, signal_date=signal, source_dir=src_dir, output_dir=target_dir, fupan_only=True)
+    assert res_conflict["status"] == "FUPAN_ONLY_STAGE7_OUTPUT_CONFLICT"

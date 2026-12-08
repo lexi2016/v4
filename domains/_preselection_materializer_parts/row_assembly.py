@@ -384,6 +384,9 @@ def _build_stage7_review_pool_body(_v4_scope, /, pool_path, manifest_path, *, tr
         status=_v4_global(_v4_scope, 'str')(manifest["status"]),
         producer_id="v3_stage7_tail_replay_contract_v1",
     )
+    if manifest.get("csv_sha256"):
+        if str(manifest["csv_sha256"]).lower() != _v4_global(_v4_scope, 'hashlib').sha256(pool_raw).hexdigest():
+            raise _v4_global(_v4_scope, 'ValueError')("D-1 Stage7 manifest csv_sha256 mismatch")
     if manifest.get("row_count") != _v4_global(_v4_scope, 'len')(artifact["rows"]):
         raise _v4_global(_v4_scope, 'ValueError')("D-1 Stage7 manifest row-count mismatch")
     if _v4_global(_v4_scope, 'any')(_v4_global(_v4_scope, 'str')(row.get("signal_date") or "") != signal_date for row in artifact["rows"]):

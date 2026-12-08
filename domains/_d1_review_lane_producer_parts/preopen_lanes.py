@@ -3,7 +3,7 @@ from __future__ import annotations
 from ._namespace import read_global as _v4_global
 
 
-def _ensure_preopen_lane_artifacts_body(_v4_scope, /, target_date, *, signal_date, source_dir, output_dir, video_dir, force):
+def _ensure_preopen_lane_artifacts_body(_v4_scope, /, target_date, *, signal_date, source_dir, output_dir, video_dir, force, fupan_only=False):
     """Ensure D-1 fupan and Stage7 lane CSVs exist for a target opening date."""
 
     signal = _v4_global(_v4_scope, '_signal_date')(target_date, signal_date)
@@ -23,6 +23,23 @@ def _ensure_preopen_lane_artifacts_body(_v4_scope, /, target_date, *, signal_dat
         paths["fupan_manifest"],
         paths["stage7_manifest"],
     ]
+    if fupan_only:
+        output_paths = [paths["fupan_pool"], paths["fupan_manifest"]]
+        if paths["stage7_manifest"].is_file() and paths["stage7_preopen_pool"].is_file():
+            prior_stage7 = _v4_global(_v4_scope, '_read_json')(paths["stage7_manifest"])
+            if (
+                prior_stage7.get("source_role") == "real_d1_stage7_tail_replay"
+                and prior_stage7.get("target_date") == target_date
+                and prior_stage7.get("signal_date") == signal
+            ):
+                if prior_stage7.get("schema_version") != "v4.preselection_stage7_input_manifest.v1":
+                    return {
+                        "ok": False,
+                        "status": "FUPAN_ONLY_STAGE7_OUTPUT_CONFLICT",
+                        "target_date": target_date,
+                        "signal_date": signal,
+                        "cannot_confirm": ["Existing real Stage7 output is immutable and cannot be silently retained beside a fupan-only generation."],
+                    }
     real_stage7_available = _v4_global(_v4_scope, 'bool')(paths["real_stage7_pool"].exists() and _v4_global(_v4_scope, '_read_csv')(paths["real_stage7_pool"]))
     if not force and _v4_global(_v4_scope, 'all')(path.exists() and path.stat().st_size > 5 for path in output_paths):
         fupan_manifest = _v4_global(_v4_scope, '_read_json')(paths["fupan_manifest"])
@@ -107,10 +124,11 @@ def _ensure_preopen_lane_artifacts_body(_v4_scope, /, target_date, *, signal_dat
     else:
         stage7_rows = _v4_global(_v4_scope, '_rows_for_lane')(rows, lane="stage7_lane")
     _v4_global(_v4_scope, '_write_csv')(paths["fupan_pool"], fupan_rows, _v4_global(_v4_scope, 'FIELDS'))
-    _v4_global(_v4_scope, '_write_csv')(paths["stage7_preopen_pool"], stage7_rows, _v4_global(_v4_scope, 'FIELDS'))
-    _v4_global(_v4_scope, '_write_csv')(paths["stage7_next_pool"], stage7_rows, _v4_global(_v4_scope, 'FIELDS'))
-    _v4_global(_v4_scope, '_write_csv')(paths["stage7_intraday_pool"], stage7_rows, _v4_global(_v4_scope, 'FIELDS'))
-    _v4_global(_v4_scope, '_write_csv')(paths["stage7_summary"], _v4_global(_v4_scope, '_build_summary')(stage7_rows, target_date, signal), _v4_global(_v4_scope, 'SUMMARY_FIELDS'))
+    if not fupan_only:
+        _v4_global(_v4_scope, '_write_csv')(paths["stage7_preopen_pool"], stage7_rows, _v4_global(_v4_scope, 'FIELDS'))
+        _v4_global(_v4_scope, '_write_csv')(paths["stage7_next_pool"], stage7_rows, _v4_global(_v4_scope, 'FIELDS'))
+        _v4_global(_v4_scope, '_write_csv')(paths["stage7_intraday_pool"], stage7_rows, _v4_global(_v4_scope, 'FIELDS'))
+        _v4_global(_v4_scope, '_write_csv')(paths["stage7_summary"], _v4_global(_v4_scope, '_build_summary')(stage7_rows, target_date, signal), _v4_global(_v4_scope, 'SUMMARY_FIELDS'))
 
     cannot_confirm = [
         f"{target_date} 早盘复盘 lane 来自 {signal} 复盘结构化证据；Stage7 lane 优先来自 {signal} 14:45-15:00 尾盘 1 分钟回放。",
@@ -126,6 +144,7 @@ def _ensure_preopen_lane_artifacts_body(_v4_scope, /, target_date, *, signal_dat
         {
             "status": "FUPAN_WATCHLIST_POOL_READY_DATA_PARTIAL",
             "fupan_pool_rule": "AUTO_FUPAN_THEN_VIDEO_SECOND_REVIEW",
+            **({"lane_scope": "FUPAN_ONLY_STAGE7_NOT_SYNTHESIZED"} if fupan_only else {}),
             "target_date": target_date,
             "signal_date": signal,
             "row_count": _v4_global(_v4_scope, 'len')(fupan_rows),
@@ -144,36 +163,37 @@ def _ensure_preopen_lane_artifacts_body(_v4_scope, /, target_date, *, signal_dat
             **_v4_global(_v4_scope, 'SAFETY'),
         },
     )
-    _v4_global(_v4_scope, '_write_json')(
-        paths["stage7_manifest"],
-        {
-            "status": "STAGE7_TAIL_POOL_READY_DATA_PARTIAL",
-            "target_date": target_date,
-            "signal_date": signal,
-            "row_count": _v4_global(_v4_scope, 'len')(stage7_rows),
-            "source_role": stage7_source_role,
-            "source_paths": (
-                [_v4_global(_v4_scope, 'str')(paths["real_stage7_pool"]), _v4_global(_v4_scope, 'str')(paths["real_stage7_manifest"])]
-                if stage7_source_role == "real_d1_stage7_tail_replay"
-                else source_path_strings
-            ),
-            "pool_paths": [
-                _v4_global(_v4_scope, 'str')(paths["stage7_preopen_pool"]),
-                _v4_global(_v4_scope, 'str')(paths["stage7_next_pool"]),
-                _v4_global(_v4_scope, 'str')(paths["stage7_intraday_pool"]),
-            ],
-            "summary_path": _v4_global(_v4_scope, 'str')(paths["stage7_summary"]),
-            "generated_at": generated_at,
-            "upstream_manifest": real_stage7_manifest if stage7_source_role == "real_d1_stage7_tail_replay" else {},
-            "overlap_note": (
-                "Stage7 lane is generated from the real D-1 14:45-15:00 replay, so full equality with fupan lane is treated as a bug."
-                if stage7_source_role == "real_d1_stage7_tail_replay"
-                else "Fallback lane is distilled from D-1 fupan role evidence and must be treated as inferred, not real tail replay."
-            ),
-            "cannot_confirm": cannot_confirm,
-            **_v4_global(_v4_scope, 'SAFETY'),
-        },
-    )
+    if not fupan_only:
+        _v4_global(_v4_scope, '_write_json')(
+            paths["stage7_manifest"],
+            {
+                "status": "STAGE7_TAIL_POOL_READY_DATA_PARTIAL",
+                "target_date": target_date,
+                "signal_date": signal,
+                "row_count": _v4_global(_v4_scope, 'len')(stage7_rows),
+                "source_role": stage7_source_role,
+                "source_paths": (
+                    [_v4_global(_v4_scope, 'str')(paths["real_stage7_pool"]), _v4_global(_v4_scope, 'str')(paths["real_stage7_manifest"])]
+                    if stage7_source_role == "real_d1_stage7_tail_replay"
+                    else source_path_strings
+                ),
+                "pool_paths": [
+                    _v4_global(_v4_scope, 'str')(paths["stage7_preopen_pool"]),
+                    _v4_global(_v4_scope, 'str')(paths["stage7_next_pool"]),
+                    _v4_global(_v4_scope, 'str')(paths["stage7_intraday_pool"]),
+                ],
+                "summary_path": _v4_global(_v4_scope, 'str')(paths["stage7_summary"]),
+                "generated_at": generated_at,
+                "upstream_manifest": real_stage7_manifest if stage7_source_role == "real_d1_stage7_tail_replay" else {},
+                "overlap_note": (
+                    "Stage7 lane is generated from the real D-1 14:45-15:00 replay, so full equality with fupan lane is treated as a bug."
+                    if stage7_source_role == "real_d1_stage7_tail_replay"
+                    else "Fallback lane is distilled from D-1 fupan role evidence and must be treated as inferred, not real tail replay."
+                ),
+                "cannot_confirm": cannot_confirm,
+                **_v4_global(_v4_scope, 'SAFETY'),
+            },
+        )
 
     return {
         "ok": True,
