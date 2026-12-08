@@ -61,7 +61,7 @@ describe("V4.5 dedicated read surfaces", () => {
     expect(await screen.findByText("4/5")).toBeTruthy();
     expect(screen.getByText("通达信 F10").nextElementSibling?.textContent).toContain("CANNOT_CONFIRM");
     expect(screen.getByRole("link", { name: "查看同源原图与完整研究" }).getAttribute("href")).toBe(
-      "/research-panel/workbench.html?source_date=2026-12-07&observation_date=2026-12-08&symbol=600004.SH",
+      `/research-panel/workbench.html?source_date=2026-12-07&observation_date=2026-12-08&revision=${identity.revision}&symbol=600004.SH`,
     );
   });
 

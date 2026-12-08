@@ -6,7 +6,6 @@ function parsedDate(raw){
  const day=new Date(value+'T00:00:00Z');if(!Number.isFinite(day.valueOf())||day.toISOString().slice(0,10)!==value||value.startsWith('0000'))throw Error('REQUESTED_DATE_INVALID');
  return value;
 }
-export function requestedSourceDate(search){return parsedDate(new URLSearchParams(search).get('date'));}
 export function shanghaiToday(now=new Date()){
  return new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(now);
 }

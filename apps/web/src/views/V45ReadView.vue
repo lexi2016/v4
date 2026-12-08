@@ -56,7 +56,7 @@ const compare = computed(() => {
 const relatedLink = computed(() => {
   if (!day.value) return "";
   const query = new URLSearchParams({
-    source_date: day.value.source_date, observation_date: day.value.observation_date,
+    source_date: day.value.source_date, observation_date: day.value.observation_date, revision: day.value.revision,
   });
   if (selectedSymbol.value) query.set("symbol", selectedSymbol.value);
   return `/research-panel/workbench.html?${query}`;

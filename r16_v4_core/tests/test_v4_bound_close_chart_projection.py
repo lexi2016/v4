@@ -1,5 +1,6 @@
 from datetime import date, timedelta
 from hashlib import sha256
+from types import SimpleNamespace
 
 import pytest
 
@@ -9,7 +10,7 @@ from v4_core.runner.state import json_bytes
 
 
 @pytest.mark.parametrize("defect", (
-    None, "missing", "wrong_sha", "symlink", "wrong_date", "wrong_source", "wrong_authority", "wrong_selector",
+    None, "owner_only", "unregistered", "missing", "wrong_sha", "symlink", "wrong_date", "wrong_source", "wrong_authority", "wrong_selector",
     "false_safety", "no_symbol", "ineligible", "quote_mismatch", "wrong_reason", "bad_bar", "bad_safety",
 ))
 def test_bound_close_chart_projection_remains_price_only(tmp_path, monkeypatch, defect):
@@ -67,17 +68,28 @@ def test_bound_close_chart_projection_remains_price_only(tmp_path, monkeypatch, 
         bars[0]["open"] = False
     raw = json_bytes(attachment)
     digest = "0" * 64 if defect == "wrong_sha" else sha256(raw).hexdigest()
-    monkeypatch.setattr(reader, "_CLOSE_CHART_PROJECTION_SHA256", digest, raising=False)
-    monkeypatch.setattr(reader, "__file__", str(tmp_path / "workbench_native.py"))
-    path = tmp_path / "workbench-close-20261207-charts.json"
+    asset = tmp_path / "assets" / "close.json"
+    asset.parent.mkdir()
+    registration = {"close_prices": {"path": "assets/close.json", "sha256": digest}}
     if defect == "symlink":
         other = tmp_path / "copy.json"
         other.write_bytes(raw)
-        path.symlink_to(other)
+        asset.symlink_to(other)
     elif defect != "missing":
-        path.write_bytes(raw)
+        asset.write_bytes(raw)
+    if defect in {"missing", "wrong_sha", "symlink"}:
+        with pytest.raises(ValueError):
+            reader.WorkbenchReleaseProjections(tmp_path, registration)
+        return
 
-    chart = reader.native_daily_chart(tmp_path, record, symbol, 60)
+    binding = None
+    if defect == "owner_only":
+        binding = SimpleNamespace(requested_owner_id=record["publication_id"], identity=lambda: {"revision_scope": "OWNER_ONLY"})
+    if defect == "unregistered":
+        monkeypatch.setattr(reader, "__file__", str(tmp_path / "workbench_native.py"))
+        (tmp_path / "workbench-close-20261207-charts.json").write_bytes(raw)
+    release = reader.WorkbenchReleaseProjections(tmp_path, registration if defect != "unregistered" else {})
+    chart = reader.native_daily_chart(tmp_path, record, symbol, 60, binding, release)
     assert "original_marks" not in chart
     if defect is None:
         assert chart["status"] == reader.PARTIAL_POSITIVE_QFQ and "chart_only" not in chart
@@ -88,7 +100,7 @@ def test_bound_close_chart_projection_remains_price_only(tmp_path, monkeypatch, 
         assert chart["d35c_coverage"]["status"] == "CANNOT_CONFIRM"
         assert chart["d35c_coverage"]["groups"] == ["b23_entry"]
         uncertain = {**chart, "d35c_coverage": {"status": "READY", "groups": ["b23_entry"]}}
-        assert reader._bound_close_chart_projection(record, symbol, 60, uncertain)["d35c_coverage"]["status"] == "CANNOT_CONFIRM"
+        assert reader._bound_close_chart_projection(record, symbol, 60, uncertain, release)["d35c_coverage"]["status"] == "CANNOT_CONFIRM"
         assert len(chart["rows"]) == 60 and chart["rows"][-1]["trade_date"] == "20261207"
         assert chart["rows"][-1]["close"] == 9.05
     else:

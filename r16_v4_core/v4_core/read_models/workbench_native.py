@@ -3,14 +3,15 @@
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
+import json
 from math import isfinite
 from pathlib import Path
 
-from v4_core.composite_manifest import CompositeSnapshot, PublicationUnavailable
+from v4_core.composite_manifest import CompositeSnapshot, PublicationUnavailable, sealed_file_identity
 from v4_core.contracts.workbench import CONTEXT_SLOT, FORMULA_LABELS, HK_DAILY_SLOT, KIND, SAFETY_FLAGS, SLOT
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workflows import SHA256, ZONE
-from v4_core.publications import NativePublications, read_json_file, verified_record_file_sha256
+from v4_core.publications import NativePublications, freeze_json, read_json_file, verified_record_file_sha256
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workbench_authority import (
     MANAGED_SCHEMA, STOCK_DETAIL_ROLE, read_authority_manifest, read_authority_prefix, read_positive_authority_suffix,
@@ -23,10 +24,20 @@ from v4_core.runner.workbench_original_chart import (
 )
 
 
+@dataclass(frozen=True)
+class _ReleaseProjection:
+    path: Path
+    digest: str
+    identity: tuple[int, ...]
+    header: dict
+    members: dict[str, bytes]
+
+
 class WorkbenchReleaseProjections:
     """Read optional, immutable Web display assets from a verified release."""
 
     _SCHEMAS = {
+        "close_prices": "v4.workbench_bound_close_chart_projection.v1",
         "original_display": "v4.workbench_bound_original_display.v1",
         "original_scores": "v4.workbench_bound_original_score_projection.v1",
     }
@@ -45,32 +56,50 @@ class WorkbenchReleaseProjections:
             if (relative.is_absolute() or relative.as_posix() != ref["path"] or len(relative.parts) < 2
                     or relative.parts[0] != "assets" or ".." in relative.parts or relative.suffix != ".json"):
                 raise ValueError("WORKBENCH_RELEASE_PROJECTION_PATH_INVALID")
-            bundle = self._read(relative, ref["sha256"])
+            identity = sealed_file_identity(self.root, self.root / relative)
+            bundle, digest = read_json_file(self.root, relative)
+            if digest != ref["sha256"] or identity != sealed_file_identity(self.root, self.root / relative):
+                raise ValueError("WORKBENCH_RELEASE_PROJECTION_SHA_MISMATCH")
+            members = bundle.pop("members", None)
             if (bundle.get("schema") != self._SCHEMAS[role] or trade_date(bundle.get("source_date")) != bundle["source_date"]
-                    or not isinstance(bundle.get("members"), dict)):
+                    or not isinstance(members, dict)):
                 raise ValueError("WORKBENCH_RELEASE_PROJECTION_SCHEMA_INVALID")
-            self.entries[role] = (relative, ref["sha256"], {key: value for key, value in bundle.items() if key != "members"})
+            # Retain compact symbol payloads from the verified bytes. A chart read
+            # should never decode or allocate every other stock in the release.
+            self.entries[role] = _ReleaseProjection(
+                relative, digest, identity, freeze_json(bundle),
+                {symbol: json_bytes(value) for symbol, value in members.items()},
+            )
+            del members
 
-    def _read(self, relative, expected):
-        payload, digest = read_json_file(self.root, relative)
-        if digest != expected:
+    def _matching_entry(self, role, expected):
+        entry = self.entries.get(role)
+        if entry is None or expected is None or any(entry.header.get(key) != value for key, value in expected.items()):
+            return None
+        return entry
+
+    def _verify_entry(self, entry):
+        if entry.identity != sealed_file_identity(self.root, self.root / entry.path):
             raise ValueError("WORKBENCH_RELEASE_PROJECTION_SHA_MISMATCH")
-        return payload
 
     def reference(self, role, expected):
-        entry = self.entries.get(role)
-        if entry is None or expected is None:
+        entry = self._matching_entry(role, expected)
+        if entry is None:
             return None
-        relative, digest, header = entry
-        if any(header.get(key) != value for key, value in expected.items()):
+        try:
+            self._verify_entry(entry)
+        except (OSError, ValueError):
             return None
-        return {"sha256": digest, "path": f"v4_core://release/{relative.as_posix()}", "schema": header["schema"]}
+        return {"sha256": entry.digest, "path": f"v4_core://release/{entry.path.as_posix()}",
+                "schema": entry.header["schema"]}
 
-    def read(self, role, expected):
-        if self.reference(role, expected) is None:
+    def read_member(self, role, expected, symbol):
+        entry = self._matching_entry(role, expected)
+        if entry is None:
             return None
-        relative, digest, _ = self.entries[role]
-        return self._read(relative, digest)
+        self._verify_entry(entry)
+        member = entry.members.get(symbol)
+        return (entry.header, json.loads(member)) if member is not None else None
 
 
 def read_workbench(index, source_date, revision=None):
@@ -554,23 +583,6 @@ def _native_daily_chart(data_root, record, symbol, limit, binding=None):
             **({"original_marks": {**identity, **chart_bindings, **original}} if original else {}), **SAFETY_FLAGS}
 
 
-_CLOSE_CHART_PROJECTION_SHA256 = "dce3345a4edcf4a914a2ea0aca3d02348418fddfc8181fba93a7916849ded82e"
-_CLOSE_CHART_PROJECTION_HEADER = {
-    "schema": "v4.workbench_bound_close_chart_projection.v1",
-    "source_date": "2026-12-07",
-    "observation_date": "2026-12-08",
-    "source_input_sha256": "4e2009341fee913bf9c2e946a18a800729fd34a89edc630c9d3fa07a3869b590",
-    "authority_panel": {
-        "generation": "7a20cf5e2065fdb16c44275017a1d3b7a07850a52fe7d25b6d6d79a36a8b9c79",
-        "input_sha256": "20c6196298b7c51455f2947b8950e8821136a3217da6dab579c0c2396357740e",
-        "sha256": "e1983b31819fdc633d79543491868f31d3854726bb64c202a62ca883e7262e06",
-    },
-    "selector_sha256": "b8f78a4d0d57803801d6098e3c4bd5255a4e07b74dd85d3e549970f706e38900",
-    "history_price_basis": "QFQ_ASOF_20261207",
-    "history_volume_basis": "QFQ_EVENT_VOLUME",
-}
-
-
 def _bound_original_score(record, symbol, release_projections):
     """Read a gap-only score artifact produced by the dated original scorer."""
     header = _original_display_header(record) if release_projections is not None else None
@@ -597,11 +609,14 @@ def _bound_original_score(record, symbol, release_projections):
     }
     try:
         ref = release_projections.reference("original_scores", expected)
-        bundle = release_projections.read("original_scores", expected)
-        if (bundle is None or bundle.keys() != expected.keys() | SAFETY_FLAGS.keys() | {"rules", "members"}
+        selected = release_projections.read_member("original_scores", expected, symbol)
+        if ref is None or selected is None:
+            return None
+        bundle, row = selected
+        if (bundle.keys() != expected.keys() | SAFETY_FLAGS.keys() | {"rules"}
                 or any(bundle[key] is not value for key, value in SAFETY_FLAGS.items())):
             return None
-        rules, row = bundle["rules"], bundle["members"][symbol]
+        rules = bundle["rules"]
         cache, action, hold = row["cache_identity"], row["action"], row["hold_score"]
         qualification = cache["qualification"]
         writer = row["writer_provenance"]
@@ -628,35 +643,35 @@ def _bound_original_score(record, symbol, release_projections):
     return row, {**ref, "numeric_manifest_sha256": numeric}
 
 
-def _bound_close_chart_projection(record, symbol, limit, result):
+def _bound_close_chart_projection(record, symbol, limit, result, release_projections):
     """Read a release-pinned price projection without modifying the owner record."""
+    if release_projections is None:
+        return result
     from v4_core.runner.native_workbench import _validated_history
 
-    header = _CLOSE_CHART_PROJECTION_HEADER
     day, payload = record["trade_date"], record["payload"]
-    gap = _display_gap(payload, symbol, "daily_k")
-    if day != header["source_date"] or gap != "WORKBENCH_CURRENT_AUTHORITY_PREFIX_UNBOUND":
+    if _display_gap(payload, symbol, "daily_k") != "WORKBENCH_CURRENT_AUTHORITY_PREFIX_UNBOUND":
         return result
-    payload_fields = ("observation_date", "history_price_basis", "history_volume_basis")
+    source = _original_display_header(record)
+    if source is None:
+        return result
+    header = {key: value for key, value in source.items() if key not in {"formula_sha256", "engine_sha256"}}
+    header["schema"] = "v4.workbench_bound_close_chart_projection.v1"
     panel = header["authority_panel"]
-    if (record["input_sha256"] != header["source_input_sha256"]
-            or any(payload.get(key) != header[key] for key in payload_fields)
-            or any(payload.get("authority_panel", {}).get(key) != value for key, value in panel.items())
-            or any(payload.get(key) is not value for key, value in SAFETY_FLAGS.items())
-            or payload["source_refs"].get("selector_close", {}).get("sha256") != header["selector_sha256"]):
-        return result
     candidate = next((row for row in payload["rows"] if row["symbol"] == symbol and row.get("eligible_candidate") is True), None)
     quote = payload.get("close_reference", {}).get(symbol)
     if (not candidate or not quote or quote["price"] != candidate.get("source_close")
             or quote["amount_source"] != candidate.get("amount_cny")):
         return result
     try:
-        bundle, digest = read_json_file(Path(__file__).resolve().parent, Path("workbench-close-20261207-charts.json"))
-        if (digest != _CLOSE_CHART_PROJECTION_SHA256 or bundle.keys() != header.keys() | SAFETY_FLAGS.keys() | {"members"}
-                or any(bundle[key] != value for key, value in header.items())
+        ref = release_projections.reference("close_prices", header)
+        selected = release_projections.read_member("close_prices", header, symbol)
+        if ref is None or selected is None:
+            return result
+        bundle, member = selected
+        if (bundle.keys() != header.keys() | SAFETY_FLAGS.keys()
                 or any(bundle[key] is not value for key, value in SAFETY_FLAGS.items())):
             return result
-        member = bundle["members"][symbol]
         fields = {"rows", "prefix_file_sha256", "prefix_sha256", "full_prefix_rows", "positive_suffix_rows",
                   "last_nonpositive_date"}
         bars = member["rows"]
@@ -673,7 +688,7 @@ def _bound_close_chart_projection(record, symbol, limit, result):
     reason = "WORKBENCH_QFQ_HISTORICAL_NONPOSITIVE"
     selector, snapshot = _source_references(record)
     return {**result, "schema": "V4_WORKBENCH_DAILY_K_V1", "status": PARTIAL_POSITIVE_QFQ,
-            "chart_source_sha256": digest, "historical_PIT": False, "selector": selector, "snapshot": snapshot,
+            "chart_source_sha256": ref["sha256"], "historical_PIT": False, "selector": selector, "snapshot": snapshot,
             "formula_group_sha256": payload["source_refs"].get("formula_evaluation", {}).get("sha256"),
             "price_basis": header["history_price_basis"], "volume_basis": header["history_volume_basis"],
             "cannot_confirm": [reason],
@@ -685,9 +700,9 @@ def _bound_close_chart_projection(record, symbol, limit, result):
             "rows": [{**row, "trade_date": row["trade_date"].replace("-", "")} for row in rows[-max(1, min(120, limit)):]]}
 
 
-def _daily_chart_with_prices(data_root, record, symbol, limit, binding=None):
+def _daily_chart_with_prices(data_root, record, symbol, limit, binding, release_projections):
     result = _native_daily_chart(data_root, record, symbol, limit, binding)
-    return result if result["rows"] else _bound_close_chart_projection(record, symbol, limit, result)
+    return result if result["rows"] else _bound_close_chart_projection(record, symbol, limit, result, release_projections)
 
 
 _ORIGINAL_INDICATOR_NAMES = frozenset({"BBI", "K", "D", "J"})
@@ -735,16 +750,18 @@ def _bound_original_display(data_root, record, result, binding, release_projecti
     panel = header["authority_panel"]
     try:
         ref = release_projections.reference("original_display", header)
-        bundle = release_projections.read("original_display", header)
-        if (bundle is None or bundle.keys() != header.keys() | SAFETY_FLAGS.keys() | {"members"}
+        selected = release_projections.read_member("original_display", header, symbol)
+        if ref is None or selected is None:
+            return result
+        bundle, member = selected
+        if (bundle.keys() != header.keys() | SAFETY_FLAGS.keys()
                 or any(bundle[key] is not value for key, value in SAFETY_FLAGS.items())):
             return result
-        member = bundle["members"][symbol]
         if member.keys() != {"prefix_file_sha256", "prefix_sha256", "original_item", "original_indicators"}:
             return result
         display_rows = result["rows"]
         full_rows = (display_rows if len(display_rows) == 120
-                     else _daily_chart_with_prices(data_root, record, symbol, 120, binding)["rows"])
+                     else _daily_chart_with_prices(data_root, record, symbol, 120, binding, release_projections)["rows"])
         if len(full_rows) != 120 or display_rows != full_rows[-len(display_rows):]:
             return result
         if result["status"] == PARTIAL_POSITIVE_QFQ:
@@ -783,7 +800,9 @@ def _bound_original_display(data_root, record, result, binding, release_projecti
 
 
 def native_daily_chart(data_root, record, symbol, limit, binding=None, release_projections=None):
-    result = _daily_chart_with_prices(data_root, record, symbol, limit, binding)
+    if binding is not None and binding.requested_owner_id is not None:
+        release_projections = None
+    result = _daily_chart_with_prices(data_root, record, symbol, limit, binding, release_projections)
     return _bound_original_display(data_root, record, result, binding, release_projections)
 
 

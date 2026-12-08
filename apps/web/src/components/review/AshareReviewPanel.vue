@@ -86,6 +86,8 @@ const LABELS: Record<string, string> = {
   sentiment_anchor: "情绪锚", rear_row: "后排观察", failed_anchor: "失败锚",
   tomorrow_decider: "明日决策票", WATCH_ONLY: "观察分支", SHADOW_ONLY: "影子观察",
   NO_BUY: "不形成买入建议", DATA_BLOCKED: "数据受限", READY: "已就绪", success: "成功",
+  INDEPENDENT_CLOSE_REVIEW_READY: "独立收盘复盘已就绪",
+  DISABLED_BY_V3_5_NO_LLM_PRODUCTION_RULE: "语义模型已停用",
   PUBLIC_DXX_CATALYST: "公开催化线索", METADATA_ONLY_NO_USABLE_ROWS: "仅元数据，无可用正文",
 };
 
@@ -260,7 +262,7 @@ function videoStatus(): string {
       <details v-if="modelReady" class="review-model-shell" open data-testid="a-close-model">
         <summary>完整复盘研究模型 · {{ label(model.status) }}</summary>
         <div class="review-metric-grid"><article><span>研究模型</span><strong>{{ model.producer_type }}</strong><small>{{ model.schema_version }}</small></article><article><span>学习假设</span><strong>{{ model.learning_status }}</strong><small>{{ model.model_promotion }}</small></article><article><span>正式泛化</span><strong>{{ model.formal_generalization }}</strong><small>不冒充已推广模型</small></article><article><span>证据截止</span><strong>{{ model.as_of }}</strong><small>{{ model.visibility_stage }}</small></article></div>
-        <section class="review-row-section"><h3>本地复盘引擎 · 状态</h3><p>{{ model.semantic_model_status }} · 语义模型调用 {{ model.semantic_model_call_count ?? 0 }} 次 · SHADOW_ONLY={{ model.safety?.SHADOW_ONLY }}</p></section>
+        <section class="review-row-section"><h3>本地复盘引擎 · 状态</h3><p :title="model.semantic_model_status">{{ label(model.semantic_model_status) }} · 调用 {{ model.semantic_model_call_count ?? "未确认" }} 次<template v-if="model.safety?.SHADOW_ONLY === true"> · 仅影子观察</template><template v-else-if="model.safety?.SHADOW_ONLY === false"> · 影子观察限制未启用</template></p></section>
         <section class="review-row-section"><h3>本地复盘引擎 · 独立结论</h3><p>{{ market.regime }} · 上涨 {{ market.up_count ?? "-" }} / 下跌 {{ market.down_count ?? "-" }} / 平盘 {{ market.flat_count ?? "-" }} · 市场宽度 {{ percent(market.market_width) }}</p><p>{{ market.boundary }}</p></section>
         <section class="review-row-section"><h3>本地复盘引擎 · 板块判断</h3><div class="review-table-wrap"><table><thead><tr><th>板块</th><th>角色</th><th>中位涨幅</th><th>上涨占比</th><th>反证/降级条件</th><th>次日升级条件</th></tr></thead><tbody><tr v-for="row in model.board_rows ?? []" :key="String(boardName(row))" data-testid="model-board-row"><td>{{ boardName(row) }}</td><td>{{ label(row.board_role) }}</td><td>{{ pct(row.median_pct_change) }}</td><td>{{ percent(row.up_ratio) }}</td><td>{{ row.counterevidence }}</td><td>{{ row.trigger }}</td></tr></tbody></table></div></section>
         <section class="review-row-section"><h3>本地复盘引擎 · 个股角色判断</h3><div class="review-table-wrap"><table><thead><tr><th>股票</th><th>板块</th><th>角色</th><th>收盘涨幅</th><th>独立判断</th><th>失效条件</th></tr></thead><tbody><tr v-for="row in model.anchor_role_rows ?? []" :key="String(row.stock_code ?? row.code)" data-testid="model-role-row"><td>{{ stockName(row) }}</td><td>{{ row.board_name }}</td><td>{{ label(row.primary_role) }}</td><td>{{ pct(row.pct_change) }}</td><td>{{ row.role_explanation }}</td><td>{{ row.invalidation }}</td></tr></tbody></table></div></section>

@@ -12,7 +12,10 @@ from v4_core.runner.state import json_bytes
     "wrong_rule", "unsafe", "fabricated_total", "wrong_prefix", "not_eligible",
 ))
 def test_bound_original_score_uses_signed_date_and_rules(tmp_path, variant):
-    header = reader._CLOSE_CHART_PROJECTION_HEADER
+    header = {"source_date": "2026-12-07", "observation_date": "2026-12-08", "source_input_sha256": "1" * 64,
+              "authority_panel": {"generation": "2" * 64, "input_sha256": "3" * 64, "sha256": "4" * 64},
+              "selector_sha256": "5" * 64, "history_price_basis": "QFQ_ASOF_20261207",
+              "history_volume_basis": "QFQ_EVENT_VOLUME"}
     day, symbol = header["source_date"], "002541.SZ"
     day_number = day.replace("-", "")
     authority = header["authority_panel"]

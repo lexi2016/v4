@@ -149,7 +149,10 @@ describe("ReviewView", () => {
     expect(screen.getByText("正式核心票未建立")).toBeTruthy();
     expect(screen.getAllByText(/V3_5_NATIVE_CLOSE_MODEL/)).toHaveLength(2);
     expect(screen.getByText("selector close panel")).toBeTruthy();
-    expect(screen.getByText("SOURCE_GAP")).toBeTruthy();
+    expect(screen.getByText("缺少可核验来源").getAttribute("title")).toBe("SOURCE_GAP");
+    expect(screen.getByText("语义模型已停用 · 调用 0 次 · 仅影子观察").getAttribute("title"))
+      .toBe("DISABLED_BY_V3_5_NO_LLM_PRODUCTION_RULE");
+    expect(screen.queryByText("SOURCE_GAP")).toBeNull();
     expect(screen.getByText("HK 收盘复盘")).toBeTruthy();
     expect(screen.getByTestId("hk-observed-model-unavailable").textContent).toContain("不可用");
     expect(screen.getByText("2/20")).toBeTruthy();
@@ -287,7 +290,7 @@ describe("exact-date research readback", () => {
     }));
     render(ReviewView, { props: { payload } });
     await fireEvent.click(screen.getByRole("button", { name: "重新读取所选日期复盘" }));
-    await waitFor(() => expect(screen.getByText(/EXACT_REVIEW_SOURCE_UNAVAILABLE/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/所选日期没有可核验的复盘来源/)).toBeTruthy());
   });
 
   it("does not replace a newly selected date with a late read", async () => {
@@ -318,7 +321,8 @@ describe("intraday snapshots in the same research workbench", () => {
     expect(panel.textContent).toContain("75.0%");
     expect(panel.textContent).toContain("高开率");
     expect(panel.textContent).toContain("合成客观样本");
-    expect(panel.textContent).toContain("QUOTE_COVERAGE_PARTIAL:09:25");
+    expect(panel.textContent).toContain("09:25 行情覆盖不全");
+    expect(panel.querySelector('[title="QUOTE_COVERAGE_PARTIAL:09:25"]')).toBeTruthy();
     expect(panel.textContent).toContain("缺失：09:35、10:00、11:30、14:00、15:00");
     expect(request).not.toHaveBeenCalled();
     vi.unstubAllGlobals();

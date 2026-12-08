@@ -16,7 +16,10 @@ from v4_core.runner.workbench_original_chart import (
     "bad_indicator_type", "unsafe", "unknown_member", "invalid_mark",
 ))
 def test_original_display_requires_a_bound_full_viewport(tmp_path, monkeypatch, defect):
-    header = {**reader._CLOSE_CHART_PROJECTION_HEADER, "schema": "v4.workbench_bound_original_display.v1",
+    header = {"source_date": "2026-12-07", "observation_date": "2026-12-08", "source_input_sha256": "1" * 64,
+              "authority_panel": {"generation": "2" * 64, "input_sha256": "3" * 64, "sha256": "4" * 64},
+              "selector_sha256": "5" * 64, "history_price_basis": "QFQ_ASOF_20261207",
+              "history_volume_basis": "QFQ_EVENT_VOLUME", "schema": "v4.workbench_bound_original_display.v1",
               "formula_sha256": ORIGINAL_FORMULA_SHA256, "engine_sha256": ORIGINAL_ENGINE_SHA256}
     day, symbol = header["source_date"], "300015.SZ"
     end = date.fromisoformat(day)

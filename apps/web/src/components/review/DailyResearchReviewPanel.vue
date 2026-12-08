@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import { reviewGapLabel } from "./reviewGapLabel";
 
 import type { DailyResearchReview, DailyResearchReviewSection, IntradayResearchReview } from "../../contracts/review";
 
@@ -132,12 +133,12 @@ function memberKey(row: Row, index: number): string {
         <details><summary>来源与本地证据校验范围</summary><pre>{{ json(intraday.evidence) }}</pre></details>
       </div>
       <p>哈希校验不等于供应商事实取证；池日期来自请求或批准缓存的声明，报价日期来自原始行情时间戳。</p>
-      <p v-for="gap in (intraday?.cannot_confirm ?? [])" :key="gap">{{ gap }}</p>
+      <p v-for="gap in (intraday?.cannot_confirm ?? [])" :key="gap" :title="gap">{{ reviewGapLabel(gap) }}</p>
     </section>
 
     <div v-if="!ready" class="daily-research-review-missing" data-testid="daily-research-review-missing">
       <strong>研究复盘证据未确认</strong>
-      <span v-for="item in (gaps.length ? gaps : ['DAILY_RESEARCH_REVIEW_NOT_AVAILABLE'])" :key="item">{{ item }}</span>
+      <span v-for="item in (gaps.length ? gaps : ['DAILY_RESEARCH_REVIEW_NOT_AVAILABLE'])" :key="item" :title="item">{{ reviewGapLabel(item) }}</span>
       <small>本页按所选日期读取已归档复盘。</small>
     </div>
 
@@ -151,7 +152,7 @@ function memberKey(row: Row, index: number): string {
       </div>
       <div v-if="gaps.length" class="daily-research-review-warning" data-testid="daily-research-review-generation-gap">
         <strong>持续生成责任</strong>
-        <span v-for="item in gaps" :key="item">{{ item }}</span>
+        <span v-for="item in gaps" :key="item" :title="item">{{ reviewGapLabel(item) }}</span>
         <small>复盘由用户手动生成；来源声明仍为 DECLARED_ONLY，不代表独立事实取证，也不启动日复盘定时任务。</small>
       </div>
 

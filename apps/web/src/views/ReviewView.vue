@@ -5,6 +5,7 @@ import AshareReviewPanel from "../components/review/AshareReviewPanel.vue";
 import DailyResearchReviewPanel from "../components/review/DailyResearchReviewPanel.vue";
 import HkCloseReviewPanel from "../components/review/HkCloseReviewPanel.vue";
 import ReviewEvidencePanel from "../components/review/ReviewEvidencePanel.vue";
+import { reviewGapLabel } from "../components/review/reviewGapLabel";
 import type { ReviewEnvelope } from "../contracts/review";
 
 const props = defineProps<{ payload: ReviewEnvelope; focus?: "A" | "HK" | "research"; ownerLive?: boolean }>();
@@ -42,7 +43,7 @@ async function readSelectedDate() {
       const status = value.status ?? value.market_reviews.A.status;
       const gaps = value.cannot_confirm ?? value.market_reviews.A.cannot_confirm;
       message.value = status === "CANNOT_CONFIRM" || status === "NOT_MATERIALIZED"
-        ? `所选日期复盘不可确认（${gaps?.join("；") || "缺少可核验来源"}）。`
+        ? `所选日期复盘不可确认（${gaps?.map((gap) => `${reviewGapLabel(gap)} [${gap}]`).join("；") || "缺少可核验来源"}）。`
         : "所选日期复盘已读取。";
     }
   } catch (error) {
