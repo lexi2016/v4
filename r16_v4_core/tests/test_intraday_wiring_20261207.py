@@ -378,3 +378,25 @@ def test_scoped_partial_pdf_admission_reads_back_only_registered_documents(tmp_p
     accounting = read_pdf_partial_enqueue_summary(isolated, "20261207")["queue_accounting"]
     assert (accounting["status"], accounting["pending"], accounting["accounted"]) == ("READY", 2, 2)
     assert not (owner / "external_sources" / "zsxq_hourly" / "zsxq_pdf_ingestion_index.json").exists()
+
+
+def test_scoped_pdf_worker_uses_only_explicit_owner_with_exact_staged_proof(tmp_path, monkeypatch):
+    owner, isolated = _seed_partial_owner_and_staged(tmp_path, extra_pdf=True)
+    enqueue_staged_partial_pdfs(isolated, owner, "20261207", owner_slot="0900", file_id="99887766")
+    assert zpi.pending_pdf_tasks(isolated) == []
+    tasks = zpi.pending_pdf_tasks(isolated, scoped_owner_data_root=owner)
+    assert [row["file_id"] for row in tasks] == ["99887766"]
+
+    calls = []
+    monkeypatch.setattr(zpi, "process_pdf_batch", lambda **kwargs: calls.append(kwargs) or {})
+    zpi.process_next_pdf_task(isolated, scoped_owner_data_root=owner)
+    assert len(calls) == 1
+    assert calls[0]["data_root"] == owner and calls[0]["queue_data_root"] == isolated
+    assert calls[0]["file_id"] == "99887766"
+    manifest = calls[0]["staged_manifest_path"]
+    assert calls[0]["staged_manifest_sha256"] == _sha(manifest.read_bytes()) == manifest.stem
+
+    manifest.write_bytes(manifest.read_bytes() + b"\n")
+    assert zpi.pending_pdf_tasks(isolated, scoped_owner_data_root=owner) == []
+    zpi.process_next_pdf_task(isolated, scoped_owner_data_root=owner)
+    assert len(calls) == 1

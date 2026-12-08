@@ -2194,3 +2194,44 @@ def test_pdf_single_admission_rejects_one_file_id_attached_to_two_topics(tmp_pat
         process_pdf_batch(data_root=root, trade_date=DATE, slot=SLOT, source_run_id=RUN_ID,
                           enqueue_only=True, file_id=FILE_ID)
     assert not (root / STATE_RELATIVE).exists()
+
+
+@pytest.mark.parametrize("paused_call", ["metadata", "url"])
+def test_pdf_split_worker_keeps_all_quota_and_pause_state_in_the_queue(tmp_path, monkeypatch, paused_call):
+    from infrastructure import zsxq_pdf_local as local
+
+    owner, files = _fixture(tmp_path)
+    queue = tmp_path / "queue"
+    stamp = datetime(2026, 10, 16, 1, 30, tzinfo=SHANGHAI)
+    options = dict(data_root=owner, queue_data_root=queue, trade_date=DATE, slot=SLOT, source_run_id=RUN_ID,
+                   file_id=FILE_ID)
+    process_pdf_batch(**options, enqueue_only=True)
+    original_owner_bytes = {path.relative_to(owner): path.read_bytes() for path in owner.rglob("*") if path.is_file()}
+    quota_calls = []
+
+    def record_guard(name, original):
+        def guarded(root, *args, **kwargs):
+            quota_calls.append((name, root))
+            return original(root, *args, **kwargs)
+        return guarded
+
+    for name in ("require_upstream_available", "reserve_upstream_url_request", "record_13607_pause"):
+        monkeypatch.setattr(local, name, record_guard(name, getattr(local, name)))
+
+    def metadata(_cli, file_id):
+        if paused_call == "metadata":
+            raise ZsxqPdfError("ZSXQ_DOWNLOAD_PAUSED_13607")
+        return files[file_id]
+
+    def url(_cli, _file_id):
+        raise ZsxqPdfError("ZSXQ_DOWNLOAD_PAUSED_13607")
+
+    process_pdf_batch(**options, engine_info=ENGINE, page_counter=lambda _pdf: 1, page_renderer=lambda *_: None,
+                      metadata_lookup=metadata, url_lookup=url, now=lambda: stamp)
+    expected_names = {"require_upstream_available", "record_13607_pause"}
+    if paused_call == "url":
+        expected_names.add("reserve_upstream_url_request")
+    assert {name for name, _ in quota_calls} == expected_names
+    assert {root for _, root in quota_calls} == {queue}
+    assert local.upstream_pause_until(queue) == datetime(2026, 10, 17, 0, 0, tzinfo=SHANGHAI)
+    assert {path.relative_to(owner): path.read_bytes() for path in owner.rglob("*") if path.is_file()} == original_owner_bytes

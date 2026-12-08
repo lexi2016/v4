@@ -799,6 +799,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--pdf-local-canary-sha256", help="Optional exact SHA-256 to gate the first local batch item.")
     parser.add_argument("--pdf-classification-queue-root", type=Path, help="Explicit existing announcement/queue root for shared model serialization.")
+    parser.add_argument("--pdf-scoped-owner-data-root", type=Path,
+                        help="Approved read-only source root for document-scoped, staged queue entries.")
     parser.add_argument("--pdf-time-budget-seconds", type=int, default=180)
     parser.add_argument("--cli", type=Path, default=DEFAULT_CLI)
     parser.add_argument("--selector-panel", type=Path, default=DEFAULT_SELECTOR_PANEL)
@@ -807,6 +809,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-pages", type=int, default=20)
     args = parser.parse_args(argv)
     try:
+        if args.pdf_scoped_owner_data_root is not None and not args.pdf_queue_tick:
+            raise ValueError("--pdf-scoped-owner-data-root requires --pdf-queue-tick")
         if (args.pdf_document_key or args.pdf_authorization_id) and not (args.pdf_recover_one or args.pdf_recovery_continue):
             raise ValueError("PDF document key and authorization ID require an explicit recovery mode")
         if args.pdf_local_batch:
@@ -856,6 +860,7 @@ def main(argv: list[str] | None = None) -> int:
                 data_root=args.data_root,
                 local_pdf_root=args.pdf_local_root,
                 announcement_queue_root=args.pdf_classification_queue_root,
+                scoped_owner_data_root=args.pdf_scoped_owner_data_root,
                 cli=args.cli,
                 time_budget_seconds=args.pdf_time_budget_seconds,
             )

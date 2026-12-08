@@ -181,6 +181,7 @@ def _load_staged_attestation(
     trade_date: str,
     slot: str,
     source_run_id: str,
+    expected_manifest_sha256: str | None = None,
 ) -> dict[str, str]:
     """Verify staged native capture manifest and extract attested owner hashes."""
     manifest_file = Path(staged_manifest_path)
@@ -191,6 +192,9 @@ def _load_staged_attestation(
         manifest = json.loads(manifest_raw.decode("utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ZsxqPdfError("SOURCE_STAGED_MANIFEST_UNREADABLE") from error
+    manifest_sha256 = _sha256(manifest_raw)
+    if expected_manifest_sha256 is not None and expected_manifest_sha256 != manifest_sha256:
+        raise ZsxqPdfError("SOURCE_STAGED_MANIFEST_HASH_MISMATCH")
     iso_day = f"{trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:8]}"
     if (
         not isinstance(manifest, dict)
@@ -236,7 +240,7 @@ def _load_staged_attestation(
     ):
         raise ZsxqPdfError("SOURCE_STAGED_ATTESTATION_MISMATCH")
     return {
-        "stage_manifest_sha256": _sha256(manifest_raw),
+        "stage_manifest_sha256": manifest_sha256,
         "payload_sha256": payload_sha,
         "owner_status_sha256": str(upstream.get("owner_status_sha256") or ""),
         "owner_fetch_result_sha256": str(upstream.get("owner_fetch_result_sha256") or ""),
@@ -251,6 +255,7 @@ def _source_binding(
     slot: str,
     source_run_id: str,
     staged_manifest_path: Path | None = None,
+    staged_manifest_sha256: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, str]]:
     _date(trade_date)
     _safe_run_id(source_run_id)
@@ -293,7 +298,7 @@ def _source_binding(
     recent, recent_hash = read_source_bytes(recent_relative)
     summary, summary_hash = read_source_bytes(summary_relative)
     bounded = _pdf_source_bounded(status)
-    if bounded and "recent_topics_sha256" not in status:
+    if staged_manifest_sha256 is not None or (bounded and "recent_topics_sha256" not in status):
         if staged_manifest_path is None:
             raise ZsxqPdfError("SOURCE_RECENT_TOPICS_HASH_REQUIRED")
         attested = _load_staged_attestation(
@@ -301,6 +306,7 @@ def _source_binding(
             trade_date=trade_date,
             slot=slot,
             source_run_id=source_run_id,
+            expected_manifest_sha256=staged_manifest_sha256,
         )
         if (
             attested["owner_status_sha256"] != status_hash
@@ -1850,6 +1856,7 @@ def process_pdf_batch(
     enqueue_only: bool = False,
     queue_data_root: Path | None = None,
     staged_manifest_path: Path | None = None,
+    staged_manifest_sha256: str | None = None,
     _recovery_authorization_id: str | None = None,
     _recovery_continuation: bool = False,
     _reserved_upstream_request_id: str | None = None,
@@ -1900,6 +1907,7 @@ def process_pdf_batch(
         slot=slot,
         source_run_id=source_run_id,
         staged_manifest_path=staged_manifest_path,
+        staged_manifest_sha256=staged_manifest_sha256,
     )
     source_coverage = "BOUNDED_PARTIAL" if _pdf_source_bounded(status) else "SOURCE_WINDOW_COMPLETE"
     try:
@@ -1991,21 +1999,22 @@ def process_pdf_batch(
         require_upstream_available,
         reserve_upstream_url_request,
     )
+    quota_root = Path(queue_store.root)
 
     def guarded_metadata(selected_cli: Path, selected_file_id: str) -> Mapping[str, Any]:
-        require_upstream_available(root, now=now())
+        require_upstream_available(quota_root, now=now())
         try:
             return metadata_call(selected_cli, selected_file_id)
         except ZsxqPdfError as error:
             if error.code == "ZSXQ_DOWNLOAD_PAUSED_13607":
-                record_13607_pause(root, now=now())
+                record_13607_pause(quota_root, now=now())
             raise
 
     def guarded_url(selected_cli: Path, selected_file_id: str) -> str:
-        require_upstream_available(root, now=now())
+        require_upstream_available(quota_root, now=now())
         try:
             reserve_upstream_url_request(
-                root,
+                quota_root,
                 _reserved_upstream_request_id
                 or f"{_date(trade_date)}-{source_run_id}-{selected_file_id}-{uuid.uuid4().hex}",
                 now=now(),
@@ -2016,7 +2025,7 @@ def process_pdf_batch(
             return url_call(selected_cli, selected_file_id)
         except ZsxqPdfError as error:
             if error.code == "ZSXQ_DOWNLOAD_PAUSED_13607":
-                record_13607_pause(root, now=now())
+                record_13607_pause(quota_root, now=now())
             raise
 
     metadata = guarded_metadata
@@ -2181,7 +2190,7 @@ def process_pdf_batch(
                         transient_recovery_failure = False
                         try:
                             verified = _verified_page_limit_recovery(
-                                store,
+                                queue_store,
                                 selected,
                                 engine_run,
                                 processing_root,
@@ -3410,10 +3419,32 @@ def _recorded_staged_manifest(source_entry: Mapping[str, Any]) -> Path | None:
     return Path(path) if path else None
 
 
+def _queue_pdf_source(queue_root: Path, source_entry: Mapping[str, Any], day: str,
+                      scoped_owner_data_root: Path | None) -> dict[str, Any]:
+    manifest = _recorded_staged_manifest(source_entry)
+    if scoped_owner_data_root is None or source_entry.get("document_registration_scope") != "SELECTED_DOCUMENTS":
+        return {"data_root": queue_root, "staged_manifest_path": manifest}
+    owner_root = Path(scoped_owner_data_root).expanduser()
+    if not owner_root.is_dir() or owner_root.is_symlink():
+        raise ZsxqPdfError("PDF_SCOPED_OWNER_DATA_ROOT_INVALID")
+    root = queue_root.resolve(strict=True)
+    iso_day = f"{day[:4]}-{day[4:6]}-{day[6:8]}"
+    staged_dir = Path("native_inputs") / iso_day / "staged"
+    if (manifest is None or manifest.parent != root / staged_dir
+            or not re.fullmatch(r"[0-9a-f]{64}\.json", manifest.name)):
+        raise ZsxqPdfError("PDF_SCOPED_STAGED_MANIFEST_UNBOUND")
+    identity = manifest.stem
+    if _sha256(SafeRoot(root).read_bytes((staged_dir / manifest.name).as_posix())) != identity:
+        raise ZsxqPdfError("SOURCE_STAGED_MANIFEST_HASH_MISMATCH")
+    return {"data_root": owner_root, "queue_data_root": queue_root,
+            "staged_manifest_path": manifest, "staged_manifest_sha256": identity}
+
+
 def pending_pdf_tasks(
     data_root: Path,
     *,
     exclude_source_run_ids: Iterable[str] = (),
+    scoped_owner_data_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Return only already-enumerated, retryable work from the owned index."""
     root = Path(data_root).expanduser()
@@ -3443,12 +3474,14 @@ def pending_pdf_tasks(
             try:
                 source_date = _date(str(source.get("trade_date") or ""))
                 source_slot = str(source_meta.get("slot") or "")
+                source_options = _queue_pdf_source(root, source_meta, source_date, scoped_owner_data_root)
                 _status, _fetch, _recent, _summary, hashes = _source_binding(
-                    store,
+                    NativeDataStore(source_options["data_root"]) if "queue_data_root" in source_options else store,
                     trade_date=source_date,
                     slot=source_slot,
                     source_run_id=source_run_id,
-                    staged_manifest_path=_recorded_staged_manifest(source_meta),
+                    staged_manifest_path=source_options["staged_manifest_path"],
+                    staged_manifest_sha256=source_options.get("staged_manifest_sha256"),
                 )
                 signature = _sha256(
                     json.dumps(
@@ -3537,6 +3570,7 @@ def process_next_pdf_task(
     *,
     local_pdf_root: Path | None = None,
     announcement_queue_root: Path | None = None,
+    scoped_owner_data_root: Path | None = None,
     cli: Path = DEFAULT_CLI,
     time_budget_seconds: int = 90,
     max_pages_per_document: int = MAX_PDF_PAGES_PER_BATCH,
@@ -3566,7 +3600,7 @@ def process_next_pdf_task(
                 "status": "CANNOT_CONFIRM",
                 "reason_code": error.code,
                 "processed_document_count": 0,
-                "pending_task_count": len(pending_pdf_tasks(root)),
+                "pending_task_count": len(pending_pdf_tasks(root, scoped_owner_data_root=scoped_owner_data_root)),
                 "local_pdf_status": "CANNOT_CONFIRM",
                 **SAFETY,
             }
@@ -3583,7 +3617,7 @@ def process_next_pdf_task(
                 "pdf_sha256": local_result.get("pdf_sha256"),
                 "processed_document_count": int(local_status.startswith("CLASSIFICATION_")),
                 "processed_page_count": local_result.get("processed_page_count"),
-                "pending_task_count": len(pending_pdf_tasks(root)),
+                "pending_task_count": len(pending_pdf_tasks(root, scoped_owner_data_root=scoped_owner_data_root)),
                 "local_pdf_status": local_status,
                 "reason_code": local_result.get("reason_code"),
                 "research_only": True,
@@ -3591,7 +3625,7 @@ def process_next_pdf_task(
             }
         if local_terminal:
             local_idle_status = str(local_result.get("status"))
-    tasks = pending_pdf_tasks(root)
+    tasks = pending_pdf_tasks(root, scoped_owner_data_root=scoped_owner_data_root)
     if not tasks:
         return {
             "schema_version": "v4.zsxq_pdf_queue_tick.v1",
@@ -3641,8 +3675,10 @@ def process_next_pdf_task(
     latest = _latest_engine_run(document) if isinstance(document, Mapping) else None
     before = dict(latest[1]) if latest else {}
     try:
+        source_options = _queue_pdf_source(root, index["sources"][task["source_run_id"]],
+                                           task["trade_date"], scoped_owner_data_root)
         batch = process_pdf_batch(
-            data_root=root,
+            **source_options,
             trade_date=task["trade_date"],
             slot=task["slot"],
             source_run_id=task["source_run_id"],
@@ -3652,7 +3688,6 @@ def process_next_pdf_task(
             max_pages_per_document=max_pages_per_document,
             time_budget_seconds=time_budget_seconds,
             now=now,
-            staged_manifest_path=_recorded_staged_manifest(index["sources"][task["source_run_id"]]),
         )
     except Exception as error:
         return {
@@ -3699,7 +3734,7 @@ def process_next_pdf_task(
         "partial_total": batch.get("partial_total"),
         "failed_total": batch.get("failed_total"),
         "pending_total": batch.get("pending_total"),
-        "pending_task_count": len(pending_pdf_tasks(root)),
+        "pending_task_count": len(pending_pdf_tasks(root, scoped_owner_data_root=scoped_owner_data_root)),
         "retry_after_seconds": remaining,
         "before_status": before.get("status"),
         "before_attempts": before.get("attempts"),
