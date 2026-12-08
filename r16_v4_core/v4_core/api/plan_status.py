@@ -14,7 +14,7 @@ from v4_core.runner.plan import (
     CLAIM_WINDOW, POST_CLOSE_FALLBACKS, USER_DEFERRED_KEYS, plan_for_date, post_close_last_claim, post_close_peer,
 )
 from v4_core.runner.plan_dynamic_events import US_CLOSE_BUFFER
-from v4_core.runner.plan_native_owner import NativePlanOwners, _DOMAIN_PRODUCTS, _OVERNIGHT_SLOTS, _product_run
+from v4_core.runner.plan_products import DOMAIN_PRODUCTS, OVERNIGHT_SLOTS, plan_product_role, product_run
 from v4_core.runner.plan_ledger import PlanLedger
 from v4_core.runner.slots import SIX_SLOT_DEFS
 
@@ -29,14 +29,14 @@ _COMPOSITE_REF = re.compile(r"native:composite:([0-9a-f]{64})\Z")
 _CONTEXT_ROLE = f"workbench/{CONTEXT_SLOT}"
 _OBSERVER_TASKS = {"opening_visibility", "us_close_verification", "preopen_asia_context"}
 _PREPARED_D1_TASKS = {"evening", "review", "d1_late_refresh", "stage7_carry"}
-_PREOPEN_PRODUCTS = {**_OVERNIGHT_SLOTS, "formal_preopen_publish": "0810", "preopen_pool_freeze": "0850"}
+_PREOPEN_PRODUCTS = {**OVERNIGHT_SLOTS, "formal_preopen_publish": "0810", "preopen_pool_freeze": "0850"}
 _HOURLY_RECOVERY_MARKERS = {"recovery_stage_manifest_sha256", "recovery_executed_at", "natural_publication_id"}
 
 
 def _observer_product(task, day, role, product, observed, scheduled, spec, attempt):
     mode = attempt["execution_mode"]
     if task == "opening_visibility":
-        return (role == NativePlanOwners.role(task, scheduled)
+        return (role == plan_product_role(task, scheduled)
                 and spec["key"] == "dynamic:opening_visibility:opening-stage"
                 and mode == product["execution_mode"] == "NATURAL"
                 and role_cutoff(day, role) <= observed <= scheduled)
@@ -111,18 +111,18 @@ def _prepared_d1_product(native, head, task, day, target, role, product, observe
 
 
 def _producer_roles(task, scheduled):
-    role = NativePlanOwners.role(task, scheduled)
+    role = plan_product_role(task, scheduled)
     if role:
         return {role}
     if task == "review":
         return {"review/close"}
     if task in _PREOPEN_PRODUCTS:
         return {f"preopen/{_PREOPEN_PRODUCTS[task]}"}
-    return _DOMAIN_PRODUCTS.get((task, scheduled.strftime("%H%M")), ())
+    return DOMAIN_PRODUCTS.get((task, scheduled.strftime("%H%M")), ())
 
 
 def _hourly_recovery_product(native, head, citations, day, spec, attempt, scheduled, completed, product):
-    base_role = NativePlanOwners.role(spec["task"], scheduled)
+    base_role = plan_product_role(spec["task"], scheduled)
     role = f"{product['kind']}/{product['slot']}"
     if base_role is None or role not in {base_role, f"{base_role}-recovery"}:
         return False
@@ -221,7 +221,7 @@ def _bound_products(native, head, day, spec, attempt, scheduled, completed, snap
                 else:
                     valid = (role in producer_roles and scheduled <= observed
                              and product["execution_mode"] == attempt["execution_mode"]
-                             and product["run_id"] in {attempt["attempt_id"], _product_run(attempt["attempt_id"], role)})
+                             and product["run_id"] in {attempt["attempt_id"], product_run(attempt["attempt_id"], role)})
                 attribution = "PRODUCER"
         except (PublicationUnavailable, ValueError, OSError, KeyError, TypeError, AttributeError):
             continue

@@ -1,4 +1,8 @@
 from hashlib import sha256
+import os
+from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -6,6 +10,68 @@ from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.publications import NativePublications, _canonical_record_hashes
 from v4_core.read_models.report_roles import project_report_roles, report_subject_count
 from v4_core.runner.state import json_bytes
+
+
+def _in_fresh_v4_python(script):
+    root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": str(root), "PYTHONDONTWRITEBYTECODE": "1"}
+    return subprocess.run([sys.executable, "-c", script], env=env,
+                          capture_output=True, text=True, timeout=30)
+
+
+def test_read_only_api_imports_do_not_load_workflow_or_analytics_runtimes():
+    result = _in_fresh_v4_python("""
+import sys
+from v4_core.api.app import create_app
+from v4_core.read_models import workbench_native
+unexpected = {'pandas', 'numpy', 'pyarrow', 'v4_core.runner.cli',
+              'v4_core.runner.workflow_owner', 'v4_core.runner.native_workbench'}
+assert not (loaded := unexpected & sys.modules.keys()), sorted(loaded)
+assert callable(create_app)
+assert callable(workbench_native.native_daily_chart)
+""")
+    assert result.returncode == 0, result.stderr
+
+
+def test_public_runner_and_strategy_exports_resolve_to_original_objects():
+    result = _in_fresh_v4_python("""
+import sys
+import v4_core.runner as runner
+import v4_core.strategies as strategies
+assert 'v4_core.runner.cli' not in sys.modules
+assert 'v4_core.strategies.workbench_score' not in sys.modules
+from v4_core.runner import generate_single_plist, main
+from v4_core.runner.cli import generate_single_plist as owner_plist, main as owner_main
+from v4_core.strategies import RULE_VERSION, score_symbol_from_bars
+from v4_core.strategies.workbench_score import RULE_VERSION as owner_rule, score_symbol_from_bars as owner_score
+assert generate_single_plist is owner_plist and main is owner_main
+assert RULE_VERSION == owner_rule and score_symbol_from_bars is owner_score
+assert 'generate_single_plist' in runner.__all__ and 'score_symbol_from_bars' in strategies.__all__
+""")
+    assert result.returncode == 0, result.stderr
+
+
+def test_bounded_research_response_keeps_starlette_bytes_and_headers(monkeypatch):
+    import json
+
+    from starlette.responses import JSONResponse
+    from v4_core.api.routes_research import _ResearchJSONResponse
+
+    payload = {"原文": [{"🔎": "换行\n", "negative_zero": -0.0, "small": 3e-8, "large": 2e30}],
+               "values": [True, False, None], "evidence": {"_sa_retained_for_filter": "内层"}}
+    expected = JSONResponse(payload, status_code=201, headers={"X-Exact-Read": "bound"})
+    expected_body = expected.body
+
+    def forbidden_whole_encode(*args, **kwargs):
+        raise AssertionError("cannot encode the entire archive as one string")
+
+    monkeypatch.setattr(json, "dumps", forbidden_whole_encode)
+    response = _ResearchJSONResponse(payload, status_code=201, headers={"X-Exact-Read": "bound"})
+    assert response.body == expected_body
+    assert response.raw_headers == expected.raw_headers
+    assert response.status_code == expected.status_code
+    with pytest.raises(ValueError, match="Out of range float values"):
+        _ResearchJSONResponse({"invalid": float("nan")})
 
 
 def test_publication_hashes_match_both_original_canonical_forms():

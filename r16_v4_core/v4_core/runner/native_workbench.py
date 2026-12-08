@@ -30,6 +30,7 @@ from v4_core.runner.workbench_authority import (
     _path as authority_prefix_path,
     compute_original_marks, formula_engine, project_original_marks, read_authority_manifest,
     read_authority_prefix, stock_detail_members, validate_authority_rosters,
+    validate_workbench_history as _validated_history, validate_workbench_number as _number,
 )
 from v4_core.runner.workbench_chart_cache import chart_recipe_sha, read_chart_cache, save_chart_cache, value_sha
 from v4_core.workbench_chart_parallel import (
@@ -52,12 +53,6 @@ _GROUP_STATES = frozenset({"TRUE", "FALSE", "UNKNOWN"})
 _REQUIRED_SOURCES = frozenset({"selector_close", "security_master"})
 
 
-def _number(value, *, positive=False):
-    if type(value) not in (int, float) or not math.isfinite(value) or (value <= 0 if positive else value < 0):
-        raise ValueError("WORKBENCH_NUMERIC_EVIDENCE_INVALID")
-    return value
-
-
 def _code(value):
     if not isinstance(value, str) or not _SYMBOL.fullmatch(value):
         raise ValueError("WORKBENCH_SYMBOL_INVALID")
@@ -72,25 +67,6 @@ def _validated_source_refs(source_refs):
                 or not isinstance(ref.get("provenance"), str) or not ref["provenance"].strip()):
             raise ValueError("WORKBENCH_SOURCE_REF_UNBOUND")
     return source_refs
-
-
-def _validated_history(symbol, rows, session_row, day):
-    if not isinstance(rows, list) or not rows or len(rows) > 2048:
-        raise ValueError(f"WORKBENCH_HISTORY_UNBOUND:{symbol}")
-    bars = []
-    for row in rows:
-        row_date = trade_date(row["trade_date"])
-        if row_date > day or bars and row_date <= bars[-1]["trade_date"]:
-            raise ValueError(f"WORKBENCH_HISTORY_DATE_INVALID:{symbol}")
-        prices = {field: _number(row[field], positive=True) for field in ("open", "high", "low", "close")}
-        if not (prices["low"] <= min(prices["open"], prices["close"])
-                <= max(prices["open"], prices["close"]) <= prices["high"]):
-            raise ValueError(f"WORKBENCH_HISTORY_OHLC_INVALID:{symbol}")
-        bars.append({"trade_date": row_date, **prices, "volume": _number(row["volume"]),
-                     "amount_cny": _number(row["amount_cny"])})
-    if bars[-1]["trade_date"] != day or bars[-1]["close"] != session_row["close"]:
-        raise ValueError(f"WORKBENCH_HISTORY_END_BAR_UNBOUND:{symbol}")
-    return bars
 
 
 def validate_workbench_source_header(value, day, *, calendar=None, verified_backfill=False):

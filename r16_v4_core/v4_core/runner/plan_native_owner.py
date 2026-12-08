@@ -10,7 +10,7 @@ from typing import Callable
 from v4_core.config import V4Config
 from v4_core.contracts.session_calendar import SessionCalendar
 from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, HK_DAILY_ROLE, KIND, ROLE as WORKBENCH_ROLE
-from v4_core.contracts.workflows import HK_CLOSE_ROLES, HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, timestamp
+from v4_core.contracts.workflows import HK_CLOSE_ROLES, SHA256, aware_timestamp, timestamp
 from v4_core.runner.native_capture import (
     bounded_error_reason, collect_native_inputs, collect_window_inputs, d1_preparation_cutoff,
     futu_stage_role, futu_stage_worker_runtime_ready, post_close_review_staged, replay_asof, role_cutoff,
@@ -33,37 +33,24 @@ from v4_core.runner.plan_ledger import EVENING_RECOVERY_KEY, CaptureEvidence, Pl
 from v4_core.runner.plan_post_close import (
     DashboardInputs, OwnerInput, admitted_workbench, before_fallback, d1_has_a_input, exact_product,
 )
-from v4_core.runner.schedule import MAIN_STAGES
+from v4_core.runner.plan_products import (
+    DOMAIN_PRODUCTS as _DOMAIN_PRODUCTS, LATE_MEMBERSHIP as _LATE_MEMBERSHIP,
+    MANAGER_WORKBENCH as _MANAGER_WORKBENCH, MEMBERSHIP as _MEMBERSHIP,
+    OVERNIGHT_SLOTS as _OVERNIGHT_SLOTS, plan_product_role, product_run as _product_run,
+)
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workflow_owner import WorkflowOwner
 
 
 _PRIMARY_KEY = "fixed:1540:a_daily_primary"
 _EVENING_D1_LANES = {"A": "a_share_main_pool", "HK_CONNECT": "hk_connect_pool"}
-_MANAGER_WORKBENCH = "manager/workbench-research"
 _WORKBENCH_RECOVERY_ROLES = {"a_daily_retry": WORKBENCH_ROLE, "manager_workbench": _MANAGER_WORKBENCH}
-_OVERNIGHT_SLOTS = {"overnight_materials": "0100", "overnight_industry_mapping": "0200", "preopen_cross_check": "0630"}
-_MEMBERSHIP = "announcements/connect-membership"
-_LATE_MEMBERSHIP = "announcements/connect-membership-late"
-_DOMAIN_PRODUCTS = {
-    ("preopen_market_inputs", "0800"): (HK_DAILY_ROLE, _MEMBERSHIP),
-    ("preopen_market_context", "0830"): (CONTEXT_ROLE,),
-    ("native_workflow", "1130"): ("review/1130",),
-    ("native_workflow", "1630"): ("manager/1630",),
-    ("a_daily_primary", "1540"): (WORKBENCH_ROLE, "stocks/exact", "announcements/exact", _LATE_MEMBERSHIP),
-    ("a_daily_retry", "1610"): (WORKBENCH_ROLE,),
-    ("manager_workbench", "1610"): (_MANAGER_WORKBENCH,),
-}
 _DERIVED_DOMAINS = frozenset({"review/1130", "manager/1630"})
 _HK_PRODUCTS = frozenset({HK_DAILY_ROLE, _MEMBERSHIP, _LATE_MEMBERSHIP, "manager/1630", _MANAGER_WORKBENCH})
 
 
 class _UsClosePending(LookupError):
     """The exact original owner product is not visible yet."""
-
-
-def _product_run(attempt: str, role: str) -> str:
-    return f"{attempt}-{role.replace('/', '-')}"
 
 
 class NativePlanOwners:
@@ -110,23 +97,7 @@ class NativePlanOwners:
             "hk_cache_read": self.execute_close_dashboard,
         }
 
-    @staticmethod
-    def role(task: str, start: datetime) -> str | None:
-        slot = start.strftime("%H%M")
-        if task in HK_CLOSE_ROLES:
-            role = HK_CLOSE_ROLES[task]
-            return role if role == f"hk/{slot}" else None
-        if task == "hourly_research" and slot in HOURLY_RESEARCH_SLOTS:
-            return f"research/{slot}"
-        if task == "preopen_materials" and slot == "0700":
-            return "preopen/0700"
-        point = (start.hour, start.minute)
-        phase = {(9, 25): "main_preopen", (15, 0): "main_stage7"}.get(point, "main_stage")
-        if task == phase and point in MAIN_STAGES:
-            return f"stage/{MAIN_STAGES[point].stage_id}"
-        if task == "opening_visibility" and slot == "0937":
-            return "stage/STAGE_0930_0935"
-        return None
+    role = staticmethod(plan_product_role)
 
     def resolve_source(self, spec: dict, now: datetime, mode: str) -> SourceDecision:
         start = aware_timestamp(spec["scheduled_for"])

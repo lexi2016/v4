@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import date as dt_date, time, timedelta
 from hashlib import sha256
+from io import BytesIO
 import json
 import math
 import re
@@ -47,6 +48,17 @@ _CONFIRM_REASONS = {"CODE", "CONTEXT", "COHERENCE"}
 _NO_SIDE_EFFECTS = {"production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
 _WECHAT_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 _WECHAT_ARTIFACT = re.compile(r"(?:report|coverage|mentions|unmapped|summary|source_[A-Z0-9_]+)\Z")
+
+
+class _ResearchJSONResponse(JSONResponse):
+    """Encode archive DTOs without building a second full-size JSON string."""
+
+    def render(self, content: Any) -> bytes:
+        encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        with BytesIO() as body:
+            for chunk in encoder.iterencode(content):
+                body.write(chunk.encode("utf-8"))
+            return body.getvalue()
 
 
 def _evidence_date(value: Any) -> str | None:
@@ -374,7 +386,7 @@ def build_research_router(
             if pdf_summary is not None:
                 payload = {**payload, "pdf_partial_enqueue": pdf_summary}
         try:
-            response = JSONResponse(payload)
+            response = _ResearchJSONResponse(payload)
         except TypeError:
             return payload
         # Preserve FastAPI's SQLAlchemy-key filtering for imported metadata.
@@ -1283,7 +1295,7 @@ def build_research_router(
                 origin == "NATURAL" and record["execution_mode"] == "NATURAL"
             ):
                 origin = "CANNOT_CONFIRM"
-            return JSONResponse({
+            return _ResearchJSONResponse({
                 **payload, **metadata, **source, "execution_origin": origin, "endpoint_mode": mode,
                 "requested_date": compact if mode == "EXACT" else None, "resolved_date": compact,
                 "archive_date": compact, "is_full_day": True, "loading_complete": True,

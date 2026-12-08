@@ -38,6 +38,31 @@ RECEIPT_FIELDS = {
 PREFIX_RECEIPT_FIELDS = {"schema", "market", "source_date", "generation", "input_sha256", "symbol", "bars", *SAFETY_FLAGS}
 
 
+
+def validate_workbench_number(value, *, positive=False):
+    if type(value) not in (int, float) or not isfinite(value) or (value <= 0 if positive else value < 0):
+        raise ValueError("WORKBENCH_NUMERIC_EVIDENCE_INVALID")
+    return value
+
+
+def validate_workbench_history(symbol, rows, session_row, day):
+    if not isinstance(rows, list) or not rows or len(rows) > 2048:
+        raise ValueError(f"WORKBENCH_HISTORY_UNBOUND:{symbol}")
+    bars = []
+    for row in rows:
+        row_date = trade_date(row["trade_date"])
+        if row_date > day or bars and row_date <= bars[-1]["trade_date"]:
+            raise ValueError(f"WORKBENCH_HISTORY_DATE_INVALID:{symbol}")
+        prices = {field: validate_workbench_number(row[field], positive=True) for field in ("open", "high", "low", "close")}
+        if not (prices["low"] <= min(prices["open"], prices["close"])
+                <= max(prices["open"], prices["close"]) <= prices["high"]):
+            raise ValueError(f"WORKBENCH_HISTORY_OHLC_INVALID:{symbol}")
+        bars.append({"trade_date": row_date, **prices, "volume": validate_workbench_number(row["volume"]),
+                     "amount_cny": validate_workbench_number(row["amount_cny"])})
+    if bars[-1]["trade_date"] != day or bars[-1]["close"] != session_row["close"]:
+        raise ValueError(f"WORKBENCH_HISTORY_END_BAR_UNBOUND:{symbol}")
+    return bars
+
 def _safe(value):
     return all(type(value.get(key)) is type(expected) and value[key] == expected for key, expected in SAFETY_FLAGS.items())
 

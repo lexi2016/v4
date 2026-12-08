@@ -15,7 +15,7 @@ from v4_core.publications import NativePublications, freeze_json, read_json_file
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workbench_authority import (
     MANAGED_SCHEMA, STOCK_DETAIL_ROLE, read_authority_manifest, read_authority_prefix, read_positive_authority_suffix,
-    stock_detail_members,
+    stock_detail_members, validate_workbench_history,
 )
 from v4_core.runner.workbench_original_chart import (
     ORIGINAL_ENGINE_SHA256, ORIGINAL_FORMULA_SHA256, ORIGINAL_MARK_SCHEMA, _decimal,
@@ -647,8 +647,6 @@ def _bound_close_chart_projection(record, symbol, limit, result, release_project
     """Read a release-pinned price projection without modifying the owner record."""
     if release_projections is None:
         return result
-    from v4_core.runner.native_workbench import _validated_history
-
     day, payload = record["trade_date"], record["payload"]
     if _display_gap(payload, symbol, "daily_k") != "WORKBENCH_CURRENT_AUTHORITY_PREFIX_UNBOUND":
         return result
@@ -680,7 +678,7 @@ def _bound_close_chart_projection(record, symbol, limit, result, release_project
                 or not 120 <= suffix < count or trade_date(cutoff) != cutoff or cutoff >= bars[0]["trade_date"]
                 or any(not SHA256.fullmatch(member[key]) for key in ("prefix_file_sha256", "prefix_sha256"))):
             return result
-        rows = _validated_history(symbol, bars, {"close": quote["price"]}, day)
+        rows = validate_workbench_history(symbol, bars, {"close": quote["price"]}, day)
         if rows != bars or rows[-1]["amount_cny"] != quote["amount_source"]:
             return result
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError):
