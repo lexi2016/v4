@@ -1,0 +1,121 @@
+--- a/rollup-workbench-ui/research-panel/workbench-host/bootstrap.mjs
++++ b/rollup-workbench-ui/research-panel/workbench-host/bootstrap.mjs
+@@ -8,6 +8,7 @@
+ import {completionAction} from './completion-action.mjs';
+ import {validateTop200Payload} from './top200-group.mjs';
+ import {renderClassification} from './classification-local.mjs';
++import {workbenchRequestRevision} from './entry-date.mjs';
+ const el=id=>document.getElementById(id),add=(host,tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;host.append(n);return n};
+ const old=document.querySelector('#interactiveChart .interactive-scroll');if(old)old.hidden=true;
+ const navigation=document.querySelector('#interactiveChart .chart-nav');if(navigation)navigation.hidden=true;
+@@ -63,16 +64,18 @@
+   return current;
+ }
+ function sourceContext(day,force=false){
+-  if(!force&&contextReply?.source_date===day.source_date&&contextReply?.observation_date===day.observation_date&&contextReply?.generation===day.generation&&contextReply?.input_sha256===day.input_sha256){paintContext();return;}
++  const revision=workbenchRequestRevision(day);
++  const sameIdentity=(a,b)=>a&&b&&['source_date','observation_date','generation','input_sha256'].every(k=>a[k]===b[k]);
++  const sameRevision=value=>revision===day.generation||value?.revision===revision;
++  if(!force&&sameIdentity(contextReply,day)&&sameRevision(contextReply)){paintContext();return;}
+   const mine=++contextSerial;
+-  const sameIdentity=(a,b)=>a&&b&&['source_date','observation_date','generation','input_sha256'].every(k=>a[k]===b[k]);
+   const isCurrent=()=>mine===contextSerial&&sameIdentity(activeDay||context,day);
+   const unknown=reason=>({status:'UNKNOWN',summary:reason+' · CANNOT_CONFIRM'});
+   contextReply={source_date:day.source_date,observation_date:day.observation_date,generation:day.generation,input_sha256:day.input_sha256,markets:{US:unknownUsContext('正在读取已保存来源'),JP:unknown('日本当日来源未绑定'),KR:unknown('韩国当日基准/来源待核')}};paintContext();
+   const read=url=>fetch(url,{method:'GET',credentials:'same-origin',redirect:'error',cache:'no-store'}).then(r=>{if(!r.ok)throw Error('CONTEXT_READ_HTTP_'+r.status);return r.json()});
+-  return read('/api/v4/research/workbench/days/'+day.source_date+'/context?'+new URLSearchParams({revision:day.generation})).then(async value=>{
++  return read('/api/v4/research/workbench/days/'+day.source_date+'/context?'+new URLSearchParams({revision})).then(async value=>{
+     if(!isCurrent())return;
+-    if(!sameIdentity(value,day))throw Error('SOURCE_CONTEXT_IDENTITY_CONFLICT');
++    if(!sameIdentity(value,day)||!sameRevision(value))throw Error('SOURCE_CONTEXT_IDENTITY_CONFLICT');
+     const dates=value.us_context;
+     contextReply={...value,markets:{...value.markets,US:unknownUsContext(dates?.status??'US_SESSION_UNBOUND',dates)}};
+     paintContext();
+@@ -176,8 +179,9 @@
+     provenance.title=`TDX行业源代码 ${f10.industry?.tdx_finance_industry_code??'未知'}；映射状态 ${f10.industry?.status??'未知'}`;
+   };
+   paintF10(m.f10,'单股已绑定快照');
+-  fetch('/api/v4/research/workbench/days/'+day.source_date+'/f10/'+meta.symbol+'?'+new URLSearchParams({revision:day.generation}),{signal,credentials:'same-origin',redirect:'error',cache:'no-store'})
+-    .then(response=>response.ok?response.json():null).then(value=>{if(!signal.aborted&&value?.status==='OBSERVED'&&value.symbol===meta.symbol&&value.source_generation===day.generation&&value.input_sha256===day.input_sha256&&value.stock_ref?.sha256===meta.display_projection?.f10_source_sha256)paintF10(value.f10,'日更完成快照')}).catch(()=>{});
++  const f10Revision=workbenchRequestRevision(day);
++  fetch('/api/v4/research/workbench/days/'+day.source_date+'/f10/'+meta.symbol+'?'+new URLSearchParams({revision:f10Revision}),{signal,credentials:'same-origin',redirect:'error',cache:'no-store'})
++    .then(response=>response.ok?response.json():null).then(value=>{if(!signal.aborted&&value?.status==='OBSERVED'&&(f10Revision===day.generation||value.revision===f10Revision)&&value.symbol===meta.symbol&&value.source_generation===day.generation&&value.input_sha256===day.input_sha256&&value.stock_ref?.sha256===meta.display_projection?.f10_source_sha256)paintF10(value.f10,'日更完成快照')}).catch(()=>{});
+   const reports=el('relatedReports');reports.hidden=true;reports.dataset.identityDate=day.source_date.replaceAll('-','');reports.dataset.generation=day.generation;
+   window.RelatedReports?.select(meta.symbol,meta.name,true,null);
+ }
+@@ -274,7 +278,7 @@
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden)window.StockPanelHost.refreshSavedSources();});
+ const events=new EventSource('/api/v4/research/events');
+ const refreshReceivedCompany=createReceivedCompanyRefresh({getContext:()=>context,begin:beginCompanyRequest,isCurrent:isCurrentCompanyRequest,validate:validateCompany,
+-  fetchCompany:async identity=>{const response=await fetch('/api/v4/research/workbench/days/'+identity.source_date+'/company/'+identity.symbol+'?'+new URLSearchParams({revision:identity.generation}),{credentials:'same-origin',redirect:'error',cache:'no-store'});if(!response.ok)throw Error('RECEIVED_COMPANY_REFRESH_FAILED');return response.json();},
++  fetchCompany:async identity=>{const revision=workbenchRequestRevision(identity,activeDay);const response=await fetch('/api/v4/research/workbench/days/'+identity.source_date+'/company/'+identity.symbol+'?'+new URLSearchParams({revision}),{credentials:'same-origin',redirect:'error',cache:'no-store'});if(!response.ok)throw Error('RECEIVED_COMPANY_REFRESH_FAILED');const value=await response.json();if(revision!==identity.generation&&value.revision!==revision)throw Error('RECEIVED_COMPANY_REVISION_CONFLICT');return value;},
+   apply:value=>{renderCompanyStatus(document,'READY',value.symbol);el('companyEvidence').replaceChildren();paintCompanyReports(value);},
+   onMissing:value=>{
+     if(!activeDay?.formula_groups)return false;
+--- a/rollup-workbench-ui/research-panel/workbench-host/entry-date.mjs
++++ b/rollup-workbench-ui/research-panel/workbench-host/entry-date.mjs
+@@ -22,6 +22,12 @@
+  return legacy?{mode:'legacy',legacy_date:legacy}:{mode:'current'};
+ }
+ export const catalogEntryKey=entry=>entry.source_date+(entry.revision?'|'+entry.revision:'');
++export function workbenchRequestRevision(identity,bound=identity){
++ const pinned=typeof bound?.revision==='string'&&/^[a-f0-9]{64}$/.test(bound.revision)
++  &&bound.composite_publication_id===bound.revision
++  &&['source_date','generation','input_sha256'].every(key=>bound[key]===identity[key]);
++ return pinned?bound.revision:identity.generation;
++}
+ export function preferredCatalogEntry(entries){
+  return entries.filter(entry=>entry.revision).sort((a,b)=>b.source_date.localeCompare(a.source_date)||Number(b.ruleset_id==='ZGE_SKILL_DAILY_CANDIDATES_R2')-Number(a.ruleset_id==='ZGE_SKILL_DAILY_CANDIDATES_R2'))[0]??null;
+ }
+--- a/rollup-workbench-ui/research-panel/workbench-host/kb-single-stock.mjs
++++ b/rollup-workbench-ui/research-panel/workbench-host/kb-single-stock.mjs
+@@ -1,6 +1,7 @@
+ import {loadProjection} from './dot/src/projection-view.mjs';
+ import {actionPresentation,signalSummary,signalExplanations,confirmedGapPresentation,brickCountPresentation,nStructurePresentation,CONFIRMED_GAP_FIELDS,HOLD_ITEMS,HOLD_REASONS} from './kb-signal-view.mjs';
+ import {installKbOverlay} from './kb-chart-overlay.mjs';
++import {workbenchRequestRevision} from './entry-date.mjs';
+
+ const $=id=>document.getElementById(id);
+ const node=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n};
+@@ -213,9 +214,11 @@
+     $('kbSingleName').textContent=stocks[requested];$('kbSingleCode').textContent=requested;frame.title=stocks[requested]+'原式研究图';
+     dailyMode(bound.source_date!=='2026-10-30');if(bound.source_date==='2026-10-30')document.body.classList.add('kb-single-focus');body.hidden=false;status.textContent='正在核对单股数据和原式图…';
+     try{
+-      const url='/api/v4/research/workbench/days/'+bound.source_date+'/single-research/'+requested+'?'+new URLSearchParams({revision:bound.generation});
++      const revision=workbenchRequestRevision(bound);
++      const url='/api/v4/research/workbench/days/'+bound.source_date+'/single-research/'+requested+'?'+new URLSearchParams({revision});
+       const response=await fetch(url,{signal,credentials:'same-origin',redirect:'error',cache:'no-store'});if(!response.ok)throw Error('单股候选尚未接入');const meta=await response.json();
+       if(!isCurrent(mine,bound))return;
++      if(revision!==bound.generation&&meta.revision!==revision)throw Error('单股复合读取版本冲突');
+       if(typeof meta.name==='string'&&meta.name){stocks[requested]=meta.name;$('kbSingleName').textContent=meta.name;frame.title=meta.name+'原式研究图'}
+       if(meta.schema==='v4.workbench.daily_kb_research.v1'){paintDaily(meta,bound);return}
+       if(meta.schema==='v4.workbench.scoped_kb_research.v1'){await openScoped(meta,bound,mine,signal,requested);return}
+--- a/rollup-workbench-ui/research-panel-assets.json
++++ b/rollup-workbench-ui/research-panel-assets.json
+@@ -1858,7 +1858,7 @@
+     },
+     {
+       "path": "workbench-host/bootstrap.mjs",
+-      "sha256": "403207bb80597b8f46e9e279018ce6a7a1f0a4a52286e61e5db4587b3e06be22"
++      "sha256": "601331fc50b4502fe52111abb39d71465061065b1dd8bd5489c22db8321653fe"
+     },
+     {
+       "path": "workbench-host/classification-local.mjs",
+@@ -1934,7 +1934,7 @@
+     },
+     {
+       "path": "workbench-host/entry-date.mjs",
+-      "sha256": "71be87c7065ac523f4b2258dc4e34cd84be6b345fa7d33ee32303ea4ca8df3b1"
++      "sha256": "8cf0e0cff2695b64f063595d33d6aacf683daeb5aded89685f24694a384f4a26"
+     },
+     {
+       "path": "workbench-host/kb-chart-overlay.mjs",
+@@ -1946,7 +1946,7 @@
+     },
+     {
+       "path": "workbench-host/kb-single-stock.mjs",
+-      "sha256": "d823abd8d959da9015c5b504a45fa665c4c1d8249b710a6a8d7c6dfd449d958b"
++      "sha256": "51ef58aafa5cd2b58d9c6b4cb6d5d75f79b6a6ead1ea690312c72b3cca5aba62"
+     },
+     {
+       "path": "workbench-host/observation-local.mjs",

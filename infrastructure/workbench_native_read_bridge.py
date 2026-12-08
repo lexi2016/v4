@@ -1,4 +1,4 @@
-"""Serve the verified 12/07 workbench from its existing local publication."""
+"""Read the A-share workbench from the verified local composite publication."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 import os
 import sys
 from collections.abc import Callable
+from datetime import date
 from functools import wraps
 from hashlib import sha256
 from pathlib import Path
@@ -29,6 +30,7 @@ PRODUCT_SHA256 = "fc6079a0af205984d3a0f1b8ad1aef545a4b9728c993b897856c9fd250fc5b
 LEGACY_OWNER_GENERATION = "7a20cf5e2065fdb16c44275017a1d3b7a07850a52fe7d25b6d6d79a36a8b9c79"
 _ROUTE_PREFIX = "/api/v4/research/workbench"
 _WORKBENCH_DAY = "/days/{source_date}"
+_EVENT_HEADERS = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
 _NATIVE_DAY_ROUTES = frozenset({
     "/perfect-pattern",
     _WORKBENCH_DAY,
@@ -43,6 +45,17 @@ _NATIVE_DAY_ROUTES = frozenset({
 })
 
 
+def _iso_date(value: str) -> bool:
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except (TypeError, ValueError):
+        return False
+
+
+def _prospective_day(value: str) -> bool:
+    return _iso_date(value) and value > SOURCE_DATE
+
+
 class ExactSourceRoute(APIRoute):
     def matches(self, scope):
         match, child_scope = super().matches(scope)
@@ -52,7 +65,7 @@ class ExactSourceRoute(APIRoute):
         if self.path.endswith("/perfect-pattern") and source_date is None:
             dates = QueryParams(scope["query_string"]).getlist("close_date")
             source_date = dates[0] if len(dates) == 1 else None
-        if source_date != SOURCE_DATE:
+        if source_date != SOURCE_DATE and ("/perfect-pattern" in self.path or not _prospective_day(source_date)):
             return Match.NONE, {}
         return match, child_scope
 
@@ -94,6 +107,7 @@ def _verify_close_projection_reader(root: Path, source_files: dict) -> None:
 
 def create_exact_workbench_router(
     release_path: Path, release_sha256: str, *, read_history: Callable[[], dict] | None = None,
+    calendar_path: Path | None = None, calendar_sha256: str | None = None,
 ) -> APIRouter:
     release = _read_release(release_path, release_sha256)
     inputs = release["inputs"]
@@ -105,17 +119,32 @@ def create_exact_workbench_router(
     _load_native_package(release_path.parent)
     from v4_core.api.routes_sse import CompositeEventFeed, EventBus
     from v4_core.api.routes_workbench import build_workbench_router
+    from v4_core.api.workflows import stock_symbol
     from v4_core.composite_manifest import PublicationUnavailable
+    from v4_core.contracts.session_calendar import SessionCalendar
     from v4_core.publication_index import PublicationIndex
-    from v4_core.read_models.workbench_native import KIND, bind_workbench, day_identity
+    from v4_core.read_models.workbench_native import KIND, SLOT, bind_workbench, day_identity
     from v4_core.read_models.workbench_owner_evidence import WorkbenchOwnerEvidence
 
     root = Path(inputs["publication_root"])
     index = PublicationIndex(root, root.parent / "logs")
+    calendar = None
+    if calendar_path is not None or calendar_sha256 is not None:
+        if (calendar_path is None or calendar_sha256 is None or not calendar_path.is_absolute()
+                or calendar_path.resolve(strict=True) != calendar_path):
+            raise ValueError("WORKBENCH_NATIVE_A_CALENDAR_PIN_INVALID")
+        calendar = SessionCalendar.load(calendar_path, calendar_sha256, require_v2=True)
+        index.native.enable_read_only_cache()
     owner_evidence = inputs["workbench_owner_evidence"]
     owner = WorkbenchOwnerEvidence(owner_evidence,
                                    release_path.parent / release["private_state_root"])
     feed = CompositeEventFeed(index.native)
+    daily_suffix = f"/{KIND}/{SLOT}"
+
+    def validate_observation(source_date, observation):
+        if (calendar is None or calendar.session("A", source_date) is None
+                or calendar.next_session("A", source_date).date != observation):
+            raise PublicationUnavailable("WORKBENCH_NATIVE_A_SESSION_UNBOUND")
 
     def exact_identity():
         try:
@@ -130,6 +159,27 @@ def create_exact_workbench_router(
                 raise ValueError("WORKBENCH_NATIVE_DAILY_IDENTITY_MISMATCH")
             return binding
         except (ValueError, OSError) as error:
+            raise HTTPException(409, "WORKBENCH_NATIVE_EXACT_BINDING_UNAVAILABLE") from error
+
+    def prospective_binding(source_date, revision=None, *, head=None):
+        # Resolve only composite pins. Native bind_workbench also accepts
+        # owner-only legacy pins and D-1 pools, which cannot authorize this route.
+        try:
+            snapshot = head if head is not None else index.native.manifests.active()
+            if revision is not None:
+                snapshot = index.native.manifests.resolve(revision, head=snapshot)
+            if snapshot is None or source_date + daily_suffix not in snapshot.references:
+                raise PublicationUnavailable("WORKBENCH_DAILY_REFERENCE_UNBOUND")
+            binding = bind_workbench(index.native, source_date, head=snapshot)
+            if (binding is None or binding.requested_owner_id is not None
+                    or binding.record["kind"] != KIND or binding.record["slot"] != SLOT):
+                raise PublicationUnavailable("WORKBENCH_DAILY_REFERENCE_INVALID")
+            identity = day_identity(binding.record, binding)
+            if identity["source_date"] != source_date:
+                raise PublicationUnavailable("WORKBENCH_DAILY_IDENTITY_INVALID")
+            validate_observation(source_date, identity["observation_date"])
+            return binding, identity
+        except (ValueError, OSError, KeyError, TypeError) as error:
             raise HTTPException(409, "WORKBENCH_NATIVE_EXACT_BINDING_UNAVAILABLE") from error
 
     # The accepted exact routes use the native publication index for all data.
@@ -149,10 +199,17 @@ def create_exact_workbench_router(
     def pin(endpoint, path: str):
         @wraps(endpoint)
         def read(**kwargs):
-            if kwargs.get("revision") not in (None, GENERATION, REVISION):
-                raise HTTPException(409, "WORKBENCH_NATIVE_REVISION_UNAVAILABLE")
-            binding = exact_identity()
-            kwargs["revision"] = REVISION
+            source_date = kwargs.get("source_date") or kwargs.get("close_date")
+            if source_date == SOURCE_DATE:
+                if kwargs.get("revision") not in (None, GENERATION, REVISION):
+                    raise HTTPException(409, "WORKBENCH_NATIVE_REVISION_UNAVAILABLE")
+                binding = exact_identity()
+            else:
+                symbol = kwargs.get("symbol")
+                if (kwargs.get("market", "A") != "A" or (symbol and stock_symbol(symbol).endswith(".HK"))):
+                    raise HTTPException(422, "WORKBENCH_A_SHARE_SYMBOL_REQUIRED")
+                binding, _ = prospective_binding(source_date, kwargs.get("revision"))
+            kwargs["revision"] = binding.revision
             try:
                 response = endpoint(**kwargs)
                 if path.endswith("/single-research/{symbol}") and response.get("status") == "MATERIALIZED":
@@ -164,10 +221,12 @@ def create_exact_workbench_router(
                 if path.endswith("/f10/{symbol}") and response.get("source_generation"):
                     # The old UI binds panels to the workbench generation.
                     # Keep the verified receipt's distinct generation as provenance.
-                    if (response.get("generation") != GENERATION or response.get("input_sha256") != INPUT_SHA256
-                            or response.get("source_date") != SOURCE_DATE):
+                    record = binding.record
+                    if (response.get("generation") != record["publication_id"]
+                            or response.get("input_sha256") != record["input_sha256"]
+                            or response.get("source_date") != record["trade_date"]):
                         raise HTTPException(409, "WORKBENCH_NATIVE_F10_IDENTITY_MISMATCH")
-                    return {**response, "source_generation": GENERATION,
+                    return {**response, "source_generation": record["publication_id"],
                             "owner_source_generation": response["source_generation"]}
                 return response
             except PublicationUnavailable as error:
@@ -185,10 +244,44 @@ def create_exact_workbench_router(
         owner_manifest = owner_evidence["days"][SOURCE_DATE]["numeric_manifest"]
 
         def history():
-            result = read_history()
+            native_days, gaps = [], []
+            if calendar is not None:
+                try:
+                    head = index.native.manifests.active()
+                except PublicationUnavailable:
+                    head = None
+                    gaps.append("WORKBENCH_NATIVE_HISTORY_UNAVAILABLE")
+                if head is not None:
+                    for key in head.references:
+                        day = key.removesuffix(daily_suffix)
+                        if day == key or not _prospective_day(day):
+                            continue
+                        try:
+                            info = index.native.workbench_names(head, day)
+                            if info is None:
+                                raise PublicationUnavailable("WORKBENCH_DAILY_REFERENCE_INVALID")
+                            observation = info["observation_date"]
+                            validate_observation(day, observation)
+                        except (ValueError, OSError, KeyError, TypeError):
+                            gaps.append(f"{day}:WORKBENCH_NATIVE_EXACT_BINDING_UNAVAILABLE")
+                            continue
+                        native_days.append({"source_date": day, "observation_date": observation,
+                                            "generation": info["publication_id"], "revision": head.publication_id,
+                                            "observation_date_basis": "PINNED_NATIVE_SESSION_INPUT"})
+            try:
+                result = read_history()
+            except HTTPException as error:
+                if not native_days or error.status_code not in (404, 409, 503):
+                    raise
+                result = {"status": "PARTIAL", "days": []}
+                gaps.append("WORKBENCH_LEGACY_HISTORY_UNAVAILABLE")
             days = []
-            exact_gap = None
+            gaps.extend(result.get("cannot_confirm") or [])
+            legacy_prospective = set()
             for entry in result["days"]:
+                if _prospective_day(entry["source_date"]):
+                    legacy_prospective.add(entry["source_date"])
+                    continue
                 if (entry["source_date"] == SOURCE_DATE and entry["observation_date"] == OBSERVATION_DATE
                         and entry.get("revision") == LEGACY_OWNER_GENERATION
                         and entry.get("numeric_manifest") == owner_manifest):
@@ -197,7 +290,7 @@ def create_exact_workbench_router(
                     except HTTPException as error:
                         if error.status_code != 409 or error.detail != "WORKBENCH_NATIVE_EXACT_BINDING_UNAVAILABLE":
                             raise
-                        exact_gap = f"{SOURCE_DATE}:{error.detail}"
+                        gaps.append(f"{SOURCE_DATE}:{error.detail}")
                         continue
                     identity = day_identity(binding.record)
                     entry = {
@@ -208,30 +301,36 @@ def create_exact_workbench_router(
                         "legacy_owner_numeric_manifest": entry["numeric_manifest"],
                     }
                 days.append(entry)
-            if exact_gap:
-                return {**result, "days": days,
-                        "cannot_confirm": [*(result.get("cannot_confirm") or []), exact_gap]}
-            return {**result, "days": days}
+            unbound_days = legacy_prospective.difference(entry["source_date"] for entry in native_days)
+            gaps.extend(f"{day}:WORKBENCH_NATIVE_EXACT_BINDING_UNAVAILABLE" for day in sorted(unbound_days))
+            if native_days:
+                days.extend(native_days)
+                days.sort(key=lambda entry: entry["source_date"], reverse=True)
+                result = {**result, "revision_kind": "SOURCE_GENERATION_OR_NATIVE_COMPOSITE"}
+            return {**result, "days": days, **({"cannot_confirm": list(dict.fromkeys(gaps))} if gaps else {})}
 
         router.add_api_route("/history", history, methods=["GET"], route_class_override=APIRoute)
 
     @router.get(_WORKBENCH_DAY + "/events")
-    def events(request: Request, source_date: str, once: bool = False):
-        exact_identity()
+    def events(request: Request, source_date: str, once: bool = False, revision: str | None = None):
+        cursor = request.headers.get("last-event-id")
         try:
-            event = feed.exact(REVISION, source_date)
+            if source_date == SOURCE_DATE:
+                binding = exact_identity()
+            else:
+                binding, _ = prospective_binding(source_date, revision)
+            event = feed.exact(binding.revision, source_date)
         except PublicationUnavailable as error:
             raise HTTPException(409, "WORKBENCH_NATIVE_EVENT_UNAVAILABLE") from error
 
         async def stream():
-            if once or request.headers.get("last-event-id") != event["id"]:
+            if once or cursor != event["id"]:
                 yield EventBus._format_sse(event)
             while not once and not await request.is_disconnected():
                 await asyncio.sleep(15)
                 yield ": connected\n\n"
 
-        return StreamingResponse(stream(), media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+        return StreamingResponse(stream(), media_type="text/event-stream", headers=_EVENT_HEADERS)
 
     return router
 
@@ -243,4 +342,9 @@ def configured_exact_workbench_router(*, read_history: Callable[[], dict] | None
         return None
     if not (path and digest):
         raise ValueError("WORKBENCH_NATIVE_READ_RELEASE_INCOMPLETE")
-    return create_exact_workbench_router(Path(path), digest, read_history=read_history)
+    calendar = os.environ.get("V4_8873_REPAIR_A_CALENDAR")
+    return create_exact_workbench_router(
+        Path(path), digest, read_history=read_history,
+        calendar_path=Path(calendar) if calendar else None,
+        calendar_sha256=os.environ.get("V4_8873_REPAIR_A_CALENDAR_SHA256"),
+    )
