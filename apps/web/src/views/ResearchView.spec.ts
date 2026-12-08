@@ -253,11 +253,12 @@ describe("ResearchView (research lane)", () => {
       "无时区来源",
       "时间缺失来源",
     ]);
-    expect(cards[0].textContent).toContain("获取时间：2026-08-04 11:00:00+08:00（回退自采集时间；实际抓取时间 CANNOT_CONFIRM）");
-    expect(cards[1].textContent).toContain("获取时间：2026-08-04 10:00:00+08:00（回退自采集时间；实际抓取时间 CANNOT_CONFIRM）");
+    expect(cards[0].textContent).toContain("采集时间：2026-08-04 11:00:00+08:00 · 抓取时间：未提供");
+    expect(cards[1].textContent).toContain("获取时间：无法核验（抓取时间字段格式无法核验）");
+    expect(cards[1].textContent).toContain("采集时间：2026-08-04 10:00:00+08:00 · 抓取时间：未提供");
     expect(cards[2].textContent).toContain("获取时间：2026-08-04 09:30:00 +08:00");
-    expect(cards[4].textContent).toContain("获取时间：CANNOT_CONFIRM");
-    expect(cards[5].textContent).toContain("获取时间：CANNOT_CONFIRM");
+    expect(cards[4].textContent).toContain("获取时间：无法核验");
+    expect(cards[5].textContent).toContain("获取时间：无法核验");
     expect(cards[5].textContent).toContain("原文时间：CANNOT_CONFIRM");
     expect(cards[6].textContent).toContain("获取时间：CANNOT_CONFIRM");
     expect(cards[4].textContent).not.toContain("not-a-timestamp");
@@ -300,6 +301,97 @@ describe("ResearchView (research lane)", () => {
     expect(Array.from(feedList.querySelectorAll<HTMLAnchorElement>("a")).map((link) => link.href)).toEqual(
       morningArticles.map((article) => article.url),
     );
+  });
+
+  it("shows one ZSXQ article for repeated stock associations while retaining every associated stock", async () => {
+    const feedLane = {
+      ...lane("20261208"),
+      zsxq_hourly: {
+        status: "LIVE_HOURLY",
+        items: [
+          { article_id: "entity-e1", source_title: "车规芯片概念股 车规芯片概念股...", stock_code: "688380.SH", stock_name: "中微半导", entity_role: "NONREPORT_EXISTING_ENTITY", evidence_level: "L2_MEDIUM", recommendation_status: "RESEARCH_ONLY", evidence_sentence: "原文证据甲", url: "https://example.test/topic/1", published_at: "2026-12-08T11:27:22+08:00", collected_at: "2026-12-08T12:00:12+08:00" },
+          { article_id: "entity-e2", source_title: "车规芯片概念股 车规芯片概念股...", stock_code: "603986.SH", stock_name: "兆易创新", entity_role: "NONREPORT_EXISTING_ENTITY", evidence_level: "L2_MEDIUM", recommendation_status: "RESEARCH_ONLY", evidence_sentence: "原文证据乙", url: "https://example.test/topic/1", published_at: "2026-12-08T11:27:22+08:00", collected_at: "2026-12-08T12:00:12+08:00" },
+          { article_id: "entity-e3", source_title: "国芯科技", stock_code: "688262.SH", stock_name: "国芯科技", url: "https://example.test/topic/2", published_at: "2026-12-08T10:59:57+08:00", collected_at: "not-a-time" },
+          { article_id: "unbound-e1", source_title: "研究主题 研究主题", stock_code: "000001.SZ", stock_name: "证券甲" },
+          { article_id: "unbound-e2", source_title: "待核同题", stock_code: "000002.SZ", stock_name: "证券乙" },
+        ],
+      },
+    };
+    vi.stubGlobal("fetch", vi.fn(async () => response(feedLane)));
+
+    const { container } = render(ResearchView, { props: { archiveDate: "20261208" } });
+    await screen.findByText("情报阅读");
+    await fireEvent.click(screen.getByRole("button", { name: "星球" }));
+
+    const feedList = container.querySelector<HTMLElement>(".hourly-feed-list");
+    expect(feedList).toBeTruthy();
+    if (!feedList) throw new Error("missing main feed list");
+    const cards = Array.from(feedList.children).filter((node) => node.classList.contains("hourly-feed-card"));
+    expect(cards).toHaveLength(4);
+    expect(cards[0].querySelector(".hourly-feed-title")?.textContent).toBe("车规芯片概念股");
+    expect(cards[0].querySelector(".hourly-feed-title")?.getAttribute("title")).toBe("车规芯片概念股 车规芯片概念股...");
+    expect(cards[2].querySelector(".hourly-feed-title")?.textContent).toBe("研究主题 研究主题");
+    expect(container.querySelectorAll('a[href="https://example.test/topic/1"]')).toHaveLength(1);
+    expect(cards[0].textContent).toContain("中微半导 688380.SH");
+    expect(cards[0].textContent).toContain("兆易创新 603986.SH");
+    expect(cards[0].textContent).toContain("证据行 2 条");
+    const evidenceDetails = cards[0].querySelector("[data-associated-evidence]");
+    expect(evidenceDetails?.querySelectorAll(":scope > .hourly-summary")).toHaveLength(2);
+    expect(evidenceDetails?.textContent).toContain("原文证据甲");
+    expect(evidenceDetails?.textContent).toContain("关联的非研报实体");
+    expect(evidenceDetails?.textContent).toContain("增强证据");
+    expect(evidenceDetails?.textContent).toContain("只读研究");
+    expect(evidenceDetails?.querySelector('[title="NONREPORT_EXISTING_ENTITY"]')).toBeTruthy();
+    expect(evidenceDetails?.querySelector('[title="L2_MEDIUM"]')).toBeTruthy();
+    expect(evidenceDetails?.querySelector('[title="RESEARCH_ONLY"]')).toBeTruthy();
+    expect(cards[1].querySelector("[data-associated-evidence]")?.textContent).toContain("采集时间：无法核验");
+    expect(cards[0].textContent).toContain("采集时间：2026-12-08 12:00:12+08:00");
+    expect(cards[0].textContent).toContain("抓取时间：未提供");
+  });
+
+  it("does not render absent research quality counters as zero in a live hourly lane", async () => {
+    const liveLane = {
+      ...lane("20261208"),
+      endpoint_mode: "LIVE_HOURLY",
+      research_quality_summary: { source_counts: { zsxq: 11 } },
+      stock_research_timeline: Array.from({ length: 11 }, (_, index) => ({
+        evidence_id: `entity-${index}`,
+        stock_code: `60${String(index).padStart(4, "0")}.SH`,
+        stock_name: `证券${index}`,
+        event_time: "2026-12-08T11:27:22+08:00",
+      })),
+      stock_research_daily: [],
+      stock_pool_quarantined: Array.from({ length: 11 }, (_, index) => ({ stock_code: `60${String(index).padStart(4, "0")}.SH` })),
+      zsxq_hourly: {
+        status: "LIVE_HOURLY",
+        item_count: 11,
+        topic_count: 11,
+        source_counts: { zsxq: 11 },
+        items: Array.from({ length: 11 }, (_, index) => ({
+          article_id: `entity-${index}`,
+          source_type: "zsxq",
+          url: `https://example.test/topic/${index < 8 ? "1" : String(index - 6)}`,
+          stock_code: `60${String(index).padStart(4, "0")}.SH`,
+          stock_name: `证券${index}`,
+        })),
+      },
+    };
+    vi.stubGlobal("fetch", vi.fn(async () => response(liveLane)));
+
+    render(ResearchView, { props: { archiveDate: "20261208" } });
+
+    await waitFor(() => expect(screen.getByText("质量状态")).toBeTruthy());
+    expect(screen.getByText("知识星球原文").parentElement?.textContent).toContain("4");
+    expect(screen.getByText("知识星球原文").parentElement?.textContent).toContain("股票关联证据 11 条");
+    const quality = screen.getByText("质量状态").parentElement;
+    expect(quality?.textContent).toContain("来源记录11");
+    expect(quality?.textContent).toContain("原始条目未评估");
+    expect(quality?.textContent).toContain("研报条目未评估");
+    expect(quality?.textContent).toContain("证据行11");
+    expect(quality?.textContent).toContain("股票池0");
+    expect(quality?.textContent).toContain("隔离待核11");
+    expect(quality?.textContent).toContain("增强证据未评估");
+    expect(quality?.textContent).toContain("强证据未评估");
   });
 
   it("ends loading and shows a typed exact-date placeholder", async () => {

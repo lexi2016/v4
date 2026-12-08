@@ -59,6 +59,26 @@ const FETCH_TIME_LABELS: Record<FetchTimeField, string> = {
 };
 
 export function feedFetchTimeLabel(row: Record<string, unknown>): string {
+  const fetchedRaw = text(row.fetched_at);
+  if (fetchedRaw) {
+    if (validTimestamp(fetchedRaw)) return `获取时间：${formatFeedTimestamp(fetchedRaw)}`;
+    const collected = validTimestamp(row.collected_at);
+    return collected
+      ? `获取时间：无法核验（抓取时间字段格式无法核验） · 采集时间：${formatFeedTimestamp(collected)} · 抓取时间：未提供`
+      : "获取时间：无法核验（抓取时间字段格式无法核验）";
+  }
+  const collectedRaw = text(row.collected_at);
+  if (collectedRaw) {
+    return validTimestamp(collectedRaw)
+      ? `采集时间：${formatFeedTimestamp(collectedRaw)} · 抓取时间：未提供`
+      : "采集时间：无法核验 · 抓取时间：未提供";
+  }
+  const firstSeenRaw = text(row.first_seen_at);
+  if (firstSeenRaw) {
+    return validTimestamp(firstSeenRaw)
+      ? `首次发现时间：${formatFeedTimestamp(firstSeenRaw)} · 抓取时间：未提供`
+      : "首次发现时间：无法核验 · 抓取时间：未提供";
+  }
   const value = fetchedAt(row);
   const field = fetchedAtField(row);
   if (!value || !field) {
@@ -71,6 +91,12 @@ export function feedFetchTimeLabel(row: Record<string, unknown>): string {
   }
   const rendered = formatFeedTimestamp(value) || value;
   if (field === "fetched_at") return `获取时间：${rendered}`;
+  if (field === "collected_at") {
+    return `采集时间：${rendered} · 抓取时间：未提供`;
+  }
+  if (field === "first_seen_at") {
+    return `首次发现时间：${rendered} · 抓取时间：未提供`;
+  }
   return `获取时间：${rendered}（回退自${FETCH_TIME_LABELS[field]}；实际抓取时间 CANNOT_CONFIRM）`;
 }
 
@@ -90,6 +116,26 @@ export function feedPublishedTimeLabel(row: Record<string, unknown>): string {
 
 export function feedCardKey(row: Record<string, unknown>, index = 0): string {
   return text(row.article_id || row.evidence_id || row.item_id || row.id || row.url || row.title || index);
+}
+
+export function displayFeedTitle(value: unknown): string {
+  const title = text(value);
+  const repeatedHeading = /^(.+?)\s+\1(?:\.{3}|…)$/.exec(title);
+  return repeatedHeading ? repeatedHeading[1].trim() : title;
+}
+
+/** Group stock-level rows by a verified ZSXQ source URL, preserving all associations. */
+export function groupZsxqRows(rows: Array<Record<string, unknown>>): Array<Array<Record<string, unknown>>> {
+  const groups = new Map<string, Array<Record<string, unknown>>>();
+  rows.forEach((row, index) => {
+    const sourceUrl = safeExternalUrl(row.url);
+    const source = text(row.source_type || row.source_name);
+    const groupKey = sourceUrl ? `zsxq:${source}:${sourceUrl}` : `zsxq:unbound:${index}`;
+    const group = groups.get(groupKey) ?? [];
+    group.push(row);
+    groups.set(groupKey, group);
+  });
+  return Array.from(groups.values());
 }
 
 export function sortFeedCardsByFetchedAt(rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {

@@ -47,7 +47,11 @@ function auxiliaryTitle(value: ResearchAuxCountPresentation, reason?: string) {
   </p>
   <section class="hourly-status-strip" aria-label="研报状态条">
     <div class="hourly-status-cell"><span class="hourly-label">本小时新增</span><strong>{{ presentation.newItemCount }}</strong></div>
-    <div class="hourly-status-cell"><span class="hourly-label">知识星球</span><strong>{{ presentation.zsxqTopicCount }}</strong></div>
+    <div class="hourly-status-cell">
+      <span class="hourly-label">{{ presentation.zsxqEvidenceRowCount === undefined ? "知识星球" : "知识星球原文" }}</span>
+      <strong>{{ presentation.zsxqTopicCount }}</strong>
+      <small v-if="presentation.zsxqEvidenceRowCount !== undefined">股票关联证据 {{ presentation.zsxqEvidenceRowCount }} 条</small>
+    </div>
     <div class="hourly-status-cell"><span class="hourly-label">OCR</span><strong>{{ presentation.ocr }}</strong></div>
     <div class="hourly-status-cell">
       <span class="hourly-label">外部财经</span><strong>{{ presentation.externalFinanceCount }}</strong>

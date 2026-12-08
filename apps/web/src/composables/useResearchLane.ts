@@ -3,10 +3,11 @@ import { computed, ref, watch, type ComputedRef, type InjectionKey, type Ref, ty
 
 import { fetchMachineCards, fetchStockClues, type MachineCardsPayload, type ResearchLane, type StockCluesPayload } from "../api/research_lane";
 
-import { sortFeedCardsByFetchedAt, text } from "./researchFeedPresentation";
+import { feedCardKey, groupZsxqRows, sortFeedCardsByFetchedAt, text } from "./researchFeedPresentation";
 
 export {
   feedCardKey,
+  displayFeedTitle,
   feedFetchTimeLabel,
   feedPublishedTimeLabel,
   fetchedAt,
@@ -32,6 +33,7 @@ export type ResearchAuxCountPresentation = number | "读取中" | "CANNOT_CONFIR
 export interface ResearchStatusPresentation {
   newItemCount: ResearchCountPresentation;
   zsxqTopicCount: ResearchCountPresentation;
+  zsxqEvidenceRowCount?: ResearchCountPresentation;
   ocr: string;
   externalFinanceCount: ResearchCountPresentation;
   externalFinanceRawCount: ResearchCountPresentation;
@@ -151,7 +153,12 @@ export function researchStatusPresentation(
 
   return {
     newItemCount: assessedCount(quality.new_item_count),
-    zsxqTopicCount: assessedCount(zsxq.topic_count ?? zsxq.zsxq_topic_count_0800_0900),
+    zsxqTopicCount: text(zsxq.status).toUpperCase() === "LIVE_HOURLY"
+      ? groupZsxqRows(Array.isArray(zsxq.items) ? zsxq.items as Array<Record<string, unknown>> : []).length
+      : assessedCount(zsxq.topic_count ?? zsxq.zsxq_topic_count_0800_0900),
+    ...(text(zsxq.status).toUpperCase() === "LIVE_HOURLY"
+      ? { zsxqEvidenceRowCount: Array.isArray(zsxq.items) ? zsxq.items.length : "未评估" }
+      : {}),
     ocr: ocrStatusText(ocr),
     externalFinanceCount: assessedCount(finance.item_count),
     externalFinanceRawCount: assessedCount(finance.raw_item_count),
@@ -183,6 +190,7 @@ const LABELS: Record<string, string> = {
   REJECT_WEAK_EVIDENCE: "弱证据拒绝",
   fresh_24h: "24小时新鲜",
   stored: "历史留存",
+  NONREPORT_EXISTING_ENTITY: "关联的非研报实体",
 };
 
 export function deskText(value: unknown): string {
@@ -286,6 +294,28 @@ function stockIdentity(codeValue: unknown, marketValue?: unknown): string {
   return code;
 }
 
+function projectZsxqSourceRows(rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  return groupZsxqRows(rows).map((group) => {
+    const first = group[0];
+    return {
+      ...first,
+      title: text(first.title || first.source_title),
+      stock_code: "",
+      stock_name: "",
+      entity_role: "",
+      associated_stock_entities: group.map((row, index) => ({
+        ...row,
+        stock_code: text(row.stock_code),
+        stock_name: text(row.stock_name),
+        entity_role: text(row.entity_role),
+        evidence_row_key: feedCardKey(row, index),
+      })),
+      kind: "zsxq",
+      source: "zsxq",
+    };
+  });
+}
+
 export function useResearchState(
   payload: Ref<ResearchLane | null>,
   feedFilter: Ref<string>,
@@ -293,10 +323,45 @@ export function useResearchState(
 ): ResearchState {
   const stockDaily = computed(() => (payload.value?.stock_research_daily ?? []) as Array<Record<string, unknown>>);
   const stockTimeline = computed(() => (payload.value?.stock_research_timeline ?? []) as Array<Record<string, unknown>>);
-  const quality = computed(() => payload.value?.research_quality_summary ?? {});
+  const quality = computed(() => {
+    const current = payload.value;
+    const summary = statusRecord(current?.research_quality_summary);
+    const sourceCounts = statusRecord(summary.source_counts);
+    const sourceValues = Object.values(sourceCounts);
+    const sourceRecordCount = sourceValues.length > 0
+      && sourceValues.every((value) => Number.isSafeInteger(value) && Number(value) >= 0)
+      ? sourceValues.reduce<number>((total, value) => total + Number(value), 0)
+      : undefined;
+    const timelineCount = Array.isArray(current?.stock_research_timeline)
+      ? current.stock_research_timeline.length
+      : undefined;
+    const dailyCount = Array.isArray(current?.stock_research_daily)
+      ? current.stock_research_daily.length
+      : undefined;
+    const quarantinedCount = Array.isArray(current?.stock_pool_quarantined)
+      ? current.stock_pool_quarantined.length
+      : undefined;
+
+    return {
+      ...summary,
+      source_record_count: Number.isSafeInteger(summary.source_record_count)
+        ? summary.source_record_count
+        : sourceRecordCount,
+      stock_evidence_count: Number.isSafeInteger(summary.stock_evidence_count)
+        ? summary.stock_evidence_count
+        : timelineCount,
+      stock_daily_count: Number.isSafeInteger(summary.stock_daily_count)
+        ? summary.stock_daily_count
+        : dailyCount,
+      quarantined_count: quarantinedCount,
+    };
+  });
   const morning = computed(() => payload.value?.morning_news ?? {});
   const workbench = computed(() => payload.value?.news_workbench ?? {});
   const zsxq = computed(() => payload.value?.zsxq_hourly ?? {});
+  const zsxqSourceRows = computed(() => projectZsxqSourceRows(Array.isArray(zsxq.value.items)
+    ? zsxq.value.items as Array<Record<string, unknown>>
+    : []));
   const ai = computed(() => payload.value?.ai_news ?? {});
   const finance = computed(() => payload.value?.external_finance ?? {});
   const gaps = computed(() => (payload.value?.cannot_confirm ?? []) as Array<unknown>);
@@ -345,7 +410,6 @@ export function useResearchState(
     const financeOverview = Array.isArray(finance.value.overview)
       ? (finance.value.overview as Array<Record<string, unknown>>)
       : [];
-    const zsxqItems = Array.isArray(zsxq.value.items) ? (zsxq.value.items as Array<Record<string, unknown>>) : [];
     const ocr = statusRecord(payload.value?.ocr_ingestion);
     const pdfItems = Array.isArray(ocr.items) ? (ocr.items as Array<Record<string, unknown>>) : [];
     const keyMessages = Array.isArray(payload.value?.key_investment_messages)
@@ -356,7 +420,7 @@ export function useResearchState(
     for (const row of actionRows) cards.push({ ...row, kind: "workbench", source: "workbench" });
     for (const row of aiItems) cards.push({ ...row, kind: "ai", source: "ai" });
     for (const row of financeOverview) cards.push({ ...row, kind: "finance", source: "finance" });
-    for (const row of zsxqItems) cards.push({ ...row, kind: "zsxq", source: "zsxq" });
+    cards.push(...zsxqSourceRows.value);
     for (const row of pdfItems) {
       const source = statusRecord(row.source);
       cards.push({
@@ -376,7 +440,8 @@ export function useResearchState(
     const byFilter: Record<string, Array<Record<string, unknown>>> = {
       latest: cards,
       morning: cards.filter((c) => c.kind === "article"),
-      stock: cards.filter((c) => text(c.stock_code || c.stock_name)),
+      stock: cards.filter((c) => text(c.stock_code || c.stock_name)
+        || (Array.isArray(c.associated_stock_entities) && c.associated_stock_entities.length > 0)),
       zsxq: cards.filter((c) => c.source === "zsxq" || c.kind === "pdf"),
       finance: cards.filter((c) => c.source === "finance"),
       ai: cards.filter((c) => c.source === "ai"),
@@ -403,8 +468,9 @@ export function useResearchState(
 
   const sourceColumns = computed(() => {
     const aiItems = Array.isArray(ai.value.items) ? ai.value.items as Array<Record<string, unknown>> : [];
+    const zsxqIsAlreadyShown = feedCards.value.some((card) => card.kind === "zsxq");
     const columns: Array<{ name: string; rows: Array<Record<string, unknown>>; emptyMessage?: string }> = [
-      { name: "知识星球", rows: (Array.isArray(zsxq.value.items) ? zsxq.value.items as Array<Record<string, unknown>> : []).slice(0, 8) },
+      ...(!zsxqIsAlreadyShown ? [{ name: "知识星球", rows: zsxqSourceRows.value.slice(0, 8) }] : []),
       { name: "外部财经", rows: (Array.isArray(finance.value.overview) ? finance.value.overview as Array<Record<string, unknown>> : []).slice(0, 8), emptyMessage: financeEmptyMessage(finance.value) },
       { name: "AI新闻", rows: aiItems.slice(0, 8), emptyMessage: aiReadyEmptyMessage(ai.value) },
     ];

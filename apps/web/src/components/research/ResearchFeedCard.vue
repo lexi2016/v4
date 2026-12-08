@@ -2,8 +2,8 @@
 import { computed, inject, ref, watch } from "vue";
 
 import { loadResearchPdfDocumentDetail, type ResearchPdfDocumentDetail } from "../../api/research_lane";
-import { feedCardPresentation, financeOriginalUrl, formatFeedTimestamp, safeExternalUrl, text } from "../../composables/researchFeedPresentation";
-import { chipList, researchPublicationKey } from "../../composables/useResearchLane";
+import { displayFeedTitle, feedCardPresentation, feedFetchTimeLabel, feedPublishedTimeLabel, financeOriginalUrl, formatFeedTimestamp, safeExternalUrl, text } from "../../composables/researchFeedPresentation";
+import { chipList, deskText, researchPublicationKey } from "../../composables/useResearchLane";
 
 const props = defineProps<{ card: Record<string, unknown> }>();
 const researchPin = inject(researchPublicationKey);
@@ -90,13 +90,31 @@ const originalUrl = computed(() => {
     || text(card.source_type) === "finance";
   return isFinance ? financeOriginalUrl(card) : safeExternalUrl(card.url);
 });
+const associatedStockEntities = computed(() => Array.isArray(props.card.associated_stock_entities)
+  ? props.card.associated_stock_entities as Array<Record<string, unknown>>
+  : []);
+const associatedStockSummary = computed(() => {
+  const stocks = new Map<string, string>();
+  for (const entity of associatedStockEntities.value) {
+    const code = text(entity.stock_code);
+    const name = text(entity.stock_name);
+    const identity = code || name;
+    if (identity && !stocks.has(identity)) stocks.set(identity, [name, code].filter(Boolean).join(" "));
+  }
+  return Array.from(stocks.values());
+});
+function associatedCollectionTimeLabel(entity: Record<string, unknown>): string {
+  if (text(entity.collected_at)) return feedFetchTimeLabel({ collected_at: entity.collected_at });
+  if (text(entity.first_seen_at)) return feedFetchTimeLabel({ first_seen_at: entity.first_seen_at });
+  return "采集时间：未提供 · 抓取时间：未提供";
+}
 </script>
 
 <template>
   <article class="hourly-feed-card" :class="presentation.categoryClass">
     <div class="hourly-feed-head">
       <div>
-        <div class="hourly-feed-title">{{ text(card.title || card.source_title || card.stock_name || card.stock_code) }}</div>
+        <div class="hourly-feed-title" :title="text(card.title || card.source_title || card.stock_name || card.stock_code)">{{ displayFeedTitle(card.title || card.source_title || card.stock_name || card.stock_code) }}</div>
         <div class="hourly-meta">{{ isPdf ? "知识星球 PDF 补充" : presentation.sourceLabel }}</div>
       </div>
       <span v-if="isPdf" class="hourly-source-tag source">{{ pdfStatusLabel(pdfState.status) }}</span>
@@ -126,6 +144,18 @@ const originalUrl = computed(() => {
     </template>
     <template v-else>
     <p v-if="card.entity_role" class="hourly-meta">原实体：{{ text(card.stock_name) }} {{ text(card.stock_code) }} · {{ text(card.entity_role) }}；角色分类不删除原文。</p>
+    <p v-if="associatedStockEntities.length" class="hourly-meta">关联证券 {{ associatedStockSummary.length }} 只，证据行 {{ associatedStockEntities.length }} 条：{{ associatedStockSummary.join("、") }}</p>
+    <details v-if="associatedStockEntities.length" class="hourly-meta" data-associated-evidence>
+      <summary>查看逐股关联依据（{{ associatedStockEntities.length }} 条）</summary>
+      <div v-for="entity in associatedStockEntities" :key="text(entity.evidence_row_key)" class="hourly-summary">
+        <strong>{{ text(entity.stock_name) }} {{ text(entity.stock_code) }}</strong>
+        <span v-if="entity.entity_role" :title="text(entity.entity_role)"> · {{ deskText(entity.entity_role) }}</span>
+        <span v-if="entity.evidence_level" :title="text(entity.evidence_level)"> · {{ deskText(entity.evidence_level) }}</span>
+        <span v-if="entity.recommendation_status" :title="text(entity.recommendation_status)"> · {{ deskText(entity.recommendation_status) }}</span>
+        <p v-if="entity.evidence_sentence">{{ text(entity.evidence_sentence) }}</p>
+        <p class="hourly-meta">{{ feedPublishedTimeLabel(entity) }} · {{ associatedCollectionTimeLabel(entity) }}</p>
+      </div>
+    </details>
     <div class="hourly-evidence-times" aria-label="时间证据">
       <span class="hourly-time-label">{{ presentation.fetchedTimeLabel }}</span>
       <span class="hourly-time-label">{{ presentation.publishedTimeLabel }}</span>

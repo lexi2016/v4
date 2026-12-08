@@ -1,10 +1,14 @@
 <script setup lang="ts">
-import { deskText, num, text } from "../../composables/useResearchLane";
+import { deskText, text } from "../../composables/useResearchLane";
 
 defineProps<{
   timelineRows: Array<Record<string, unknown>>;
   quality: Record<string, unknown>;
 }>();
+
+function qualityCount(value: unknown): string | number {
+  return Number.isSafeInteger(value) && Number(value) >= 0 ? Number(value) : "未评估";
+}
 </script>
 
 <template>
@@ -26,12 +30,14 @@ defineProps<{
     <div class="hourly-source-panel">
       <div class="hourly-eyebrow">质量状态</div>
       <div class="hourly-quality-list">
-        <div class="hourly-quality-row"><span class="hourly-label">原始条目</span><strong>{{ num(quality.raw_item_count) }}</strong></div>
-        <div class="hourly-quality-row"><span class="hourly-label">研报条目</span><strong>{{ num(quality.research_item_count) }}</strong></div>
-        <div class="hourly-quality-row"><span class="hourly-label">证据行</span><strong>{{ num(quality.stock_evidence_count) }}</strong></div>
-        <div class="hourly-quality-row"><span class="hourly-label">股票池</span><strong>{{ num(quality.stock_daily_count) }}</strong></div>
-        <div class="hourly-quality-row"><span class="hourly-label">增强证据</span><strong>{{ num(quality.l2_medium_count) }}</strong></div>
-        <div class="hourly-quality-row"><span class="hourly-label">强证据</span><strong>{{ num(quality.l3_strong_count) }}</strong></div>
+        <div class="hourly-quality-row"><span class="hourly-label">原始条目</span><strong>{{ qualityCount(quality.raw_item_count) }}</strong></div>
+        <div class="hourly-quality-row"><span class="hourly-label">来源记录</span><strong>{{ qualityCount(quality.source_record_count) }}</strong></div>
+        <div class="hourly-quality-row"><span class="hourly-label">研报条目</span><strong>{{ qualityCount(quality.research_item_count) }}</strong></div>
+        <div class="hourly-quality-row"><span class="hourly-label">证据行</span><strong>{{ qualityCount(quality.stock_evidence_count) }}</strong></div>
+        <div class="hourly-quality-row"><span class="hourly-label">股票池</span><strong>{{ qualityCount(quality.stock_daily_count) }}</strong></div>
+        <div class="hourly-quality-row"><span class="hourly-label">隔离待核</span><strong>{{ qualityCount(quality.quarantined_count) }}</strong></div>
+        <div class="hourly-quality-row"><span class="hourly-label">增强证据</span><strong>{{ qualityCount(quality.l2_medium_count) }}</strong></div>
+        <div class="hourly-quality-row"><span class="hourly-label">强证据</span><strong>{{ qualityCount(quality.l3_strong_count) }}</strong></div>
       </div>
     </div>
   </aside>
