@@ -21,11 +21,17 @@ export function requestedEntry(search){
  if(observation)return {mode:'observation',observation_date:observation};
  return legacy?{mode:'legacy',legacy_date:legacy}:{mode:'current'};
 }
+const validSymbol=symbol=>typeof symbol==='string'&&/^[0-9]{6}\.(SH|SZ|BJ)$/.test(symbol);
 export function requestedSelectionFromSearch(search){
  const values=new URLSearchParams(search).getAll('symbol');
  if(!values.length)return {status:'ABSENT',symbol:null};
- if(values.length!==1||!/^[0-9]{6}\.(SH|SZ|BJ)$/.test(values[0]))return {status:'INVALID',symbol:values[0]??null};
+ if(values.length!==1||!validSymbol(values[0]))return {status:'INVALID',symbol:values[0]??null};
  return {status:'REQUESTED',symbol:values[0]};
+}
+export function stockSelectionUrl(href,symbol){
+ const url=new URL(href);
+ if(validSymbol(symbol))url.searchParams.set('symbol',symbol);
+ return url.href;
 }
 export function resolveRequestedSelection(rows,request,dayRows=rows){
  if(request?.status!=='REQUESTED')return {status:request?.status??'ABSENT',symbol:request?.symbol??null,row:rows[0]??null,index:rows.length?0:-1};
