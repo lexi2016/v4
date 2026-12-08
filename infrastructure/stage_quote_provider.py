@@ -46,8 +46,7 @@ class TdxOpeningQuoteProvider:
     """Original quote RPC fallback; no transaction/history RPC or saved bars."""
     def __init__(self, *, now=_opening_now):
         self.now = now
-        self._api = None
-        self._host = ""
+        self._connections = []
         self._prepared_day = ""
         self._connection_errors = []
 
@@ -57,13 +56,14 @@ class TdxOpeningQuoteProvider:
         Use the same maintained80-host registry as the existing minute lane.
         A monotonic45-second admission budget and the real09:25 edge bound
         setup; a connection finishing after either deadline is discarded.
-        The native quote window uses only an already-connected socket.
+        Prepare at most two sockets so an empty quote RPC on a connected
+        host can fail over without a connection attempt at the auction edge.
         """
         import time
         from pytdx.config.hosts import hq_hosts
         from pytdx.hq import TdxHq_API
         wall = _opening_clock(self.now())
-        if self._api is not None and self._prepared_day == wall.strftime("%Y%m%d"):
+        if self._connections and self._prepared_day == wall.strftime("%Y%m%d"):
             return
         self.close()
         edge = wall.replace(hour=9, minute=25, second=0, microsecond=0)
@@ -73,6 +73,9 @@ class TdxOpeningQuoteProvider:
         deadline = time.monotonic() + budget
         self._connection_errors = []
         for name, host, port in hq_hosts[:80]:
+            address = f"{host}:{port}"
+            if any(address == prepared for prepared, _ in self._connections):
+                continue
             remaining = deadline - time.monotonic()
             if wall.hour == 9 and wall.minute in (24, 25):
                 remaining = min(remaining, (edge - _opening_clock(self.now())).total_seconds())
@@ -90,28 +93,53 @@ class TdxOpeningQuoteProvider:
                 ):
                     self._connection_errors.append(f"{name}@{host}:{port}:preparation deadline exceeded")
                     break
-                self._api, self._host = api, f"{host}:{port}"
-                self._prepared_day = wall.strftime("%Y%m%d")
+                self._connections.append((address, api))
                 retained = True
-                return
+                if len(self._connections) == 2:
+                    break
             except Exception as error:
                 self._connection_errors.append(f"{name}@{host}:{port}:{type(error).__name__}:{error}")
             finally:
                 if not retained:
-                    try:
-                        api.disconnect()
-                    except Exception:
-                        pass
-        raise ConnectionError("TDX_NATIVE_PREPARE_UNAVAILABLE:" + ";".join(self._connection_errors))
+                    self._disconnect(api)
+        if not self._connections:
+            raise ConnectionError("TDX_NATIVE_PREPARE_UNAVAILABLE:" + ";".join(self._connection_errors))
+        self._prepared_day = wall.strftime("%Y%m%d")
+
+    @staticmethod
+    def _disconnect(api):
+        try:
+            api.disconnect()
+        except Exception:
+            pass
 
     def close(self):
-        api, self._api = self._api, None
+        for _, api in self._connections:
+            self._disconnect(api)
+        self._connections.clear()
         self._prepared_day = ""
-        if api is not None:
+
+    def _get_prepared_quotes(self, codes, *, edge, cutoff, errors):
+        while self._connections:
+            query_started = _opening_clock(self.now())
+            if not edge <= query_started < cutoff:
+                return None
+            host, api = self._connections[0]
             try:
-                api.disconnect()
-            except Exception:
-                pass
+                api.client.settimeout(min(0.5, (cutoff - query_started).total_seconds()))
+                batch = api.get_security_quotes(codes) or []
+                captured = _opening_clock(self.now())
+                if captured > cutoff:
+                    errors.append(f"LATE_QUOTE_RPC:{host}")
+                    return None
+                if batch:
+                    return host, batch, query_started, captured
+                errors.append(f"EMPTY_QUOTE_RPC:{host}")
+            except Exception as error:
+                errors.append(f"QUOTE_RPC_FAILED:{host}:{type(error).__name__}:{error}")
+            self._connections.pop(0)
+            self._disconnect(api)
+        return None
 
     def snapshot(self, symbols, *, trade_date, stage_id, cutoff_at):
         from infrastructure.tdx_minute_replay_provider import _market_and_code
@@ -122,16 +150,18 @@ class TdxOpeningQuoteProvider:
                 or cutoff.microsecond or started.strftime("%Y%m%d") != trade_date
                 or not edge <= started <= cutoff):
             raise ValueError("TDX native quote outside exact real09:25 window")
-        if self._api is None or self._prepared_day != trade_date:
+        if not self._connections or self._prepared_day != trade_date:
             raise ValueError("TDX_NATIVE_CONNECTION_NOT_PREPARED")
-        rows, raw = [], []
+        rows, raw, errors = [], [], []
         try:
             for offset in range(0, len(symbols), 80):
-                query_started = _opening_clock(self.now())
-                if not edge <= query_started <= cutoff:
+                found = self._get_prepared_quotes(
+                    [_market_and_code(s) for s in symbols[offset:offset+80]],
+                    edge=edge, cutoff=cutoff, errors=errors,
+                )
+                if found is None:
                     break
-                batch = self._api.get_security_quotes([_market_and_code(s) for s in symbols[offset:offset+80]]) or []
-                captured = _opening_clock(self.now())
+                host, batch, query_started, captured = found
                 raw.extend(batch)
                 for row in batch:
                     stamp = str(row.get("servertime") or "")
@@ -144,13 +174,14 @@ class TdxOpeningQuoteProvider:
                         "prev_close_price": row.get("last_close"), "high_price": row.get("high"),
                         "low_price": row.get("low"), "turnover": row.get("amount"), "volume": row.get("vol"),
                         "bid_price1": row.get("bid1"), "ask_price1": row.get("ask1"),
-                        "bid_vol1": row.get("bid_vol1"), "ask_vol1": row.get("ask_vol1"),
+                        "bid_vol1": row.get("bid_vol1"), "ask_vol1": row.get("ask_vol1"), "source_host": host,
                         "captured_at": captured.isoformat(), "capture_started_at": query_started.isoformat(),
                         "query_started_at": query_started.isoformat(), "returned_at": captured.isoformat()})
             if not rows:
-                raise ValueError("TDX_NATIVE_QUOTES_UNAVAILABLE:EMPTY_QUOTE_RPC:" + self._host)
+                reason = ";".join(errors) or "NO_IN_WINDOW_QUOTE_RPC"
+                raise ValueError("TDX_NATIVE_QUOTES_UNAVAILABLE:" + reason)
             return {"rows": rows, "raw_rows": raw, "source": "PYTDX_HQ_READ_ONLY_QUOTES",
-                "source_method": "get_security_quotes", "host": self._host,
+                "source_method": "get_security_quotes", "host": host, "quote_errors": tuple(errors),
                 "connection_prepared_before_capture": True,
                 "connection_preparation_errors": tuple(self._connection_errors),
                 "capture_started_at": started.isoformat(), "captured_at": _opening_clock(self.now()).isoformat(),

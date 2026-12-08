@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from infrastructure.stage_quote_provider import StageQuoteProvider
 
 
@@ -176,3 +178,63 @@ def test_late_primary_is_replaced_by_cutoff_safe_a_replay_and_local_hk_reference
     assert all(row.get("last_price") != 999 for row in payload["rows"])
     assert payload["production_allowed"] is False
     assert payload["orders_sent"] is False
+
+
+@pytest.mark.parametrize("past_cutoff", [False, True])
+def test_native_a_tdx_rotates_prepared_host_after_empty_live_quote(monkeypatch, past_cutoff):
+    from datetime import datetime
+    from pytdx.config import hosts
+    from pytdx import hq
+    from infrastructure.stage_quote_provider import TdxOpeningQuoteProvider
+
+    clock = [datetime.fromisoformat("2026-12-08T09:24:02+08:00")]
+    events = []
+
+    class FakeApi:
+        def __init__(self, **kwargs):
+            self.client = self
+
+        def connect(self, host, port, **kwargs):
+            assert clock[0].minute == 24
+            self.host = host
+            events.append(("connect", host))
+            return True
+
+        def disconnect(self):
+            events.append(("disconnect", self.host))
+
+        def settimeout(self, timeout):
+            assert 0 < timeout <= 0.5
+
+        def get_security_quotes(self, codes):
+            assert clock[0].minute == 25
+            assert codes == [(0, "002727")]
+            events.append(("quote", self.host))
+            if self.host == "primary":
+                if past_cutoff:
+                    clock[0] = datetime.fromisoformat("2026-12-08T09:25:05.001+08:00")
+                return []
+            return [{"code": "002727", "servertime": "09:25:01", "price": 12.0}]
+
+    monkeypatch.setattr(hosts, "hq_hosts", [("one", "primary", 7709), ("two", "backup", 7709)])
+    monkeypatch.setattr(hq, "TdxHq_API", FakeApi)
+    provider = TdxOpeningQuoteProvider(now=lambda: clock[0])
+    provider.prepare()
+    clock[0] = datetime.fromisoformat("2026-12-08T09:25:01+08:00")
+    kwargs = dict(trade_date="20261208", stage_id="STAGE_0925", cutoff_at="2026-12-08T09:25:05+08:00")
+    try:
+        if past_cutoff:
+            with pytest.raises(ValueError, match="LATE_QUOTE_RPC:primary:7709"):
+                provider.snapshot(["A.002727"], **kwargs)
+            assert events == [("connect", "primary"), ("connect", "backup"), ("quote", "primary"),
+                              ("disconnect", "primary"), ("disconnect", "backup")]
+            return
+        result = provider.snapshot(["A.002727"], **kwargs)
+    finally:
+        provider.close()
+
+    assert [row["symbol"] for row in result["rows"]] == ["A.002727"]
+    assert result["host"] == "backup:7709"
+    assert result["quote_errors"] == ("EMPTY_QUOTE_RPC:primary:7709",)
+    assert events == [("connect", "primary"), ("connect", "backup"), ("quote", "primary"),
+                      ("disconnect", "primary"), ("quote", "backup"), ("disconnect", "backup")]
