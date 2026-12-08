@@ -10,8 +10,25 @@ from v4_core.read_models.workbench_native import read_hk_checkpoint
 from v4_core.runner.native_d1 import PREPARED_MODE
 from v4_core.strategies.manager_oversold import PRICE40_RULES_VERSION
 
-_RULE = "HKEX_FF301_ROUTINE_DISCLOSURE_V1"
+_RULE = "HKEX_FORMAL_DISCLOSURE_SCREEN_V2"
 _MONTHLY_REPORT = re.compile(r"[證证]券[變变][動动]月[報报]表")
+_ROUTINE_DISCLOSURE = re.compile(
+    r"翌日披露[報报]表|Next\s*Day\s*Disclosure|代表委任表格|股[東东]代理人委任表格|Proxy\s*Form|"
+    r"股[東东](?:週|周|特[別别])大會通告|Notice\s+of\s+(?:Annual|Extraordinary)\s+General\s+Meeting|"
+    r"[暫暂]停[辦办]理股份[過过][戶户]登[記记]|Closure\s+of\s+Register|海外[監监]管公告|Overseas\s+Regulatory|"
+    r"董事名[單单]及?其?與?角色|List\s+of\s+Directors|投票[結结]果|Poll\s+Results|"
+    r"授出[購购]股[權权]|授出[獎奖][勵励]股份|Grant\s+of\s+Share\s+Options|"
+    r"致(?:登記|非登記)股[東东]之通知|公司[資资]料[報报]表|董事會召開日期|Date\s+of\s+Board\s+Meeting|"
+    r"[變变]更[聯联]?席?公司秘[書书]|董事[辭辞]任|委任董事|執行董事辭任|獨立非執行董事辭任",
+    re.IGNORECASE,
+)
+_MATERIAL_CATALYST = re.compile(
+    r"[內内]幕消息|Inside\s+Information|盈喜|盈警|盈利[預预][喜警]|Positive\s+Profit\s+Alert|Profit\s+Warning|"
+    r"[臨临]床|Clinical|NMPA|FDA|CDE|[獲获]批|授出[專专]利|[戰战]略合作|合作[協协][議议]|"
+    r"配售新股份|完成根[據据]一般授權配售|Placing|私有化|Privatisation|收購守則|須予披露交易|"
+    r"股價及成交量不尋常波動|Unusual\s+Price|繼續暫停買賣|[停復复]牌|最終發售價及配發結果|持續關連交易",
+    re.IGNORECASE,
+)
 _HK_CODE = re.compile(r"HK\.[0-9]{5}")
 _STRICT = {"SELECTED"}
 _EXTENDED = {"SELECTED", "CONDITIONAL_WATCH"}
@@ -143,14 +160,39 @@ def screen_disclosures(record: dict, positive_pool: dict | None, authority_recor
     articles = []
     for row in payload["documents"]:
         title, head = _compact_text(row["title"]), _compact_text(row["body_text"][:400])
-        routine = bool(_MONTHLY_REPORT.search(title) and head.upper().startswith("FF301") and _MONTHLY_REPORT.search(head))
+        ff301 = bool(_MONTHLY_REPORT.search(title) and head.upper().startswith("FF301") and _MONTHLY_REPORT.search(head))
+        routine = ff301 or bool(_ROUTINE_DISCLOSURE.search(title))
+        catalyst = (not routine) and bool(_MATERIAL_CATALYST.search(title))
         member_states = {symbol: "IN" if symbol in qualified_members else "OUT" if complete_authority else "UNKNOWN"
                          for symbol in row["stock_symbols"]}
-        reason = "FF301 例行证券变动月报，规则筛除" if routine else "本规则未覆盖该公告类型，等待原生事件评估"
-        membership = "、".join(f"{symbol} {state}" for symbol, state in member_states.items())
+        if complete_authority:
+            eligibility_status = (
+                "ELIGIBLE_CONFIRMED" if member_states and all(v == "IN" for v in member_states.values())
+                else "INELIGIBLE_CONFIRMED"
+            )
+        else:
+            eligibility_status = "ELIGIBILITY_UNCONFIRMED_NO_MONTHLY_AUTHORITY"
+        if ff301:
+            state, disposition = "NOT_SELECTED", "RULE_ARCHIVED"
+            screening_rule = "HKEX_ROUTINE_FILING_EXCLUDED"
+            reason = "FF301 例行证券变动月报，规则筛除"
+        elif routine:
+            state, disposition = "NOT_SELECTED", "RULE_ARCHIVED"
+            screening_rule = "HKEX_ROUTINE_FILING_EXCLUDED"
+            reason = "港交所例行行政/披露公告，规则筛除"
+        elif catalyst:
+            state, disposition = "CONDITIONAL_WATCH", "CATALYST_WATCH"
+            screening_rule = "HKEX_MATERIAL_CATALYST_WATCH"
+            reason = "命中实质催化/资本事件关键词，列为条件观察（待月度港股通资格及正文人工复核）"
+        else:
+            state, disposition = "NOT_ASSESSED", "SOURCE_GAP"
+            screening_rule = "HKEX_MANUAL_REVIEW_REQUIRED"
+            reason = "本规则未覆盖该公告类型，等待原生事件评估"
+        membership = "、".join(f"{symbol} {state_val}" for symbol, state_val in member_states.items())
         articles.append({
-            "article_id": row["event_id"], "title": row["title"], "state": "NOT_SELECTED" if routine else "NOT_ASSESSED",
-            "disposition": "RULE_ARCHIVED" if routine else "SOURCE_GAP",
+            "article_id": row["event_id"], "title": row["title"], "state": state,
+            "disposition": disposition, "screening_rule": screening_rule,
+            "eligibility_status": eligibility_status,
             "reason": f"港交所官方正文已核验 · {reason} · 港股通资格 {membership} · 发布时间 {row['published_at']}",
             "source_sha256": row["document_sha256"], "body_sha256": row["body_sha256"], "source_url": row["source_url"],
             "published_at": row["published_at"], "membership_by_symbol": member_states,
@@ -160,7 +202,8 @@ def screen_disclosures(record: dict, positive_pool: dict | None, authority_recor
     qualified = len(symbols & qualified_members)
     unqualified = len(symbols) - qualified
     return {
-        "articles": articles, "scope": "ADMITTED_HKEX_FULL_BODIES", "rule_id": _RULE,
+        "articles": articles, "scope": "ADMITTED_HKEX_FULL_BODIES", "rule_id": _RULE, "rule_version": _RULE,
+        "RESEARCH_ONLY": True, **SAFE,
         "classification_counts": {state: counts[state] for state in ("SELECTED", "CONDITIONAL_WATCH", "NOT_SELECTED", "NOT_ASSESSED")},
         "membership_counts": {"IN": qualified, "OUT": unqualified if complete_authority else 0,
                               "UNKNOWN": 0 if complete_authority else unqualified},

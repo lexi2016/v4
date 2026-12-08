@@ -227,6 +227,37 @@ class WorkflowReads:
         else:
             result = "CANNOT_CONFIRM" if incomplete else "MATERIALIZED_EMPTY"
         a_visible = aa[start:start + limit]
+        canonical_subpools = (
+            ("a_share_main_pool", "a_d1_premarket_pool", "A", "NATIVE_D1_MAIN_POOL_UNAVAILABLE"),
+            ("a_share_fupan_observation_pool", "a_d1_fupan_watchlist_pool", "A", "NATIVE_D1_FUPAN_POOL_UNAVAILABLE"),
+            (STAGE7_POOL, STAGE7_POOL, "A", "NATIVE_D1_STAGE7_REPLAY_UNMATERIALIZED"),
+            ("a_share_research_recommendation_pool", "a_share_research_recommendation_pool", "A", "NATIVE_D1_HOURLY_RESEARCH_UNAVAILABLE"),
+            ("hk_connect_pool", "hkconnect_d1_top100", "HK", "NATIVE_D1_HK_POOL_UNAVAILABLE"),
+            ("wechat_materials", "wechat_materials", "A", "NATIVE_WECHAT_SAME_DAY_UPSTREAM_UNMATERIALIZED"),
+        )
+        pool_group_map = {item["pool_id"]: item for item in pools}
+        subpool_coverage_summary = {}
+        for lane, ui_alias, mkt, default_gap in canonical_subpools:
+            if lane in pool_group_map:
+                grp = pool_group_map[lane]
+                subpool_coverage_summary[lane] = {
+                    "pool_id": lane,
+                    "ui_pool_id": ui_alias,
+                    "market": mkt,
+                    "status": grp["status"],
+                    "row_count": grp["pool_size"],
+                    "reason": grp["cannot_confirm"][0] if grp.get("cannot_confirm") else None,
+                }
+            else:
+                reason = rejected.get(lane) or lane_gaps.get(lane) or default_gap
+                subpool_coverage_summary[lane] = {
+                    "pool_id": lane,
+                    "ui_pool_id": ui_alias,
+                    "market": mkt,
+                    "status": "CANNOT_CONFIRM",
+                    "row_count": None,
+                    "reason": reason,
+                }
         return {
             **self.metadata, "status": result, "data_status": result, "date": self.compact,
             "requested_date": self.compact, "selected_date": self.compact, "pool_count": len(pools), "pools": pools,
@@ -242,6 +273,7 @@ class WorkflowReads:
             "execution_mode": record["execution_mode"],
             "prepared_evidence_asof": record["payload"].get("prepared_evidence_asof"),
             "rejected_pools": rejected, "unavailable_pools": unavailable_pools,
+            "subpool_coverage_summary": subpool_coverage_summary,
             "page": {"page": page, "limit": limit, "offset": start, "total": len(memberships)}, "write_policy": "read_only",
         }
 
