@@ -184,11 +184,14 @@ def main(root):
     review_path = root / 'control/PRE_DIAGNOSTIC_REVIEW.json'
     review = validate_review(review_path, lock_hash)
     correction = json_read(root / 'control' / CORRECTION)
+    correction_review = json_read(root / 'control/DIAGNOSTIC_CUSTODY_REVIEW.json')
     diagnostic = json_read(source_diag / 'PASS_RECEIPT.json')
     claim = json_read(source_diag / 'ATTEMPT_USED.json')
     if (lock['spec']['source_sha256'] != code() or lock['score_sha256'] != digest(source_is / 'score.csv')
             or lock['capacity_sha256'] != digest(source_is / 'capacity.csv')
             or any(digest(source_diag / name) != sha for name, sha in diagnostic['output_sha256'].items())
+            or correction_review['status'] != 'PASS' or not correction_review['independent']
+            or correction_review['correction_source_sha256'] != correction['correction_source_sha256']
             or correction['lock_sha256'] != lock_hash
             or correction['manifest_sha256'] != claim['signed_manifest_sha256']
             or correction['correction_source_sha256'] != digest(Path(__file__).with_name('diagnostic_custody.py'))
@@ -214,6 +217,7 @@ def main(root):
     annual = rows(release / ANNUAL)[1]
     table_checks = validate_tables(rows(release / DAILY)[1], annual, diag_cards, diagnostic['sessions'])
     unit.update(delivery_table_checks=table_checks, diagnostic_manifest_pin_correction=correction,
+                diagnostic_manifest_pin_review=correction_review,
                 pre_diagnostic_review=review, pre_diagnostic_review_sha256=digest(review_path),
                 diagnostic_attempt=claim, diagnostic_pass=diagnostic,
                 probe_input_lock_sha256=lock_hash,
