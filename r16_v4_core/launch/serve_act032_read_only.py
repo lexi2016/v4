@@ -14,13 +14,6 @@ import socket
 import subprocess
 import sys
 
-from v4_core.api.mapping_catalog import FrozenMappingCatalog
-from v4_core.config import V4Config
-from v4_core.read_models.same_source_replay import SameSourceReplay
-from v4_core.read_models.scheduler_registration import SchedulerRegistration
-from v4_core.read_models.workbench_native import WorkbenchReleaseProjections
-from v4_core.read_models.workbench_owner_evidence import WorkbenchOwnerEvidence
-
 
 _SOURCE_FILES = {
     "r16_v4_core/v4_core/api/app.py",
@@ -124,6 +117,21 @@ def _verified_frontend(manifest: dict) -> tuple[Path, dict]:
     return root, identity
 
 
+def _verify_changed_source_files(source_root: Path, references: object) -> None:
+    if not isinstance(references, dict):
+        raise ValueError("ACT032_CHANGED_SOURCE_FILE_MAP_INVALID")
+    for relative, expected in references.items():
+        if not isinstance(relative, str) or not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected):
+            raise ValueError("ACT032_CHANGED_SOURCE_FILE_INVALID")
+        parts = PurePosixPath(relative)
+        if (parts.is_absolute() or not parts.parts or parts.as_posix() != relative
+                or ".." in parts.parts or ".git" in parts.parts or "\x00" in relative):
+            raise ValueError("ACT032_CHANGED_SOURCE_FILE_INVALID")
+        path = source_root.joinpath(*parts.parts)
+        if path.resolve() != path or not path.is_file() or _sha256(path) != expected:
+            raise ValueError("ACT032_CHANGED_SOURCE_FILE_SHA_MISMATCH")
+
+
 def _verified_release(manifest_path: Path, expected_sha: str | None = None):
     manifest, raw = _read_manifest(manifest_path)
     release_sha = hashlib.sha256(raw).hexdigest()
@@ -159,6 +167,8 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
         source_path = source_root / relative
         if source_path.resolve(strict=True) != source_path or _sha256(source_path) != source_files[relative]:
             raise ValueError("ACT032_SOURCE_FILE_SHA_MISMATCH")
+    if "candidate_changed_file_sha256" in manifest:
+        _verify_changed_source_files(source_root, manifest["candidate_changed_file_sha256"])
 
     target = manifest.get("target", {})
     if target != {"host": "127.0.0.1", "port": 18874, "read_only": True}:
@@ -171,6 +181,13 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
     if (owner_root != Path(os.path.abspath(owner_path))
             or audit_path != Path(os.path.abspath(audit_input))):
         raise ValueError("ACT032_OWNER_OR_AUDIT_PATH_SYMLINK")
+    from v4_core.api.mapping_catalog import FrozenMappingCatalog
+    from v4_core.config import V4Config
+    from v4_core.read_models.same_source_replay import SameSourceReplay
+    from v4_core.read_models.scheduler_registration import SchedulerRegistration
+    from v4_core.read_models.workbench_native import WorkbenchReleaseProjections
+    from v4_core.read_models.workbench_owner_evidence import WorkbenchOwnerEvidence
+
     replay = SameSourceReplay.from_audit(
         audit_path=audit_path,
         audit_sha256=inputs["audit_sha256"],
@@ -216,12 +233,13 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
 
 def build_app(manifest_path: Path, expected_sha: str | None = None):
     _install_network_guard()
-    from v4_core.api.app import create_app
-    from v4_core.publication_index import PublicationIndex
-
     (config, commit, release_sha, publication_root, frontend_root, identity, replay,
      workbench_owner, scheduler_registration, mapping_catalog, owner_research_peripherals, release_projections) = _verified_release(
         manifest_path, expected_sha)
+
+    from v4_core.api.app import create_app
+    from v4_core.publication_index import PublicationIndex
+
     publication_index = PublicationIndex(publication_root, publication_root.parent / "logs")
     runtime = {
         "status": "MANIFEST_EXECUTION_FILES_VERIFIED",

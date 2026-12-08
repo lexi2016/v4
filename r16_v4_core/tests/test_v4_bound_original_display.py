@@ -64,7 +64,7 @@ def test_original_display_requires_a_bound_full_viewport(tmp_path, monkeypatch, 
         item["marks"] = [{"trade_date": "20261207", "id": 23}]
     raw = json_bytes(asset)
     digest = sha256(raw).hexdigest()
-    monkeypatch.setattr(reader, "_native_daily_chart", lambda root, record, symbol, limit, binding=None: {
+    monkeypatch.setattr(reader, "_native_daily_chart", lambda root, record, symbol, limit, binding=None, release_projections=None: {
         **chart, "rows": bars[-limit:],
     })
     path = tmp_path / "assets/original-display.json"

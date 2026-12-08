@@ -84,6 +84,28 @@ def test_publication_hashes_match_both_original_canonical_forms():
         )
 
 
+def test_native_record_verification_hashes_without_whole_object_string(monkeypatch):
+    import json
+
+    identity = "f" * 64
+    payload = {
+        "abc": (True, None, -0.0, 1e-10, 1e25),
+        "原文": [{"publication_id": "嵌套键须保留", "quoted": "\u0000\n\t"}],
+        "unknown": {"b": "尾部", "a": "始端"},
+    }
+    cases = [{"publication_id": identity}, {**payload, "publication_id": identity}]
+    expected = [(sha256(json_bytes({key: item for key, item in record.items() if key != "publication_id"})).hexdigest(),
+                 sha256(json_bytes(record)).hexdigest()) for record in cases]
+
+    def forbid_full_encode(*args, **kwargs):
+        raise AssertionError("full object encoding allocates a temporary archive string")
+
+    monkeypatch.setattr(json, "dumps", forbid_full_encode)
+    assert [_canonical_record_hashes(record) for record in cases] == expected
+    with pytest.raises(ValueError, match="Out of range float values"):
+        _canonical_record_hashes({"publication_id": identity, "payload": float("inf")})
+
+
 @pytest.mark.parametrize("damage", ["content", "whitespace", "deleted", "duplicate_key"])
 def test_pinned_record_rechecks_changed_raw_bytes(tmp_path, damage):
     day = "2026-12-03"

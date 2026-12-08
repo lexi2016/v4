@@ -17,6 +17,66 @@ from v4_core.api.app import _frontend_build
 LAUNCH = runpy.run_path(str(ROOT / "launch" / "plan_tick.py"))
 
 
+def test_read_only_launch_rejects_tampered_changed_source_with_unchanged_head(tmp_path, monkeypatch):
+    namespace = runpy.run_path(str(ROOT / "launch" / "serve_act032_read_only.py"))
+    verify = namespace["_verified_release"]
+    repo = tmp_path / "source"
+    source_paths = sorted(namespace["_SOURCE_FILES"])
+    changed = "r16_v4_core/v4_core/runner/plan_products.py"
+    for relative in [*source_paths, changed]:
+        source = repo / relative
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(f"# fixture: {relative}\n")
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    git("init", "-q")
+    git("add", "--", *source_paths, changed)
+    git("-c", "user.name=V4 Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture source")
+    head = git("rev-parse", "HEAD")
+    launcher = repo / "r16_v4_core/launch/serve_act032_read_only.py"
+    monkeypatch.setitem(verify.__globals__, "__file__", str(launcher))
+
+    def reached_frontend(_manifest):
+        raise RuntimeError("source verification reached frontend")
+
+    monkeypatch.setitem(verify.__globals__, "_verified_frontend", reached_frontend)
+    manifest_path = tmp_path / "release.json"
+    manifest = {"candidate_commit": head, "inputs": {},
+                "target": {"host": "127.0.0.1", "port": 18874, "read_only": True},
+                "source_files": {name: sha256((repo / name).read_bytes()).hexdigest() for name in source_paths}}
+
+    def verify_manifest():
+        raw = json.dumps(manifest).encode()
+        manifest_path.write_bytes(raw)
+        return verify(manifest_path, sha256(raw).hexdigest())
+
+    with pytest.raises(RuntimeError, match="source verification reached frontend"):
+        verify_manifest()
+    expected = sha256((repo / changed).read_bytes()).hexdigest()
+    changed_map = {changed: expected}
+    manifest["candidate_changed_file_sha256"] = changed_map
+    with pytest.raises(RuntimeError, match="source verification reached frontend"):
+        verify_manifest()
+    (repo / changed).write_text("# changed authority that git rev-parse does not detect\n")
+    assert git("rev-parse", "HEAD") == head
+    with pytest.raises(ValueError, match="ACT032_CHANGED_SOURCE_FILE_SHA_MISMATCH"):
+        verify_manifest()
+
+    (repo / changed).unlink()
+    outside = tmp_path / "outside.py"
+    outside.write_text("# Changed module outside the verified tree\n")
+    (repo / changed).symlink_to(outside)
+    changed_map[changed] = sha256(outside.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="ACT032_CHANGED_SOURCE_FILE_SHA_MISMATCH"):
+        verify_manifest()
+    manifest["candidate_changed_file_sha256"] = {"../outside.py": changed_map[changed]}
+    with pytest.raises(ValueError, match="ACT032_CHANGED_SOURCE_FILE_INVALID"):
+        verify_manifest()
+
+
 def test_live_web_plist_is_pinned_and_direct_start_is_denied(tmp_path, bundle_input):
     if sys.platform != "darwin":
         pytest.skip("macOS launchd contract")

@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
+import json
 from pathlib import Path
 from threading import Lock
 
@@ -93,23 +94,32 @@ _VERIFIED_RECORD_HASH_LIMIT = 128
 
 
 def _canonical_record_hashes(record: dict) -> tuple[str, str]:
-    """Hash the canonical owner payload and file while encoding each nested field once."""
+    """Hash both original JSON encodings without materializing the owner payload."""
     field = "publication_id"
-    prefix = memoryview(json_bytes({key: value for key, value in record.items() if key < field}))[1:-2]
-    suffix = memoryview(json_bytes({key: value for key, value in record.items() if key > field}))[1:-2]
-    identity = memoryview(json_bytes({field: record[field]}))[1:-2]
-
-    def digest(parts):
-        result = sha256(b"{")
-        for position, part in enumerate(filter(bool, parts)):
-            if position:
-                result.update(b", ")
-            result.update(part)
-        result.update(b"}\n")
-        return result.hexdigest()
-
-    return digest((prefix, suffix)), digest((prefix, identity, suffix))
-
+    if field not in record:
+        raise KeyError(field)
+    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True, allow_nan=False)
+    body, file = sha256(b"{"), sha256(b"{")
+    body_separator = file_separator = b""
+    for key in sorted(record):
+        file.update(file_separator)
+        file_separator = b", "
+        if key == field:
+            digests = (file,)
+        else:
+            body.update(body_separator)
+            body_separator = b", "
+            digests = (body, file)
+        member = (encoder.encode(key) + ": ").encode("utf-8")
+        for digest in digests:
+            digest.update(member)
+        for chunk in encoder.iterencode(record[key]):
+            encoded = chunk.encode("utf-8")
+            for digest in digests:
+                digest.update(encoded)
+    body.update(b"}\n")
+    file.update(b"}\n")
+    return body.hexdigest(), file.hexdigest()
 
 def _a_backfill_reference(payload):
     refs = payload.get("source_refs")

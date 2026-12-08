@@ -1,21 +1,24 @@
 """Read the isolated daily workbench revision consumed by the archived UI."""
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 import json
 from math import isfinite
 from pathlib import Path
+from threading import Lock
 
 from v4_core.composite_manifest import CompositeSnapshot, PublicationUnavailable, sealed_file_identity
 from v4_core.contracts.workbench import CONTEXT_SLOT, FORMULA_LABELS, HK_DAILY_SLOT, KIND, SAFETY_FLAGS, SLOT
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workflows import SHA256, ZONE
 from v4_core.publications import NativePublications, freeze_json, read_json_file, verified_record_file_sha256
+from v4_core.runner.a_daily_verified_backfill import BACKFILL_ROLE
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workbench_authority import (
     MANAGED_SCHEMA, STOCK_DETAIL_ROLE, read_authority_manifest, read_authority_prefix, read_positive_authority_suffix,
-    stock_detail_members, validate_workbench_history,
+    _path as authority_path, stock_detail_members, validate_workbench_history,
 )
 from v4_core.runner.workbench_original_chart import (
     ORIGINAL_ENGINE_SHA256, ORIGINAL_FORMULA_SHA256, ORIGINAL_MARK_SCHEMA, _decimal,
@@ -47,6 +50,8 @@ class WorkbenchReleaseProjections:
             raise ValueError("WORKBENCH_RELEASE_PROJECTION_REGISTRATION_INVALID")
         self.root = root.resolve(strict=True)
         self.entries = {}
+        self._chart_bindings = OrderedDict()
+        self._chart_binding_lock = Lock()
         for role, ref in registrations.items():
             if (not isinstance(ref, dict) or ref.keys() != {"path", "sha256"}
                     or not isinstance(ref["path"], str) or not isinstance(ref["sha256"], str)
@@ -71,6 +76,40 @@ class WorkbenchReleaseProjections:
                 {symbol: json_bytes(value) for symbol, value in members.items()},
             )
             del members
+
+    def chart_authority(self, data_root, record):
+        """Reuse a verified same-record chart binding while its three input stamps hold."""
+        record_digest = verified_record_file_sha256(record)
+        if record_digest is None:
+            return _bound_chart_authority(data_root, record)
+        day, payload = record["trade_date"], record["payload"]
+        panel = payload["authority_panel"]
+        generation, authority_digest = panel["generation"], panel["sha256"]
+        staged_digest = record["input_sha256"]
+        files = [_chart_staged_path(day, staged_digest), Path(authority_path(day, generation, authority_digest))]
+        if backfill := payload["source_refs"].get(BACKFILL_ROLE):
+            files.append(Path(authority_path(day, generation, backfill["sha256"])))
+        key = (data_root, day, record["publication_id"], record_digest, staged_digest,
+               generation, panel["input_sha256"], authority_digest)
+
+        def stamps():
+            return tuple(sealed_file_identity(data_root, data_root / path) for path in files)
+
+        with self._chart_binding_lock:
+            identity = stamps()
+            cached = self._chart_bindings.get(key)
+            if cached is not None and cached[0] == identity:
+                self._chart_bindings.move_to_end(key)
+                return cached[1], dict(cached[2])
+            manifest, bound = _bound_chart_authority(data_root, record)
+            if identity != stamps():
+                raise ValueError("WORKBENCH_CHART_AUTHORITY_CHANGED_DURING_READ")
+            manifest = freeze_json(manifest)
+            self._chart_bindings[key] = (identity, manifest, freeze_json(bound))
+            self._chart_bindings.move_to_end(key)
+            if len(self._chart_bindings) > 2:
+                self._chart_bindings.popitem(last=False)
+            return manifest, bound
 
     def _matching_entry(self, role, expected):
         entry = self.entries.get(role)
@@ -391,11 +430,16 @@ _CHART_ONLY_CANARY = ("2026-12-07", "600004.SH",
                       "7a20cf5e2065fdb16c44275017a1d3b7a07850a52fe7d25b6d6d79a36a8b9c79")
 
 
-def _bound_chart_authority(data_root, record):
+def _chart_staged_path(day, digest):
+    return Path("native_inputs", day, "staged", f"{digest}.json")
+
+
+def _bound_chart_authority(data_root, record, release_projections=None):
+    if release_projections is not None:
+        return release_projections.chart_authority(data_root, record)
     day, payload = record["trade_date"], record["payload"]
     input_sha = record["input_sha256"]
-    path = Path("native_inputs", day, "staged", f"{input_sha}.json")
-    staged, observed = read_json_file(data_root, path)
+    staged, observed = read_json_file(data_root, _chart_staged_path(day, input_sha))
     panel = payload["authority_panel"]
     bound = {key: panel[key] for key in ("generation", "input_sha256", "sha256")}
     if (observed != input_sha or staged["schema"] != MANAGED_SCHEMA or staged["authority_panel"] != bound
@@ -406,8 +450,8 @@ def _bound_chart_authority(data_root, record):
     return read_authority_manifest(data_root, day, payload["observation_date"], staged), bound
 
 
-def _truncated_authority_history(data_root, record, symbol):
-    manifest, bound = _bound_chart_authority(data_root, record)
+def _truncated_authority_history(data_root, record, symbol, release_projections=None):
+    manifest, bound = _bound_chart_authority(data_root, record, release_projections)
     day = record["trade_date"]
     if STOCK_DETAIL_ROLE in record["payload"]["source_refs"]:
         stock_detail_members(day, record["payload"]["source_refs"], manifest)
@@ -415,7 +459,7 @@ def _truncated_authority_history(data_root, record, symbol):
     return rows, {**truncation, "authority_panel": bound}
 
 
-def _chart_only_canary(data_root, record, symbol, limit, result, basis, evaluation):
+def _chart_only_canary(data_root, record, symbol, limit, result, basis, evaluation, release_projections=None):
     payload = record["payload"]
     day = record["trade_date"]
     chart_ref = payload["source_refs"].get(CHART_ONLY_CANARY_ROLE)
@@ -427,7 +471,7 @@ def _chart_only_canary(data_root, record, symbol, limit, result, basis, evaluati
             or payload.get("history_volume_basis") != "QFQ_EVENT_VOLUME"):
         return result
     try:
-        manifest, _ = _bound_chart_authority(data_root, record)
+        manifest, _ = _bound_chart_authority(data_root, record, release_projections)
         member = manifest["members"][symbol]
         if manifest["generation"] != source_generation or chart_ref["sha256"] != member["sha256"]:
             return result
@@ -498,7 +542,7 @@ def _signed_prefix_d35c(data_root, record, symbol, truncation, full_rows, displa
         return None
 
 
-def _native_daily_chart(data_root, record, symbol, limit, binding=None):
+def _native_daily_chart(data_root, record, symbol, limit, binding=None, release_projections=None):
     payload = record["payload"]
     identity = day_identity(record, binding)
     unavailable = {"status": "CANNOT_CONFIRM", "groups": [],
@@ -515,7 +559,7 @@ def _native_daily_chart(data_root, record, symbol, limit, binding=None):
     evaluation = payload["source_refs"].get("formula_evaluation")
     detail = symbol in payload["source_refs"].get(STOCK_DETAIL_ROLE, {}).get("members", {})
     if not detail and "d35c_coverage" in payload and symbol not in payload["d35c_coverage"]["symbols"]:
-        return _chart_only_canary(data_root, record, symbol, limit, result, basis, evaluation)
+        return _chart_only_canary(data_root, record, symbol, limit, result, basis, evaluation, release_projections)
     if (not evaluation or payload["history_price_basis"] != basis
             or payload["history_volume_basis"] != "QFQ_EVENT_VOLUME"):
         return result
@@ -524,7 +568,7 @@ def _native_daily_chart(data_root, record, symbol, limit, binding=None):
         if not payload.get("authority_panel") or (not detail and _display_gap(payload, symbol, "daily_k") != reason):
             return result
         try:
-            suffix, truncation = _truncated_authority_history(data_root, record, symbol)
+            suffix, truncation = _truncated_authority_history(data_root, record, symbol, release_projections)
         except (OSError, ValueError, KeyError, IndexError, TypeError):
             return result
         requested = max(1, min(120, limit))
@@ -699,7 +743,7 @@ def _bound_close_chart_projection(record, symbol, limit, result, release_project
 
 
 def _daily_chart_with_prices(data_root, record, symbol, limit, binding, release_projections):
-    result = _native_daily_chart(data_root, record, symbol, limit, binding)
+    result = _native_daily_chart(data_root, record, symbol, limit, binding, release_projections)
     return result if result["rows"] else _bound_close_chart_projection(record, symbol, limit, result, release_projections)
 
 
@@ -768,7 +812,7 @@ def _bound_original_display(data_root, record, result, binding, release_projecti
                 return result
             prefix = truncation["prefix"]
         else:
-            manifest, _ = _bound_chart_authority(data_root, record)
+            manifest, _ = _bound_chart_authority(data_root, record, release_projections)
             prefix = manifest["members"][symbol]
         item, indicators = member["original_item"], member["original_indicators"]
         if (member["prefix_file_sha256"] != prefix["sha256"] or member["prefix_sha256"] != prefix["prefix_sha256"]

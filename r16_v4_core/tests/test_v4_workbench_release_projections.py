@@ -1,4 +1,5 @@
 from hashlib import sha256
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,8 @@ from fastapi.testclient import TestClient
 
 from v4_core.api.routes_workbench import build_workbench_router
 from v4_core.read_models import workbench_native
+from v4_core.publications import _SealedRecord
+from v4_core.runner.a_daily_verified_backfill import BACKFILL_ROLE
 from v4_core.runner.state import json_bytes
 
 
@@ -99,3 +102,64 @@ def test_projected_member_reads_do_not_reload_the_signed_bundle(tmp_path, monkey
     assert projections.reference("original_display", header) is None
     with pytest.raises(ValueError, match="SHA_MISMATCH"):
         projections.read_member("original_display", header, "600001.SH")
+
+
+@pytest.mark.parametrize("tampered_input", ["staged", "authority", "backfill"])
+def test_chart_authority_reuses_only_exact_unchanged_files(tmp_path, monkeypatch, tampered_input):
+    day, observed = "2026-12-07", "2026-12-08"
+    generation, input_digest = "a" * 64, "b" * 64
+
+    def write(kind, body):
+        raw = json_bytes(body)
+        digest = sha256(raw).hexdigest()
+        parent = tmp_path / "native_inputs" / day / kind
+        if kind == "authority":
+            parent /= generation
+        parent.mkdir(parents=True, exist_ok=True)
+        relative = (parent / f"{digest}.json").relative_to(tmp_path)
+        (tmp_path / relative).write_bytes(raw)
+        return relative, digest
+
+    backfill_path, backfill_digest = write("authority", {"kind": "backfill", "test": "A"})
+    manifest = {"kind": "manifest", "members": {"600001.SH": {"test": "A"}}}
+    authority_path, authority_digest = write("authority", manifest)
+    panel = {"generation": generation, "input_sha256": input_digest, "sha256": authority_digest}
+    evidence = {"authority_panel": panel, "observation_date": observed,
+                "source_refs": {BACKFILL_ROLE: {"sha256": backfill_digest}},
+                "history_price_basis": "QFQ_ASOF_20261207", "history_volume_basis": "QFQ_EVENT_VOLUME"}
+    staged_path, staged_digest = write("staged", {**evidence, "schema": workbench_native.MANAGED_SCHEMA})
+    raw_record = {"trade_date": day, "publication_id": "d" * 64, "input_sha256": staged_digest, "payload": evidence}
+    record = _SealedRecord(raw_record, sha256(json_bytes(raw_record)).hexdigest())
+    projections = workbench_native.WorkbenchReleaseProjections(tmp_path, {})
+    read = workbench_native.read_json_file
+    verified_reads = []
+
+    def tracked_read(root, path):
+        verified_reads.append(path)
+        return read(root, path)
+
+    def verify_test_authority(root, source_day, observation, staged):
+        assert (source_day, observation) == (day, observed)
+        proof, observed_manifest = tracked_read(root, authority_path)
+        _, observed_backfill = tracked_read(root, backfill_path)
+        if observed_manifest != staged["authority_panel"]["sha256"] or observed_backfill != backfill_digest:
+            raise ValueError("PINNED_TEST_AUTHORITY_SHA_MISMATCH")
+        return proof
+
+    monkeypatch.setattr(workbench_native, "read_json_file", tracked_read)
+    monkeypatch.setattr(workbench_native, "read_authority_manifest", verify_test_authority)
+    assert projections.chart_authority(tmp_path, record) == (manifest, panel)
+    second_manifest, second_panel = projections.chart_authority(tmp_path, record)
+    assert (second_manifest, second_panel) == (manifest, panel)
+    second_panel["sha256"] = "mutating a response cannot change cached bindings"
+    assert projections.chart_authority(tmp_path, record) == (manifest, panel)
+    assert verified_reads == [staged_path, authority_path, backfill_path]
+    target = tmp_path / {"staged": staged_path, "authority": authority_path, "backfill": backfill_path}[tampered_input]
+    original, identity = target.read_bytes(), target.stat()
+    changed = original[:-1] + b" "
+    assert changed != original and len(changed) == len(original)
+    target.write_bytes(changed)
+    os.utime(target, ns=(identity.st_atime_ns, identity.st_mtime_ns))
+    assert target.stat().st_mtime_ns == identity.st_mtime_ns
+    with pytest.raises(ValueError, match="AUTHORITY_UNBOUND|AUTHORITY_SHA_MISMATCH"):
+        projections.chart_authority(tmp_path, record)

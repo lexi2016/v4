@@ -1,6 +1,8 @@
 """Stored V4 daily research product contract used by the native readers."""
+from hashlib import sha256
+import json
+
 from v4_core.contracts.workflows import NATIVE_OWNER, SAFE, SHA256, aware_timestamp, timestamp
-from v4_core.runner.live_research_owner import canonical
 
 
 SCHEMA = "v3_5.research_day_product.v1"
@@ -192,7 +194,11 @@ def bound_daily_archive(record: dict | None, day: str) -> dict | None:
         return None
     original = {key: value for key, value in archive.items() if key not in {"source_transfer", "execution_origin"}}
     original.update(workflow_name=TRANSFER_WORKFLOW, pass_signal=TRANSFER_PASS_SIGNAL)
-    return archive if canonical(original) == pin else None
+    digest = sha256()
+    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    for chunk in encoder.iterencode(original):
+        digest.update(chunk.encode("utf-8"))
+    return archive if digest.hexdigest() == pin else None
 
 
 def daily_row_matches_hourly_ref(row: dict, archive: dict) -> bool:

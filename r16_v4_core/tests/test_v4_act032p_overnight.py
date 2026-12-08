@@ -1,5 +1,6 @@
 from datetime import timedelta
 from hashlib import sha256
+import json
 
 import pytest
 
@@ -8,7 +9,9 @@ from test_v4_act032p_d1_chain import RELEASE, admit_d1, at, config, stage_d1, st
 from test_v4_act032p_final_api_compat import _daily_archive
 from test_v4_act032p_session_calendar import pinned_calendar
 
-from v4_core.contracts.research_day import HOURLY_REF_FIELDS, PASS_SIGNAL, TRANSFER_PASS_SIGNAL, TRANSFER_WORKFLOW, WORKFLOW
+from v4_core.contracts.research_day import (
+    HOURLY_REF_FIELDS, PASS_SIGNAL, TRANSFER_PASS_SIGNAL, TRANSFER_WORKFLOW, WORKFLOW, bound_daily_archive,
+)
 from v4_core.contracts.workflows import SAFE
 from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, KIND
 from v4_core.publication_index import _native_research
@@ -298,7 +301,7 @@ def test_overnight_materials_require_security_evidence_and_preserve_upstream_gap
     assert all("RESEARCH_ONLY_NO_BUY_GATE" not in gap for gap in body["cannot_confirm"])
 
 
-def test_overnight_sealed_day_uses_pair_winners_and_executed_cutoff(capture_home):
+def test_overnight_sealed_day_uses_pair_winners_and_executed_cutoff(capture_home, monkeypatch):
     owner = WorkflowOwner(config(capture_home))
     native = owner.publications
     observed = at(PRIOR, "17:00")
@@ -361,6 +364,16 @@ def test_overnight_sealed_day_uses_pair_winners_and_executed_cutoff(capture_home
     day_record = native.publish(PRIOR, "research", "day", day_archive, input_sha256=pin,
                                 observed_at=observed.isoformat(), executed_at=executed.isoformat(),
                                 mode="BACKFILL", run_id="sealed-day-fixture")
+
+    def forbid_full_encode(*args, **kwargs):
+        raise AssertionError("transfer verification must not serialize the whole archive")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "dumps", forbid_full_encode)
+        assert bound_daily_archive(day_record, PRIOR) == day_archive
+        assert bound_daily_archive(day_record, TARGET) is None
+        assert bound_daily_archive({**day_record, "payload": {**day_archive, "cannot_confirm": ["修改过"]}}, PRIOR) is None
+
     for material, gaps in (owner._overnight_materials(active, TARGET, executed - timedelta(seconds=1)),
                            owner._overnight_materials(active, TARGET, cutoff, snapshot=old_head)):
         assert [row["publication_id"] for row in material] == [hourly_record["publication_id"]]
