@@ -81,7 +81,7 @@ describe("V4.5 dedicated read surfaces", () => {
   it.each([
     ["READY", "已就绪"],
     ["READY_EMPTY", "已核验，无条目"],
-    ["PARTIAL_STAGE_EVIDENCE", "阶段证据不全"],
+    ["PARTIAL_STAGE_EVIDENCE", "已有阶段证据，完整复盘待核"],
     ["PARTIAL_REVIEW", "复盘资料不全"],
   ])("shows Chinese review status for %s and keeps the maturity gaps", async (status, label) => {
     setUrl("/v45/review/?date=20261207");
