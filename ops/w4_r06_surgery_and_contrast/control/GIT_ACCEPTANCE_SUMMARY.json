@@ -1,0 +1,51 @@
+{
+  "task": "V4-W4-R06-R3-SURGERY-AND-TOP200-CONTRAST-01",
+  "status": "RESEARCH_COMPLETE",
+  "base_git_commit": "3e6dcc0173d333a3c27852378779eacecec1dbda",
+  "research_source_sha256": {
+    "r06_account.py": "74d073257f3dcb05f86732245e5d80b0a2208a2838ae8feff89ca8505678a897",
+    "r06_contrast.py": "9dde9273d4e77979370f8997d21a995c3e38d1c9d57dabddf7e94ca4c3a0f252",
+    "run_r06.py": "1ec1e385a44bde497950935d4fca7e321545042a2294bd40b3b7c10b0e387568",
+    "test_r06.py": "c070bdb43a8f00ed246d8d32cf988ff38fed84cb3cb6e0b33068348d9e62f41f"
+  },
+  "scope": "OWNER_AUTHORIZED_PROXY_RESEARCH",
+  "pit_certified": false,
+  "locked_policy_sha256": "50eea20a8bd19845cf1a082664851d98a557201f2cd96b412956d9580e9b2f38",
+  "IS_2022_plus_rows_footer_read_bytes": 0,
+  "FIT": 0,
+  "B2_A_B_C_runs": 0,
+  "IS_60bp_selected_S1": "S1_R3_OFF",
+  "strict_smoke_denominator": 0.9683315084645835,
+  "tests_passed": 13,
+  "tests_total": 13,
+  "independent_pre_OOS_review": "PASS",
+  "OOS_attempts_completed": 1,
+  "prior_proxy_baseline_deltas": {
+    "cagr": 0.0,
+    "maxdd": 0.0,
+    "sharpe": 0.0,
+    "top200_lift": 0.0
+  },
+  "OOS_best_by_Calmar": {
+    "arm": "S2_R1_TILT",
+    "cagr": "0.07094639664805813",
+    "sharpe": "0.5880429384455479",
+    "maxdd": "-0.16039216591028238",
+    "calmar": "0.44233080989593343"
+  },
+  "IS_top200_rows": 680801,
+  "OOS_top200_rows": 238000,
+  "runtime_mac_arm64": {
+    "python": "PANEL_PYTHON",
+    "threads_budget": 4,
+    "IS_seconds": 40.18,
+    "OOS_seconds": 59.36,
+    "OOS_peak_rss_bytes": 11532615680
+  },
+  "RESEARCH_ONLY": true,
+  "production_allowed": false,
+  "buy_gate_updated": false,
+  "orders_sent": false,
+  "preupload_zip_bytes": 61969,
+  "preupload_zip_sha256": "93e4f769aa35d9af27dac43668d46731750a0aa4c5730d525dc3f75da1bc2298"
+}
