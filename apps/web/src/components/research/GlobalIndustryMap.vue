@@ -4,8 +4,10 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { loadGlobalIndustries, loadGlobalIndustryDates } from "../../api/globalIndustries";
 import type {
   FutuNativeBoardRow,
+  GlobalIndustryQuote,
   GlobalIndustryResponse,
   GlobalIndustryRow,
+  LegacyUsSectorSnapshot,
 } from "../../contracts/globalIndustries";
 import {
   FUTU_US_NATIVE_BOARD_REGISTRY,
@@ -44,6 +46,8 @@ const clockMessage = computed(() => ({ BEFORE_REGULAR_CLOSE: "纽约时钟尚未
 
 const state = ref<"LOADING" | MarketDisplayStatus | "ERROR">("LOADING");
 const payload = ref<MarketViewResponse | null>(null);
+const legacySector = ref<LegacyUsSectorSnapshot | null>(null);
+const legacyBenchmarks = ref<GlobalIndustryQuote[]>([]);
 const freshnessMessage = computed(() => ({
   RECENT_BOUND_CAPTURE: "来源场次与原采集时间通过近期时钟核验；不是本次更新或自然运行成功回执。",
   STALE_CLOCK_WINDOW: "快照早于最近计划采集时钟：仅作历史展示，不是最新收盘更新。",
@@ -500,6 +504,34 @@ function validateResponse(value: GlobalIndustryResponse, requestedDate: string) 
   }
 }
 
+function validateLegacySector(value: LegacyUsSectorSnapshot, exactDate: string) {
+  const captured = new Date(value.captured_at);
+  if (
+    value.schema_version !== "v4.legacy_us_0515_sector_snapshot.v1"
+    || value.research_date !== exactDate
+    || !isCalendarDate(value.source_date) || value.source_date >= exactDate
+    || !Number.isFinite(captured.getTime())
+    || value.capture_phase !== "POST_CLOSE" || value.capture_origin !== "ORIGINAL_TIME_CAPTURE"
+    || value.RESEARCH_ONLY !== true || value.production_allowed !== false
+    || value.buy_gate_updated !== false || value.orders_sent !== false
+    || !/^[0-9a-f]{64}$/.test(value.source_binding?.artifact?.sha256)
+    || !/^[0-9a-f]{64}$/.test(value.source_binding?.receipt?.sha256)
+  ) {
+    throw new Error("05:15 板块快照日期或来源未通过校验，已停止展示。");
+  }
+  validateNativeBoardSnapshot(value.native_board_snapshot, value.source_date);
+}
+
+function boundBenchmarks(value: GlobalIndustryResponse) {
+  const symbols = [".DJI", ".SPX", ".IXIC"];
+  if (value.schema_version !== "v4.native_us_close_evidence.v1" || value.status !== "PARTIAL"
+    || !/^[0-9a-f]{64}$/.test(value.checkpoint_publication_id || "") || !isCalendarDate(value.source_date)
+    || !Array.isArray(value.quotes) || value.quotes.length !== symbols.length
+    || !value.quotes.every((quote, index) => quote.symbol === symbols[index] && quote.session_date === value.source_date
+      && quote.provider === "Futunn" && quote.exchange === "US" && Number.isFinite(quote.change_pct))) return [];
+  return value.quotes;
+}
+
 function selectResearchDate(value: Record<string, unknown>) {
   // The global map represents the newest materialized US close.  Its
   // snapshot directory is the authority; stage targetDate and other date
@@ -519,6 +551,8 @@ async function refresh() {
   const version = ++requestVersion;
   const pin = props.publicationId;
   payload.value = null;
+  legacySector.value = null;
+  legacyBenchmarks.value = [];
   validated.value = false;
   error.value = "";
   researchDate.value = "";
@@ -540,11 +574,18 @@ async function refresh() {
       return;
     }
     const result = await loadGlobalIndustries(selectedSourceDate, controller.signal, pin);
+    if (version !== requestVersion) return;
+    if (result.legacy_sector_snapshot) {
+      validateLegacySector(result.legacy_sector_snapshot, props.targetDate);
+      legacySector.value = result.legacy_sector_snapshot;
+      legacyBenchmarks.value = boundBenchmarks(result);
+      state.value = "CANNOT_CONFIRM";
+      return;
+    }
     validateResponse(result, selectedSourceDate);
     // The stage target may be the next local-market day after the latest
     // completed US session.  Keep both identities visible instead of
     // relabeling the stored close as the target day.
-    if (version !== requestVersion) return;
     researchDate.value = result.research_date;
     const view = result as MarketViewResponse;
     payload.value = view;
@@ -571,6 +612,33 @@ onBeforeUnmount(() => controller?.abort());
 
 <template>
   <section class="panel global-industry-panel us-industry-panel" aria-label="美股收盘板块涨跌幅">
+    <template v-if="legacySector">
+      <header class="us-industry-heading">
+        <div class="us-industry-title">
+          <p class="us-industry-eyebrow">Futu OpenD · 旧链路收盘后采集</p>
+          <h2>05:15 行业板块原始快照</h2>
+        </div>
+      </header>
+      <div class="us-industry-source" aria-label="来源日期和板块覆盖">
+        <span>美股收盘日 <strong>{{ formatDate(legacySector.source_date) }}</strong></span>
+        <span>北京时间 <strong>{{ formatDate(legacySector.research_date) }} {{ new Date(legacySector.captured_at).toLocaleTimeString('en-GB', { timeZone: 'Asia/Shanghai' }) }}</strong></span>
+        <span>已确认 <strong>{{ legacySector.native_board_snapshot.available_board_count }}/{{ legacySector.native_board_snapshot.requested_board_count }}</strong></span>
+      </div>
+      <section v-if="legacyBenchmarks.length" class="us-industry-source" aria-label="06:30 基准">
+        <strong>06:30 基准</strong>
+        <span>{{ formatDate(legacyBenchmarks[0].session_date) }}</span>
+        <span v-for="quote in legacyBenchmarks" :key="quote.symbol"><b>{{ quote.symbol }}</b> {{ formatChange(quote.change_pct) }}</span>
+      </section>
+      <p v-else class="us-industry-message">06:30 基准欠缺 · CANNOT_CONFIRM</p>
+      <p class="us-industry-message">发行人资料 · CANNOT_CONFIRM</p>
+      <ul class="global-industry-groups us-industry-groups" aria-label="05:15 Futu 板块原始涨跌幅">
+        <li v-for="board in legacySector.native_board_snapshot.rows" :key="board.board_id" class="us-industry-row-summary">
+          <span>{{ board.board_name }}</span>
+          <b>{{ formatChange(board.change_pct) }}</b>
+        </li>
+      </ul>
+    </template>
+    <template v-else>
     <header class="us-industry-heading">
       <div class="us-industry-title">
         <p class="us-industry-eyebrow">{{ nativeMode ? "Futu 原生板块 · 收盘只读" : "美股收盘 · 研究只读" }}</p>
@@ -818,6 +886,7 @@ onBeforeUnmount(() => controller?.abort());
           </p>
       </div>
     </details>
+    </template>
   </section>
 </template>
 

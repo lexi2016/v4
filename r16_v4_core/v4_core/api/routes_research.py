@@ -34,6 +34,7 @@ from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SHA256, aware_tim
 from v4_core.decoupled.wechat_archive import ArchiveError
 from v4_core.strategies.manager_us.common import membership
 from v4_core.read_models.live_owner_view import LiveOwnerView
+from v4_core.runner.live_research_owner import approved_us_0515_sector_dates, owner_read, read_us_0515_sector_snapshot
 from v4_core.read_models.research_projections import CARD_LIMIT, machine_cards_v1, string_list, unavailable_stock_clues_v1
 from v4_core.runner.pdf_partial_enqueue import read_pdf_partial_enqueue_summary
 from v4_core.runner.state import json_bytes
@@ -334,6 +335,21 @@ def build_research_router(
             return head
         except PublicationUnavailable as exc:
             raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE") from exc
+
+    def current_legacy_us_sector(snapshot, day, publication_id, owner_live):
+        if snapshot is None or day is None or (publication_id is not None and not owner_live):
+            return None
+        now = publication_index.clock()
+        if day > shanghai_request_date(now).isoformat():
+            return None
+        if publication_id is not None:
+            try:
+                head = publication_index.native.manifests.active()
+            except PublicationUnavailable:
+                return None
+            if head is None or head.publication_id != snapshot.publication_id:
+                return None
+        return owner_read(read_us_0515_sector_snapshot, day, now)
 
     def material_gap(snapshot, reason, **view):
         return {"publication_id": snapshot.publication_id, "status": "NOT_MATERIALIZED",
@@ -1199,7 +1215,7 @@ def build_research_router(
         return {"archive_date": archive_date, "status": "READY" if items else "EMPTY", "items": items}
 
     @router.get("/research/dates")
-    def get_research_dates(publication_id: str | None = None, as_of: str | None = None):
+    def get_research_dates(publication_id: str | None = None, as_of: str | None = None, owner_live: bool = False):
         through = request_day(as_of) if as_of is not None else None
         if native and publication_index.native.manifests.claimed():
             manifests = publication_index.native.manifests
@@ -1207,12 +1223,16 @@ def build_research_router(
                 snapshot = manifests.resolve(publication_id) if publication_id is not None else manifests.active()
             except PublicationUnavailable as exc:
                 raise HTTPException(404, "PUBLICATION_ID_NOT_AVAILABLE_FOR_DATE") from exc
+            today = shanghai_request_date(publication_index.clock()).isoformat()
             if publication_id is None and through is None:
-                through = shanghai_request_date(publication_index.clock()).isoformat()
+                through = today
             dates = [day.replace("-", "") for day in available_research_dates(snapshot, through=through)]
+            sector_dates = [day.replace("-", "") for day in approved_us_0515_sector_dates()
+                            if (through is None or day <= through)
+                            and current_legacy_us_sector(snapshot, day, publication_id, owner_live) is not None]
             return {"schema_version": "v3_5.research_lane_dates.v1", "dates": dates, "as_of": through,
                     "latest_date": dates[0] if dates else None, "publication_id": snapshot.publication_id,
-                    "market_snapshot_dates": [],
+                    "market_snapshot_dates": sector_dates,
                     "us_close_availability": {"available": False, "latest_date": None,
                                               "reason": "BOUND_OFFICIAL_SECTOR_MARKET_ARCHIVE_UNAVAILABLE"}}
         if publication_id is not None:
@@ -1568,7 +1588,8 @@ def build_research_router(
         )
 
     @router.get("/research/us-market")
-    def get_research_us_market(research_date: str | None = Query(default=None), publication_id: str | None = None):
+    def get_research_us_market(research_date: str | None = Query(default=None), publication_id: str | None = None,
+                               owner_live: bool = False):
         snapshot = snapshot_for_read(publication_id)
         if native:
             day = request_day(research_date) if research_date is not None else None
@@ -1579,6 +1600,8 @@ def build_research_router(
                         "coverage": {"benchmarks_available": None, "benchmarks_requested": len(_US_BENCHMARK_SYMBOLS),
                                      "official_sector_archive": "CANNOT_CONFIRM", "issuer_archive": "CANNOT_CONFIRM"},
                         "RESEARCH_ONLY": True, "recommendation_status": "RESEARCH_ONLY", **_NO_SIDE_EFFECTS}
+            if sector := current_legacy_us_sector(snapshot, day, publication_id, owner_live):
+                response["legacy_sector_snapshot"] = sector
             reason = "BOUND_US_CLOSE_0630_PUBLICATION_UNAVAILABLE"
             if day is None:
                 reason = "US_CLOSE_EXACT_RESEARCH_DATE_REQUIRED"

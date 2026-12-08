@@ -3,6 +3,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import GlobalIndustryMap from "./GlobalIndustryMap.vue";
 import {
+  FUTU_US_NATIVE_BOARD_REGISTRY,
+  FUTU_US_NATIVE_BOARD_REGISTRY_SHA256,
+  FUTU_US_NATIVE_BOARD_REGISTRY_VERSION,
   GLOBAL_INDUSTRY_MAPPINGS,
   GLOBAL_INDUSTRY_MAPPING_VERSION,
   GLOBAL_INDUSTRY_OFFICIAL_BOARD_MAP,
@@ -197,6 +200,58 @@ describe("GlobalIndustryMap", () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+  });
+
+  it.each([false, true])("renders the original 05:15 sector archive with 06:30 availability %s", async (withBenchmarks) => {
+    const target = "20261208";
+    const source = "20261207";
+    const pin = "c".repeat(64);
+    const safety = { RESEARCH_ONLY: true, production_allowed: false, buy_gate_updated: false, orders_sent: false };
+    const rows = FUTU_US_NATIVE_BOARD_REGISTRY.map((board) => ({
+      ...board, metric_kind: "OFFICIAL_BOARD", expected_board_name: board.board_name, market: "US",
+      timezone: "America/New_York", session_date: source, update_time: "2026-12-07 16:00:00",
+      last: 99.5, previous_close: 100, change_pct: -0.5, plate_valid: true, rise_count: 1, fall_count: 3,
+      equal_count: 0, status: "READY", cannot_confirm: [], membership_status: "READY", member_count: 4,
+      membership_sha256: "b".repeat(64), membership_cannot_confirm: [],
+    }));
+    const fetchMock = vi.fn(async (url: string) => {
+      const request = new URL(url, "http://test.invalid");
+      if (request.pathname.endsWith("/dates")) return response({ publication_id: pin, market_snapshot_dates: [target] });
+      if (request.pathname.endsWith("/us-market")) return response({
+        publication_id: pin, schema_version: "v4.native_us_close_evidence.v1", status: withBenchmarks ? "PARTIAL" : "CANNOT_CONFIRM",
+        research_date: target, target_date: target, source_date: withBenchmarks ? source : null,
+        checkpoint_publication_id: withBenchmarks ? "f".repeat(64) : undefined,
+        rows: [], quotes: withBenchmarks ? [".DJI", ".SPX", ".IXIC"].map((symbol) => ({
+          symbol, session_date: source, provider: "Futunn", exchange: "US", last: 101, previous_close: 100, change_pct: 1,
+        })) : [],
+        legacy_sector_snapshot: {
+          ...safety, schema_version: "v4.legacy_us_0515_sector_snapshot.v1", research_date: target,
+          source_date: source, captured_at: "2026-12-07T21:15:05Z", capture_phase: "POST_CLOSE",
+          capture_origin: "ORIGINAL_TIME_CAPTURE",
+          source_binding: { artifact: { sha256: "d".repeat(64) }, receipt: { sha256: "e".repeat(64) } },
+          native_board_snapshot: {
+            ...safety, schema_version: "v3_5.futu_us_native_board_snapshot.v2", registry_version: FUTU_US_NATIVE_BOARD_REGISTRY_VERSION,
+            registry_sha256: FUTU_US_NATIVE_BOARD_REGISTRY_SHA256, source_response_sha256: "a".repeat(64), rows,
+            available_board_count: 24, requested_board_count: 24, status: "READY", capture_session_date: source,
+            provider: "Futu OpenD", market: "US", timezone: "America/New_York",
+          },
+        },
+      });
+      throw new Error(`unexpected URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(GlobalIndustryMap, { props: { targetDate: target, publicationId: pin } });
+
+    expect(await screen.findByText("05:15 行业板块原始快照")).toBeTruthy();
+    if (withBenchmarks) {
+      expect(screen.getByText("06:30 基准")).toBeTruthy();
+      expect(screen.getByText(".SPX")).toBeTruthy();
+    } else {
+      expect(screen.getByText(/06:30 基准欠缺/)).toBeTruthy();
+    }
+    expect(screen.getByText("半导体")).toBeTruthy();
+    expect(screen.getByText("24/24")).toBeTruthy();
+    expect(fetchMock.mock.calls.every(([url]) => new URL(url, "http://test.invalid").searchParams.get("owner_live") === "true")).toBe(true);
   });
 
   it("accepts a PARTIAL close from the immediate previous calendar date", async () => {

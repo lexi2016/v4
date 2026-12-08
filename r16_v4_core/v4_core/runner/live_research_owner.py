@@ -2,6 +2,7 @@
 from datetime import date, datetime
 from hashlib import sha256
 import json
+from math import isfinite
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,10 @@ STOCK = re.compile(r"(?:0[0-3]|30|60|68|[48][0-9]|92)[0-9]{4}|HK\.[0-9]{5}")
 V35_HOME = Path.home() / "Library/Application Support/com.lexi.v35.local/state"
 MARKET_HOME = Path.home() / "Library/Application Support/com.lexi.v4.local/state/data"
 RESEARCH_PERIPHERALS = ("external_finance", "ai_news")
+_US_0515_SECTOR_PINS = {
+    "20261208": ("35c861da1744154c0198c133a7d69f2a7412e0906dc9ea3776c8894c69b59c48",
+                 "ac70e0659da85c621327800787cfb68e5cc77da975cf0e419a724977a242f021"),
+}
 _PERIPHERAL_ROW_FIELDS = (
     "id", "title", "title_zh", "summary", "summary_zh", "published_at", "fetched_at",
     "source_name", "source_tier", "theme_bucket", "theme_label", "translation_source", "translation_status",
@@ -92,7 +97,7 @@ def _public_peripheral_row(row):
     return {**result, "recommendation_status": "RESEARCH_ONLY"}
 
 
-def read_research_peripheral(root, day, asof, source):
+def read_research_peripheral(root, day, asof, source, *, sector_snapshot=False):
     """Verify the existing owner's exact-date index, artifact and receipt together."""
     if source not in RESEARCH_PERIPHERALS:
         raise ValueError("OWNER_RESEARCH_PERIPHERAL_SOURCE_INVALID")
@@ -105,6 +110,8 @@ def read_research_peripheral(root, day, asof, source):
         return None
     payload, artifact_sha = read_json(root, path)
     receipt, receipt_sha = read_json(root, receipt_path)
+    if sector_snapshot and _US_0515_SECTOR_PINS.get(stamp) != (artifact_sha, receipt_sha):
+        return None
     count, raw_count = payload.get("item_count"), payload.get("raw_item_count")
     status, fetched = payload.get("status"), instant(payload.get("fetched_at"))
     gaps = payload.get("cannot_confirm")
@@ -137,19 +144,72 @@ def read_research_peripheral(root, day, asof, source):
                       and len(rows["items"]) == len({row["id"] for row in rows["items"]}) == count)
     if not rows_valid:
         raise ValueError("OWNER_RESEARCH_PERIPHERAL_ROWS_UNVERIFIED")
+    binding = {
+        "artifact": {"path": path, "sha256": artifact_sha},
+        "manifest": {"path": manifest_path, "sha256": manifest_sha},
+        "receipt": {"path": receipt_path, "sha256": receipt_sha},
+        "payload_sha256": manifest[path],
+    }
+    if sector_snapshot:
+        return _us_0515_sector_projection(payload, receipt, binding) if source == "external_finance" else None
     return {
         "status": status, "source": source, "trade_date": stamp, "fetched_at": fetched.isoformat(),
         "item_count": count, "raw_item_count": raw_count, "coverage_status": "CANNOT_CONFIRM",
         "cannot_confirm": [*gaps, "FULL_DAY_PROVIDER_COVERAGE_NOT_VERIFIED"],
         **{key: [_public_peripheral_row(row) for row in items] for key, items in rows.items()},
-        "source_binding": {
-            "artifact": {"path": path, "sha256": artifact_sha},
-            "manifest": {"path": manifest_path, "sha256": manifest_sha},
-            "receipt": {"path": receipt_path, "sha256": receipt_sha},
-            "payload_sha256": manifest[path],
-        },
+        "source_binding": binding,
         "write_policy": "read_only", "recommendation_status": "RESEARCH_ONLY", "RESEARCH_ONLY": True, **SAFETY,
     }
+
+
+def _us_0515_sector_projection(payload, receipt, binding):
+    snapshot = payload["market_snapshot"]
+    captured = instant(snapshot["captured_at"])
+    session = snapshot["capture_session_date"]
+    target = payload["trade_date"]
+    if (snapshot.get("schema_version") != "v3_5.us_market_snapshot.v1"
+            or receipt.get("market_snapshot_schema_version") != snapshot["schema_version"]
+            or not all(value.get("market_snapshot_status") == snapshot.get("status") == "READY"
+                       for value in (payload, receipt))
+            or receipt.get("market_snapshot_sha256") != canonical(snapshot)
+            or not safe(snapshot) or snapshot.get("RESEARCH_ONLY") is not True
+            or payload.get("original_time_capture") is not True or payload.get("capture_origin") != "ORIGINAL_TIME_CAPTURE"
+            or snapshot.get("capture_phase") != "POST_CLOSE" or captured is None
+            or captured != instant(payload["fetched_at"]) or (captured.hour, captured.minute) != (5, 15)
+            or compact_day(session) != session or session >= target
+            or captured.astimezone(ZoneInfo("America/New_York")).strftime("%Y%m%d") != session):
+        return None
+    if not any(capture.get("original_time_capture") is True and capture.get("capture_origin") == "ORIGINAL_TIME_CAPTURE"
+               and capture.get("capture_phase") == "POST_CLOSE" and capture.get("us_session_date") == session
+               and capture.get("session_timezone") == "America/New_York"
+               and instant(capture.get("captured_at")) == captured for capture in payload.get("us_session_captures", [])):
+        return None
+    board = snapshot["futu_board_snapshot"]["native_board_snapshot"]
+    rows = board["rows"]
+    if (board.get("schema_version") != "v3_5.futu_us_native_board_snapshot.v2" or not safe(board)
+            or board.get("RESEARCH_ONLY") is not True or board.get("market") != "US"
+            or board.get("provider") != "Futu OpenD" or board.get("timezone") != "America/New_York"
+            or board.get("capture_session_date") != session or board.get("status") != "READY"
+            or board.get("requested_board_count") != 24 or board.get("available_board_count") != 24
+            or not SHA.fullmatch(board.get("source_response_sha256", ""))
+            or len(rows) != 24 or len({row["board_code"] for row in rows}) != 24
+            or any(row.get("status") != "READY" or row.get("session_date") != session or not row.get("board_name")
+                   or type(row.get("change_pct")) not in (int, float) or not isfinite(row["change_pct"]) for row in rows)):
+        return None
+    return {"schema_version": "v4.legacy_us_0515_sector_snapshot.v1", "research_date": target,
+            "source_date": session, "captured_at": snapshot["captured_at"], "capture_phase": "POST_CLOSE",
+            "capture_origin": "ORIGINAL_TIME_CAPTURE", "source_binding": binding, "native_board_snapshot": board,
+            "RESEARCH_ONLY": True, **SAFETY}
+
+
+def read_us_0515_sector_snapshot(day, asof):
+    if compact_day(day) not in _US_0515_SECTOR_PINS:
+        return None
+    return read_research_peripheral(MARKET_HOME, day, asof, "external_finance", sector_snapshot=True)
+
+
+def approved_us_0515_sector_dates():
+    return tuple(date.fromisoformat(stamp).isoformat() for stamp in sorted(_US_0515_SECTOR_PINS, reverse=True))
 
 
 def _hourly_entries(root, day, asof):

@@ -8,7 +8,7 @@ export async function loadGlobalIndustryDates(
   signal?: AbortSignal,
   pin?: PublicationPin,
 ): Promise<GlobalIndustryDatesResponse> {
-  const response = await fetch(pinnedUrl("/api/v4/research/dates", pin), {
+  const response = await fetch(pinnedUrl(`/api/v4/research/dates${pin ? "?owner_live=true" : ""}`, pin), {
     cache: "no-store",
     signal,
   });
@@ -24,7 +24,7 @@ export async function loadGlobalIndustries(
   pin?: PublicationPin,
 ): Promise<GlobalIndustryResponse> {
   const response = await fetch(
-    pinnedUrl(`/api/v4/research/us-market?research_date=${encodeURIComponent(researchDate)}`, pin),
+    pinnedUrl(`/api/v4/research/us-market?research_date=${encodeURIComponent(researchDate)}${pin ? "&owner_live=true" : ""}`, pin),
     { cache: "no-store", signal },
   );
   if (!response.ok) throw new Error("global industry request failed");

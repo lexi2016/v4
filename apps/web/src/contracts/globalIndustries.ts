@@ -228,6 +228,21 @@ export type GlobalIndustryQuote = {
   provider: string;
 };
 
+export type LegacyUsSectorSnapshot = {
+  schema_version: "v4.legacy_us_0515_sector_snapshot.v1";
+  research_date: string;
+  source_date: string;
+  captured_at: string;
+  capture_phase: "POST_CLOSE";
+  capture_origin: "ORIGINAL_TIME_CAPTURE";
+  source_binding: { artifact: { sha256: string }; receipt: { sha256: string } };
+  native_board_snapshot: FutuNativeBoardSnapshot;
+  RESEARCH_ONLY: true;
+  production_allowed: false;
+  buy_gate_updated: false;
+  orders_sent: false;
+};
+
 export type GlobalIndustryResponse = {
   schema_version: string;
   status: GlobalIndustryStatus;
@@ -240,6 +255,8 @@ export type GlobalIndustryResponse = {
   provider_session_dates: string[];
   provider_session_times: string[];
   source_response_sha256: string;
+  legacy_sector_snapshot?: LegacyUsSectorSnapshot;
+  checkpoint_publication_id?: string;
   quotes: GlobalIndustryQuote[];
   proxy_quotes?: GlobalIndustryQuote[];
   proxy_source_response_sha256?: string;
