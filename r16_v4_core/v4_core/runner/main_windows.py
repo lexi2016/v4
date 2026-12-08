@@ -10,6 +10,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from v4_core.contracts.publication import SLICE_STAGE
+from v4_core.contracts.workflows import STAGE_CLOCKS
 from v4_core.runner.evidence import EvidenceError, FileEvidence, SAFETY_FLAGS, aware_time, iso_date, mapping, require, symbol
 from v4_core.runner.state import publish_json
 from v4_core.strategies import stage_scoring
@@ -26,6 +27,9 @@ _SELECTION_FIELDS = (
     "invalidation_price", "next_validation_time", "news_quality_score", "news_article_count",
     "news_research_reason", "news_missing_reason", "news_link", "research_quality_score",
     "research_missing_reason", "source_mode", "source_health", "lane_evidence",
+)
+_STAGE_CARD_PRICE_FIELDS = (
+    "support", "support_primary_price", "pressure", "pressure_price", "invalidation", "invalidation_price",
 )
 
 
@@ -133,8 +137,8 @@ def _read_selection(root: Path, day: str, stage: str, market: str, binding: dict
     # point-in-time DTO. Do not reconstruct quotes or truncate those facts.
     envelope_rows = envelope.get("rows")
     rich_rows = envelope_rows if stage == SLICE_STAGE else None
-    hk_names = (market == "HK" and stage != SLICE_STAGE
-                and isinstance(envelope_rows, list) and len(envelope_rows) == len(csv_rows))
+    optional_rows = (stage in STAGE_CLOCKS and isinstance(envelope_rows, list)
+                     and len(envelope_rows) == len(csv_rows))
     if rich_rows is not None:
         require(isinstance(rich_rows, list) and len(rich_rows) == len(csv_rows),
                 "STAGE_SELECTION_ENVELOPE_ROWS_INVALID")
@@ -155,17 +159,19 @@ def _read_selection(root: Path, day: str, stage: str, market: str, binding: dict
                     and rich.get("stage_id", stage) == stage
                     and rich.get("formal_eligible") is not True, "STAGE_SELECTION_ENVELOPE_ROW_MISMATCH")
             facts = {key: rich[key] for key in _SELECTION_FIELDS if key in rich}
-        elif hk_names:
-            # The selection CSV omits names. Only add name fields from its
-            # verified selection envelope when the exact roster row agrees.
+        elif optional_rows:
+            # Keep the verified CSV roster usable if an optional envelope row conflicts.
             rich = envelope_rows[position - 1]
             if (isinstance(rich, dict) and rich.get("code") == row.get("code")
                     and rich.get("rank") == rank and rich.get("score") == score
                     and rich.get("status") == row.get("status")
                     and rich.get("trade_date", day) in (day, day.replace("-", ""))
                     and rich.get("stage_id", stage) == stage and rich.get("formal_eligible") is not True):
-                facts = {key: rich[key].strip() for key in ("name", "stock_name")
-                         if isinstance(rich.get(key), str) and rich[key].strip()}
+                if market == "HK":
+                    facts = {key: rich[key].strip() for key in ("name", "stock_name")
+                             if isinstance(rich.get(key), str) and rich[key].strip()}
+                if stage != "STAGE_0925":
+                    facts.update(_stage_card_facts(rich, day, stage, market))
         rows.append({
             **facts, "symbol": ticker, "rank": rank, "stage_score": score, "owner_selection_status": row.get("status"),
             "recommendation_status": "WATCH_ONLY", "tradable": False, **SAFETY_FLAGS,
@@ -237,6 +243,29 @@ def _expected_window(stage: str, market: str) -> tuple[time, time]:
     else:
         start, end = (f"{part[:2]}:{part[2:]}" for part in stage.removeprefix("STAGE_").split("_"))
     return time.fromisoformat(start), time.fromisoformat(end)
+
+
+def _stage_card_facts(row: dict, day: str, stage: str, market: str) -> dict:
+    observed = row.get("source_last_bar_time")
+    try:
+        bar = datetime.fromisoformat(observed)
+    except (TypeError, ValueError):
+        return {}
+    if bar.utcoffset() is not None:
+        bar = bar.astimezone(_SHANGHAI)
+    start, end = _expected_window(stage, market)
+    if bar.date().isoformat() != day or not start <= bar.time() <= end:
+        return {}
+    facts = {key: row[key] for key in _STAGE_CARD_PRICE_FIELDS
+             if type(row.get(key)) in (int, float) and _price(row[key]) is not None}
+    pct = row.get("current_change_pct")
+    if type(pct) in (int, float) and math.isfinite(pct):
+        facts["current_change_pct"] = pct
+    facts["source_last_bar_time"] = observed
+    evidence_time = row.get("next_validation_time")
+    if isinstance(evidence_time, str) and evidence_time.strip():
+        facts["next_validation_time"] = evidence_time
+    return facts
 
 
 def _raw_cutoff_verified(rows: list[dict], source: dict, day: str, stage: str, market: str) -> bool:

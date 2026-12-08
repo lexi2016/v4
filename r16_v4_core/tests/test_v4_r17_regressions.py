@@ -375,3 +375,57 @@ def test_hk_stage_projects_only_bound_selection_names(tmp_path, stage):
     assert rows[0]["name"] == rows[0]["stock_name"] == "澜起科技"
     assert "last_price" not in rows[0]
     assert "name" not in rows[1]
+
+
+@pytest.mark.parametrize("stage,window_end", [
+    ("STAGE_0925", "09:25:00"), ("STAGE_0930_0935", "09:35:00"),
+    ("STAGE_0940_0945", "09:45:00"), ("STAGE_0945_1030", "10:30:00"),
+])
+@pytest.mark.parametrize("market,codes", [("A", ["SZ.002843", "SH.600156", "SH.600479"]),
+                                        ("HK", ["HK.06802", "HK.01440", "HK.01449"])])
+def test_only_punctual_bound_minute_stage_card_facts_are_projected(tmp_path, stage, window_end, market, codes):
+    from v4_core.runner.main_windows import _canonical_sha, _read_selection
+
+    day, run_id = "2026-12-08", "stage-card"
+    owner_market = {"A": "A_SHARE", "HK": "HK_CONNECT"}[market]
+    selection_root = tmp_path / "selection"
+    prefix = selection_root / "selection_runs" / "20261208" / f"{owner_market}_SELECTION_{stage}" / run_id
+    prefix.mkdir(parents=True)
+    artifact = prefix / "artifact.csv"
+    artifact.write_text("code,score,rank,status\n" + "".join(
+        f"{code},87,{rank},WATCH_ONLY\n" for rank, code in enumerate(codes, 1)))
+    artifact_sha = sha256(artifact.read_bytes()).hexdigest()
+    identity = {"market": owner_market, "stage_id": stage, "trade_date": day, "run_id": run_id,
+                "algorithm_sha256": "a" * 64, "raw_artifact_sha256": "b" * 64,
+                "production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
+    facts = {"last_price": 16.94, "current_change_pct": 0.0, "support": 15.68, "support_primary_price": 15.68,
+             "pressure": 0.0, "pressure_price": 16.94, "invalidation": -1.0,
+             "invalidation_price": 15.68, "source_last_bar_time": f"{day} {window_end}",
+             "next_validation_time": "10:31:00", "news_quality_score": 22.0}
+    rows = [{**facts, "code": code, "rank": rank, "score": 87.0, "status": "WATCH_ONLY"}
+            for rank, code in enumerate(codes, 1)]
+    rows[0].pop("invalidation_price")
+    rows[1]["source_last_bar_time"] = f"{day}T23:35:00+08:00"
+    rows[2]["code"] = codes[0]
+    envelope = {**identity, "artifact_id": "stage-card", "selected_rows": 3, "source_rows": 3, "rows": rows}
+    manifest = {**identity, "artifact_sha256": artifact_sha, "row_count": 3, "selection_envelope": envelope}
+    receipt = {**identity, "artifact_sha256": artifact_sha, "manifest_sha256": _canonical_sha(manifest)}
+    (prefix / "manifest.json").write_text(json.dumps(manifest))
+    (prefix / "receipt.json").write_text(json.dumps(receipt))
+    binding = {**identity, "artifact_id": "stage-card", "selected_rows": 3,
+               "manifest_canonical_sha256": _canonical_sha(manifest),
+               "receipt_canonical_sha256": _canonical_sha(receipt)}
+    for key, path in (("artifact", artifact), ("manifest", prefix / "manifest.json"), ("receipt", prefix / "receipt.json")):
+        binding[f"{key}_relative"] = path.relative_to(selection_root).as_posix()
+        binding[f"{key}_bytes_sha256"] = sha256(path.read_bytes()).hexdigest()
+
+    observed, _ = _read_selection(tmp_path, day, stage, market, binding)
+    assert [row["rank"] for row in observed] == [1, 2, 3]
+    assert all(row["stage_score"] == 87.0 and row["tradable"] is False for row in observed)
+    fields = {"current_change_pct", "support", "support_primary_price", "pressure_price", "source_last_bar_time",
+              "next_validation_time"}
+    expected = {key: facts[key] for key in fields} if stage != "STAGE_0925" else {}
+    assert {key: observed[0][key] for key in fields & observed[0].keys()} == expected
+    assert all(not fields.intersection(row) for row in observed[1:])
+    assert all({"news_quality_score", "last_price", "pressure", "invalidation", "invalidation_price"}.isdisjoint(row)
+               for row in observed)
