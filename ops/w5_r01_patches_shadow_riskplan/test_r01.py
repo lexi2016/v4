@@ -9,7 +9,7 @@ from unittest.mock import patch
 import numpy as np
 
 from evidence import digest, pinned, write
-from runner import paired_date, schedule_2026, within_window
+from runner import paired_date, register_calendar, schedule_2026, within_window
 from settlement import account_plans, release_dates, settle
 from shadow import BASELINE, ARM, ZONE, append, clock_status, inspect_chain, market_clock
 
@@ -46,7 +46,7 @@ class ShadowClockTests(unittest.TestCase):
             start = date(2027, 1, 4)
             days = [str(start+timedelta(days=x)) for x in range(140)
                     if (start+timedelta(days=x)).weekday() < 5]
-            write(path, {"official_source": "TEST", "calendar_evidence_sha256": "TEST",
+            write(path, {"official_source": "https://www.sse.com.cn/", "calendar_evidence_sha256": "0"*64,
                          "scheduled_sessions": days})
             cfg = {"official_calendar_extension": {"path": str(path), "sha256": digest(path)}}
             self.assertEqual(release_dates({}, datetime(2028, 1, 1, tzinfo=ZONE))[1],
@@ -102,6 +102,24 @@ class LedgerTests(unittest.TestCase):
     def test_reveal_does_not_select_caller_output(self):
         with self.assertRaisesRegex(ValueError, "SETTLEMENT_FIXED_OUTPUT_PATH"):
             settle({}, None, None, {}, "test", self.path, self.path/"alternative.json")
+
+    def test_official_calendar_hash_and_sessions_are_immutable(self):
+        path = self.path/"cal-source.json"
+        evidence = {"official_source": "https://www.sse.com.cn/", "calendar_evidence_sha256": "f"*64,
+                    "scheduled_sessions": ["2027-01-04","2027-01-05"]}
+        write(path, evidence)
+        config = {"official_calendar_extension":{"path":str(path),"sha256":digest(path)}}
+        ledger = self.path/"shadow"
+        register_calendar(config, ledger, "test-contract")
+        register_calendar(config, ledger, "test-contract")
+        self.assertEqual(len(inspect_chain(ledger)), 1)
+        with self.assertRaisesRegex(ValueError, "REGISTERED_OFFICIAL_CALENDAR_REQUIRED"):
+            register_calendar({}, ledger, "test-contract")
+        changed = self.path/"changed.json"
+        write(changed, evidence | {"scheduled_sessions":["2027-01-05"]})
+        with self.assertRaisesRegex(ValueError, "OFFICIAL_CALENDAR_EXTENSION_DRIFT"):
+            register_calendar({"official_calendar_extension":{"path":str(changed),"sha256":digest(changed)}},
+                              ledger, "test-contract")
 
     def test_hash_mismatch_rejected(self):
         path = self.path/"pin.json"

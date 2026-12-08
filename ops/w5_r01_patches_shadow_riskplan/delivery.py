@@ -119,7 +119,7 @@ def package(root, out):
     day0 = read(root/"DAY0_FINAL_RUNTIME_RECEIPT.json")
     frozen = read(out/SHIP[4])
     if (audit["status"] != "PASS" or hist["FIT"] != 0 or hist["year_rows"] != 19
-            or day0["status"] != "PASS" or day0["FIT"] != 0 or day0["appended_prospective_rows"] != 0
+            or day0["status"] != "PASS" or day0["contract_sha256"] != digest(out/SHIP[4]) or day0["FIT"] != 0 or day0["appended_prospective_rows"] != 0
             or day0["clock_check"]["actual_clock_status"] != "CLOCK_VIOLATION_INVALID"
             or len(frozen["frozen"]["features"]) != 39):
         raise ValueError("DELIVERY_ACCEPTANCE_CONTRACT_INCOMPLETE")

@@ -4,15 +4,21 @@ from datetime import date, datetime, time, timedelta
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import sys
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import numpy as np
 
 from evidence import canonical, digest, pinned, read, write
 from shadow import (BASELINE, ARM, CONTROL, ZONE, WINDOW_START, append, clock_status, contract,
                     inspect_chain, market_clock, now, scored_legs)
-from signed_inputs import OPS, bound_adapters, continued, market_sources, read_history
+from signed_inputs import BASE_SHA, R09_SHA, OPS, bound_adapters, continued, market_sources, read_history
+
+
+IMPLEMENTATION_FILES = ("evidence.py", "runner.py", "settlement.py", "shadow.py",
+                        "signed_inputs.py", "transparency.py")
 
 
 def schedule_2026():
@@ -24,17 +30,38 @@ def schedule_2026():
             and not any(lo <= d <= hi for lo, hi in closed)]
 
 
+def calendar_extension(config):
+    item = config.get("official_calendar_extension")
+    if not item:
+        return None, []
+    source = pinned(item["path"], item["sha256"])
+    parsed = urlsplit(source["official_source"])
+    dates = [date.fromisoformat(x) for x in source["scheduled_sessions"]]
+    if (parsed.scheme != "https" or parsed.hostname not in ("sse.com.cn", "www.sse.com.cn",
+                                                             "szse.cn", "www.szse.cn", "investor.szse.cn")
+            or not re.fullmatch("[0-9a-f]{64}", source["calendar_evidence_sha256"])
+            or not dates or any(x.year != 2027 or x.weekday() >= 5 for x in dates)
+            or sorted(set(dates)) != dates):
+        raise ValueError("INVALID_OFFICIAL_CALENDAR_EXTENSION")
+    return source, dates
+
+
 def sessions(config):
-    result = schedule_2026()
-    if next_year := config.get("official_calendar_extension"):
-        source = pinned(next_year["path"], next_year["sha256"])
-        extended = [date.fromisoformat(x) for x in source["scheduled_sessions"]]
-        if (not source["official_source"] or not source["calendar_evidence_sha256"]
-                or not extended or extended[0].year != 2027 or extended[0] <= result[-1]
-                or sorted(set(extended)) != extended):
-            raise ValueError("INVALID_OFFICIAL_CALENDAR_EXTENSION")
-        result.extend(extended)
-    return result
+    return schedule_2026() + calendar_extension(config)[1]
+
+
+def register_calendar(config, ledger, contract_sha):
+    extension, dates = calendar_extension(config)
+    prior = next((x for x in inspect_chain(ledger) if x["kind"] == "CALENDAR_REGISTRATION"), None)
+    if extension is None:
+        if prior:
+            raise ValueError("REGISTERED_OFFICIAL_CALENDAR_REQUIRED")
+        return
+    item = config["official_calendar_extension"]
+    append(ledger, {"kind": "CALENDAR_REGISTRATION", "entry_day": None,
+                    "status": "OFFICIAL_CALENDAR_REGISTERED", "contract_sha256": contract_sha,
+                    "source": extension["official_source"], "evidence_sha256": extension["calendar_evidence_sha256"],
+                    "calendar_sha256": item["sha256"], "scheduled_sessions": list(map(str, dates))})
 
 
 def study_sessions(config):
@@ -82,7 +109,7 @@ def stage_for(config, market, adapters, *, include_open):
     return stage, generation, identities
 
 
-def read_contract(path, sha):
+def read_contract(path, sha, r09_lock_path):
     frozen = pinned(path, sha)
     policy = frozen["frozen"]
     if (policy["arm"] != ARM or policy["account"] != CONTROL or policy["tail"] != "OFF"
@@ -90,6 +117,18 @@ def read_contract(path, sha):
             or frozen["FIT"] != 0 or frozen["sealed_evaluation"]["start_entry_session"] != WINDOW_START.isoformat()
             or frozen["sealed_evaluation"]["count_consecutive_market_sessions"] != 60):
         raise ValueError("DAILY_FROZEN_CONTRACT_MISMATCH")
+    r09 = pinned(r09_lock_path, R09_SHA)
+    expected_heads = {name: bundle["refit"] for name, bundle in r09["models"].items()}
+    if (policy["R09_lock_sha256"] != R09_SHA or policy["heads"] != expected_heads
+            or policy["refit_parameter_sha256"] != sha256(canonical(expected_heads)).hexdigest()
+            or policy["features"] != r09["features"] or policy["code_sha256"] != r09["code_sha256"]
+            or policy["upstream_sha256"] != r09["upstream_sha256"] or policy["market_manifest_sha256"] != BASE_SHA
+            or policy["main_cost_bp"] != 60 or policy["aux_cost_bp"] != 40
+            or frozen["clock"]["2026_calendar_sha256"] != digest(OPS.parent/"contracts/market_calendar_2026.json")
+            or frozen["ledger"]["relative_path"] != "shadow_ledger"):
+        raise ValueError("FROZEN_CONTRACT_DOES_NOT_MATCH_EXACT_AUTHORITY")
+    if set(frozen["implementation_sha256"]) != set(IMPLEMENTATION_FILES):
+        raise ValueError("FROZEN_IMPLEMENTATION_MANIFEST_INCOMPLETE")
     for relative, expected in frozen["implementation_sha256"].items():
         if digest(Path(__file__).parent / relative) != expected:
             raise ValueError(f"W5_IMPLEMENTATION_SHA_MISMATCH {relative}")
@@ -100,7 +139,7 @@ def create_contract(config, market, path):
     base = contract(*market[:2], config)
     base["implementation_sha256"] = {
         name: digest(Path(__file__).parent / name)
-        for name in ("evidence.py", "runner.py", "settlement.py", "shadow.py", "signed_inputs.py")
+        for name in IMPLEMENTATION_FILES
     }
     write(path, base)
     return base
@@ -220,8 +259,13 @@ def main():
         parser.error("live commands require pinned --contract-sha256 and --ledger")
     if args.phase in ("snapshot", "observe", "correct") and not args.entry:
         parser.error("dated commands require --entry")
+    if args.phase != "day0":
+        frozen = read_contract(args.contract, args.contract_sha256, config["r09_lock"])
+        if args.ledger.resolve() != (args.contract.parent / frozen["ledger"]["relative_path"]).resolve():
+            parser.error("ledger must match the frozen relative path")
+        if args.phase != "correct":
+            register_calendar(config, args.ledger, args.contract_sha256)
     if args.phase == "correct":
-        frozen = read_contract(args.contract, args.contract_sha256)
         if not args.supersedes or not args.note:
             parser.error("correction requires --supersedes and --note")
         result = append(args.ledger, {"kind": "CORRECTION", "entry_day": str(args.entry),
@@ -234,9 +278,9 @@ def main():
                 parser.error("day0 requires --output")
             frozen = create_contract(config, market, args.contract)
             result = preflight(config, market, adapters, frozen)
+            result["contract_sha256"] = digest(args.contract)
             write(args.output, result)
         else:
-            frozen = read_contract(args.contract, args.contract_sha256)
             if args.phase == "settle":
                 from settlement import settle
                 result = settle(config, market, adapters, frozen, args.contract_sha256,

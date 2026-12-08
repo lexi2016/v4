@@ -76,10 +76,10 @@ def contract(lock, manifest, config):
             "auction_start": "09:15:00", "clock_rule": "previous market close <= signal_frozen_at < auction start < scheduled_entry_open_at",
             "late_status": "CLOCK_VIOLATION_INVALID", "timestamp_origin": "local wall clock captured at final append; no supplied timestamp",
             "2026_calendar_sha256": digest(calendar_path),
-            "after_2026": "Require evidence-backed and hash-pinned official market sessions. Unknown dates block intake.",
+            "after_2026": "The first evidence-backed, hash-pinned official 2027 calendar is registered as a metadata event in the same ledger before use. Its session list and raw SHA are immutable. Unknown dates block intake.",
         },
         "ledger": {
-            "append_only": True, "hash_chain": "SHA-256 of UTF-8 canonical JSON with prev_sha256",
+            "append_only": True, "relative_path": "shadow_ledger", "hash_chain": "SHA-256 of UTF-8 canonical JSON with prev_sha256",
             "epoch_start": WINDOW_START.isoformat(), "unique_original_row": "entry_day",
             "correction": "Append supersedes_record_id. A correction cannot confer a timely freeze or change original accepted signals.",
             "observation": "Opening outcomes are appended to their original record after data is available; no forward clock is inferred from historical bars.",
@@ -124,6 +124,12 @@ def append(directory, record, *, snapshot_session=None, previous_session=None):
         ids = {row["record_id"]: row for row in rows}
         ref, kind = record.get("supersedes_record_id"), record["kind"]
         same_day = [row for row in rows if row["entry_day"] == record["entry_day"]]
+        if kind == "CALENDAR_REGISTRATION":
+            existing = next((row for row in rows if row["kind"] == kind), None)
+            if existing:
+                if any(existing.get(key) != value for key, value in record.items()):
+                    raise ValueError("OFFICIAL_CALENDAR_EXTENSION_DRIFT")
+                return {"status": "NOOP_CALENDAR_ALREADY_REGISTERED"}
         if kind == "SNAPSHOT" and any(row["kind"] == "SNAPSHOT" for row in same_day):
             return {"status": "NOOP_ALREADY_RECORDED", "entry_day": record["entry_day"]}
         if kind == "CORRECTION" and (ref not in ids or ids[ref]["entry_day"] != record["entry_day"]):
@@ -134,7 +140,7 @@ def append(directory, record, *, snapshot_session=None, previous_session=None):
             raise ValueError("OBSERVATION_REQUIRES_VALID_FREEZE")
         if kind == "OBSERVATION" and any(row["kind"] == kind for row in same_day):
             return {"status": "NOOP_ALREADY_OBSERVED", "entry_day": record["entry_day"]}
-        if kind not in ("SNAPSHOT", "CORRECTION", "OBSERVATION"):
+        if kind not in ("SNAPSHOT", "CORRECTION", "OBSERVATION", "CALENDAR_REGISTRATION"):
             raise ValueError("UNSUPPORTED_LEDGER_EVENT")
         stamped = now()
         row = dict(record, recorded_at=stamped.isoformat(), sequence=len(rows)+1,
