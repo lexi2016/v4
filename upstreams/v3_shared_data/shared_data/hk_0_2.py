@@ -12,6 +12,7 @@ import binascii
 import csv
 import hashlib
 import json
+import re
 import math
 import os
 import platform
@@ -738,6 +739,72 @@ def load_frozen_hk_0_2_assets(asset_root: Path | str) -> FrozenHK02Assets:
         if sha256_file(name_dictionary_path) != str(name_manifest.get("dictionary_sha256") or ""):
             raise StoreError("HK 0.2 name dictionary checksum mismatch")
     return FrozenHK02Assets(root, panel_path, panel_manifest, model_path, model_manifest, name_dictionary_path)
+
+
+def read_verified_hk_0_2_live_projection(
+    shared_root: Path | str,
+    *,
+    start: str,
+    end: str,
+    symbols: tuple[str, ...],
+    columns: tuple[str, ...],
+):
+    """Read a bounded market-71 projection through the current live owner."""
+    import numpy as np
+    import pyarrow.parquet as pq
+
+    from .hk_history_resolution import FIELDS, policy_for_shared
+
+    shared = Path(shared_root).resolve()
+    root = shared / "assets" / "hk_0_2"
+    pointer_path = root / "panel_latest.json"
+    pointer_sha = sha256_file(pointer_path)
+    pointer = _read_json(pointer_path)
+    manifest_path = _resolve_asset_path(root, str(pointer.get("manifest_relative") or ""))
+    manifest_sha = sha256_file(manifest_path)
+    manifest = _read_json(manifest_path)
+    if (
+        manifest.get("asset_schema_version") != "v3_shared_data.hk_0_2_panel_asset.v2"
+        or manifest.get("research_only") is not True
+        or any(manifest.get(k) is not False for k in ("orders_sent", "buy_gate_updated", "production_allowed"))
+        or manifest.get("source_contract") != "tdx_vipdoc_71_day+verified_zero_trade_repairs"
+    ):
+        raise StoreError("HK 0.2 live projection owner manifest identity mismatch")
+    since, until = datetime.strptime(start, "%Y%m%d"), datetime.strptime(end, "%Y%m%d")
+    if not (0 <= (until - since).days <= 66 and start <= str(manifest.get("panel_max_date")) <= end):
+        raise StoreError("HK 0.2 live projection lacks a bounded in-date generation")
+    if not symbols or any(not re.fullmatch(r"HK[.]\d{5}", code) for code in symbols):
+        raise StoreError("HK 0.2 live projection requires explicit market-71 symbols")
+    if not columns or not set(columns).issubset(FIELDS):
+        raise StoreError("HK 0.2 live projection includes fields outside the verified history policy")
+    source = _resolve_asset_path(root, str(manifest.get("panel_relative") or ""))
+    expected = manifest.get("panel_sha256")
+    if not expected or sha256_file(source) != expected:
+        raise StoreError("HK 0.2 live projection source checksum mismatch")
+    policy = policy_for_shared(shared)
+    policy.check_panel(expected)
+    keys = ["code_norm", "trade_date", "trade_date_compact", "market_type"]
+    frame = pq.read_table(
+        source, columns=[*keys, *columns],
+        filters=[("trade_date", ">=", int(start)), ("trade_date", "<=", int(end)),
+                 ("code_norm", "in", list(symbols))],
+    ).to_pandas()
+    if (frame.empty or frame.duplicated(["code_norm", "trade_date"]).any()
+            or not frame["market_type"].astype(str).eq("71").all()):
+        raise StoreError("HK 0.2 live projection market or key mismatch")
+    frame = policy.project_frame(frame)
+    for row in frame.itertuples():
+        for field in policy.held_fields(row.code_norm, row.trade_date_compact, columns):
+            frame.at[row.Index, field] = np.nan
+    if sha256_file(pointer_path) != pointer_sha or sha256_file(manifest_path) != manifest_sha:
+        raise StoreError("HK 0.2 live projection owner changed during read")
+    return frame, {
+        "manifest_sha256": manifest_sha, "generation_sha256": expected, "pointer_sha256": pointer_sha,
+        "panel_through": manifest["panel_max_date"], "source_contract": manifest["source_contract"],
+        "native_observation": manifest.get("native_observation"),
+        "manifest_prepared_at": manifest.get("manifest_prepared_at"),
+        "history_policy_proof": policy.current_panel_sha256,
+    }, manifest_path
 
 
 def _compact_date(value: Any) -> str:

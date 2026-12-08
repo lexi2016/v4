@@ -1,0 +1,143 @@
+{
+  "task": "HK-044",
+  "first_session": "2026-12-09",
+  "market": "HK_CONNECT",
+  "redlines": {
+    "STRICT_PIT": true,
+    "RESEARCH_ONLY": true,
+    "WATCH_ONLY": true,
+    "TOUCH_2026_PLUS_HIST": 0,
+    "NO_GO": true,
+    "orders_sent": false,
+    "production_allowed": false,
+    "buy_gate_updated": false,
+    "host_scheduler_writes": 0
+  },
+  "pins": {
+    "HK043_C_scope": "124a95b8db2f0165973c8584aeb11507eefb57727d585286e466a94381c6c079",
+    "HK043_C_rules": "c8106fa8eed9273b7a4bc40cf39cd2b53ed0baba993eb2d367fe437f62c923b3",
+    "HK041_R106_scope": "89d29456ee2656f90b02018fee8990a556cd1a528e0ed173de033db55b6f67c8",
+    "HK041_R106_rules": "92e10aa211c1ac72b82a672ac446b05b1afe5ea03eb47e16d8644218fb532aad",
+    "HK046_scope": "8f2169fa8b56d140a55220021a92d894f69f882f557ed5dcabe3e1a04341cb4d",
+    "HK046_B_rules": "1dbe4db99a319ba0e7d96cf3e41b128631ef49d7f1f2c4708305416e1ce9a919",
+    "HK046_A_rules": "ab4446b0265c7e0715bddf538d29602b77b9860521beb7482218363edd5f5d76"
+  },
+  "execution": {
+    "initial_hkd": 1000000,
+    "fixed_ticket_max_hkd": 100000,
+    "holding_service_days_including_entry": 3,
+    "top_n": 3,
+    "single_nav_rate": "0.12",
+    "dual_nav_rate": "0.20",
+    "auction_end_exclusive": "09:23:00",
+    "entry_start": "09:31:00",
+    "entry_end_exclusive": "09:32:00",
+    "max_depth_age_seconds": 5,
+    "exit_intent_end_exclusive": "15:59:00",
+    "exit_observation_start": "15:59:00",
+    "exit_observation_end_exclusive": "16:11:00",
+    "full_session_only": true,
+    "fee_model": "Exchange and statutory charges; no broker fee assumption",
+    "fee_rates": {
+      "stamp": "0.001",
+      "trading": "0.0000565",
+      "sfc": "0.000027",
+      "afrc": "0.0000015",
+      "settlement": "0.000042"
+    },
+    "fill_label": "PAPER/MODELED",
+    "exit_continuous_end_exclusive": "16:00:00",
+    "exit_cas_final_start": "16:08:00"
+  },
+  "champion_c": {
+    "close_min": 2,
+    "amount_hkd_min": 50000000,
+    "tick_max_bp": 20,
+    "m5_ret_max": 0.15,
+    "ret20_max": 0.3,
+    "gap_min": -0.1,
+    "gap_max": -0.02,
+    "breadth_max_exclusive": 0.15
+  },
+  "r106_common": {
+    "close_min": 2,
+    "amount_hkd_min": 50000000,
+    "tick_max_bp": 15,
+    "m5_ret_max": 0.15,
+    "ret20_max": 0.3,
+    "gap_min": -0.1
+  },
+  "r106": {
+    "breadth_max_exclusive": 0.12,
+    "breadth_gap_max": -0.015,
+    "ret5_max": -0.1,
+    "ret5_gap_max": -0.025
+  },
+  "radar": {
+    "hard": {
+      "d1_close_ge": 1,
+      "d1_amount_hkd_ge": 15000000,
+      "d1_tick_bp_le": 30,
+      "archived_sfc_excluded": true
+    },
+    "source_coverage": {
+      "d1_close_min_in_source": 2,
+      "do_not_expand_source": true
+    },
+    "rank": {
+      "pool": "daily common hard-gated universe before slot gates",
+      "kind": "average percentile among nonnull values",
+      "recent_m20_le_days": 20,
+      "recent_m20_missing": 0,
+      "tie_break": "code ASC"
+    },
+    "slots": {
+      "S1_NIGHT_TOP5": {
+        "range_20d_ge": 0.3,
+        "vol_ratio_20d_ge": 1.2,
+        "d1_ret1d_gt": 0,
+        "score_weights": {
+          "r_range20": 0.35,
+          "r_vr20": 0.25,
+          "r_ret1d": 0.2,
+          "r_clv": 0.1,
+          "recent_m20": 0.1
+        },
+        "N": 5,
+        "d0_access_for_selection": false
+      },
+      "S2A_FRESH_TOP3": {
+        "max_1d_ret_5d_le": 0.12,
+        "ret20d_le": 0.25,
+        "gap_closed": [
+          0.03,
+          0.15
+        ],
+        "rank": "gap desc",
+        "N": 3
+      },
+      "S2B_ELITE_TOP2": {
+        "range_20d_ge": 0.35,
+        "vol_ratio_20d_ge": 1.2,
+        "gap_closed": [
+          0.04,
+          0.2
+        ],
+        "score_weights": {
+          "r_gap": 0.45,
+          "r_range20": 0.25,
+          "r_vr20": 0.15,
+          "r_ret1d": 0.1,
+          "recent_m20": 0.05
+        },
+        "N": 2
+      },
+      "S2_COMBINED": {
+        "operation": "union same date/code S2A and S2B",
+        "N": 5
+      }
+    }
+  },
+  "sfc_source": "https://www.sfc.hk/en/News-and-announcements/High-shareholding-concentration-announcements",
+  "market_packet_authorities": {}
+}
