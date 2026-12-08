@@ -375,16 +375,29 @@ _SIGNED_PREFIX_D35C = {
         "a0282c56faec26042048eba7daec47f8c2808e73aa09aeb031b3f23ffa9dcec5",
     ),
 }
+_SIGNED_PREFIX_D35C_REVISIONS = {
+    (
+        "2026-12-07",
+        "4df3b9a0192382e1a84442d8c17e70d339f5152e0efe0966509551ed7f4f5112",
+        "cbc0219e16ffac679c3e7c6967131952372c8f55f4995bcc8e5db5f5797a65a9",
+    ): {
+        "600060.SH": "2e5a43627c8cf47ac2fc251ada2d86babfeffe2f96713ef3f69ef8ee6021431c",
+        "600827.SH": "eb22c4b596d6410f687a337dfb41bb96d12ad2b73ccba155891040c061fb2618",
+    },
+}
 
 
 def _signed_prefix_d35c(data_root, record, symbol, truncation, full_rows, display_rows):
     day = record["trade_date"]
     authority, prefix = truncation["authority_panel"], truncation["prefix"]
     binding = _SIGNED_PREFIX_D35C.get(symbol)
-    if (not binding or (day, record["input_sha256"], authority["sha256"]) != _SIGNED_PREFIX_D35C_INPUT
-            or (prefix["sha256"], prefix["prefix_sha256"]) != binding[:2]):
+    if not binding or (prefix["sha256"], prefix["prefix_sha256"]) != binding[:2]:
         return None
-    pin = binding[2]
+    identity = day, record["input_sha256"], authority["sha256"]
+    pin = (binding[2] if identity == _SIGNED_PREFIX_D35C_INPUT
+           else _SIGNED_PREFIX_D35C_REVISIONS.get(identity, {}).get(symbol))
+    if pin is None:
+        return None
     payload = record["payload"]
     expected = {
         "schema": ORIGINAL_MARK_SCHEMA, "formula_sha256": ORIGINAL_FORMULA_SHA256,

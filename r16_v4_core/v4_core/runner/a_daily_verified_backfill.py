@@ -30,9 +30,12 @@ _TRUSTED_BACKFILLS = {
                    "601cd78e386a3695b1b2eed33fc1f0033d6c6461fc7ad9a58bdc9bdbe06fbf6e",
                    "21a3a1fec1f049d6b1c2d434d70cd9100a2998be34d7fd33d5af90bff2abdd2d"),
 }
-# Same already-audited source and calendar, with three independently bound display prefixes.
+# Display revisions keep the same independently audited source and calendar.
 _TRUSTED_DISPLAY_REVISIONS = {
-    "2026-12-07": frozenset({"4e2009341fee913bf9c2e946a18a800729fd34a89edc630c9d3fa07a3869b590"}),
+    "2026-12-07": frozenset({
+        "4e2009341fee913bf9c2e946a18a800729fd34a89edc630c9d3fa07a3869b590",
+        "4df3b9a0192382e1a84442d8c17e70d339f5152e0efe0966509551ed7f4f5112",
+    }),
 }
 CLOSED_GAP_REASONS = {"TARGET_DATE_MISSING", "SUSPENSION_SOURCE_STALE_REVERIFY_REQUIRED",
                       "VERIFIED_DELISTED_NO_CURRENT_BARS"}

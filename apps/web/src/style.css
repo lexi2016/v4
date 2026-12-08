@@ -116,10 +116,10 @@ button:disabled { cursor: wait; opacity: .58; }
 .candidate-card span { margin-top: 3px; color: #78899a; font-size: 11px; }
 .candidate-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .candidate-card b { color: #a46616; font-size: 12px; }
-.candidate-card dl { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; margin: 12px 0 0; }
+.candidate-card dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; margin: 12px 0 0; }
 .candidate-card dl div { padding: 7px; background: #f5f8fa; border: 1px solid #e0e7ed; border-radius: 4px; }
 .candidate-card dt { color: #7b8b99; font-size: 10px; }
-.candidate-card dd { margin: 4px 0 0; color: #294a65; font-size: 12px; font-weight: 800; }
+.candidate-card dd { margin: 4px 0 0; color: #294a65; font-size: 12px; font-weight: 800; overflow-wrap: anywhere; }
 .evidence-gap { margin: 10px 0 0; color: #9a651f; font-size: 10px; }
 .evidence-note { margin: 9px 0 0; padding: 9px 11px; color: #35566f; background: #eef6fb; border-left: 3px solid #4c96c4; font-size: 11px; }
 .pool-source-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
