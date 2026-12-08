@@ -225,6 +225,8 @@ def test_a_workbench_rolls_over_from_exact_composites_in_one_process(release_man
     catalog = client.get(f"{root}/history").json()
     assert [entry["source_date"] for entry in catalog["days"]] == [second_day, first_day]
     assert catalog["cannot_confirm"] == ["WORKBENCH_LEGACY_HISTORY_UNAVAILABLE"]
+    assert catalog["RESEARCH_ONLY"] is True
+    assert all(catalog[key] is False for key in ("production_allowed", "buy_gate_updated", "orders_sent"))
     legacy_available = True
 
     verified = publications.read(second_day, "workbench", "daily")

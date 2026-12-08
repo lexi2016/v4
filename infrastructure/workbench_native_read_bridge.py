@@ -122,6 +122,7 @@ def create_exact_workbench_router(
     from v4_core.api.workflows import stock_symbol
     from v4_core.composite_manifest import PublicationUnavailable
     from v4_core.contracts.session_calendar import SessionCalendar
+    from v4_core.contracts.workbench import SAFETY_FLAGS
     from v4_core.publication_index import PublicationIndex
     from v4_core.read_models.workbench_native import KIND, SLOT, bind_workbench, day_identity
     from v4_core.read_models.workbench_owner_evidence import WorkbenchOwnerEvidence
@@ -273,7 +274,7 @@ def create_exact_workbench_router(
             except HTTPException as error:
                 if not native_days or error.status_code not in (404, 409, 503):
                     raise
-                result = {"status": "PARTIAL", "days": []}
+                result = {"status": "PARTIAL", "days": [], **SAFETY_FLAGS}
                 gaps.append("WORKBENCH_LEGACY_HISTORY_UNAVAILABLE")
             days = []
             gaps.extend(result.get("cannot_confirm") or [])
