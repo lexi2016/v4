@@ -53,7 +53,13 @@ function isLaterObservation(value,sourceDate){
 export function resolveCatalogRequest(intent,entries,now=new Date(),sessionCalendar=null){
  if(intent.mode==='current')intent={mode:'current',observation_date:shanghaiToday(now)};
  const missing=status=>({entry:null,status,intent});
- const bound=entry=>entry?{entry,status:'BOUND',intent:['current','latest'].includes(intent.mode)?intent:{mode:'source',source_date:entry.source_date,observation_date:entry.observation_date}}:missing(intent.mode==='current'?'CURRENT_DAY_NOT_MATERIALIZED':'NOT_MATERIALIZED');
+ const bound=entry=>{
+  if(!entry)return missing(intent.mode==='current'?'CURRENT_DAY_NOT_MATERIALIZED':'NOT_MATERIALIZED');
+  if(['current','latest'].includes(intent.mode))return {entry,status:'BOUND',intent};
+  const sourceIntent={mode:'source',source_date:entry.source_date,observation_date:entry.observation_date};
+  if(intent.mode==='source'&&intent.revision)sourceIntent.revision=intent.revision;
+  return {entry,status:'BOUND',intent:sourceIntent};
+ };
  if(intent.mode==='latest')return bound(preferredCatalogEntry(entries));
  if(intent.mode==='source'){
   const matches=entries.filter(entry=>entry.source_date===intent.source_date&&(!intent.revision||entry.revision===intent.revision));
