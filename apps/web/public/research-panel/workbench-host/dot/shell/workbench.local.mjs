@@ -1,9 +1,9 @@
 import {sortHistoryRates,rateLabel,historyRate} from '../../rate-sort.mjs';
 import {loadPerfectPattern} from './perfect-pattern-left.mjs';
-import {requestedEntry,resolveCatalogRequest,entryUrl,preferredCatalogEntry,shanghaiToday,requestedSelectionFromSearch,resolveRequestedSelection,stockSelectionUrl} from '../../entry-date.mjs?v=workbench-stock-selection-v1';
+import {requestedEntry,resolveCatalogRequest,entryUrl,preferredCatalogEntry,shanghaiToday,requestedSelectionFromSearch,resolveRequestedSelection,stockSelectionUrl} from '../../entry-date.mjs?v=workbench-archive-binding-v1';
 import {reconcileCandidateButtons} from './stock-list.mjs';
 import {matchesClassification} from '../../classification-local.mjs';
-import {PARTIAL_POSITIVE_QFQ,renderDailyChart,validateDailyChart} from './formula-daily-chart.mjs?v=workbench-stock-selection-v1';
+import {PARTIAL_POSITIVE_QFQ,renderDailyChart,validateDailyChart} from './formula-daily-chart.mjs?v=workbench-archive-binding-v1';
 import {createFormulaF10Cards,isFormulaF10Completion} from './formula-f10.mjs';
 const candidateSourceNote=s=>`行情日 ${s?.observation_date??'未知'} · 候选来源日 ${day?.source_date??'未绑定'}`;
 function observationCoverageLabel(coverage){
@@ -706,7 +706,10 @@ async function loadDay(onListBound,retainedView){
  missingObservationSymbols=new Set;marketContextSnapshot=null;observationRows=new Map;
  projections=new Map;day=null;selected=null;chartSet=null;charts=new Map;names={};timeContract=null;
  renderContext(null,null);resetDateDependentView();
- $('macLegacyStockPage').href='legacy-daily.html?'+new URLSearchParams({date:selection().date});
+ const archiveQuery=new URLSearchParams({date:selection().date});
+ if(bound?.observation_date)archiveQuery.set('observation_date',bound.observation_date);
+ if(bound?.revision)archiveQuery.set('revision',bound.revision);
+ $('macLegacyStockPage').href='legacy-daily.html?'+archiveQuery;
  $('observationSummary').textContent='正在读取所选日期快照，不沿用旧日数据。';
  $('content').hidden=true;$('stockList').replaceChildren();$('loadingState').textContent='正在读取该日资料…';
  if(!bound){$('loadingState').textContent=`${entryBinding?.status??'NOT_MATERIALIZED'} · CANNOT_CONFIRM；未采用其他日期。`;return;}

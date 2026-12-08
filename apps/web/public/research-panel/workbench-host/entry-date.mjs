@@ -12,12 +12,14 @@ export function shanghaiToday(now=new Date()){
 }
 export function requestedEntry(search){
  const params=new URLSearchParams(search);
- for(const key of ['date','source_date','observation_date','mode'])if(params.getAll(key).length>1)throw Error('REQUESTED_DATE_CONFLICT');
+ for(const key of ['date','source_date','observation_date','mode','revision'])if(params.getAll(key).length>1)throw Error('REQUESTED_DATE_CONFLICT');
  const legacy=parsedDate(params.get('date')),source=parsedDate(params.get('source_date')),observation=parsedDate(params.get('observation_date'));
- const mode=params.get('mode');if(mode&&(!['current','latest'].includes(mode)||legacy||source||observation))throw Error('REQUESTED_MODE_CONFLICT');
+ const mode=params.get('mode'),revision=params.get('revision');
+ if(revision!==null&&(!isSha256(revision)||!(source||legacy)||mode))throw Error('REQUESTED_REVISION_INVALID');
+ if(mode&&(!['current','latest'].includes(mode)||legacy||source||observation))throw Error('REQUESTED_MODE_CONFLICT');
  if(mode)return {mode};
  if(legacy&&source&&legacy!==source)throw Error('REQUESTED_DATE_CONFLICT');
- if(source||legacy&&observation)return {mode:'source',source_date:source??legacy,observation_date:observation};
+ if(source||legacy&&(observation||revision))return {mode:'source',source_date:source??legacy,observation_date:observation,...(revision?{revision}:{})};
  if(observation)return {mode:'observation',observation_date:observation};
  return legacy?{mode:'legacy',legacy_date:legacy}:{mode:'current'};
 }
@@ -54,7 +56,7 @@ export function resolveCatalogRequest(intent,entries,now=new Date(),sessionCalen
  const bound=entry=>entry?{entry,status:'BOUND',intent:['current','latest'].includes(intent.mode)?intent:{mode:'source',source_date:entry.source_date,observation_date:entry.observation_date}}:missing(intent.mode==='current'?'CURRENT_DAY_NOT_MATERIALIZED':'NOT_MATERIALIZED');
  if(intent.mode==='latest')return bound(preferredCatalogEntry(entries));
  if(intent.mode==='source'){
-  const matches=entries.filter(entry=>entry.source_date===intent.source_date);
+  const matches=entries.filter(entry=>entry.source_date===intent.source_date&&(!intent.revision||entry.revision===intent.revision));
   if(intent.observation_date&&matches.some(entry=>entry.observation_date!==intent.observation_date))return missing('SOURCE_OBSERVATION_CONFLICT');
   return bound(preferredCatalogEntry(matches));
  }
@@ -86,9 +88,9 @@ export function resolveCatalogRequest(intent,entries,now=new Date(),sessionCalen
  return bound(preferredCatalogEntry(matches));
 }
 export function entryUrl(href,intent){
- const url=new URL(href);for(const key of ['date','source_date','observation_date','mode'])url.searchParams.delete(key);
+ const url=new URL(href);for(const key of ['date','source_date','observation_date','mode','revision'])url.searchParams.delete(key);
  if(['current','latest'].includes(intent.mode))url.searchParams.set('mode',intent.mode);
- if(intent.mode==='source'){url.searchParams.set('source_date',intent.source_date);if(intent.observation_date)url.searchParams.set('observation_date',intent.observation_date);}
+ if(intent.mode==='source'){url.searchParams.set('source_date',intent.source_date);if(intent.observation_date)url.searchParams.set('observation_date',intent.observation_date);if(intent.revision)url.searchParams.set('revision',intent.revision);}
  else if(intent.mode==='observation')url.searchParams.set('observation_date',intent.observation_date);
  else if(intent.mode==='legacy')url.searchParams.set('date',intent.legacy_date);
  return url.href;

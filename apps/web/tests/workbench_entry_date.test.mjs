@@ -194,3 +194,15 @@ test('plans for the same immutable day rebind without discarding in-flight singl
   dom.window.close();
  }
 });
+
+test('exact archive links retain a supplied source revision and never fall back to a different publication', () => {
+ const revision='b'.repeat(64),other='c'.repeat(64),source='2026-11-20',observation='2026-11-23';
+ const newest=row(source,observation,other),old=row(source,observation,revision);
+ const search='?source_date='+source+'&observation_date='+observation+'&revision='+revision;
+ const intent=requestedEntry(search);
+ assert.equal(resolveCatalogRequest(intent,[newest,old]).entry,old);
+ assert.equal(resolveCatalogRequest(intent,[newest]).entry,null);
+ assert.equal(new URL(entryUrl('http://localhost/workbench.html',intent)).searchParams.get('revision'),revision);
+ assert.equal(new URL(entryUrl('http://localhost/workbench.html'+search,{mode:'current'})).searchParams.has('revision'),false);
+ assert.throws(()=>requestedEntry('?mode=current&revision='+revision));
+});
