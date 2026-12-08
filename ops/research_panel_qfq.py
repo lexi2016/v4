@@ -1739,8 +1739,42 @@ def check_baseline(pointers: dict[str, Path], binding: dict) -> None:
         raise QfqGateError("EXPECTED_OLD_CURRENT_OR_TARGET_HASH_CONFLICT")
 
 
+def _default_selector_contract(selector_path: Path, *, source_manifest_path: Path | None = None) -> dict:
+    from ops.selector_pointer_contract import build_selector_pointer_contract, next_trading_day
+
+    contract = panel_contract(selector_path)
+    src_date = contract.get("asof_date")
+    generation = contract.get("generation_id")
+    if not src_date or not generation:
+        raise QfqGateError("SELECTOR_CONTRACT_METADATA_MISSING")
+    src_text = str(src_date)
+    cal_path = os.environ.get("V4_REVIEW_CORE_CALENDAR_PATH") or str(
+        Path(__file__).resolve().parents[1] / "contracts" / "market_calendar_2026.json"
+    )
+    target_trade_date = next_trading_day(src_text, Path(cal_path))
+    manifest_ref = contract.get("generation_manifest_path")
+    manifest_candidate = (
+        Path(manifest_ref["path"]) if isinstance(manifest_ref, dict) and manifest_ref.get("path") else None
+    )
+    resolved_manifest = (
+        source_manifest_path
+        if source_manifest_path is not None and source_manifest_path.is_file()
+        else (manifest_candidate if manifest_candidate is not None and manifest_candidate.is_file() else None)
+    )
+    return build_selector_pointer_contract(
+        selector_path=selector_path,
+        source_date=src_text,
+        target_trade_date=target_trade_date,
+        cutoff=f"{src_text[:4]}-{src_text[4:6]}-{src_text[6:8]}T17:30:00+08:00",
+        generation=str(generation),
+        producer="ops.research_panel_qfq.publish_pair",
+        source_manifest_path=resolved_manifest,
+        expected_sha256=sha(selector_path),
+    )
+
+
 def publish_pair(pointers: dict[str, Path], candidates: dict[str, Path], expected: dict[str, bytes], journal: Path,
-                 expected_baseline: dict | None = None) -> None:
+                 expected_baseline: dict | None = None, selector_contract: dict | None = None) -> None:
     """Same original paired publication, durable backups and bounded rollback.
 
     Two filesystem files cannot be atomically replaced for uncooperating readers.
@@ -1754,13 +1788,17 @@ def publish_pair(pointers: dict[str, Path], candidates: dict[str, Path], expecte
     for role, pointer in pointers.items():
         if pointer.read_bytes() != expected[role]:
             raise QfqGateError(f"CURRENT_CHANGED_DURING_BUILD:{role}")
+    from ops.selector_pointer_contract import canonical_contract_path, write_selector_pointer_contract_atomic
+    resolved_contract = selector_contract if selector_contract is not None else _default_selector_contract(candidates["selector"])
+    contract_path = canonical_contract_path(pointers["selector"])
+    before_contract = contract_path.read_bytes() if contract_path.is_file() else None
     record = dict(status="PREPARED", pointers={r: str(p) for r, p in pointers.items()},
                   before_base64={r: base64.b64encode(b).decode() for r, b in expected.items()},
                   after={r: str(p) + "\n" for r, p in candidates.items()})
     _json(journal, record)
     try:
-        for role in ("selector", "backtest"):
-            _write(pointers[role], record["after"][role].encode())
+        write_selector_pointer_contract_atomic(pointers["selector"], candidates["selector"], resolved_contract)
+        _write(pointers["backtest"], record["after"]["backtest"].encode())
         for role, pointer in pointers.items():
             if pointer.read_bytes() != record["after"][role].encode():
                 raise QfqGateError(f"POINTER_READBACK_FAILED:{role}")
@@ -1772,6 +1810,10 @@ def publish_pair(pointers: dict[str, Path], candidates: dict[str, Path], expecte
             if now not in (expected[role], record["after"][role].encode()):
                 raise QfqGateError(f"ROLLBACK_CONCURRENT_POINTER_CONFLICT:{role}")
             _write(pointer, expected[role])
+        if before_contract is not None:
+            _write(contract_path, before_contract)
+        elif contract_path.exists():
+            contract_path.unlink()
         _json(journal, {**record, "status": "ROLLED_BACK"})
         raise
 
@@ -3683,7 +3725,12 @@ def run_daily_rebuild(*, driver_path: Path, formula_path: Path, tdx_root: Path, 
             _json(run_dir / "candidate_receipt.json", receipt)
             if publish:
                 verify_release_gate(snapshot_file.parent, candidates["selector"], identity, target, snapshot["convention"])
-                publish_pair(pointers, candidates, expected, journal, expected_baseline=frozen_baseline)
+                selector_contract = _default_selector_contract(
+                    candidates["selector"],
+                    source_manifest_path=run_dir / "candidate_receipt.json",
+                )
+                publish_pair(pointers, candidates, expected, journal, expected_baseline=frozen_baseline,
+                             selector_contract=selector_contract)
                 _json(baseline_file, baseline_binding(pointers))
                 _json(snapshot_file.with_name("qfq_readiness.json"), readiness)
                 receipt.update(status="READY", selector_pointer_ready=True, backtest_pointer_ready=True)

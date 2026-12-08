@@ -113,7 +113,8 @@ def bind_full_response_history_metadata(metadata_ref: dict, bindings: dict[str, 
     return output
 
 
-def history_raw_bindings(config: dict, binding_file: Path, driver, target: int, *, current_tdx_root: Path | None = None) -> dict[str, dict]:
+def history_raw_bindings(config: dict, binding_file: Path, driver, target: int, *, current_tdx_root: Path | None = None,
+                         _observed_ends: dict[str, int] | None = None) -> dict[str, dict]:
     """Adapt the accepted per-code original refs, never the derived panel.
 
     Archive members are extracted byte-identically into the isolated input
@@ -213,8 +214,11 @@ def history_raw_bindings(config: dict, binding_file: Path, driver, target: int, 
             if not all_dates:
                 raise QfqGateError(f"HISTORY_SOURCE_WINDOW_EMPTY:{code}")
             start = min(all_dates)
+            end = max(all_dates)
+            if _observed_ends is not None:
+                _observed_ends[code] = end
             result[code] = dict(raw_files=refs, raw_resolution=HISTORY_RESOLUTION,
-                history_start_date=start, history_end_date=max(all_dates), compute_start_date=start, required_output_start_date=start,
+                history_start_date=start, history_end_date=end, compute_start_date=start, required_output_start_date=start,
                 publish_roles=["selector", "backtest"], warmup_records=0,
                 warmup_policy="FULL_BOUND_OBSERVED_HISTORY_ORIGINAL_ENGINE",
                 history_extension=True, source_config=source_ref,
@@ -245,7 +249,8 @@ def raw_bindings(tdx_root: Path, driver, binding_file: Path, *, required_start: 
     """
     if history_extension is not None or retained_history is not None:
         historical = history_raw_bindings(history_extension or retained_history, binding_file, driver, target or 99991231,
-                                         current_tdx_root=tdx_root if retained_history is not None else None)
+                                         current_tdx_root=tdx_root if retained_history is not None else None,
+                                         _observed_ends=_observed_ends)
         # The research-history set is an addition, never a mask for healthy
         # current members outside that set. Their original default gates apply.
         current = raw_bindings(tdx_root, driver, binding_file, required_start=required_start,
@@ -362,14 +367,28 @@ def _official_admission_inputs(summary: dict, config_ref: dict, target: int):
 
 
 def _official_symbol_admission(code, binding, history_end, target, admission_inputs, factor_refs):
-    if admission_inputs is None or history_end != target or not factor_refs:
+    effective_end = history_end if history_end is not None else binding.get("history_end_date")
+    if admission_inputs is None or effective_end != target or not factor_refs:
         return {}
     sync_rows, package, common_refs = admission_inputs
     row = sync_rows.get(code, {})
     native = binding["raw_files"][-1]
+    extra_refs = []
+    if (native.get("source_role") == "native" and isinstance(native.get("original_ref"), dict)
+            and native["original_ref"].get("policy") == "FROZEN_NATIVE_WHOLE_ROW_THEN_DAILY_MISSING_KEYS_V1"
+            and isinstance(native["original_ref"].get("current_native"), dict)):
+        _source(native, owner=code)
+        extra_refs.append(native)
+        receipt_ref = native.get("native_update_receipt")
+        if isinstance(receipt_ref, dict):
+            _source(receipt_ref, owner=code)
+            extra_refs.append(receipt_ref)
+        live_native = native["original_ref"]["current_native"]
+    else:
+        live_native = native
     if (row.get("classification") != "ACCEPTED" or row.get("quarantine") is not False
             or row.get("target_date_ready") is not True or row.get("last_date_after") != target
-            or row.get("path") != native["path"] or row.get("source_sha256_after") != native["sha256"]):
+            or row.get("path") != live_native.get("path") or row.get("source_sha256_after") != live_native.get("sha256")):
         return {}
     lineage = row.get("source_lineage")
     expected = package.lineage(row["market"], code[:6])
@@ -380,8 +399,8 @@ def _official_symbol_admission(code, binding, history_end, target, admission_inp
     if (not isinstance(lineage, dict) or expected["record"] is None or row.get("source_kind") != expected["source_kind"]
             or any(lineage.get(key) != expected[key] for key in identity_keys)):
         return {}
-    evidence = {ref["path"]: ref for ref in [*common_refs, *factor_refs]}
-    return dict(history_end_date=history_end, accepted_evidence=list(evidence.values()))
+    evidence = {ref["path"]: ref for ref in [*common_refs, *factor_refs, *extra_refs]}
+    return dict(history_end_date=effective_end, accepted_evidence=list(evidence.values()))
 
 
 def prepare_snapshot(*, tdx_root: Path, data_root: Path, target: int, driver,
@@ -624,7 +643,10 @@ def prepare_snapshot(*, tdx_root: Path, data_root: Path, target: int, driver,
         admission = _official_symbol_admission(code, binding, observed_ends.get(code), target, admission_inputs, factor_refs)
         for ref in admission.get("accepted_evidence", []):
             sources[ref["path"]] = ref
-        symbols[code] = dict(**binding, **admission, events=events, source_method=method, event_coverage_complete=True)
+        if ("history_end_date" in binding and "history_end_date" in admission
+                and binding["history_end_date"] != admission["history_end_date"]):
+            raise QfqGateError(f"OFFICIAL_SYMBOL_ADMISSION_HISTORY_END_MISMATCH:{code}")
+        symbols[code] = {**binding, **admission, "events": events, "source_method": method, "event_coverage_complete": True}
         if response_scope is not None:
             symbols[code]["provider_response_scope"] = response_scope
     if missing:
