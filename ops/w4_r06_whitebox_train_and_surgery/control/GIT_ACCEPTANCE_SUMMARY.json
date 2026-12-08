@@ -1,0 +1,53 @@
+{
+  "task": "V4-W4-R06-WHITEBOX-TRAIN-AND-SURGERY-01",
+  "status": "RESEARCH_COMPLETE",
+  "base_git_commit": "31efb71ef01e528486a083906ccdbfa37d67a961",
+  "source_sha256": {
+    "r06_account.py": "729a7bfd69e6062dd0243fb5811a6d393b35736160c58dd79fba419d01aaa069",
+    "r06_contrast.py": "578d18dddfe2317324f524ad4ad6238576f54b1af187450f9d3b4a8cac7f8ea1",
+    "run_v2.py": "b873fd3ab0f71cf3119da12e1ee277c8dcf292621b0c7e44d0f9a0eee6a9c4ab",
+    "test_v2.py": "30e029807774f355de4d7b3016750208d8775c3892de3839b519ca03022db61c",
+    "whitebox_model.py": "f81728c97648585c2384f3f2f0d660b6108fc445ee91be01810215ec5f8e61de",
+    "whitebox_train.py": "0c249b4ec756aa326f2fb5899cb3ca9fdbbb7e320b680998839dd8a2a5a588b0"
+  },
+  "owner_scope": "OWNER_AUTHORIZED_PROXY_RESEARCH",
+  "pit_certified": false,
+  "hypothesis_origin": "POST_REVEAL_EXPLORATION",
+  "selection_data": "IS_2008_2021",
+  "diagnostic_data": "REVEALED_DEV_OOT_2022_2026",
+  "unseen_test_claim": false,
+  "lock_sha256": "15a2e487020afc4c9dec8ad7a9553d98f81feb7b443f0b244bf02ef2fae95331",
+  "IS_2022_plus_rows_footer_read_bytes": 0,
+  "strict_smoke_denominator_rate": 0.9683315084645835,
+  "tests": "14/14",
+  "FIT": 24,
+  "ledger_total": 34,
+  "whitebox_selected_IS": "V4_DUALCORE",
+  "surgery_selected_IS": "V4_DUALCORE",
+  "S3_frozen_S1": "S1_R3_HALF",
+  "OOS_candidates_fixed": true,
+  "OOS_attempts": 1,
+  "OOS_FIT": 0,
+  "OOS_baseline_bridge_deltas": {
+    "cagr": 0.0,
+    "maxdd": 0.0,
+    "sharpe": 0.0,
+    "top200_lift": 0.0
+  },
+  "runtime": {
+    "mac_arm64": true,
+    "python": "PANEL_PYTHON",
+    "IS_threads_budget": 6,
+    "IS_seconds": 99.78,
+    "IS_peak_rss_bytes": 14216101888,
+    "OOS_threads_budget": 4,
+    "OOS_seconds": 65.66,
+    "OOS_peak_rss_bytes": 11573395456
+  },
+  "zip_bytes": 135434,
+  "zip_sha256": "5093b6e704b6f850440e1e1e7cfd526a3ea7bd8e1ba2f234604c5de174b5478c",
+  "RESEARCH_ONLY": true,
+  "production_allowed": false,
+  "buy_gate_updated": false,
+  "orders_sent": false
+}
