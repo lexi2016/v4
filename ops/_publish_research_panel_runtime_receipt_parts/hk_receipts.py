@@ -31,7 +31,12 @@ def __publish_hk_body(_v4_scope, /, business_date, producer_receipt_root, close_
         if row_count <= 0 or coverage_rate <= 0.0 or not _v4_global(_v4_scope, '_SHA256').fullmatch(digest):
             raise _v4_global(_v4_scope, 'EvidenceError')("HK_PRODUCER_ARTIFACT_NOT_READY")
         close = _v4_global(_v4_scope, '_close_review_evidence')(business_date, close_review_path, close_review_receipt_path)
-        result = _v4_global(_v4_scope, '_base')("hkconnect_research_panel", business_date, source, source_sha, status="READY", reason="READY")
+        partial_reasons = close.pop("close_review_cannot_confirm", [])
+        lane_status = "PARTIAL" if partial_reasons else "READY"
+        lane_reason = partial_reasons[0] if partial_reasons else "READY"
+        result = _v4_global(_v4_scope, '_base')("hkconnect_research_panel", business_date, source, source_sha, status=lane_status, reason=lane_reason)
+        if partial_reasons:
+            result["cannot_confirm"] = partial_reasons
         result.update({"row_count": row_count, "coverage_rate": coverage_rate, "producer_artifact_sha256": digest, **close})
         return result
     except (_v4_global(_v4_scope, 'EvidenceError'), _v4_global(_v4_scope, 'TypeError'), _v4_global(_v4_scope, 'ValueError')) as error:

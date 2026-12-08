@@ -213,7 +213,13 @@ def load_policy(path: Path, *, data_root: Path | None = None,
                 or any(under(archived, Path(root)) for root in policy["formal_roots"].values())):
             raise RetentionError("RELOCATION_SCOPE_CONFLICT")
         proof = mapping["manifest"]
-        if digest(safe_path(proof["path"])) != proof["sha256"]:
+        proof_path = safe_path(proof["path"], exists=False)
+        if archived.exists():
+            if not proof_path.exists():
+                raise RetentionError("MISSING_PATH:" + str(proof_path))
+            if digest(proof_path) != proof["sha256"]:
+                raise RetentionError("RELOCATION_MANIFEST_CHANGED")
+        elif proof_path.exists() and digest(proof_path) != proof["sha256"]:
             raise RetentionError("RELOCATION_MANIFEST_CHANGED")
     if policy.get("future_reclamation"):
         ref = policy["activation"]
@@ -789,7 +795,10 @@ def plan(policy: dict, *, active_recovery_refs: list | None = None) -> dict:
         if any(overlap(original, pin) for pin in protected):
             protected.add(archived)
         proof = Path(mapping["manifest"]["path"])
-        graph[str(proof)] = dict(sha256=mapping["manifest"]["sha256"], stat=stamp(proof))
+        if archived.exists() or proof.exists():
+            graph[str(proof)] = dict(sha256=mapping["manifest"]["sha256"], stat=stamp(proof))
+        else:
+            graph[str(proof)] = dict(sha256=mapping["manifest"]["sha256"], retired=True)
     protected.update(Path(item["path"]) for item in unknown)
     for item in keep:
         protected.add(item["run"] / "symbol_checkpoints")

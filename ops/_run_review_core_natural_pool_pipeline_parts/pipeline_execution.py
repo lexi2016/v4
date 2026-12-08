@@ -55,4 +55,18 @@ def _run_pipeline_body(_v4_scope, /, request, *, runner):
     envelope["execution"] = execution
     envelope["official_exit_code"] = child_exit_code
     envelope["exit_code"] = 0 if envelope["status"] == "READY" else 2
+    preselection_root = _v4_global(_v4_scope, 'os').environ.get("V4_PRESELECTION_INPUT_ROOT")
+    if preselection_root and envelope["status"] in {"READY", "PARTIAL"}:
+        try:
+            from ops.stage7_shared_store_bridge import export_stage7_preselection_input
+            envelope["stage7_preselection_export"] = export_stage7_preselection_input(
+                request.stage7_store_root,
+                preselection_root,
+                request.target_date,
+            )
+        except Exception as bridge_error:
+            envelope["stage7_preselection_export"] = {
+                "status": "CANNOT_CONFIRM",
+                "reason": f"{type(bridge_error).__name__}:{bridge_error}",
+            }
     return envelope

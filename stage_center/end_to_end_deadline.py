@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
@@ -35,7 +36,7 @@ class Trace:
         self.start_ns=parent_start_ns if parent_start_ns is not None else entry_ns
         self.parent_supplied=parent_start_ns is not None;self.policy=policy;self.mono=mono;self.wall=wall
         self.events=[];self.writes_possible=False;self.final=None;self.due_wall_ns=None
-        self._fd=None;self._last_ns=entry_ns
+        self._fd=None;self._last_ns=entry_ns;self._lock=threading.Lock()
         if trace_path is not None:
             path=Path(trace_path)
             if path.is_symlink() or any(v.is_symlink() for v in path.parents):raise ValueError('TRACE_SYMLINK')
@@ -43,20 +44,21 @@ class Trace:
         self.event('ENTRY_ANCHOR',entry_monotonic_ns=entry_ns,entry_wall_ns=entry_wall_ns,
                    start_scope='PARENT_SUPPLIED_REQUIRES_PARENT_VERIFICATION' if self.parent_supplied else 'ENTRY_LOWER_BOUND',budget_ns=BUDGET_NS)
     def event(self,phase: str,**fields: Any) -> dict[str,Any]:
-        n=self.mono();w=self.wall()
-        if n<self._last_ns:raise ValueError('MONOTONIC_CLOCK_REVERSED')
-        self._last_ns=n
-        row={'seq':len(self.events),'phase':phase,'monotonic_ns':n,'wall_time_utc':datetime.fromtimestamp(w/1e9,timezone.utc).isoformat(),
-             'wall_time_ns':w,'elapsed_ns':n-self.start_ns,**fields}
-        self.events.append(row)
-        if self._fd is not None:
-            data=(json.dumps(row,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False)+'\n').encode()
-            while data:
-                size=os.write(self._fd,data)
-                if size<=0:raise OSError('TRACE_SHORT_WRITE')
-                data=data[size:]
-            os.fsync(self._fd)
-        return row
+        with self._lock:
+            n=self.mono();w=self.wall()
+            if n<self._last_ns:raise ValueError('MONOTONIC_CLOCK_REVERSED')
+            self._last_ns=n
+            row={'seq':len(self.events),'phase':phase,'monotonic_ns':n,'wall_time_utc':datetime.fromtimestamp(w/1e9,timezone.utc).isoformat(),
+                 'wall_time_ns':w,'elapsed_ns':n-self.start_ns,**fields}
+            self.events.append(row)
+            if self._fd is not None:
+                data=(json.dumps(row,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False)+'\n').encode()
+                while data:
+                    size=os.write(self._fd,data)
+                    if size<=0:raise OSError('TRACE_SHORT_WRITE')
+                    data=data[size:]
+                os.fsync(self._fd)
+            return row
     def checkpoint(self,phase: str,**fields: Any) -> dict[str,Any]:
         row=self.event(phase,**fields)
         if row['elapsed_ns']>BUDGET_NS and self.policy=='enforce':

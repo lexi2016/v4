@@ -218,8 +218,9 @@ def __close_review_evidence_body(_v4_scope, /, business_date, review_path, recei
     payload = _v4_global(_v4_scope, '_read_json')(review)
     if payload.get("trade_date") != business_date:
         raise _v4_global(_v4_scope, 'EvidenceError')("HK_CLOSE_REVIEW_DATE_MISMATCH")
-    if payload.get("status") != "MODEL_REVIEW_READY":
-        raise _v4_global(_v4_scope, 'EvidenceError')(f"HK_CLOSE_REVIEW_NOT_READY:{payload.get('status')}")
+    review_status = payload.get("status")
+    if review_status not in {"MODEL_REVIEW_READY", "MODEL_REVIEW_PARTIAL_STAGE_EVIDENCE"}:
+        raise _v4_global(_v4_scope, 'EvidenceError')(f"HK_CLOSE_REVIEW_NOT_READY:{review_status}")
     if not _v4_global(_v4_scope, '_safe_false')(payload):
         raise _v4_global(_v4_scope, 'EvidenceError')("HK_CLOSE_REVIEW_SAFETY_MISMATCH")
     review_sha = _v4_global(_v4_scope, '_sha256')(review)
@@ -230,7 +231,14 @@ def __close_review_evidence_body(_v4_scope, /, business_date, review_path, recei
         or _v4_global(_v4_scope, 'Path')(_v4_global(_v4_scope, 'str')(receipt_payload.get("payload_path") or "")).name != review.name
     ):
         raise _v4_global(_v4_scope, 'EvidenceError')("HK_CLOSE_REVIEW_RECEIPT_MISMATCH")
+    cannot_confirm = (
+        ["HK_CLOSE_REVIEW_PARTIAL_STAGE_EVIDENCE"]
+        if review_status == "MODEL_REVIEW_PARTIAL_STAGE_EVIDENCE"
+        else []
+    )
     return {
+        "close_review_status": review_status,
+        "close_review_cannot_confirm": cannot_confirm,
         "close_review_path": _v4_global(_v4_scope, 'str')(review),
         "close_review_sha256": review_sha,
         "close_review_receipt_path": _v4_global(_v4_scope, 'str')(receipt),

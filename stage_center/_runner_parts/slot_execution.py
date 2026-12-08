@@ -322,6 +322,31 @@ def _StageCenterRunner__run_one_body(_v4_scope, /, self, decision, *, historical
         sources: dict[str, SourceResult] = {}
         selection_sources: dict[str, SourceResult] = {}
         temporal_false_observation_contracts: dict[str, str] = {}
+        collect_markets = [
+            market for market in markets
+            if market not in exact_input_errors and market not in existing_raw_verified
+        ]
+        collected_results: dict[str, SourceResult] = {}
+        collected_errors: dict[str, Exception] = {}
+        if collect_markets:
+            for market in collect_markets:
+                _v4_global(_v4_scope, '_deadline').checkpoint("COLLECTOR_START", market=market, stage_id=stage_id, trade_date=trade_date)
+            from concurrent.futures import ThreadPoolExecutor
+            if len(collect_markets) == 1:
+                m0 = collect_markets[0]
+                try:
+                    collected_results[m0] = collectors[m0](plan, m0)
+                except Exception as exc:
+                    collected_errors[m0] = exc
+            else:
+                with ThreadPoolExecutor(max_workers=len(collect_markets), thread_name_prefix="stage-collect") as pool:
+                    futures = {market: pool.submit(collectors[market], plan, market) for market in collect_markets}
+                    for market in collect_markets:
+                        try:
+                            collected_results[market] = futures[market].result()
+                        except Exception as exc:
+                            collected_errors[market] = exc
+
         for market in markets:
             if market in exact_input_errors:
                 error = exact_input_errors[market]
@@ -336,8 +361,9 @@ def _StageCenterRunner__run_one_body(_v4_scope, /, self, decision, *, historical
                 result = _v4_global(_v4_scope, '_read_verified_raw_source')(self.config.raw_root, existing_raw_verified[market])
             else:
                 try:
-                    _v4_global(_v4_scope, '_deadline').checkpoint("COLLECTOR_START", market=market, stage_id=stage_id, trade_date=trade_date)
-                    result = collectors[market](plan, market)
+                    if market in collected_errors:
+                        raise collected_errors[market]
+                    result = collected_results[market]
                     _v4_global(_v4_scope, '_deadline').checkpoint("COLLECTOR_END", market=market, stage_id=stage_id, trade_date=trade_date,
                                          source_observation=_v4_global(_v4_scope, '_deadline').source_observation(result))
                     if not _v4_global(_v4_scope, 'isinstance')(result, _v4_global(_v4_scope, 'SourceResult')):

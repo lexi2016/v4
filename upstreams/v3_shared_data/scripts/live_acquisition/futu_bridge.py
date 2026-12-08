@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -37,9 +38,11 @@ class _PayloadError(ValueError):
 # Fixed probe: current V3 Futu OpenD localhost:11111 K_1M/QFQ flow. Quote
 # side only; deterministic; emits the unique JSON marker exactly once.
 _FUTU_PROBE = r"""
+from collections import deque
 import json
 import socket
 import sys
+import time
 from datetime import datetime
 
 import futu as ft
@@ -48,11 +51,14 @@ payload = json.loads(sys.stdin.read())
 codes = payload["codes"]
 hk = payload.get("market") == "HK_CONNECT"
 num_bars = int(payload.get("num_bars") or 30)
+budget_seconds = float(payload.get("budget_seconds") or 40.0)
+deadline = time.monotonic() + max(1.0, budget_seconds)
 socket.setdefaulttimeout(3.0)
 quote_ctx = ft.OpenQuoteContext(host="127.0.0.1", port=11111)
 rows = []
 errors = []
 no_data_codes = []
+budget_exhausted = False
 
 def mark_no_data(code):
     if code not in no_data_codes:
@@ -62,6 +68,9 @@ def read_and_unsubscribe(batch):
     # Read one successful subscription and release it before returning.
     try:
         for code in batch:
+            if time.monotonic() >= deadline:
+                mark_no_data(code)
+                continue
             try:
                 ret, data = quote_ctx.get_cur_kline(
                     code,
@@ -92,10 +101,17 @@ def read_and_unsubscribe(batch):
         except Exception as exc:
             errors.append(f"unsubscribe {batch[:3]} count={len(batch)}: {exc}")
 
-fallback_codes = []
+fallback_queue = deque()
 try:
-    for start in range(0, len(codes), 30):
-        chunk = codes[start:start + 30]
+    initial_chunks = [codes[start:start + 30] for start in range(0, len(codes), 30)]
+    for idx, chunk in enumerate(initial_chunks):
+        if time.monotonic() >= deadline:
+            budget_exhausted = True
+            for rem_chunk in initial_chunks[idx:]:
+                for code in rem_chunk:
+                    mark_no_data(code)
+            errors.append(f"BUDGET_EXHAUSTED before initial chunk idx={idx}")
+            break
         try:
             ret, message = quote_ctx.subscribe(
                 chunk,
@@ -109,30 +125,59 @@ try:
                 read_and_unsubscribe(chunk)
             else:
                 errors.append(f"subscribe {chunk[:3]} count={len(chunk)}: {message}")
-                fallback_codes.extend(chunk)
+                if len(chunk) == 1:
+                    mark_no_data(chunk[0])
+                else:
+                    mid = len(chunk) // 2
+                    fallback_queue.append(chunk[:mid])
+                    fallback_queue.append(chunk[mid:])
         except Exception as exc:
             errors.append(f"subscribe {chunk[:3]} count={len(chunk)}: {exc}")
-            fallback_codes.extend(chunk)
+            if len(chunk) == 1:
+                mark_no_data(chunk[0])
+            else:
+                mid = len(chunk) // 2
+                fallback_queue.append(chunk[:mid])
+                fallback_queue.append(chunk[mid:])
 
-    # A single unsupported symbol can make a 30-code subscribe fail.  Retry
-    # each member alone so valid A-share symbols survive; unsupported symbols
-    # remain explicit typed no-data evidence.
-    for code in fallback_codes:
+    # A single unsupported symbol can make a 30-code subscribe fail.  Binary-split
+    # failing batches inside the explicit remaining time budget so valid symbols
+    # survive in O(log N) subscribes without risking a subprocess timeout.
+    while fallback_queue:
+        if time.monotonic() >= deadline:
+            budget_exhausted = True
+            while fallback_queue:
+                for code in fallback_queue.popleft():
+                    mark_no_data(code)
+            errors.append("BUDGET_EXHAUSTED during binary fallback")
+            break
+        sub = fallback_queue.popleft()
         try:
             ret, message = quote_ctx.subscribe(
-                [code],
+                sub,
                 [ft.SubType.K_1M],
                 is_first_push=hk,
                 subscribe_push=False,
             )
             if ret == ft.RET_OK:
-                read_and_unsubscribe([code])
+                read_and_unsubscribe(sub)
+            elif len(sub) == 1:
+                mark_no_data(sub[0])
+                errors.append(f"{sub[0]}: {message}")
             else:
-                mark_no_data(code)
-                errors.append(f"{code}: {message}")
+                errors.append(f"subscribe {sub[:3]} count={len(sub)}: {message}")
+                mid = len(sub) // 2
+                fallback_queue.append(sub[:mid])
+                fallback_queue.append(sub[mid:])
         except Exception as exc:
-            mark_no_data(code)
-            errors.append(f"{code}: {exc}")
+            if len(sub) == 1:
+                mark_no_data(sub[0])
+                errors.append(f"{sub[0]}: {exc}")
+            else:
+                errors.append(f"subscribe {sub[:3]} count={len(sub)}: {exc}")
+                mid = len(sub) // 2
+                fallback_queue.append(sub[:mid])
+                fallback_queue.append(sub[mid:])
 finally:
     try:
         quote_ctx.close()
@@ -140,6 +185,7 @@ finally:
         pass
 print("__FUTU_MINUTE_JSON__" + json.dumps(
     {"rows": rows, "errors": errors, "no_data_codes": no_data_codes,
+     "budget_exhausted": budget_exhausted,
      "captured_at": datetime.now().astimezone().isoformat()},
     ensure_ascii=False,
     default=str,
@@ -252,9 +298,18 @@ def collect_futu_minute(
     window_start_str, window_end_str, _cutoff_at = window
     span = datetime.strptime(window_end_str, "%H:%M:%S") - datetime.strptime(window_start_str, "%H:%M:%S")
     window_minutes = max(1, int(span.total_seconds() // 60))
-    num_bars = 1000 if market == "HK_CONNECT" else min(60, max(10, window_minutes + 5))
+    num_bars = min(400, max(60, window_minutes + 30)) if market == "HK_CONNECT" else min(60, max(10, window_minutes + 5))
+    budget_seconds = max(5.0, float(timeout_seconds) - 5.0)
 
-    stdin = json.dumps({"codes": validated_codes, "num_bars": num_bars, "market": market}, ensure_ascii=False)
+    stdin = json.dumps(
+        {
+            "codes": validated_codes,
+            "num_bars": num_bars,
+            "market": market,
+            "budget_seconds": budget_seconds,
+        },
+        ensure_ascii=False,
+    )
     try:
         proc = process_runner(
             [str(python_path), "-c", _FUTU_PROBE],
@@ -266,11 +321,32 @@ def collect_futu_minute(
             timeout=timeout_seconds,
             shell=False,
         )
+    except subprocess.TimeoutExpired as exc:
+        raw_stderr = exc.stderr if exc.stderr is not None else b""
+        if isinstance(raw_stderr, bytes):
+            stderr_tail = raw_stderr.decode("utf-8", errors="replace")[-800:]
+        else:
+            stderr_tail = str(raw_stderr)[-800:]
+        raw_stdout = getattr(exc, "stdout", getattr(exc, "output", None))
+        if isinstance(raw_stdout, bytes):
+            stdout_tail = raw_stdout.decode("utf-8", errors="replace")[-400:]
+        else:
+            stdout_tail = str(raw_stdout or "")[-400:]
+        return failure(
+            "READ_FAILED", [],
+            (
+                f"futu bridge: SUBPROCESS_TIMEOUT exit_reason=SUBPROCESS_TIMEOUT "
+                f"returncode=None timeout_seconds={timeout_seconds} "
+                f"stderr={stderr_tail!r} stdout={stdout_tail!r}"
+            ),
+            ["FUTU_SUBPROCESS_TIMEOUT"],
+            requested_code_count=len(validated_codes),
+        )
     except Exception as exc:
         return failure(
             "READ_FAILED", [],
-            f"futu bridge: 采集进程执行失败: {exc}",
-            ["futu 采集进程执行失败"],
+            f"futu bridge: 采集进程执行失败 ({type(exc).__name__}): {exc}",
+            [f"FUTU_SUBPROCESS_ERROR:{type(exc).__name__}"],
             requested_code_count=len(validated_codes),
         )
 

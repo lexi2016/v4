@@ -1,6 +1,9 @@
 """stage_center.live_collectors: shared_module_loading (review candidate, not deployment)."""
 from __future__ import annotations
+import threading
 from ._namespace import read_global as _v4_global
+
+_SHARED_IMPORT_LOCK = threading.RLock()
 
 
 def __scoped_process_runner_body(_v4_scope, /, shared_root, process_runner):
@@ -40,26 +43,27 @@ def __load_shared_module_body(_v4_scope, /, shared_root, module_name):
     # its explicit root only for the import operation and restore sys.path
     # immediately, so an unrelated local ``scripts`` package cannot leak into
     # later slots.
-    original_path = _v4_global(_v4_scope, 'list')(sys.path)
-    saved_modules = {
-        name: module
-        for name, module in sys.modules.items()
-        if name == "scripts" or name.startswith("scripts.")
-    }
-    try:
-        for name in _v4_global(_v4_scope, 'tuple')(saved_modules):
-            sys.modules.pop(name, None)
-        sys.path.insert(0, _v4_global(_v4_scope, 'str')(package_root))
-        module = importlib.import_module(module_name)
-        module_file = _v4_global(_v4_scope, 'Path')(_v4_global(_v4_scope, 'str')(_v4_global(_v4_scope, 'getattr')(module, "__file__", ""))).resolve()
+    with _SHARED_IMPORT_LOCK:
+        original_path = _v4_global(_v4_scope, 'list')(sys.path)
+        saved_modules = {
+            name: module
+            for name, module in sys.modules.items()
+            if name == "scripts" or name.startswith("scripts.")
+        }
         try:
-            module_file.relative_to(package_root)
-        except _v4_global(_v4_scope, 'ValueError') as error:
-            raise _v4_global(_v4_scope, 'ValueError')(f"shared collector resolved outside explicit root: {module_file}") from error
-        return module
-    finally:
-        sys.path[:] = original_path
-        for name in _v4_global(_v4_scope, 'tuple')(sys.modules):
-            if name == "scripts" or name.startswith("scripts."):
+            for name in _v4_global(_v4_scope, 'tuple')(saved_modules):
                 sys.modules.pop(name, None)
-        sys.modules.update(saved_modules)
+            sys.path.insert(0, _v4_global(_v4_scope, 'str')(package_root))
+            module = importlib.import_module(module_name)
+            module_file = _v4_global(_v4_scope, 'Path')(_v4_global(_v4_scope, 'str')(_v4_global(_v4_scope, 'getattr')(module, "__file__", ""))).resolve()
+            try:
+                module_file.relative_to(package_root)
+            except _v4_global(_v4_scope, 'ValueError') as error:
+                raise _v4_global(_v4_scope, 'ValueError')(f"shared collector resolved outside explicit root: {module_file}") from error
+            return module
+        finally:
+            sys.path[:] = original_path
+            for name in _v4_global(_v4_scope, 'tuple')(sys.modules):
+                if name == "scripts" or name.startswith("scripts."):
+                    sys.modules.pop(name, None)
+            sys.modules.update(saved_modules)
