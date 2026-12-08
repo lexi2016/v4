@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {afterEach,test,vi} from 'vitest';
 import {JSDOM} from 'jsdom';
-import {entryUrl, requestedEntry, resolveCatalogRequest, requestedSelectionFromSearch, resolveRequestedSelection} from '../public/research-panel/workbench-host/entry-date.mjs';
+import {bindExplicitArchiveDay, entryUrl, requestedEntry, resolveCatalogRequest, requestedSelectionFromSearch, resolveRequestedSelection} from '../public/research-panel/workbench-host/entry-date.mjs';
 
 const row = (source_date, observation_date, revision='a'.repeat(64)) => ({source_date, observation_date, revision});
 const beforeSundayUtc = new Date('2026-12-05T16:01:00Z');
@@ -214,4 +214,25 @@ test('exact archive links retain a supplied source revision and never fall back 
  assert.equal(resolveCatalogRequest(liveIntent,[newest]).intent.revision,undefined);
  assert.equal(new URL(entryUrl('http://localhost/workbench.html'+search,{mode:'current'})).searchParams.has('revision'),false);
  assert.throws(()=>requestedEntry('?mode=current&revision='+revision));
+});
+
+
+test('an old explicit revision binds only through an exact safe day product independent of the current catalog', () => {
+ const source='2026-12-07',observation='2026-12-08';
+ const revision='aae0bc7a0d88b5558889ad8f0fc76883369a0387178df4cf1e73e63ee34f27be';
+ const latest='dacb356806b2aa6b71910ab61fd8aca54dd52129f386c476ce2d92efc5250eea';
+ const intent=requestedEntry('?source_date='+source+'&observation_date='+observation+'&revision='+revision);
+ const exact={schema:'RESEARCH_SYSTEM_DAY_V1',source_date:source,observation_date:observation,revision,
+  composite_publication_id:revision,generation:'b'.repeat(64),input_sha256:'c'.repeat(64),
+  RESEARCH_ONLY:true,production_allowed:false,buy_gate_updated:false,orders_sent:false};
+ assert.equal(resolveCatalogRequest(intent,[row(source,observation,latest)]).entry,null);
+ const result=bindExplicitArchiveDay(intent,exact);
+ assert.equal(result.entry.revision,revision);
+ assert.equal(result.intent.revision,revision);
+ for(const mismatch of [null,{...exact,revision:latest},{...exact,composite_publication_id:latest},
+  {...exact,source_date:'2026-12-04'},{...exact,observation_date:'2026-12-09'},{...exact,orders_sent:true}]){
+  const rejected=bindExplicitArchiveDay(intent,mismatch);
+  assert.equal(rejected.entry,null);
+  assert.equal(rejected.intent.revision,revision);
+ }
 });

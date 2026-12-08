@@ -1,6 +1,6 @@
 import {sortHistoryRates,rateLabel,historyRate} from '../../rate-sort.mjs';
 import {loadPerfectPattern} from './perfect-pattern-left.mjs';
-import {requestedEntry,resolveCatalogRequest,entryUrl,preferredCatalogEntry,shanghaiToday,requestedSelectionFromSearch,resolveRequestedSelection,stockSelectionUrl} from '../../entry-date.mjs?v=workbench-archive-binding-v1';
+import {bindExplicitArchiveDay,requestedEntry,resolveCatalogRequest,entryUrl,preferredCatalogEntry,shanghaiToday,requestedSelectionFromSearch,resolveRequestedSelection,stockSelectionUrl} from '../../entry-date.mjs?v=workbench-archive-binding-v1';
 import {reconcileCandidateButtons} from './stock-list.mjs';
 import {matchesClassification} from '../../classification-local.mjs';
 import {PARTIAL_POSITIVE_QFQ,renderDailyChart,validateDailyChart} from './formula-daily-chart.mjs?v=workbench-archive-binding-v1';
@@ -694,7 +694,7 @@ async function renderDailyPlan(date,pin,token,observationDate){
   if(token===loadToken&&list.isConnected)status.textContent=`${date} 全天任务回执不可用`;
  }
 }
-async function loadDay(onListBound,retainedView){
+async function loadDay(onListBound,retainedView,archiveDay){
  const routeSelection=requestedSelectionFromSearch(location.search),bound=entryBinding?.entry;
  window.StockPanelHost.unbindDay();
  observationLoading=false;
@@ -714,7 +714,7 @@ async function loadDay(onListBound,retainedView){
  $('content').hidden=true;$('stockList').replaceChildren();$('loadingState').textContent='正在读取该日资料…';
  if(!bound){$('loadingState').textContent=`${entryBinding?.status??'NOT_MATERIALIZED'} · CANNOT_CONFIRM；未采用其他日期。`;return;}
  try{
-  const data=await loadJson(endpoint('day'));
+  const data=archiveDay??await loadJson(endpoint('day'));
   if(token!==loadToken)return;
   if(!data){$('loadingState').textContent=`${selection().date} 未物化 · CANNOT_CONFIRM；没有沿用其他日期。`;return;}
   const loaded=validateWorkbenchDay(data);
@@ -764,10 +764,23 @@ async function init(onListBound){
   if(!apiBound){renderContext(null,null);$('loadingState').textContent='公共协作视觉壳：尚未绑定可信同源服务；不加载真实研究数据。';return}
   try{entryIntent=requestedEntry(location.search);}catch{$('loadingState').textContent='请求日期无效或冲突 · CANNOT_CONFIRM；未自动选择其他日期。';return;}
   try{timeContract=await loadJson(integrationBase+'/workflow-contract')}catch{}renderContext(timeContract,null);
-  const h=await loadJson(endpoint('history'))??{days:[]};if(!Array.isArray(h.days))throw Error('INVALID_HISTORY_CATALOG');researchCalendarDays=h.days;currentSessionCalendar=h.current_session_calendar??null;
+  let h;
+  try{h=await loadJson(endpoint('history'));}catch(error){if(!entryIntent.revision)throw error;}
+  if(!Array.isArray(h?.days)&&h&&!entryIntent.revision)throw Error('INVALID_HISTORY_CATALOG');
+  researchCalendarDays=Array.isArray(h?.days)?h.days:[];currentSessionCalendar=h?.current_session_calendar??null;
   $('date').replaceChildren();
-  for(const d of h.days){const o=node('option',`${d.source_date}收盘 → ${d.observation_date}观察${d.ruleset_id==='ZGE_SKILL_DAILY_CANDIDATES_R2'?' · Z哥技能R2':''}`);o.value=catalogKey(d);$('date').append(o);}
-  lockR2Attempts($('date'),h.days);setResolvedEntry(resolveEntry(entryIntent,h.days));await loadDay(onListBound);
+  for(const d of researchCalendarDays){const o=node('option',`${d.source_date}收盘 → ${d.observation_date}观察${d.ruleset_id==='ZGE_SKILL_DAILY_CANDIDATES_R2'?' · Z哥技能R2':''}`);o.value=catalogKey(d);$('date').append(o);}
+  lockR2Attempts($('date'),researchCalendarDays);
+  if(entryIntent.revision){
+   const intent=entryIntent;
+   const params=new URLSearchParams({revision:intent.revision});
+   let record=null;
+   if(!preview)try{record=await loadJson(integrationBase+'/days/'+intent.source_date+'?'+params);}catch{/* The pin stays unbound. */}
+   if(entryIntent!==intent)return;
+   const exact=bindExplicitArchiveDay(intent,record);
+   setResolvedEntry(exact);await loadDay(onListBound,undefined,exact.entry?record:undefined);return;
+  }
+  setResolvedEntry(resolveEntry(entryIntent));await loadDay(onListBound);
  }catch{$('loadingState').textContent='研究目录读取失败，请稍后刷新。'}
  finally{onListBound();}
 }
@@ -820,6 +833,8 @@ window.StockPanelHost.installCompletion({
    const select=$('date'),existing=new Map(Array.from(select.options).map(option=>[option.value,option]));
    for(const entry of catalog.days){const key=catalogKey(entry);let option=existing.get(key);if(!option){option=node('option',entry.source_date);option.value=key;select.append(option);}option.textContent=`${entry.source_date}收盘 → ${entry.observation_date}观察`;}
    lockR2Attempts(select,catalog.days);
+   // The catalog advertises the active head, not the retained archive revision.
+   if(wantedIntent.revision)return;
    const next=resolveEntry(wantedIntent,catalog.days),key=next.entry?catalogKey(next.entry):null;
    if(force||key!==wantedValue||!day){
     const retainedView=sameResearchDay(day,next.entry)?{
@@ -838,7 +853,7 @@ window.StockPanelHost.installCompletion({
   if(!day)return;
   if(event&&(event.generation!==day.generation||event.input_sha256!==day.input_sha256||
     (day.composite_publication_id||event.composite_publication_id)&&event.composite_publication_id!==day.revision)){
-   await this.sourceChanged();return;
+   if(!entryIntent?.revision)await this.sourceChanged();return;
   }
   if(changed.includes('f10')){
    if(selected&&!isIdentityQuarantined(selected)&&selection().date===day.source_date&&isFormulaF10Completion(day,event)){

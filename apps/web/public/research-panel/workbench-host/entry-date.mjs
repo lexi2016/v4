@@ -46,9 +46,26 @@ export function preferredCatalogEntry(entries){
  return entries.filter(entry=>entry.revision).sort((a,b)=>b.source_date.localeCompare(a.source_date)||Number(b.ruleset_id==='ZGE_SKILL_DAILY_CANDIDATES_R2')-Number(a.ruleset_id==='ZGE_SKILL_DAILY_CANDIDATES_R2'))[0]??null;
 }
 const isSha256=value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
-function isLaterObservation(value,sourceDate){
- try{return typeof value==='string'&&parsedDate(value)===value&&value>sourceDate;}
+function isCatalogDate(value){
+ try{return typeof value==='string'&&parsedDate(value)===value;}
  catch{return false;}
+}
+function isLaterObservation(value,sourceDate){
+ return isCatalogDate(value)&&value>sourceDate;
+}
+export function bindExplicitArchiveDay(intent,record){
+ const missing=status=>({entry:null,status,intent});
+ if(!record)return missing('NOT_MATERIALIZED');
+ if(intent.mode!=='source'||!isSha256(intent.revision)||record.schema!=='RESEARCH_SYSTEM_DAY_V1'||
+  record.source_date!==intent.source_date||!isCatalogDate(record.observation_date)||
+  (intent.observation_date&&record.observation_date!==intent.observation_date)||
+  record.revision!==intent.revision||record.composite_publication_id!==intent.revision||
+  !isSha256(record.generation)||!isSha256(record.input_sha256)||record.RESEARCH_ONLY!==true||
+  ['production_allowed','buy_gate_updated','orders_sent'].some(key=>record[key]!==false)){
+  return missing('ARCHIVE_IDENTITY_UNVERIFIED');
+ }
+ const entry={source_date:record.source_date,observation_date:record.observation_date,revision:record.revision};
+ return {entry,status:'BOUND',intent:{...intent,observation_date:entry.observation_date}};
 }
 export function resolveCatalogRequest(intent,entries,now=new Date(),sessionCalendar=null){
  if(intent.mode==='current')intent={mode:'current',observation_date:shanghaiToday(now)};
