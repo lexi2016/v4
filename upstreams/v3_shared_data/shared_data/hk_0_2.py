@@ -783,14 +783,15 @@ def read_verified_hk_0_2_live_projection(
         raise StoreError("HK 0.2 live projection source checksum mismatch")
     policy = policy_for_shared(shared)
     policy.check_panel(expected)
-    keys = ["code_norm", "trade_date", "trade_date_compact", "market_type"]
+    keys = ["code_norm", "trade_date", "trade_date_compact", "market_type", "exchange"]
     frame = pq.read_table(
         source, columns=[*keys, *columns],
         filters=[("trade_date", ">=", int(start)), ("trade_date", "<=", int(end)),
                  ("code_norm", "in", list(symbols))],
     ).to_pandas()
     if (frame.empty or frame.duplicated(["code_norm", "trade_date"]).any()
-            or not frame["market_type"].astype(str).eq("71").all()):
+            or not frame["market_type"].eq("HK").fillna(False).all()
+            or not frame["exchange"].eq("HK_CONNECT").fillna(False).all()):
         raise StoreError("HK 0.2 live projection market or key mismatch")
     frame = policy.project_frame(frame)
     for row in frame.itertuples():
