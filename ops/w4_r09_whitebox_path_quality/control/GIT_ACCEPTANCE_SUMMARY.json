@@ -1,0 +1,78 @@
+{
+  "base_commit": "e9210718d3fdee338d8917862ac918556975aa1f",
+  "execution": "OWNER_AUTHORIZED_PROXY_RESEARCH",
+  "files": {
+    "ops/w4_r08_whitebox_top200_dual_score/signals.py": {
+      "after_sha256": "af409c6cf8273ea349116450459f09888e040ec1302ed221351025b547e8a197",
+      "before_sha256": "13a3eac05d30368535f71f1b0da97494c1ba831166ac8dcf78ca558e4a9ce986"
+    },
+    "ops/w4_r09_whitebox_path_quality/control/package_r09.py": {
+      "after_sha256": "304bc40f4c5192796f435727fa9baa6e97d9a94601798fb36a676d6222f305e7",
+      "before_sha256": null
+    },
+    "ops/w4_r09_whitebox_path_quality/path_features.py": {
+      "after_sha256": "16bbc67250c7dfe6221a6b60851b6a6facfd204f087c7bdd0fcdc5120d453ec1",
+      "before_sha256": null
+    },
+    "ops/w4_r09_whitebox_path_quality/pq_model.py": {
+      "after_sha256": "402875002520a28327fa054158082e2847bf6f1ebe20122d1fdaa33f0ec9b424",
+      "before_sha256": null
+    },
+    "ops/w4_r09_whitebox_path_quality/pq_replay.py": {
+      "after_sha256": "aa2bda5deedc52d6c9c5a27b870dd6ec292dd3bbd02c308946fb86cba12dbf07",
+      "before_sha256": null
+    },
+    "ops/w4_r09_whitebox_path_quality/run_r09.py": {
+      "after_sha256": "fd16143eb9f08df68e9cf857c32ed0693689b22fb29a95d72d1440b26349fb00",
+      "before_sha256": null
+    },
+    "ops/w4_r09_whitebox_path_quality/test_r09.py": {
+      "after_sha256": "99d48cb8b147e43131b98d19a89eaa8487f2e121e154efdeed1bcacab3a6627e",
+      "before_sha256": null
+    }
+  },
+  "frozen_input": "SH_SZ_FULL_A_SIGNED_20Y",
+  "pit_certified": false,
+  "post_reveal_exploration": true,
+  "scope": {
+    "B2": 0,
+    "blackbox_fit": 0,
+    "buy_gate_updated": false,
+    "orders_sent": false,
+    "production_allowed": false,
+    "service_port_touches": 0
+  },
+  "source_root": "/Users/lexi/.codex/worktrees/v4-w4-r09/v4_app",
+  "task": "V4-W4-R09-WHITEBOX-PATH-QUALITY",
+  "validation": {
+    "choice": "PQ_70_30__TAIL_OFF",
+    "command": "sandbox-exec -f \"$R09_RUN_DIR/is.sb\" \"$PANEL_PYTHON\" -B ops/w4_r09_whitebox_path_quality/run_r09.py smoke --root \"$R09_RUN_DIR\"",
+    "independent_exact_lock": "PASS",
+    "is_2022_plus_input_bytes": 0,
+    "is_fits": 18,
+    "lock_sha256": "f05c084fd64aa50d35ae46508547db09fbb2a5f591d3fe9399ba3d8979b362a0",
+    "oos": {
+      "40": {
+        "cagr": 0.14346751931116497,
+        "maxdd": -0.2743901998171928,
+        "sharpe": 0.8208402043057017,
+        "top200_hit_rate": 0.07176899355200449,
+        "top200_lift": 1.4881439497537483
+      },
+      "60": {
+        "cagr": 0.12635773527642047,
+        "maxdd": -0.28152608463041484,
+        "sharpe": 0.7383620643180016,
+        "top200_hit_rate": 0.07188991856220163,
+        "top200_lift": 1.4907751787508685
+      }
+    },
+    "oos_fits": 0,
+    "oos_passes": 1,
+    "python_version": "Python 3.14.6",
+    "ten_day_smoke_validity": 0.9683315084645835,
+    "units_passed": 23,
+    "zip_bytes": 75481,
+    "zip_sha256": "021c61c62708535b1feaf55df85036978d4693e5847d93684008f547d51a34c5"
+  }
+}

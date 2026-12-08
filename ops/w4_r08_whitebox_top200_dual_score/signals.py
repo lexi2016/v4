@@ -50,14 +50,15 @@ def clean_labels(stage, design, horizon):
     return target
 
 
-def fit_logistic(design, target, rows, on_solver_start):
+def fit_logistic(design, target, rows, on_solver_start, *, features=PRICE_FEATURES):
     """Minimize mean logistic loss plus 1/(2*C*N) times squared slopes."""
     y = target[rows].astype(np.float64)
     positives = int(y.sum(dtype=np.float64))
     n = len(y)
     if not 0 < positives < n:
         raise ValueError('CLEAN_TOP200_ONE_CLASS')
-    x = np.array(design.matrix[rows, :FEATURE_COUNT], order='F', dtype=np.float64)
+    feature_count = len(features)
+    x = np.array(design.matrix[rows, :feature_count], order='F', dtype=np.float64)
     center = x.mean(axis=0, dtype=np.float64)
     scale = x.std(axis=0, dtype=np.float64)
     scale[scale == 0.] = 1.
@@ -74,14 +75,14 @@ def fit_logistic(design, target, rows, on_solver_start):
         jac += beta / (L2_C * n)
         return loss.mean(dtype=np.float64) + penalty / n, np.r_[jac, residual.mean(dtype=np.float64)]
 
-    initial = np.r_[np.zeros(FEATURE_COUNT), np.log(positives / (n - positives))]
+    initial = np.r_[np.zeros(feature_count), np.log(positives / (n - positives))]
     on_solver_start(n, positives)
     solution = minimize(objective, initial, jac=True, method='L-BFGS-B',
                         options={'maxiter': 180, 'gtol': 2e-7, 'ftol': 1e-13})
     error = float(np.max(np.abs(solution.jac)))
     if not solution.success or not np.isfinite(error) or error > 1e-6:
         raise ArithmeticError(f'LOGISTIC_CONVERGENCE_FAILED {solution.message} gradient={error}')
-    return dict(features=list(PRICE_FEATURES), track='WB_PRICE_ONLY', center=center.tolist(),
+    return dict(features=list(features), track='WB_PRICE_ONLY', center=center.tolist(),
                 scale=scale.tolist(), coefficient=solution.x[:-1].tolist(),
                 intercept=float(solution.x[-1]), observations=n, positive=positives,
                 iterations=int(solution.nit), max_abs_gradient=error, l2_c=L2_C)
