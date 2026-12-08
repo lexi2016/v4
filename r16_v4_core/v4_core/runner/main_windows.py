@@ -131,7 +131,10 @@ def _read_selection(root: Path, day: str, stage: str, market: str, binding: dict
             "STAGE_SELECTION_ROW_COUNT_MISMATCH")
     # The CSV proves the selected roster; the source manifest binds its rich,
     # point-in-time DTO. Do not reconstruct quotes or truncate those facts.
-    rich_rows = envelope.get("rows") if stage == SLICE_STAGE else None
+    envelope_rows = envelope.get("rows")
+    rich_rows = envelope_rows if stage == SLICE_STAGE else None
+    hk_auction_names = (market == "HK" and stage == "STAGE_0925"
+                        and isinstance(envelope_rows, list) and len(envelope_rows) == len(csv_rows))
     if rich_rows is not None:
         require(isinstance(rich_rows, list) and len(rich_rows) == len(csv_rows),
                 "STAGE_SELECTION_ENVELOPE_ROWS_INVALID")
@@ -152,6 +155,17 @@ def _read_selection(root: Path, day: str, stage: str, market: str, binding: dict
                     and rich.get("stage_id", stage) == stage
                     and rich.get("formal_eligible") is not True, "STAGE_SELECTION_ENVELOPE_ROW_MISMATCH")
             facts = {key: rich[key] for key in _SELECTION_FIELDS if key in rich}
+        elif hk_auction_names:
+            # The auction CSV omits names. Only add name fields from its
+            # verified selection envelope when the exact roster row agrees.
+            rich = envelope_rows[position - 1]
+            if (isinstance(rich, dict) and rich.get("code") == row.get("code")
+                    and rich.get("rank") == rank and rich.get("score") == score
+                    and rich.get("status") == row.get("status")
+                    and rich.get("trade_date", day) in (day, day.replace("-", ""))
+                    and rich.get("stage_id", stage) == stage and rich.get("formal_eligible") is not True):
+                facts = {key: rich[key].strip() for key in ("name", "stock_name")
+                         if isinstance(rich.get(key), str) and rich[key].strip()}
         rows.append({
             **facts, "symbol": ticker, "rank": rank, "stage_score": score, "owner_selection_status": row.get("status"),
             "recommendation_status": "WATCH_ONLY", "tradable": False, **SAFETY_FLAGS,

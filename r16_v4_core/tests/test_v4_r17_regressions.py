@@ -332,3 +332,44 @@ def test_evening_explicit_lanes_can_gain_only_pinned_calendar_without_index_writ
     merged = read_owner_inputs(explicit, DAY, "evening", owner, calendar, digest)
     assert _next_a_session(merged) == NEXT_DAY
     assert index.read_bytes() == untouched and DatedInputs.load(root, DAY).sha256 == explicit.sha256
+
+
+def test_hk_auction_projects_only_bound_selection_names(tmp_path):
+    from v4_core.runner.main_windows import _canonical_sha, _read_selection
+
+    day, stage, run_id = "2026-12-08", "STAGE_0925", "selection-names"
+    role = f"HK_CONNECT_SELECTION_{stage}"
+    selection_root = tmp_path / "selection"
+    prefix = selection_root / "selection_runs" / "20261208" / role / run_id
+    prefix.mkdir(parents=True)
+    csv_path = prefix / "artifact.csv"
+    csv_path.write_text("code,score,rank,status\nHK.06809,87.0,1,OBSERVE\nHK.00336,79.8236,2,OBSERVE\n")
+    artifact_sha = sha256(csv_path.read_bytes()).hexdigest()
+    identity = {"market": "HK_CONNECT", "stage_id": stage, "trade_date": day, "run_id": run_id,
+                "algorithm_sha256": "a" * 64, "raw_artifact_sha256": "b" * 64,
+                "production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
+    envelope = {**identity, "artifact_id": "names", "selected_rows": 2, "source_rows": 2,
+                "rows": [
+                    {"code": "HK.06809", "rank": 1, "score": 87.0, "status": "OBSERVE",
+                     "name": "澜起科技", "stock_name": "澜起科技", "last_price": 999},
+                    {"code": "HK.01918", "rank": 2, "score": 79.8236, "status": "OBSERVE",
+                     "name": "融创中国"},
+                ]}
+    manifest = {**identity, "artifact_sha256": artifact_sha, "row_count": 2, "selection_envelope": envelope}
+    receipt = {**identity, "artifact_sha256": artifact_sha, "manifest_sha256": _canonical_sha(manifest)}
+    (prefix / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False))
+    (prefix / "receipt.json").write_text(json.dumps(receipt))
+    binding = {**identity, "artifact_id": "names", "selected_rows": 2,
+               "manifest_canonical_sha256": _canonical_sha(manifest),
+               "receipt_canonical_sha256": _canonical_sha(receipt)}
+    for key, path in (("artifact", csv_path), ("manifest", prefix / "manifest.json"), ("receipt", prefix / "receipt.json")):
+        binding[f"{key}_relative"] = path.relative_to(selection_root).as_posix()
+        binding[f"{key}_bytes_sha256"] = sha256(path.read_bytes()).hexdigest()
+
+    rows, _ = _read_selection(tmp_path, day, stage, "HK", binding)
+    assert [(row["symbol"], row["rank"], row["stage_score"]) for row in rows] == [
+        ("06809.HK", 1, 87.0), ("00336.HK", 2, 79.8236),
+    ]
+    assert rows[0]["name"] == rows[0]["stock_name"] == "澜起科技"
+    assert "last_price" not in rows[0]
+    assert "name" not in rows[1]
