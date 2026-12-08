@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from hashlib import sha256
 import json
@@ -5,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.config import V4Config
 from v4_core.contracts.workflows import SAFE, ZONE
 from v4_core.publications import NativePublications
@@ -135,6 +137,56 @@ def test_owner_handoff_uses_cutoff_bound_workbench_names_and_requires_body_evide
     timeline = results["stock_research_timeline"]
     assert [(row["stock_code"], row["evidence_level"]) for row in timeline] == [("600519.SH", "L2_MEDIUM")]
     assert "评级与渠道" in timeline[0]["evidence_sentence"]
+
+
+@pytest.mark.parametrize("invalid_component", ["pinned_workbench", "composite_head"])
+def test_owner_handoff_isolates_only_invalid_pinned_stock_master(artifacts, monkeypatch, invalid_component):
+    root, objects, _, _, topics = artifacts
+    cfg = V4Config.from_env(root / "fixture_home", api_port=18874, enable_native_workflows=True)
+    publications = NativePublications(cfg.data_dir, cfg.logs_dir)
+    names = {"600519.SH": "贵州茅台"}
+    product = {"schema": "v4.native_workbench_day.v1", "observation_date": DAY,
+               "security_names": names, "source_refs": {"security_master": {"sha256": "a" * 64}}, **SAFE}
+    prior = (AT - timedelta(days=1)).date().isoformat()
+    publications.publish(prior, "workbench", "daily", product, input_sha256="b" * 64,
+                         observed_at=f"{prior}T17:00:00+08:00", mode="RECOVERY", run_id="valid-prior-master")
+    current = publications.publish(DAY, "workbench", "daily", product, input_sha256="c" * 64,
+                                   observed_at=AT.isoformat(), mode="RECOVERY", run_id="current-master")
+    component = (cfg.data_dir / "publications" / DAY / "workbench" / "daily" / f"{current['publication_id']}.json"
+                 if invalid_component == "pinned_workbench" else publications.manifests.pointer)
+    component.write_text("{}")
+    objects[topics]["topics_brief"][0].update(title="贵州茅台", content="贵州茅台\n贵州茅台（600519）在报告中有正文评级。")
+
+    staged = {}
+    monkeypatch.setattr(export, "_publication_file_time", lambda _path: NOW - timedelta(minutes=1))
+    monkeypatch.setattr(export, "require_capture_config", lambda *_a, **_k: None)
+    monkeypatch.setattr(export, "assert_disk_space", lambda *_a: None)
+    monkeypatch.setattr(export, "window_staged_pin", lambda *_a, **_k: None)
+    monkeypatch.setattr(export, "writer_lease", lambda *_a: nullcontext())
+    monkeypatch.setattr(export, "publish_bytes", lambda path, content: staged.__setitem__(path.stem, content))
+
+    if invalid_component == "composite_head":
+        with pytest.raises(PublicationUnavailable, match="ACTIVE_NATIVE_COMPOSITE_BINDING_INVALID"):
+            export.export_owner(root, DAY, "1500", NOW, cfg=cfg)
+        assert not staged
+        return
+
+    receipt = export.export_owner(root, DAY, "1500", NOW, cfg=cfg)
+    assert receipt["status"] == "STAGED_EXISTING_OWNER_CAPTURE"
+    assert receipt["capture_performed"] is False
+    assert receipt["stock_master_binding"] is None and receipt["stock_master_projected_count"] == 0
+    assert "NATIVE_ZSXQ_STOCK_MASTER_PIN_INVALID" in receipt["cannot_confirm"]
+    manifest = json.loads(staged[receipt["stage_manifest_sha256"]])
+    source_sha = manifest["sources"]["research/1530"]["sha256"]
+    assert sha256(staged[source_sha]).hexdigest() == source_sha == receipt["source_sha256"]
+    source = json.loads(staged[source_sha])
+    assert source["status"] == "PARTIAL_WITH_ROWS"
+    assert source["stock_master"] == {} and source["pool_rows"] == []
+    assert source["cannot_confirm"] == receipt["cannot_confirm"]
+    assert all(source[key] is value for key, value in SAFE.items())
+    assert [row["raw_id"] for row in source["source_rows"]] == ["zsxq-12345"]
+    assert source["source_rows"][0]["raw_text"] == objects[topics]["topics_brief"][0]["content"]
+    assert build_research_lane_snapshot(DAY, source["source_rows"], names)["stock_research_timeline"] == []
 
 
 def test_body_does_not_promote_sector_words_publisher_names_title_or_mismatched_codes():

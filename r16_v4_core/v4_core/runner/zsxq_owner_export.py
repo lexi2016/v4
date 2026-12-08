@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import stat
 
+from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.config import V4Config, assert_disk_space
 from v4_core.contracts.publication import trade_date
 from v4_core.contracts.workbench import KIND as WORKBENCH_KIND, SLOT as WORKBENCH_SLOT
@@ -291,6 +292,10 @@ def _publication_file_time(path: Path) -> datetime:
     return datetime.fromtimestamp(max(info.st_mtime, getattr(info, "st_birthtime", info.st_ctime)), ZONE)
 
 
+class _StockMasterPinInvalid(PublicationUnavailable):
+    pass
+
+
 def _stock_master_at(publications: NativePublications, day: str, asof: datetime) -> tuple[dict, dict]:
     """Read names from the committed V4 A-share product available by this window."""
     manifests = publications.manifests
@@ -306,7 +311,12 @@ def _stock_master_at(publications: NativePublications, day: str, asof: datetime)
     previous = max((key.split("/", 1)[0] for key in snapshot.references
                     if key.endswith(A_MASTER_SUFFIX) and key.split("/", 1)[0] < day), default=None)
     for source_date in filter(None, (day, previous)):
-        record = publications.read_pinned(snapshot, source_date, WORKBENCH_KIND, WORKBENCH_SLOT)
+        try:
+            record = publications.read_pinned(snapshot, source_date, WORKBENCH_KIND, WORKBENCH_SLOT)
+        except PublicationUnavailable as exc:
+            if exc.args != ("NATIVE_COMPOSITE_PRODUCT_INVALID",):
+                raise
+            raise _StockMasterPinInvalid("NATIVE_ZSXQ_STOCK_MASTER_PIN_INVALID") from exc
         if record is None:
             continue
         payload = record["payload"]
@@ -417,10 +427,15 @@ def export_owner(root: Path, day: str, slot: str, now: datetime, *, cfg: V4Confi
     if not converted:
         return {**record, "status": "CANNOT_CONFIRM", "reason": "ZSXQ_OWNER_NO_EXACT_DAY_TOPICS"}
     require_capture_config(cfg, day, roles=frozenset({role}))
-    names, master = _stock_master_at(NativePublications(cfg.data_dir, cfg.logs_dir), day, now)
+    gaps = []
+    try:
+        names, master = _stock_master_at(NativePublications(cfg.data_dir, cfg.logs_dir), day, now)
+    except _StockMasterPinInvalid as exc:
+        names, master = {}, {}
+        gaps.append(str(exc))
+        converted = [{**row, "require_verified_body_entity": True} for row in converted]
     converted, stocks = _stock_evidence(converted, names, master, evidence["owner_topics_sha256"])
     bound = max(observed, aware_timestamp(master["available_at"])) if master else observed
-    gaps = []
     if not master:
         gaps.append("NATIVE_ZSXQ_STOCK_MASTER_NOT_BOUND")
     elif not stocks:
