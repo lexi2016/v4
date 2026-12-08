@@ -8,7 +8,8 @@ from pathlib import Path
 
 from v4_core.composite_manifest import CompositeSnapshot, PublicationUnavailable
 from v4_core.contracts.workbench import CONTEXT_SLOT, FORMULA_LABELS, HK_DAILY_SLOT, KIND, SAFETY_FLAGS, SLOT
-from v4_core.contracts.workflows import ZONE
+from v4_core.contracts.publication import trade_date
+from v4_core.contracts.workflows import SHA256, ZONE
 from v4_core.publications import NativePublications, read_json_file, verified_record_file_sha256
 from v4_core.runner.state import json_bytes
 from v4_core.runner.workbench_authority import (
@@ -375,29 +376,16 @@ _SIGNED_PREFIX_D35C = {
         "a0282c56faec26042048eba7daec47f8c2808e73aa09aeb031b3f23ffa9dcec5",
     ),
 }
-_SIGNED_PREFIX_D35C_REVISIONS = {
-    (
-        "2026-12-07",
-        "4df3b9a0192382e1a84442d8c17e70d339f5152e0efe0966509551ed7f4f5112",
-        "cbc0219e16ffac679c3e7c6967131952372c8f55f4995bcc8e5db5f5797a65a9",
-    ): {
-        "600060.SH": "2e5a43627c8cf47ac2fc251ada2d86babfeffe2f96713ef3f69ef8ee6021431c",
-        "600827.SH": "eb22c4b596d6410f687a337dfb41bb96d12ad2b73ccba155891040c061fb2618",
-    },
-}
 
 
 def _signed_prefix_d35c(data_root, record, symbol, truncation, full_rows, display_rows):
     day = record["trade_date"]
     authority, prefix = truncation["authority_panel"], truncation["prefix"]
     binding = _SIGNED_PREFIX_D35C.get(symbol)
-    if not binding or (prefix["sha256"], prefix["prefix_sha256"]) != binding[:2]:
+    if (not binding or (day, record["input_sha256"], authority["sha256"]) != _SIGNED_PREFIX_D35C_INPUT
+            or (prefix["sha256"], prefix["prefix_sha256"]) != binding[:2]):
         return None
-    identity = day, record["input_sha256"], authority["sha256"]
-    pin = (binding[2] if identity == _SIGNED_PREFIX_D35C_INPUT
-           else _SIGNED_PREFIX_D35C_REVISIONS.get(identity, {}).get(symbol))
-    if pin is None:
-        return None
+    pin = binding[2]
     payload = record["payload"]
     expected = {
         "schema": ORIGINAL_MARK_SCHEMA, "formula_sha256": ORIGINAL_FORMULA_SHA256,
@@ -423,7 +411,7 @@ def _signed_prefix_d35c(data_root, record, symbol, truncation, full_rows, displa
         return None
 
 
-def native_daily_chart(data_root, record, symbol, limit, binding=None):
+def _native_daily_chart(data_root, record, symbol, limit, binding=None):
     payload = record["payload"]
     identity = day_identity(record, binding)
     unavailable = {"status": "CANNOT_CONFIRM", "groups": [],
@@ -506,6 +494,85 @@ def native_daily_chart(data_root, record, symbol, limit, binding=None):
             "d35c_coverage": coverage,
             "historical_PIT": False, "rows": display_rows,
             **({"original_marks": {**identity, **chart_bindings, **original}} if original else {}), **SAFETY_FLAGS}
+
+
+_CLOSE_CHART_PROJECTION_SHA256 = "dce3345a4edcf4a914a2ea0aca3d02348418fddfc8181fba93a7916849ded82e"
+_CLOSE_CHART_PROJECTION_HEADER = {
+    "schema": "v4.workbench_bound_close_chart_projection.v1",
+    "source_date": "2026-12-07",
+    "observation_date": "2026-12-08",
+    "source_input_sha256": "4e2009341fee913bf9c2e946a18a800729fd34a89edc630c9d3fa07a3869b590",
+    "authority_panel": {
+        "generation": "7a20cf5e2065fdb16c44275017a1d3b7a07850a52fe7d25b6d6d79a36a8b9c79",
+        "input_sha256": "20c6196298b7c51455f2947b8950e8821136a3217da6dab579c0c2396357740e",
+        "sha256": "e1983b31819fdc633d79543491868f31d3854726bb64c202a62ca883e7262e06",
+    },
+    "selector_sha256": "b8f78a4d0d57803801d6098e3c4bd5255a4e07b74dd85d3e549970f706e38900",
+    "history_price_basis": "QFQ_ASOF_20261207",
+    "history_volume_basis": "QFQ_EVENT_VOLUME",
+}
+
+
+def _bound_close_chart_projection(record, symbol, limit, result):
+    """Read a release-pinned price projection without modifying the owner record."""
+    from v4_core.runner.native_workbench import _validated_history
+
+    header = _CLOSE_CHART_PROJECTION_HEADER
+    day, payload = record["trade_date"], record["payload"]
+    gap = _display_gap(payload, symbol, "daily_k")
+    if day != header["source_date"] or gap != "WORKBENCH_CURRENT_AUTHORITY_PREFIX_UNBOUND":
+        return result
+    payload_fields = ("observation_date", "history_price_basis", "history_volume_basis")
+    panel = header["authority_panel"]
+    if (record["input_sha256"] != header["source_input_sha256"]
+            or any(payload.get(key) != header[key] for key in payload_fields)
+            or any(payload.get("authority_panel", {}).get(key) != value for key, value in panel.items())
+            or any(payload.get(key) is not value for key, value in SAFETY_FLAGS.items())
+            or payload["source_refs"].get("selector_close", {}).get("sha256") != header["selector_sha256"]):
+        return result
+    candidate = next((row for row in payload["rows"] if row["symbol"] == symbol and row.get("eligible_candidate") is True), None)
+    quote = payload.get("close_reference", {}).get(symbol)
+    if (not candidate or not quote or quote["price"] != candidate.get("source_close")
+            or quote["amount_source"] != candidate.get("amount_cny")):
+        return result
+    try:
+        bundle, digest = read_json_file(Path(__file__).resolve().parent, Path("workbench-close-20261207-charts.json"))
+        if (digest != _CLOSE_CHART_PROJECTION_SHA256 or bundle.keys() != header.keys() | SAFETY_FLAGS.keys() | {"members"}
+                or any(bundle[key] != value for key, value in header.items())
+                or any(bundle[key] is not value for key, value in SAFETY_FLAGS.items())):
+            return result
+        member = bundle["members"][symbol]
+        fields = {"rows", "prefix_file_sha256", "prefix_sha256", "full_prefix_rows", "positive_suffix_rows",
+                  "last_nonpositive_date"}
+        bars = member["rows"]
+        count, suffix, cutoff = (member[key] for key in ("full_prefix_rows", "positive_suffix_rows", "last_nonpositive_date"))
+        if (member.keys() != fields or len(bars) != 120 or type(count) is not int or type(suffix) is not int
+                or not 120 <= suffix < count or trade_date(cutoff) != cutoff or cutoff >= bars[0]["trade_date"]
+                or any(not SHA256.fullmatch(member[key]) for key in ("prefix_file_sha256", "prefix_sha256"))):
+            return result
+        rows = _validated_history(symbol, bars, {"close": quote["price"]}, day)
+        if rows != bars or rows[-1]["amount_cny"] != quote["amount_source"]:
+            return result
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError):
+        return result
+    reason = "WORKBENCH_QFQ_HISTORICAL_NONPOSITIVE"
+    selector, snapshot = _source_references(record)
+    return {**result, "schema": "V4_WORKBENCH_DAILY_K_V1", "status": PARTIAL_POSITIVE_QFQ,
+            "chart_source_sha256": digest, "historical_PIT": False, "selector": selector, "snapshot": snapshot,
+            "formula_group_sha256": payload["source_refs"].get("formula_evaluation", {}).get("sha256"),
+            "price_basis": header["history_price_basis"], "volume_basis": header["history_volume_basis"],
+            "cannot_confirm": [reason],
+            "d35c_coverage": {**result["d35c_coverage"], "status": "CANNOT_CONFIRM", "reason": reason},
+            "truncation": {"authority_panel": panel, "prefix": {"sha256": member["prefix_file_sha256"],
+                           "prefix_sha256": member["prefix_sha256"], "rows": count},
+                           "discarded_rows": count - suffix, "positive_suffix_rows": suffix,
+                           "last_nonpositive_date": cutoff},
+            "rows": [{**row, "trade_date": row["trade_date"].replace("-", "")} for row in rows[-max(1, min(120, limit)):]]}
+
+
+def native_daily_chart(data_root, record, symbol, limit, binding=None):
+    result = _native_daily_chart(data_root, record, symbol, limit, binding)
+    return result if result["rows"] else _bound_close_chart_projection(record, symbol, limit, result)
 
 
 class DisplayReadbackFailure(PublicationUnavailable):

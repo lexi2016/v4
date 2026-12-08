@@ -1026,21 +1026,6 @@ def test_chart_only_canary_uses_dated_signed_prefix_without_roster_changes(tmp_p
         assert chart["status"] == "CANNOT_CONFIRM" and chart["rows"] == []
 
 
-def test_exact_display_revision_preserves_verified_backfill_pins():
-    from v4_core.runner.a_daily_verified_backfill import require_trusted_backfill_pin
-
-    day = "2026-12-07"
-    proof = "ba911f087276662200051fe0378011ca4f3f41a602d29128ea2caf09653b89dc"
-    previous = "4e2009341fee913bf9c2e946a18a800729fd34a89edc630c9d3fa07a3869b590"
-    revision = "4df3b9a0192382e1a84442d8c17e70d339f5152e0efe0966509551ed7f4f5112"
-    for sealed in (previous, revision):
-        require_trusted_backfill_pin(day, proof, source_sha=sealed)
-    with pytest.raises(ValueError, match="INDEPENDENT_STAGED_PIN_MISMATCH"):
-        require_trusted_backfill_pin(day, proof, source_sha="f" * 64)
-    with pytest.raises(ValueError, match="INDEPENDENT_RECEIPT_PIN_MISMATCH"):
-        require_trusted_backfill_pin(day, "f" * 64, source_sha=revision)
-
-
 @pytest.mark.parametrize("symbol", ("600060.SH", "600827.SH"))
 def test_full_signed_prefix_marks_do_not_change_partial_price_window(tmp_path, monkeypatch, symbol):
     from copy import deepcopy
@@ -1059,8 +1044,6 @@ def test_full_signed_prefix_marks_do_not_change_partial_price_window(tmp_path, m
                   "last_nonpositive_date": "2009-09-30"}
     input_sha = "f" * 64
     monkeypatch.setattr(reader, "_SIGNED_PREFIX_D35C_INPUT", (day, input_sha, panel["sha256"]))
-    revisions = {}
-    monkeypatch.setattr(reader, "_SIGNED_PREFIX_D35C_REVISIONS", revisions, raising=False)
 
     def set_binding(pin):
         monkeypatch.setattr(reader, "_SIGNED_PREFIX_D35C", {
@@ -1108,21 +1091,6 @@ def test_full_signed_prefix_marks_do_not_change_partial_price_window(tmp_path, m
         set_binding(drift)
         assert reader.native_daily_chart(tmp_path, record, symbol, 120) == before
     set_binding(pin)
-    revision, revision_panel = "8" * 64, {**panel, "sha256": "9" * 64}
-    revised_bundle = {**bundle, "published_input_sha256": revision, "authority_panel": revision_panel}
-    revised_raw = json_bytes(revised_bundle)
-    revised_pin = sha256(revised_raw).hexdigest()
-    path.with_name(f"{revised_pin}.json").write_bytes(revised_raw)
-    revisions[day, revision, revision_panel["sha256"]] = {symbol: revised_pin}
-    revised_record = {**record, "input_sha256": revision, "payload": {**record["payload"], "authority_panel": revision_panel}}
-    revised_truncation = {**truncation, "authority_panel": revision_panel}
-    monkeypatch.setattr(reader, "_truncated_authority_history", lambda *args: (bars, revised_truncation))
-    revised = reader.native_daily_chart(tmp_path, revised_record, symbol, 120)
-    assert revised["rows"] == before["rows"]
-    assert revised["original_marks"]["lines"] == points
-    assert "original_marks" not in reader.native_daily_chart(tmp_path, record, symbol, 120)
-    monkeypatch.setattr(reader, "_truncated_authority_history", lambda *args: (bars, truncation))
-    assert "original_marks" not in reader.native_daily_chart(tmp_path, revised_record, symbol, 120)
     record["input_sha256"] = "7" * 64
     assert "original_marks" not in reader.native_daily_chart(tmp_path, record, symbol, 120)
     record["input_sha256"] = input_sha
