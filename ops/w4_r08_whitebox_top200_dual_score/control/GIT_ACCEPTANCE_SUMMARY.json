@@ -1,0 +1,76 @@
+{
+  "status": "RESEARCH_DELIVERY_CHECKED",
+  "base_commit": "8fbbd7fd4919ca721b2e21ba0ff90a8d28df7eed",
+  "sources": {
+    "ops/w4_r07_whitebox_risk_control/research/r07_account.py": {
+      "before_sha256": "7226f2bc81074f4c4f041c01ed76c7de11091341742aec6dec8a7321f5e23fed",
+      "after_sha256": "9fd8a52a9d2584482144178f7952a19c89a8bbc559bbb4187697e64551cc7638"
+    },
+    "ops/w4_r08_whitebox_top200_dual_score/control/package_r08.py": {
+      "before_sha256": null,
+      "after_sha256": "062124b4a756ae47dbd8cabe27c891bf4f847bfd827f0b4233706f80b4aca2af"
+    },
+    "ops/w4_r08_whitebox_top200_dual_score/evaluation.py": {
+      "before_sha256": null,
+      "after_sha256": "c9c1489da987cb7062045142e3af5c45e3e1e46371e14d0392855926ae4b7fc5"
+    },
+    "ops/w4_r08_whitebox_top200_dual_score/run_r08.py": {
+      "before_sha256": null,
+      "after_sha256": "09f4c5d2b379b75d82bac4a17f6a42e4d7ea2fd78e9b02876ff1b5041f28a887"
+    },
+    "ops/w4_r08_whitebox_top200_dual_score/signals.py": {
+      "before_sha256": null,
+      "after_sha256": "13a3eac05d30368535f71f1b0da97494c1ba831166ac8dcf78ca558e4a9ce986"
+    },
+    "ops/w4_r08_whitebox_top200_dual_score/test_r08.py": {
+      "before_sha256": null,
+      "after_sha256": "1a922308f87902e26483f58ef0d1e915a0a27a4d2c21a78a733502480f0f292f"
+    }
+  },
+  "IS_lock_sha256": "a189bf5ae411a18e91c059c3397ab9f0c7664e32b01489f9ebb623628347736e",
+  "accepted_real_fits": 12,
+  "all_real_fits": 24,
+  "OOS_passes": 1,
+  "OOS_fits": 0,
+  "OOS_target_pass_count": 0,
+  "IS_2022_plus_read_bytes": 0,
+  "IS_selection": "W_70_30__F0_BASE__H10_BUF20",
+  "OOS_60bp": {
+    "arm": "W_70_30__F0_BASE__H10_BUF20",
+    "cagr": "0.08513387005813455",
+    "sharpe": "0.503131407844959",
+    "maxdd": "-0.30969556721746194",
+    "calmar": "0.27489534584896164",
+    "top200_hit_rate": "0.08347245409015025",
+    "top200_lift": "1.732200576804793",
+    "filled_top200_lift": "1.732151062035767"
+  },
+  "OOS_40bp": {
+    "arm": "W_70_30__F0_BASE__H10_BUF20",
+    "cagr": "0.10236624237177328",
+    "sharpe": "0.5802531537788596",
+    "maxdd": "-0.2975886461719083",
+    "calmar": "0.3439857121183289",
+    "top200_hit_rate": "0.08347245409015025",
+    "top200_lift": "1.732200576804793",
+    "filled_top200_lift": "1.732151062035767"
+  },
+  "smoke_rate": 0.9683315084645835,
+  "units_passed": 22,
+  "units_total": 22,
+  "zip_bytes": 63155,
+  "zip_sha256": "be6a2e870e8955f519277f3fd8c9867706437d0dab41e6cb00e09fd44b07ac77",
+  "port_8873_18874_touches": 0,
+  "deployed": "NOT_RUN",
+  "production_allowed": false,
+  "orders_sent": false,
+  "buy_gate_updated": false,
+  "six_checks": {
+    "reverse_research_dependencies": "PASS: isolated runner entry and opt-in replay arguments; no service entry references.",
+    "personal_absolute_source_paths": "PASS: phase roots and prior registry supplied as CLI arguments.",
+    "registration_and_retirement": "PASS: isolated Git worktree exclusively; no service/registry resources registered.",
+    "temporary_lifecycle": "PASS: no persisted market working tables; preserve rejected FIT evidence; formal artifacts observation pool.",
+    "exit_codes_and_receipts": "PASS: failed smoke exits preserved; corrected smoke, IS and OOS each complete.",
+    "authority_and_reproduction": "PASS: signed prior manifest, precise lock and version hashes; same-scope test and package checks."
+  }
+}

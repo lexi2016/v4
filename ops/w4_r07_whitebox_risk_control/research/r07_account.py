@@ -71,9 +71,15 @@ def close_shares(lot, notional, cash, rate, date):
     return notional, fee
 
 
-def replay_control(stage, arm, cost_bp, ranks):
+def replay_control(stage, arm, cost_bp, ranks, *, hold_sessions=None, daily_cap_scale=None):
     gate, duration = GRID[arm]
-    horizon = DURATIONS[duration]
+    horizon = DURATIONS[duration] if hold_sessions is None else hold_sessions
+    if horizon not in (5, 10, 15):
+        raise ValueError('INVALID_HOLD_SESSIONS')
+    if daily_cap_scale is not None and (
+        len(daily_cap_scale) != len(ranks) or not np.isin(daily_cap_scale, (.5, 1.)).all()
+    ):
+        raise ValueError('INVALID_SIGNAL_DATE_CAP_SCALE')
     if cost_bp not in (60, 40) or len(ranks) != stage.stop - stage.start or not ranks:
         raise ValueError('R07_ACCOUNT_SCOPE_INVALID')
     tape = stage.tape
@@ -100,6 +106,8 @@ def replay_control(stage, arm, cost_bp, ranks):
         audit['buffer_extensions'] = extensions
         extensions = 0
         cap = GATES[gate][stage.raw_regimes[d - 1]] if d > stage.start else 0.
+        if daily_cap_scale is not None and d > stage.start:
+            cap *= daily_cap_scale[d - stage.start - 1]
         blocked = set()
         for lot in lots:
             if d < lot.due:
