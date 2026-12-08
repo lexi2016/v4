@@ -82,10 +82,26 @@ def _load_native_package(path: Path) -> None:
         raise ValueError("WORKBENCH_NATIVE_READER_RELEASE_CONFLICT")
 
 
+def _verify_close_projection_reader(root: Path, source_files: dict) -> None:
+    # The projection-aware native factory and Reader are part of the pinned release.
+    for name in ("api/routes_workbench.py", "read_models/workbench_native.py"):
+        relative = f"r16_v4_core/v4_core/{name}"
+        source = root / "source" / relative
+        if (source.resolve(strict=True) != source or
+                sha256(source.read_bytes()).hexdigest() != source_files.get(relative)):
+            raise ValueError("WORKBENCH_NATIVE_CLOSE_READER_SHA_MISMATCH")
+
+
 def create_exact_workbench_router(
     release_path: Path, release_sha256: str, *, read_history: Callable[[], dict] | None = None,
 ) -> APIRouter:
     release = _read_release(release_path, release_sha256)
+    inputs = release["inputs"]
+    projections = inputs.get("workbench_release_projections", {})
+    if not isinstance(projections, dict):
+        raise ValueError("WORKBENCH_RELEASE_PROJECTION_REGISTRATION_INVALID")
+    if "close_prices" in projections:
+        _verify_close_projection_reader(release_path.parent, release["source_files"])
     _load_native_package(release_path.parent)
     from v4_core.api.routes_sse import CompositeEventFeed, EventBus
     from v4_core.api.routes_workbench import build_workbench_router
@@ -94,7 +110,6 @@ def create_exact_workbench_router(
     from v4_core.read_models.workbench_native import KIND, bind_workbench, day_identity
     from v4_core.read_models.workbench_owner_evidence import WorkbenchOwnerEvidence
 
-    inputs = release["inputs"]
     root = Path(inputs["publication_root"])
     index = PublicationIndex(root, root.parent / "logs")
     owner_evidence = inputs["workbench_owner_evidence"]
@@ -120,8 +135,15 @@ def create_exact_workbench_router(
     # The accepted exact routes use the native publication index for all data.
     # Provide only the path required by the router factory. No V4Store is opened.
     no_sqlite = SimpleNamespace(db_path=root / "v4_state.sqlite3")
+    close_projection = {}
+    if "close_prices" in projections:
+        from v4_core.read_models.workbench_native import WorkbenchReleaseProjections
+
+        close_projection["workbench_release_projections"] = WorkbenchReleaseProjections(
+            release_path.parent, {"close_prices": projections["close_prices"]},
+        )
     native = build_workbench_router(no_sqlite, index, native=True, default_ui_compat=True,
-                                    workbench_owner_evidence=owner)
+                                    workbench_owner_evidence=owner, **close_projection)
     router = APIRouter(route_class=ExactSourceRoute)
 
     def pin(endpoint, path: str):

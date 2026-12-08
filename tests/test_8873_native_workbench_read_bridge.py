@@ -83,6 +83,71 @@ def test_workbench_once_events_and_fail_closed_revision(exact_client):
     assert exact_client.get("/api/v4/research/workbench/workbench/days/2026-12-07").status_code == 404
 
 
+def test_exact_candidate_charts_use_the_release_bound_close_projection(exact_client, release_manifest):
+    inputs = json.loads(release_manifest.read_bytes())["inputs"]
+    close = inputs.get("workbench_release_projections", {}).get("close_prices")
+    if close is None:
+        pytest.skip("This sealed release predates the close-price projection")
+
+    base = "/api/v4/research/workbench/days/2026-12-07"
+    day = exact_client.get(base).json()
+    members = {row["symbol"] for row in day["rows"]}
+    for symbol in ("300015.SZ", "002262.SZ"):
+        assert symbol in members
+        for limit in (60, 120):
+            response = exact_client.get(f"{base}/formula-daily-k/{symbol}",
+                                        params={"limit": limit, "revision": day["revision"]})
+            assert response.status_code == 200
+            chart = response.json()
+            assert len(chart["rows"]) == limit, (symbol, chart["status"], chart.get("cannot_confirm"))
+            assert chart["rows"][-1]["trade_date"] == "20261207"
+            for field in ("source_date", "observation_date", "generation", "revision", "input_sha256", "numeric_manifest"):
+                assert chart[field] == day[field]
+            assert chart["chart_source_sha256"] == close["sha256"]
+            assert chart["RESEARCH_ONLY"] is True
+            assert all(chart[field] is False for field in ("production_allowed", "buy_gate_updated", "orders_sent"))
+
+
+@pytest.mark.parametrize("mismatch", ["asset_sha", "authority_generation", "observation_date", "source_close"])
+def test_existing_chart_reader_refuses_a_mismatched_projection(release_manifest, exact_client, tmp_path, mismatch):
+    inputs = json.loads(release_manifest.read_bytes())["inputs"]
+    close = inputs.get("workbench_release_projections", {}).get("close_prices")
+    if close is None:
+        pytest.skip("This sealed release predates the close-price projection")
+
+    from infrastructure.workbench_native_read_bridge import REVISION, SOURCE_DATE
+    from v4_core.publication_index import PublicationIndex
+    from v4_core.read_models.workbench_native import WorkbenchReleaseProjections, bind_workbench, native_daily_chart
+
+    symbol = "300015.SZ"
+    projection = json.loads((release_manifest.parent / close["path"]).read_bytes())
+    projection["members"] = {symbol: projection["members"][symbol]}
+    if mismatch == "authority_generation":
+        projection["authority_panel"]["generation"] = "0" * 64
+    elif mismatch == "observation_date":
+        projection["observation_date"] = SOURCE_DATE
+    elif mismatch == "source_close":
+        projection["members"][symbol]["rows"][-1]["close"] += 0.001
+    payload = json.dumps(projection).encode()
+    path = tmp_path / "assets" / "test.json"
+    path.parent.mkdir()
+    path.write_bytes(payload)
+    digest = "0" * 64 if mismatch == "asset_sha" else sha256(payload).hexdigest()
+    entries = {"close_prices": {"path": "assets/test.json", "sha256": digest}}
+    if mismatch == "asset_sha":
+        with pytest.raises(ValueError, match="WORKBENCH_RELEASE_PROJECTION_SHA_MISMATCH"):
+            WorkbenchReleaseProjections(tmp_path, entries)
+        return
+
+    root = Path(inputs["publication_root"])
+    index = PublicationIndex(root, root.parent / "logs")
+    binding = bind_workbench(index.native, SOURCE_DATE, REVISION)
+    reader = WorkbenchReleaseProjections(tmp_path, entries)
+    chart = native_daily_chart(root, binding.record, symbol, 120, binding, reader)
+    assert chart["status"] == "CANNOT_CONFIRM" and chart["rows"] == []
+    assert chart["cannot_confirm"] == ["WORKBENCH_CURRENT_AUTHORITY_PREFIX_UNBOUND"]
+
+
 def test_legacy_workbench_perfect_pattern_control_reads_exact_manifest_and_original(exact_client):
     base = "/api/v4/research/workbench"
     response = exact_client.get(f"{base}/perfect-pattern", params={"close_date": "2026-12-07"})
