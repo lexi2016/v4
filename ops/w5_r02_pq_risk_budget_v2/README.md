@@ -11,10 +11,10 @@ Use the project's `PANEL_PYTHON` with `-B`. In the run directory, place `SOURCE_
 "$PANEL_PYTHON" -B ops/w5_r02_pq_risk_budget_v2/run.py is --root "$W5_R02_OUTPUT"
 ```
 
-The IS entry point uses macOS Seatbelt, executes the regression tests and signed 10-session smoke, and locks the seven-account result. A separate reviewer assesses the completed lock. Record the independent review with its identity, disposition and exact lock hash under `control/PRE_DIAGNOSTIC_REVIEW.json`. When the review passes, the launcher exclusively claims the single historical diagnostic attempt.
+The IS entry point uses macOS Seatbelt, executes the regression tests and signed 10-session smoke, and locks the seven-account result. A separate reviewer assesses the completed lock. Record the independent review with its identity, disposition and exact lock hash under `control/PRE_DIAGNOSTIC_REVIEW.json`. When the review passes, the custody entry point validates the full signed R09 manifest fingerprint against its original claim and completion receipt. It then delegates the exclusive single historical diagnostic attempt to the frozen launcher.
 
 ```sh
-"$PANEL_PYTHON" -B ops/w5_r02_pq_risk_budget_v2/run.py launch-diagnostic --root "$W5_R02_OUTPUT"
+"$PANEL_PYTHON" -B ops/w5_r02_pq_risk_budget_v2/diagnostic_custody.py --root "$W5_R02_OUTPUT"
 "$PANEL_PYTHON" -B ops/w5_r02_pq_risk_budget_v2/delivery.py --root "$W5_R02_OUTPUT"
 ```
 

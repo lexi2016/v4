@@ -8,6 +8,7 @@ from shutil import copyfile
 from zipfile import ZIP_DEFLATED, ZipFile
 import subprocess
 
+from diagnostic_custody import CORRECTION
 from run import LOCK, SAFETY, TESTS, WITNESS, code, digest, json_read, now, pin, validate_review, write
 
 ZIP = 'V4_W5_R02_PQ_RISK_BUDGET_V2_20261208.zip'
@@ -122,7 +123,7 @@ IS 为签名 R09 冻结 Purged Embargo 五折合并 OOF，共 {lock['IS']['sessi
 - V2-LIQ 使用 D 日 AMT20_PCT ≤ 20% 的成交额代理桶。微盘单槽上限约束同日新增同一 H10 槽的微盘成交总和，以 D 收盘 NAV 作为基数。总仓压缩以开盘标记 NAV 记账，延迟退出保留残余。收缩输入缺失单列。容量诊断按 D 日 NAV 分数投影到 1,000 万元，按过去 20 个有效成交额的中位数乘 0.1% 判定。签名样本成交额原生人民币单元检测 {unit['amount_rmb_canary']['rows']} 行，金额除股数落在原始价带的比例 {unit['amount_rmb_canary']['raw_daily_vwap_within_bar_fraction']:.2%}。容量仅诊断。
 - 容量行以 总行/可观察/代理买入超额 记。IS {summaries['IS_CV_OOF']}，揭示期 {summaries['REVEALED_DIAGNOSTIC']}。揭示期只运行锁定账户与两个对照。如果锁定的是 VOL 或 TREND，容量文件只含 IS 两个 LIQ 格点。
 - 物理隔离使用签名 2021-12-31 截断的行情、共同池、日历，以及按范围签名的对照意向；移除不用的静态行业。Seatbelt 白名单拦截 {len(witness['probes'])} 个已知越界文件的打开，2022+ 行数据/页脚/总读入均为 0 B。单测 {unit['tests']} 项通过，签名样本冒烟 {unit['signed_smoke']['sessions']} 日通过，拟合尝试 0。
-- 独审 {review['reviewer']} 结论 {review['status']}，绑定锁文件 SHA-256 `{review['lock_sha256']}`。IS 冻结排序 SHA-256 `{lock['IS']['rank_sha256']}`；揭示期冻结排序 SHA-256 `{diagnostic['rank_sha256']}`。研究源码提交 `{revision}`。W5-R01 冻结影子合同、R06–R09 原件未改写。
+- 诊断预检发现指纹抄录少三位，在写入单通标记前拒绝。以 R09 原始运行声明及成功回执绑定完整指纹，纠正回执随包保存。独审 {review['reviewer']} 结论 {review['status']}，绑定锁文件 SHA-256 `{review['lock_sha256']}`。IS 冻结排序 SHA-256 `{lock['IS']['rank_sha256']}`；揭示期冻结排序 SHA-256 `{diagnostic['rank_sha256']}`。研究源码提交 `{revision}`。W5-R01 冻结影子合同、R06–R09 原件未改写。
 - 事前约定沿用 D 收盘到 D+1 开盘的严格代理。收益归因受开盘代理、静态名称/ST、退出受阻与已揭示样本共同约束。
 
 ## RSI
@@ -182,11 +183,15 @@ def main(root):
     unit = pin(source_is / TESTS, lock['test_receipt_sha256'])
     review_path = root / 'control/PRE_DIAGNOSTIC_REVIEW.json'
     review = validate_review(review_path, lock_hash)
+    correction = json_read(root / 'control' / CORRECTION)
     diagnostic = json_read(source_diag / 'PASS_RECEIPT.json')
     claim = json_read(source_diag / 'ATTEMPT_USED.json')
     if (lock['spec']['source_sha256'] != code() or lock['score_sha256'] != digest(source_is / 'score.csv')
             or lock['capacity_sha256'] != digest(source_is / 'capacity.csv')
             or any(digest(source_diag / name) != sha for name, sha in diagnostic['output_sha256'].items())
+            or correction['lock_sha256'] != lock_hash
+            or correction['manifest_sha256'] != claim['signed_manifest_sha256']
+            or correction['correction_source_sha256'] != digest(Path(__file__).with_name('diagnostic_custody.py'))
             or claim['lock_sha256'] != lock_hash or claim['review_sha256'] != digest(review_path)
             or diagnostic['lock_sha256'] != lock_hash or diagnostic['completed_passes'] != 1
             or any(record.get('fit_attempts') != 0 for record in (lock, unit, diagnostic))):
@@ -208,7 +213,8 @@ def main(root):
             raise ValueError(f'COPY_PARITY_FAILED {after.name}')
     annual = rows(release / ANNUAL)[1]
     table_checks = validate_tables(rows(release / DAILY)[1], annual, diag_cards, diagnostic['sessions'])
-    unit.update(delivery_table_checks=table_checks, pre_diagnostic_review=review, pre_diagnostic_review_sha256=digest(review_path),
+    unit.update(delivery_table_checks=table_checks, diagnostic_manifest_pin_correction=correction,
+                pre_diagnostic_review=review, pre_diagnostic_review_sha256=digest(review_path),
                 diagnostic_attempt=claim, diagnostic_pass=diagnostic,
                 probe_input_lock_sha256=lock_hash,
                 engineering_standard={
