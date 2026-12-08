@@ -291,7 +291,8 @@ def _publication_file_time(path: Path) -> datetime:
     return datetime.fromtimestamp(max(info.st_mtime, getattr(info, "st_birthtime", info.st_ctime)), ZONE)
 
 
-def _stock_master_at(publications: NativePublications, day: str, asof: datetime) -> tuple[dict, dict]:
+def _stock_master_at(publications: NativePublications, day: str, asof: datetime, *,
+                     exact_observation_day: bool = False) -> tuple[dict, dict]:
     """Read names from the committed V4 A-share product available by this window."""
     manifests = publications.manifests
     head = manifests.active()
@@ -314,7 +315,7 @@ def _stock_master_at(publications: NativePublications, day: str, asof: datetime)
         master_sha = refs.get("security_master", {}).get("sha256")
         names = payload.get("security_names")
         if (payload.get("schema") != "v4.native_workbench_day.v1"
-                or (source_date != day and payload.get("observation_date") != day)
+                or ((exact_observation_day or source_date != day) and payload.get("observation_date") != day)
                 or not isinstance(master_sha, str) or not SHA256.fullmatch(master_sha)
                 or not isinstance(names, dict) or not names
                 or any(not A_SYMBOL.fullmatch(code) or not isinstance(name, str) or not name.strip()

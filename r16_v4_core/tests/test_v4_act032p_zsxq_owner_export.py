@@ -220,3 +220,15 @@ def test_schedule_uses_next_unexpired_same_date_role():
     assert export.scheduled_owner_slot(DAY, AT + timedelta(minutes=8)) is None
     assert export.scheduled_owner_slot(DAY, NOW + timedelta(days=1)) is None
     assert export.scheduled_owner_slot(DAY, AT.replace(hour=23) + timedelta(minutes=5)) is None
+
+
+def test_stage_master_rejects_same_source_day_with_other_observation_day(tmp_path, monkeypatch):
+    publications = NativePublications(tmp_path / "data", tmp_path / "logs")
+    payload = {"schema": "v4.native_workbench_day.v1", "observation_date": "2026-12-03",
+               "security_names": {"600519.SH": "贵州茅台"},
+               "source_refs": {"security_master": {"sha256": "a" * 64}}, **SAFE}
+    publications.publish(DAY, "workbench", "daily", payload, input_sha256="b" * 64,
+                         observed_at=f"{DAY}T14:59:00+08:00", mode="RECOVERY", run_id="wrong-observation")
+    monkeypatch.setattr(export, "_publication_file_time", lambda _path: NOW - timedelta(minutes=1))
+    assert export._stock_master_at(publications, DAY, NOW)[0] == {"600519.SH": "贵州茅台"}
+    assert export._stock_master_at(publications, DAY, NOW, exact_observation_day=True) == ({}, {})

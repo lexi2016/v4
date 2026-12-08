@@ -11,6 +11,7 @@ import sys
 from threading import Event
 
 from fastapi.testclient import TestClient
+import pytest
 
 from v4_core.api.app import create_app
 
@@ -334,10 +335,11 @@ def test_evening_explicit_lanes_can_gain_only_pinned_calendar_without_index_writ
     assert index.read_bytes() == untouched and DatedInputs.load(root, DAY).sha256 == explicit.sha256
 
 
-def test_hk_auction_projects_only_bound_selection_names(tmp_path):
+@pytest.mark.parametrize("stage", ["STAGE_0925", "STAGE_0930_0935", "STAGE_0940_0945"])
+def test_hk_stage_projects_only_bound_selection_names(tmp_path, stage):
     from v4_core.runner.main_windows import _canonical_sha, _read_selection
 
-    day, stage, run_id = "2026-12-08", "STAGE_0925", "selection-names"
+    day, run_id = "2026-12-08", "selection-names"
     role = f"HK_CONNECT_SELECTION_{stage}"
     selection_root = tmp_path / "selection"
     prefix = selection_root / "selection_runs" / "20261208" / role / run_id

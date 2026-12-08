@@ -480,3 +480,44 @@ def test_native_task_date_scope_separates_today_recent_raw_empty_and_failed_sour
         assert bad_seal["native_plan"]["recorded_attempt_count"] is None
         assert bad_seal["native_plan"]["owner_release_sha256"] is None
         assert bad_seal["latest_completed_native_plan_status"] == "CANNOT_CONFIRM"
+
+
+def test_live_a_names_use_observation_day_master_only_for_missing_display_fields(app_and_owner, monkeypatch):
+    from v4_core.runner import zsxq_owner_export
+
+    client, state = app_and_owner
+    stage = "STAGE_0930_0935"
+    state.active_stages.add(stage)
+    source = {part: _identity(digest) for part, digest in zip(("artifact", "manifest", "receipt"), "789")}
+    material = {
+        "status": "PARTIAL",
+        "owner_rows": [
+            {"symbol": "002843.SZ", "rank": 1, "stage_score": 94.2, "owner_selection_status": "WATCH_ONLY"},
+            {"symbol": "600156.SH", "name": "原件名称", "rank": 2, "stage_score": 85.0,
+             "owner_selection_status": "WATCH_ONLY"},
+            {"symbol": "600479.SH", "rank": 3, "stage_score": 81.0, "owner_selection_status": "WATCH_ONLY"},
+        ],
+        "owner_selection": {**source, "manifest_canonical_sha256": "8" * 64,
+                            "receipt_canonical_sha256": "9" * 64, "cannot_confirm": []},
+        "source": {**source, "row_count": 20, "cutoff_at": f"{DAY}T09:35:00+08:00"},
+        "cannot_confirm": [],
+    }
+    monkeypatch.setattr(owner, "_materialize_market", lambda *args: material)
+    proofs = []
+
+    def master(_publications, day, asof, *, exact_observation_day):
+        proofs.append((day, asof.isoformat(), exact_observation_day))
+        return {"002843.SZ": "泰嘉股份", "600156.SH": "不得覆盖原件名称"}, {"available_at": f"{DAY}T08:50:02+08:00"}
+
+    monkeypatch.setattr(zsxq_owner_export, "_stock_master_at", master)
+    response = client.get(f"/api/v4/workbench/stage?date=20261207&stage={stage}&market=A").json()
+    hour, minute = owner._STAGE_STARTS[stage]
+    assert proofs == [(DAY, f"{DAY}T{hour:02d}:{minute:02d}:00+08:00", True)]
+    rows = response["rows"]
+    assert [(row["name"], row["rank"], row["stage_score"], row["trade_status"]) for row in rows] == [
+        ("泰嘉股份", 1, 94.2, "WATCH_ONLY"), ("原件名称", 2, 85.0, "WATCH_ONLY"), (None, 3, 81.0, "WATCH_ONLY"),
+    ]
+    assert rows[0]["display_name"] == rows[0]["stock_name"] == "泰嘉股份"
+    assert rows[0]["news_missing_reason"] == "STAGE_NEWS_SOURCE_OR_NAME_UNVERIFIED"
+    assert response["markets"]["A"]["rows"] == response["items"] == response["unified_rows"] == rows
+    assert response["owner_live_sources"]["markets"]["A"]["security_name"]["available_at"] == f"{DAY}T08:50:02+08:00"

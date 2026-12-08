@@ -133,8 +133,8 @@ def _read_selection(root: Path, day: str, stage: str, market: str, binding: dict
     # point-in-time DTO. Do not reconstruct quotes or truncate those facts.
     envelope_rows = envelope.get("rows")
     rich_rows = envelope_rows if stage == SLICE_STAGE else None
-    hk_auction_names = (market == "HK" and stage == "STAGE_0925"
-                        and isinstance(envelope_rows, list) and len(envelope_rows) == len(csv_rows))
+    hk_names = (market == "HK" and stage != SLICE_STAGE
+                and isinstance(envelope_rows, list) and len(envelope_rows) == len(csv_rows))
     if rich_rows is not None:
         require(isinstance(rich_rows, list) and len(rich_rows) == len(csv_rows),
                 "STAGE_SELECTION_ENVELOPE_ROWS_INVALID")
@@ -155,8 +155,8 @@ def _read_selection(root: Path, day: str, stage: str, market: str, binding: dict
                     and rich.get("stage_id", stage) == stage
                     and rich.get("formal_eligible") is not True, "STAGE_SELECTION_ENVELOPE_ROW_MISMATCH")
             facts = {key: rich[key] for key in _SELECTION_FIELDS if key in rich}
-        elif hk_auction_names:
-            # The auction CSV omits names. Only add name fields from its
+        elif hk_names:
+            # The selection CSV omits names. Only add name fields from its
             # verified selection envelope when the exact roster row agrees.
             rich = envelope_rows[position - 1]
             if (isinstance(rich, dict) and rich.get("code") == row.get("code")

@@ -172,6 +172,21 @@ class LiveOwnerView:
             gaps=tuple(gap for gap in publication.gaps if gap != "STAGE_PUBLICATION_UNAVAILABLE"),
         )
         result = VerticalReads(view, stage).stage(market, limit)
+        if stage != "STAGE_0925" and index.get(f"A/{stage}", {}).get("execution_mode") == "OWNER_NATURAL_READ_ONLY":
+            missing_names = [row for row in result["rows"] if row["market"] == "A" and not row.get("name")]
+            if missing_names:
+                from v4_core.runner.zsxq_owner_export import _stock_master_at
+
+                names, name_binding = owner_read(_stock_master_at, reads.index.native, self.day, start,
+                                                 exact_observation_day=True) or ({}, {})
+                # Supplement the rendered DTO after stage ranking and research projection.
+                named = 0
+                for row in missing_names:
+                    if name := names.get(row["symbol"]):
+                        row.update(name=name, stock_name=name, display_name=name)
+                        named += 1
+                if named:
+                    bindings["A"]["security_name"] = {**name_binding, "display_names_added": named}
         for key, reason in gaps.items():
             result["markets"][key]["cannot_confirm"] = [reason]
         sources = {
