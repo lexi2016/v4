@@ -233,10 +233,11 @@ def publish_selector_contract(pointer: Path, authority_manifest: Path, *, author
 def validate_selector_contract(pointer: Path, authority_manifest: Path, *, authority_sha256: str,
                                source_date: str, target_trade_date: str, cutoff: str, generation_id: str,
                                logical_reader: ModuleType | None = None) -> dict[str, Any]:
-    """Read the same published contract and reject a stale or incomplete binding."""
-    io = SafeRoot(pointer.parent)
+    """Read one committed JSON snapshot and validate its exact owner binding."""
+    contract_path = pointer.with_suffix(".json")
+    io = SafeRoot(contract_path.parent)
     try:
-        raw = io.read_bytes(pointer.with_suffix(".json").name, max_bytes=_LIMIT)
+        raw = io.read_bytes(contract_path.name, max_bytes=_LIMIT)
         contract = json.loads(raw)
     except (OSError, OwnedIOError, ValueError) as exc:
         raise SelectorContractError("SELECTOR_CONTRACT_UNAVAILABLE") from exc
@@ -247,11 +248,8 @@ def validate_selector_contract(pointer: Path, authority_manifest: Path, *, autho
         raise SelectorContractError("SELECTOR_CONTRACT_NOT_READY")
     _bound_metadata(contract, source_date=source_date, target_trade_date=target_trade_date, cutoff=cutoff,
                     generation_id=generation_id)
-    before = _pointer_raw(io, pointer.name, _target(contract))
     read_selector_exact(contract, ("trade_date",), authority_manifest, authority_sha256=authority_sha256,
                         logical_reader=logical_reader)
-    if _pointer_raw(io, pointer.name, _target(contract)) != before:
-        raise SelectorContractError("SELECTOR_POINTER_CHANGED")
     return contract
 
 

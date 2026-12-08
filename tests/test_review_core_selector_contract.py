@@ -96,16 +96,41 @@ def test_invalid_metadata_cannot_replace_previous_contract(selector, delta, reas
     assert path.read_bytes() == previous
 
 
-def test_reader_fail_closed_on_missing_content_and_pointer_change(selector):
+def test_reader_fail_closed_on_missing_authoritative_contract(selector):
     pointer, proof, expected = selector
     approved = authority(pointer.parent / "meta.json", proof)
     with pytest.raises(SelectorContractError, match="SELECTOR_CONTRACT_UNAVAILABLE"):
         validate_selector_contract(pointer, **approved, **expected)
+
+
+def test_reader_switches_only_at_authoritative_json_commit(selector):
+    pointer, proof, expected = selector
+    approved = authority(pointer.parent / "meta.json", proof)
     path = publish_selector_contract(pointer, **approved, **expected)
-    pointer.write_text(f"{pointer.parent / 'another.parquet'}\n")
+    before = json.loads(path.read_bytes())
+
+    next_artifact = pointer.parent / "next.parquet"
+    pq.write_table(pa.table({"trade_date": [20261209], "ts_code": ["000002.SZ"]}), next_artifact)
+    next_expected = {"source_date": "20261209", "target_trade_date": "20261210",
+                     "cutoff": "2026-12-09T15:00:00+08:00", "generation_id": "2" * 64}
+    next_proof = {**proof, **next_expected, "selector_path": str(next_artifact),
+                  "selector_sha256": sha256(next_artifact.read_bytes()).hexdigest()}
+    next_approved = authority(pointer.parent / "new-meta.json", next_proof)
+    pointer.write_text(f"{next_artifact}\n")
+
+    assert validate_selector_contract(pointer, **approved, **expected) == before
+    with pytest.raises(SelectorContractError, match="SELECTOR_SOURCE_DATE_MISMATCH"):
+        validate_selector_contract(path, **next_approved, **next_expected)
     with pytest.raises(SelectorContractError, match="SELECTOR_POINTER_PATH_MISMATCH"):
+        publish_selector_contract(pointer, **approved, **expected)
+    assert json.loads(path.read_bytes()) == before
+
+    assert publish_selector_contract(pointer, **next_approved, **next_expected) == path
+    pointer.unlink()
+    latest = validate_selector_contract(path, **next_approved, **next_expected)
+    assert latest["generation_id"] == "2" * 64 and latest["selector_path"] == str(next_artifact)
+    with pytest.raises(SelectorContractError, match="SELECTOR_SOURCE_DATE_MISMATCH"):
         validate_selector_contract(pointer, **approved, **expected)
-    assert path.is_file()
 
 
 def test_reader_rejects_owner_bytes_changed_or_missing(selector):
