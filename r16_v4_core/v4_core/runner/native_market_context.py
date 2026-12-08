@@ -39,7 +39,8 @@ def _read_source(root, day, ref):
     return _object(source), artifact
 
 
-def _us_benchmarks(root, day, source, now, input_artifact, *, sealed_calendar: SessionCalendar | None = None):
+def _us_benchmarks(root, day, source, now, input_artifact, *, sealed_calendar: SessionCalendar | None = None,
+                   historical_replay: bool = False, owner_calendar: SessionCalendar | None = None):
     calendar = source["calendar"]
     raw_calendar, calendar_ref = _read_source_bytes(root, day, calendar)
     closed = datetime.fromisoformat(calendar["session_close_at"])
@@ -71,11 +72,25 @@ def _us_benchmarks(root, day, source, now, input_artifact, *, sealed_calendar: S
         captured = aware_timestamp(ref["recorded_at"])
         marker = "window.__INITIAL_STATE__="
         html = raw.decode("utf-8")
-        if (ref.get("source_url") != source_url or "已收盘" not in html or marker not in html
+        close_label = "已收盘" in html
+        if (ref.get("source_url") != source_url or marker not in html
                 or not earliest_capture <= captured <= now or captured.date().isoformat() != day):
             raise ValueError("MARKET_CONTEXT_US_FUTU_SOURCE_INVALID")
+        if not close_label:
+            if not historical_replay or sealed_calendar is None or html.count(marker) != 1:
+                raise ValueError("MARKET_CONTEXT_US_FUTU_SOURCE_INVALID")
+            if owner_calendar is None:
+                owner_calendar = SessionCalendar.from_runtime()
+            owner_calendar.require_native()
+            if owner_calendar.sha256 != calendar_ref["sha256"] or owner_calendar.raw != raw_calendar:
+                raise ValueError("MARKET_CONTEXT_US_OWNER_CALENDAR_UNBOUND")
+            next_open = owner_calendar.next_session("US", session.date).open_at
+            if next_open is None or captured >= next_open:
+                raise ValueError("MARKET_CONTEXT_US_FUTU_SOURCE_INVALID")
         state, _ = json.JSONDecoder().raw_decode(html.split(marker, 1)[1].lstrip())
         stock = state["stock_info"]
+        if not close_label and stock.get("market_status_text") != "未开盘":
+            raise ValueError("MARKET_CONTEXT_US_FUTU_SOURCE_INVALID")
         matches = [row for row in state["index_quote"]["indexQuotes"] if row.get("stockCode") == symbol]
         if (stock.get("marketLabel") != "US" or stock.get("stockCode") != symbol or len(matches) != 1
                 or matches[0].get("marketLabel") != "US" or type(matches[0].get("time")) is not int):
@@ -240,6 +255,7 @@ def build_market_context_payload(cfg, day, source, input_sha, now, *, calendar: 
     quotes = {code: _asia_quote(root, day, code, ref, now) for code, ref in asia.items()}
     us = None
     date_context = None
+    owner_calendar = calendar
     ref = source.get("us")
     if not legacy:
         if not isinstance(ref, dict):
@@ -263,7 +279,8 @@ def build_market_context_payload(cfg, day, source, input_sha, now, *, calendar: 
     if ref:
         us = _us_benchmarks(root, day, ref, now, {"path": f"/native_inputs/{day}/staged/{input_sha}.json",
                                                 "sha256": input_sha},
-                            sealed_calendar=None if legacy else calendar)
+                            sealed_calendar=None if legacy else calendar, historical_replay=historical_replay,
+                            owner_calendar=owner_calendar)
     issuers = None
     if ref := source.get("us_issuer_observations"):
         if not legacy or "path" in ref:

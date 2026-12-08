@@ -103,10 +103,12 @@ def test_missing_market_calendar_does_not_close_other_market_session(pinned_cale
     assert gaps == ("MARKET_CALENDAR_COVERAGE_UNAVAILABLE:HK_CONNECT",)
 
 
-@pytest.mark.parametrize("historical_replay", [False, True], ids=["native-v2", "archived-v1"])
+@pytest.mark.parametrize(("historical_replay", "preopen"),
+                         [(False, False), (True, False), (True, True)],
+                         ids=["native-v2", "archived-v1", "sealed-preopen-backfill"])
 def test_context_carries_early_us_close_separately_from_a_and_capture_date(tmp_path, monkeypatch, native_calendar,
-                                                                        pinned_calendar, historical_replay):
-    calendar = pinned_calendar if historical_replay else native_calendar
+                                                                        pinned_calendar, historical_replay, preopen):
+    calendar = pinned_calendar if historical_replay and not preopen else native_calendar
     day = "2026-11-30"
     capture = datetime.fromisoformat(f"{day}T08:30:08+08:00")
     us = calendar.session("US", "2026-11-27")
@@ -133,11 +135,12 @@ def test_context_carries_early_us_close_separately_from_a_and_capture_date(tmp_p
         symbol = parsed.path.rsplit("/", 1)[-1]
         if parsed.hostname == "www.futunn.com":
             symbol = symbol.removesuffix("-US")
-            stock = {"marketLabel": "US", "stockCode": symbol}
+            stock = {"marketLabel": "US", "stockCode": symbol,
+                     "market_status_text": "未开盘" if preopen else "已收盘"}
             quote = {**stock, "time": int(us.close_at.timestamp() * 1_000),
                      "priceNominal": "110", "priceLastClose": "100", "changeRatio": "10.00%"}
             state = {"stock_info": stock, "index_quote": {"indexQuotes": [quote]}}
-            return ("已收盘 window.__INITIAL_STATE__=" + json.dumps(state)).encode()
+            return ("window.__INITIAL_STATE__=" + json.dumps(state, ensure_ascii=False)).encode()
         if parsed.hostname == "data.alibabagroup.com":
             return b"%PDF fixture"
         if symbol == "BABA":
@@ -162,6 +165,18 @@ def test_context_carries_early_us_close_separately_from_a_and_capture_date(tmp_p
     assert source["date_context"]["US"]["execution_date"] == day
     assert source["date_context"]["US"]["source_session"] == "2026-11-27"
     assert source["date_context"]["A"]["source_close_at"] == "2026-11-27T15:00:00+08:00"
+    if preopen:
+        other_raw = calendar.raw + b"\n"
+        other_owner = SessionCalendar.from_bytes(other_raw, sha256(other_raw).hexdigest(), require_v2=True)
+        with monkeypatch.context() as owner_pin:
+            owner_pin.setattr(SessionCalendar, "from_runtime", lambda: other_owner)
+            with pytest.raises(ValueError, match="MARKET_CONTEXT_US_OWNER_CALENDAR_UNBOUND"):
+                native_market_context.build_market_context_payload(
+                    SimpleNamespace(data_dir=tmp_path / "data", logs_dir=tmp_path / "logs"),
+                    day, source, sha256(raw).hexdigest(), capture, historical_replay=True,
+                )
+        assert reads.pop() == "2026-11-27"
+        monkeypatch.setattr(SessionCalendar, "from_runtime", lambda: calendar)
     payload, _, observed_at = native_market_context.build_market_context_payload(
         SimpleNamespace(data_dir=tmp_path / "data", logs_dir=tmp_path / "logs"),
         day, source, sha256(raw).hexdigest(), capture.astimezone(ZoneInfo("UTC")),
@@ -174,7 +189,48 @@ def test_context_carries_early_us_close_separately_from_a_and_capture_date(tmp_p
     assert payload["us_benchmarks"]["rows"][0]["source_asof"] != observed_at
     assert observed_at == capture.astimezone(BEIJING).isoformat()
 
-    if historical_replay:
+    if preopen:
+        root = tmp_path / "data" / "native_inputs" / day / "staged"
+        ref = source["us"]
+        digest = sha256(raw).hexdigest()
+        input_ref = {"sha256": digest}
+        with pytest.raises(ValueError, match="MARKET_CONTEXT_US_FUTU_SOURCE_INVALID"):
+            native_market_context._us_benchmarks(root, day, ref, capture, input_ref, sealed_calendar=calendar)
+        with pytest.raises(ValueError, match="MARKET_CONTEXT_US_FUTU_SOURCE_INVALID"):
+            native_market_context.build_market_context_payload(
+                SimpleNamespace(data_dir=tmp_path / "data", logs_dir=tmp_path / "logs"),
+                day, source, digest, capture, calendar=calendar,
+            )
+        opened = calendar.next_session("US", us.date).open_at.astimezone(BEIJING)
+        stale = deepcopy(ref)
+        stale["benchmarks"][".DJI"]["recorded_at"] = opened.isoformat()
+        with pytest.raises(ValueError, match="MARKET_CONTEXT_US_FUTU_SOURCE_INVALID"):
+            native_market_context._us_benchmarks(
+                root, day, stale, opened, input_ref, sealed_calendar=calendar, historical_replay=True,
+            )
+        for field, replacement, reason in (
+            ("market_status_text", "休市", "MARKET_CONTEXT_US_FUTU_SOURCE_INVALID"),
+            ("time", 0, "MARKET_CONTEXT_US_FUTU_CLOSE_MISMATCH"),
+            ("changeRatio", "0.00%", "MARKET_CONTEXT_US_FUTU_CLOSE_MISMATCH"),
+            ("marketLabel", "HK", "MARKET_CONTEXT_US_FUTU_IDENTITY_MISMATCH"),
+        ):
+            invalid = deepcopy(ref)
+            benchmark = invalid["benchmarks"][".DJI"]
+            member = root / benchmark["path"]
+            prefix, original = member.read_text().split("=", 1)
+            state = json.loads(original)
+            target = state["stock_info"] if field == "market_status_text" else state["index_quote"]["indexQuotes"][0]
+            target[field] = replacement
+            bad_raw = (prefix + "=" + json.dumps(state, ensure_ascii=False)).encode()
+            bad_sha = sha256(bad_raw).hexdigest()
+            name = f"{bad_sha}.json"
+            (root / name).write_bytes(bad_raw)
+            benchmark.update(path=name, sha256=bad_sha)
+            with pytest.raises(ValueError, match=reason):
+                native_market_context._us_benchmarks(
+                    root, day, invalid, capture, input_ref, sealed_calendar=calendar, historical_replay=True,
+                )
+    elif historical_replay:
         with pytest.raises(CalendarCoverageError, match="NATIVE_V2_REQUIRED"):
             native_market_context.build_market_context_payload(
                 SimpleNamespace(data_dir=tmp_path / "data", logs_dir=tmp_path / "logs"),
