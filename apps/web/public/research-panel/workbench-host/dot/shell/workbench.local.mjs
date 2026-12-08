@@ -1,8 +1,8 @@
 import {sortHistoryRates,rateLabel,historyRate} from '../../rate-sort.mjs';
 import {loadPerfectPattern} from './perfect-pattern-left.mjs';
-import {requestedEntry,resolveCatalogRequest,entryUrl,preferredCatalogEntry,shanghaiToday,requestedSelectionFromSearch,resolveRequestedSelection} from '../../entry-date.mjs?v=20261207-r02-stock-fix';
+import {requestedEntry,resolveCatalogRequest,entryUrl,preferredCatalogEntry,shanghaiToday,requestedSelectionFromSearch,resolveRequestedSelection} from '../../entry-date.mjs?v=20261208-original-display';
 import {matchesClassification} from '../../classification-local.mjs';
-import {PARTIAL_POSITIVE_QFQ,renderDailyChart,validateDailyChart} from './formula-daily-chart.mjs?v=20261207-r02-stock-fix';
+import {PARTIAL_POSITIVE_QFQ,renderDailyChart,validateDailyChart} from './formula-daily-chart.mjs?v=20261208-original-display';
 import {createFormulaF10Cards,isFormulaF10Completion} from './formula-f10.mjs';
 const candidateSourceNote=s=>`行情日 ${s?.observation_date??'未知'} · 候选来源日 ${day?.source_date??'未绑定'}`;
 function observationCoverageLabel(coverage){

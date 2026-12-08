@@ -5,7 +5,7 @@ import {PARTIAL_POSITIVE_QFQ,renderDailyChart,validateDailyChart} from '../publi
 
 afterEach(() => vi.unstubAllGlobals());
 
-test('retains D35C anchors and per-date readings across label modes and candle windows', () => {
+test.each([false, true])('retains D35C anchors and viewport readings with complete projection %s', (useProjection) => {
   const strokes = [];
   const labels = [];
   let rectangles = 0, dots = 0, triangles = 0, disconnected = false;
@@ -40,7 +40,8 @@ test('retains D35C anchors and per-date readings across label modes and candle w
   for (const [key, value] of Object.entries(globals)) vi.stubGlobal(key, value);
 
   const rows = Array.from({length:120}, (_, i) => ({
-    trade_date: new Date(Date.UTC(2026, 0, i+1)).toISOString().slice(0, 10).replaceAll('-', ''),
+    trade_date: new Date(useProjection ? Date.UTC(2026, 11, 7-119+i) : Date.UTC(2026, 0, i+1))
+      .toISOString().slice(0, 10).replaceAll('-', ''),
     open:10, high:12, low:9, close:11, volume:1000,
   }));
   const points = price => rows.map(({trade_date}) => ({trade_date, y:price}));
@@ -63,10 +64,33 @@ test('retains D35C anchors and per-date readings across label modes and candle w
       lines:{白线:points('11.2'), 黄线:points('10.1')},
     },
   };
+  if (useProjection) {
+    chart.source_date = chart.original_marks.source_date = '2026-12-07';
+    chart.input_sha256 = chart.original_marks.input_sha256 =
+      '4e2009341fee913bf9c2e946a18a800729fd34a89edc630c9d3fa07a3869b590';
+    chart.selector = chart.original_marks.selector = {
+      sha256:'b8f78a4d0d57803801d6098e3c4bd5255a4e07b74dd85d3e549970f706e38900',
+    };
+    chart.original_marks.source_sha256 = 'b'.repeat(64);
+    const k = points('58');
+    k.at(-1).y = '61';
+    chart.original_display = {
+      schema:'v4.workbench_bound_original_display.v1',
+      sha256:'c17a3e4301ffd2acab3d66f66627d783abcc272342233eb96c279bf2eed9c0c2',
+      authority_panel:{
+        sha256:'e1983b31819fdc633d79543491868f31d3854726bb64c202a62ca883e7262e06',
+        generation:'7a20cf5e2065fdb16c44275017a1d3b7a07850a52fe7d25b6d6d79a36a8b9c79',
+        input_sha256:'20c6196298b7c51455f2947b8950e8821136a3217da6dab579c0c2396357740e',
+      },
+      prefix_file_sha256:'a'.repeat(64),
+      source_sha256:'b'.repeat(64),
+      indicators:{BBI:points('10.65'), K:k, D:points('52'), J:points('68')},
+    };
+  }
   const host = element('section');
   const viewports = [];
   const clear = renderDailyChart(host, chart, count => viewports.push(count));
-  const [toolbar, markSummary, canvas, status, , marksReadout] = host.children;
+  const [toolbar, markSummary, canvas, status, , marksReadout, kdjReadout, kdjCanvas] = host.children;
   const [short, long, dateSelect, mode] = toolbar.children;
 
   const assertViewport = (count, markerCount) => {
@@ -79,6 +103,13 @@ test('retains D35C anchors and per-date readings across label modes and candle w
     assert.equal(rectangles, 2*count);
     assert.ok(strokes.includes('#FFFFFF'));
     assert.ok(strokes.includes('#FBCD2D'));
+    if (useProjection) {
+      assert.equal(kdjCanvas.attributes['aria-label'], '603345.SH 原公式 KDJ，数据截至 2026-12-07');
+      assert.ok(strokes.includes('#71B8FF'));
+      assert.ok(strokes.includes('#E3A2FF'));
+      assert.match(marksReadout.textContent, /BBI 10\.65/);
+      assert.match(kdjReadout.textContent, /K 61\.00 \/ D 52\.00 \/ J 68\.00/);
+    } else assert.equal(kdjCanvas, undefined);
     assert.equal(dots+triangles, markerCount, 'every original mark in the window is drawn');
     assert.equal(host.dataset.visibleOriginalMarkCount, String(markerCount));
     assert.match(markSummary.textContent, new RegExp(`^原主图标记 ${markerCount} 个`));
@@ -111,6 +142,7 @@ test('retains D35C anchors and per-date readings across label modes and candle w
   dateSelect.value = rows[42].trade_date;
   dateSelect.onchange();
   assert.match(marksReadout.textContent, /卖点 @11\.95/);
+  if (useProjection) assert.match(kdjReadout.textContent, /K 58\.00 \/ D 52\.00 \/ J 68\.00/);
   clear();
   assert.ok(disconnected);
   assert.deepEqual(host.dataset, {});
@@ -200,6 +232,8 @@ test.each([
   };
   const exact = {...chart,original_marks:marks};
   assert.equal(validateDailyChart(exact, day, chart.symbol), exact);
+  assert.throws(() => validateDailyChart({...exact, original_display:{sha256:'0'.repeat(64),indicators:{}}},
+                                        day, chart.symbol));
   for (const key of ['source_sha256','engine_sha256','formula_sha256']) {
     assert.throws(() => validateDailyChart({...chart,original_marks:{...marks,[key]:digest}}, day, chart.symbol));
   }

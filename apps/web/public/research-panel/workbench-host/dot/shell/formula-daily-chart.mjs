@@ -5,6 +5,14 @@ const originalFormula = 'd35c9a30d7133420272ee5a2014f67ce64c0c7cd5a5ef9c16b846c0
 const originalEngine = 'ae4243ec9582055fb6f2ee796978ad20e17f9dee7a56388063cbdbcb56ef0d1c';
 const markColors = {COLORRED:'#ff7c82',COLORGREEN:'#6bd3a0',COLORYELLOW:'#fbcd2d',COLORFFFFFF:'#edf4fc',COLORFF00FF:'#e3a2ff'};
 const originalLineColors = {'白线':'#FFFFFF','黄线':'#FBCD2D'};
+const mainLineColors = {...originalLineColors, BBI:'#71B8FF'};
+const kdjColors = {K:'#71B8FF', D:'#FBCD2D', J:'#E3A2FF'};
+const originalDisplaySha = 'c17a3e4301ffd2acab3d66f66627d783abcc272342233eb96c279bf2eed9c0c2';
+const originalDisplayAuthority = {
+  sha256:'e1983b31819fdc633d79543491868f31d3854726bb64c202a62ca883e7262e06',
+  generation:'7a20cf5e2065fdb16c44275017a1d3b7a07850a52fe7d25b6d6d79a36a8b9c79',
+  input_sha256:'20c6196298b7c51455f2947b8950e8821136a3217da6dab579c0c2396357740e',
+};
 const decimalString = value => {
   if (typeof value!=='string' || value.length>64 || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.trim())) return false;
   const number=Number(value);
@@ -107,12 +115,12 @@ function drawOriginalMarks(ctx, markers, currentCandleLabelsOnly, left, right, t
 
 }
 
-function drawOriginalLines(ctx, lines, start, count, left, right, top, bottom, step, y) {
+function drawOriginalLines(ctx, lines, start, count, left, right, top, bottom, step, y, colors) {
   if (!lines) return;
   ctx.save();
   ctx.beginPath(); ctx.rect(left,top,right-left,bottom-top); ctx.clip();
   ctx.lineWidth=2; ctx.lineJoin='round'; ctx.lineCap='round';
-  for (const [name,color] of Object.entries(originalLineColors)) {
+  for (const [name,color] of Object.entries(colors)) {
     ctx.strokeStyle=color;
     const points=lines[name].slice(start,start+count);
     let drawing=false;
@@ -132,6 +140,38 @@ function drawOriginalLines(ctx, lines, start, count, left, right, top, bottom, s
     if (drawing) ctx.stroke();
   }
   ctx.restore();
+}
+
+function drawKdj(canvas, indicators, start, count, selected, left, plotWidth, step, ratio) {
+  const height = canvas.clientHeight;
+  if (!height || !canvas.clientWidth) return;
+  canvas.width = Math.round(canvas.clientWidth * ratio);
+  canvas.height = Math.round(height * ratio);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.scale(ratio, ratio);
+  const values = Object.values(indicators).flatMap(points => points.slice(start, start+count)
+    .filter(point => point.y !== null).map(point => Number(point.y)));
+  const low = Math.min(0, ...values), high = Math.max(100, ...values);
+  const top = 8, bottom = height-9;
+  const y = value => top + (high-value)/(high-low)*(bottom-top);
+  ctx.font = '11px system-ui';
+  ctx.strokeStyle = '#31485f';
+  ctx.fillStyle = '#9eb3cd';
+  for (const value of [20,80]) {
+    ctx.beginPath();
+    ctx.moveTo(left,y(value));
+    ctx.lineTo(left+plotWidth,y(value));
+    ctx.stroke();
+    ctx.fillText(String(value),left+plotWidth+4,y(value)+4);
+  }
+  drawOriginalLines(ctx, indicators, start, count, left, left+plotWidth, top, bottom, step, y, kdjColors);
+  const x = left+(selected-start+0.5)*step;
+  ctx.strokeStyle = '#bfd3e8';
+  ctx.beginPath();
+  ctx.moveTo(x,top);
+  ctx.lineTo(x,bottom);
+  ctx.stroke();
 }
 
 export const PARTIAL_POSITIVE_QFQ = 'PARTIAL_TRUNCATED_NON_POSITIVE_QFQ';
@@ -160,6 +200,28 @@ function verifiedSignedPrefixOverlay(chart, prefix, authority) {
     marks.sidecar.sha256 === binding.sidecar && marks.source_sha256 === prefix.prefix_sha256 && Boolean(marks.lines);
 }
 
+function verifiedOriginalDisplay(chart, authority) {
+  const projection = chart.original_display;
+  if (projection?.schema !== 'v4.workbench_bound_original_display.v1' || projection.sha256 !== originalDisplaySha ||
+      chart.source_date !== '2026-12-07' ||
+      chart.input_sha256 !== '4e2009341fee913bf9c2e946a18a800729fd34a89edc630c9d3fa07a3869b590' ||
+      chart.selector?.sha256 !== 'b8f78a4d0d57803801d6098e3c4bd5255a4e07b74dd85d3e549970f706e38900' ||
+      Object.entries(originalDisplayAuthority).some(([key, value]) =>
+        projection.authority_panel?.[key] !== value || (authority && authority[key] !== value)) ||
+      !/^[a-f0-9]{64}$/.test(projection.prefix_file_sha256 ?? '') ||
+      !/^[a-f0-9]{64}$/.test(projection.source_sha256 ?? '')) return null;
+  const marks = verifiedOriginalMarks(chart);
+  const prefix = chart.truncation?.prefix;
+  if (!marks?.lines || marks.source_sha256 !== projection.source_sha256 ||
+      (prefix && (prefix.sha256 !== projection.prefix_file_sha256 || prefix.prefix_sha256 !== projection.source_sha256))) return null;
+  const indicators = projection.indicators;
+  if (!indicators || Object.keys(indicators).sort().join('/') !== 'BBI/D/J/K') return null;
+  if (Object.values(indicators).some(points => !Array.isArray(points) || points.length !== chart.rows.length ||
+      points.some((point,index) => !point || Object.keys(point).sort().join('/') !== 'trade_date/y' ||
+        point.trade_date !== chart.rows[index].trade_date || (point.y !== null && !decimalString(point.y))))) return null;
+  return projection;
+}
+
 export function validateDailyChart(chart, day, symbol) {
   const rows = chart?.rows;
   const sourceDate = day.source_date.replaceAll('-', '');
@@ -176,6 +238,10 @@ export function validateDailyChart(chart, day, symbol) {
         row.low > Math.min(row.open, row.close) || row.high < Math.max(row.open, row.close))) {
     throw Error('日K来源身份或行情字段不一致');
   }
+  const display = verifiedOriginalDisplay(chart, day.authority_panel);
+  if (chart.original_display !== undefined && (!day.authority_panel || !display)) {
+    throw Error('原主图指标来源待核');
+  }
   if (chart.status === PARTIAL_POSITIVE_QFQ) {
     const boundary = chart.truncation;
     const prefix = boundary?.prefix;
@@ -191,7 +257,8 @@ export function validateDailyChart(chart, day, symbol) {
           !/^[a-f0-9]{64}$/.test(authority?.[key] ?? '') || authority[key] !== day.authority_panel?.[key]) ||
         !chart.cannot_confirm?.includes('WORKBENCH_QFQ_HISTORICAL_NONPOSITIVE') ||
         chart.d35c_coverage?.status !== 'CANNOT_CONFIRM' ||
-        (chart.original_marks && !verifiedSignedPrefixOverlay(chart, prefix, authority)) ||
+        (chart.original_marks && !verifiedSignedPrefixOverlay(chart, prefix, authority) &&
+         !(display && chart.original_marks.sidecar.sha256 === display.sha256)) ||
         rows.some(row => priceFields.some(key => row[key] <= 0))) {
       throw Error('截断前复权日K的边界或来源待核');
     }
@@ -210,6 +277,9 @@ export function renderDailyChart(host, chart, onWindowChange = () => {}) {
     return button;
   });
   const original = verifiedOriginalMarks(chart);
+  const display = verifiedOriginalDisplay(chart);
+  const mainLines = display ? {...original.lines, BBI:display.indicators.BBI} : original?.lines;
+  const lineColors = display ? mainLineColors : originalLineColors;
   const markDates = new Map();
   for (const marker of original?.marks ?? []) {
     if (!markDates.has(marker.trade_date)) markDates.set(marker.trade_date, []);
@@ -220,9 +290,9 @@ export function renderDailyChart(host, chart, onWindowChange = () => {}) {
   const supplementLegend = make('small', chart.formula_group_supplement_status === 'PARTIAL' ? '研究补充状态：PARTIAL' : '');
   const lineLegend = make('small', '');
   lineLegend.className = 'chart-line-legend';
-  if (original?.lines) {
+  if (mainLines) {
     lineLegend.style.cssText='display:inline-flex;gap:10px;margin-left:8px';
-    for (const [name,color] of Object.entries(originalLineColors)) {
+    for (const [name,color] of Object.entries(lineColors)) {
       const item=make('span','');
       item.style.cssText='display:inline-flex;align-items:center;gap:3px';
       const swatch=make('span','━━');
@@ -256,6 +326,15 @@ export function renderDailyChart(host, chart, onWindowChange = () => {}) {
   const marksReadout = make('p', '');
   marksReadout.className = 'readout';
   host.replaceChildren(toolbar, markSummary, canvas, windowStatus, readout, marksReadout);
+  const kdjCanvas = display ? make('canvas', '原公式 KDJ') : null;
+  const kdjReadout = display ? make('p', '') : null;
+  if (kdjCanvas) {
+    kdjCanvas.style.cssText = 'display:block;width:100%;height:112px';
+    kdjCanvas.setAttribute('role', 'img');
+    kdjCanvas.setAttribute('aria-label', `${chart.symbol} 原公式 KDJ，数据截至 ${chart.source_date}`);
+    kdjReadout.className = 'readout';
+    host.append(kdjReadout, kdjCanvas);
+  }
   host.dataset.originalMarkCount = String(original?.marks.length ?? 0);
   Object.assign(host.dataset, {symbol: chart.symbol, sourceDate: chart.source_date, rowCount: String(chart.rows.length)});
   let windowSize = 120;
@@ -281,7 +360,7 @@ export function renderDailyChart(host, chart, onWindowChange = () => {}) {
     const visible = chart.rows.slice(start, end);
     const anchors = visible.flatMap((row,index) => (markDates.get(row.trade_date) ?? []).map(mark => ({mark,index,selected:row===chart.rows[selected]})));
     const prices = anchors.map(entry => Number(entry.mark.y));
-    const linePrices = original?.lines ? Object.values(original.lines).flatMap(points => points.slice(start,end)
+    const linePrices = mainLines ? Object.values(mainLines).flatMap(points => points.slice(start,end)
       .filter(point=>point.y!==null).map(point=>Number(point.y))) : [];
     const low = Math.min(...visible.map(row => row.low),...prices,...linePrices);
     const high = Math.max(...visible.map(row => row.high),...prices,...linePrices);
@@ -318,8 +397,8 @@ export function renderDailyChart(host, chart, onWindowChange = () => {}) {
         ctx.textAlign = 'left';
       }
     });
-    drawOriginalLines(ctx, original?.lines, start, visible.length, xOffset, plotWidth+xOffset,
-      3, volumeTop-9, step, y);
+    drawOriginalLines(ctx, mainLines, start, visible.length, xOffset, plotWidth+xOffset,
+      3, volumeTop-9, step, y, lineColors);
     drawOriginalMarks(ctx, anchors.map(entry=>({...entry,x:xOffset+(entry.index+0.5)*step,y:y(Number(entry.mark.y))})),
       currentCandleLabelsOnly, xOffset, plotWidth+xOffset, 3, volumeTop-9);
     const bar = chart.rows[selected];
@@ -327,9 +406,16 @@ export function renderDailyChart(host, chart, onWindowChange = () => {}) {
     const unknown = original?.unresolved_conditions > 0 ? '；窗口有待核条件' : '';
     const markerText = original ? '本根原主图标记 · '+
       (marked.length ? marked.map(mark=>`${markLabel(mark)} @${Number(mark.y).toFixed(2)}`).join(' / ') : '无已确认标记')+unknown : '';
-    const lineText = original?.lines ? '原主图线 · '+Object.keys(originalLineColors).map(name=>
-      `${name} ${original.lines[name][selected].y === null ? '缺值' : Number(original.lines[name][selected].y).toFixed(2)}`).join(' / ') : '';
+    const pointText = point => point.y === null ? '缺值' : Number(point.y).toFixed(2);
+    const lineText = mainLines ? '原主图线 · '+Object.keys(lineColors).map(name=>
+      `${name} ${pointText(mainLines[name][selected])}`).join(' / ') : '';
     marksReadout.textContent = [markerText,lineText].filter(Boolean).join('；');
+    if (kdjCanvas) {
+      const indicators = {K:display.indicators.K, D:display.indicators.D, J:display.indicators.J};
+      drawKdj(kdjCanvas, indicators, start, visible.length, selected, xOffset, plotWidth, step, ratio);
+      kdjReadout.textContent = `原公式 KDJ · ${Object.keys(kdjColors).map(name =>
+        `${name} ${pointText(indicators[name][selected])}`).join(' / ')}`;
+    }
     dateSelect.value = bar.trade_date;
     const viewport = visible.length ? `${visible.length}根 · ${isoDate(visible[0].trade_date)} 至 ${isoDate(visible.at(-1).trade_date)}` : '';
     if (viewport !== lastWindow || host.dataset.windowSize !== String(windowSize)) {

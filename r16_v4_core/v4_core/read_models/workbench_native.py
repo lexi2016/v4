@@ -17,7 +17,7 @@ from v4_core.runner.workbench_authority import (
     stock_detail_members,
 )
 from v4_core.runner.workbench_original_chart import (
-    ORIGINAL_ENGINE_SHA256, ORIGINAL_FORMULA_SHA256, ORIGINAL_MARK_SCHEMA,
+    ORIGINAL_ENGINE_SHA256, ORIGINAL_FORMULA_SHA256, ORIGINAL_MARK_SCHEMA, _decimal,
     chart_checkpoint_path, chart_rows_sha256, drawable_chart_lines, original_chart_marks,
     project_chart_marks, read_chart_checkpoint, read_original_bundle, valid_chart_lines, valid_original_item,
 )
@@ -570,9 +570,99 @@ def _bound_close_chart_projection(record, symbol, limit, result):
             "rows": [{**row, "trade_date": row["trade_date"].replace("-", "")} for row in rows[-max(1, min(120, limit)):]]}
 
 
-def native_daily_chart(data_root, record, symbol, limit, binding=None):
+def _daily_chart_with_prices(data_root, record, symbol, limit, binding=None):
     result = _native_daily_chart(data_root, record, symbol, limit, binding)
     return result if result["rows"] else _bound_close_chart_projection(record, symbol, limit, result)
+
+
+_CLOSE_ORIGINAL_DISPLAY_SHA256 = "c17a3e4301ffd2acab3d66f66627d783abcc272342233eb96c279bf2eed9c0c2"
+_CLOSE_ORIGINAL_DISPLAY_HEADER = {
+    **_CLOSE_CHART_PROJECTION_HEADER,
+    "schema": "v4.workbench_bound_original_display.v1",
+    "formula_sha256": ORIGINAL_FORMULA_SHA256,
+    "engine_sha256": ORIGINAL_ENGINE_SHA256,
+}
+_ORIGINAL_INDICATOR_NAMES = frozenset({"BBI", "K", "D", "J"})
+
+
+def _valid_original_indicators(indicators, rows):
+    if not isinstance(indicators, dict) or indicators.keys() != _ORIGINAL_INDICATOR_NAMES:
+        return False
+    dates = [row["trade_date"] for row in rows]
+    return all(
+        isinstance(points, list) and len(points) == len(dates)
+        and all(isinstance(point, dict) and point.keys() == {"trade_date", "y"}
+                and point["trade_date"] == date and (point["y"] is None or _decimal(point["y"]))
+                for date, point in zip(dates, points, strict=True))
+        for points in indicators.values()
+    )
+
+
+def _bound_original_display(data_root, record, result, binding):
+    header = _CLOSE_ORIGINAL_DISPLAY_HEADER
+    payload, symbol = record["payload"], result["symbol"]
+    panel = header["authority_panel"]
+    identity = ("observation_date", "history_price_basis", "history_volume_basis")
+    if (not result["rows"] or record["trade_date"] != header["source_date"]
+            or record["input_sha256"] != header["source_input_sha256"]
+            or any(payload.get(key) != header[key] for key in identity)
+            or any(payload.get("authority_panel", {}).get(key) != value for key, value in panel.items())
+            or payload["source_refs"].get("selector_close", {}).get("sha256") != header["selector_sha256"]
+            or any(payload.get(key) is not value for key, value in SAFETY_FLAGS.items())):
+        return result
+    try:
+        file_name = "workbench-original-display-20261207.json"
+        bundle, digest = read_json_file(Path(__file__).resolve().parent, Path(file_name))
+        if (digest != _CLOSE_ORIGINAL_DISPLAY_SHA256 or bundle.keys() != header.keys() | SAFETY_FLAGS.keys() | {"members"}
+                or any(bundle[key] != value for key, value in header.items())
+                or any(bundle[key] is not value for key, value in SAFETY_FLAGS.items())):
+            return result
+        member = bundle["members"][symbol]
+        if member.keys() != {"prefix_file_sha256", "prefix_sha256", "original_item", "original_indicators"}:
+            return result
+        display_rows = result["rows"]
+        full_rows = (display_rows if len(display_rows) == 120
+                     else _daily_chart_with_prices(data_root, record, symbol, 120, binding)["rows"])
+        if len(full_rows) != 120 or display_rows != full_rows[-len(display_rows):]:
+            return result
+        if result["status"] == PARTIAL_POSITIVE_QFQ:
+            truncation = result["truncation"]
+            if truncation["authority_panel"] != panel:
+                return result
+            prefix = truncation["prefix"]
+        else:
+            manifest, _ = _bound_chart_authority(data_root, record)
+            prefix = manifest["members"][symbol]
+        item, indicators = member["original_item"], member["original_indicators"]
+        if (member["prefix_file_sha256"] != prefix["sha256"] or member["prefix_sha256"] != prefix["prefix_sha256"]
+                or item["source_sha256"] != prefix["prefix_sha256"] or not valid_original_item(item, full_rows)
+                or not drawable_chart_lines(item["lines"]) or not _valid_original_indicators(indicators, full_rows)):
+            return result
+        sidecar = {"path": f"v4_core://read_models/{file_name}", "sha256": digest}
+        marks = project_chart_marks(sidecar, item, display_rows)
+        if marks is None:
+            return result
+        old_marks = result.get("original_marks")
+        if old_marks is not None and any(old_marks[key] != marks[key] for key in (
+                "source_sha256", "chart_rows_sha256", "marks", "lines", "status", "unresolved_conditions")):
+            return result
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError):
+        return result
+    if old_marks is None:
+        chart_bindings = {key: result[key] for key in (
+            "symbol", "source_date", "generation", "input_sha256", "numeric_manifest", "selector", "snapshot",
+            "formula_group_sha256", "price_basis", "volume_basis") if key in result}
+        result = {**result, "original_marks": {**chart_bindings, **marks}}
+    return {**result, "original_display": {
+        "schema": header["schema"], "sha256": digest, "authority_panel": panel,
+        "source_sha256": member["prefix_sha256"], "prefix_file_sha256": member["prefix_file_sha256"],
+        "indicators": {name: points[-len(display_rows):] for name, points in indicators.items()},
+    }}
+
+
+def native_daily_chart(data_root, record, symbol, limit, binding=None):
+    result = _daily_chart_with_prices(data_root, record, symbol, limit, binding)
+    return _bound_original_display(data_root, record, result, binding)
 
 
 class DisplayReadbackFailure(PublicationUnavailable):
