@@ -1,0 +1,296 @@
+--- a/app/ops/run_v4_macos_scheduler.py
++++ b/app/ops/run_v4_macos_scheduler.py
+@@ -64,6 +64,9 @@
+     "DEFAULT_CATCHUP_WINDOW_MINUTES",
+     "FAILED_SLOT_RETRY_BACKOFF_SECONDS",
+     "MAX_FAILED_SLOT_ATTEMPTS",
++    "PANEL_EVIDENCE_SLOT",
++    "PANEL_EVIDENCE_MAX_ATTEMPTS",
++    "PANEL_EVIDENCE_RETRY_BACKOFF_SECONDS",
+     "RETRYABLE_FAILURE_CLASSES",
+     "TERMINAL_FAILURE_CLASSES",
+ )
+@@ -73,6 +76,11 @@
+     "current_slot",
+     "_slot_blocks_retry",
+     "_slot_has_retryable_failure",
++    "_primary_dispatch_receipts",
++    "_panel_evidence_start_reservation",
++    "_panel_evidence_retry_contract",
++    "panel_evidence_retry_contract",
++    "_resolve_due_slot",
+     "resolve_due_slot",
+ )
+ 
+--- a/app/ops/run_v4_macos_scheduler_due.py
++++ b/app/ops/run_v4_macos_scheduler_due.py
+@@ -51,6 +51,9 @@
+ DEFAULT_CATCHUP_WINDOW_MINUTES = 59
+ FAILED_SLOT_RETRY_BACKOFF_SECONDS = 300
+ MAX_FAILED_SLOT_ATTEMPTS = 3
++PANEL_EVIDENCE_SLOT = "1730"
++PANEL_EVIDENCE_MAX_ATTEMPTS = 3
++PANEL_EVIDENCE_RETRY_BACKOFF_SECONDS = 300
+ RETRYABLE_FAILURE_CLASSES = frozenset(
+     {"UPSTREAM_NOT_READY", "INPUT_MISSING", "NETWORK", "EXTERNAL_SOURCE", "RESEARCH_SOURCE_REFRESH_RETRY_REQUIRED"}
+ )
+@@ -67,6 +70,8 @@
+     Other fixed slots retain the caller's normal bounded catch-up window.
+     """
+ 
++    if slot == PANEL_EVIDENCE_SLOT:
++        return moment.hour == 17 and 30 <= moment.minute < 45
+     if slot != "0915":
+         return True
+     return moment.hour == 9 and moment.minute <= 19
+@@ -74,6 +79,8 @@
+ def _slot_retry_deadline(business_date: str, slot: str,
+                          catchup_window_minutes: int = DEFAULT_CATCHUP_WINDOW_MINUTES) -> datetime:
+     scheduled = datetime.strptime(business_date + slot, "%Y%m%d%H%M").replace(tzinfo=SHANGHAI)
++    if slot == PANEL_EVIDENCE_SLOT:
++        return scheduled.replace(minute=45) - timedelta(microseconds=1)
+     if slot in {"1540", "1640"}:
+         return scheduled.replace(hour=16, minute=59, second=59, microsecond=999999)
+     if slot == "0915":
+@@ -90,6 +97,95 @@
+     else:
+         moment = moment.astimezone(SHANGHAI)
+     return moment.strftime("%Y%m%d"), moment.strftime("%H%M")
++
++
++def _primary_dispatch_receipts(root: Path, business_date: str, slot: str) -> list[dict[str, Any]] | None:
++    receipts = root / "receipts" / "live" / business_date / slot
++    observed: list[dict[str, Any]] = []
++    try:
++        for path in receipts.glob("*.dispatch-receipt.json"):
++            payload = json.loads(path.read_text(encoding="utf-8"))
++            if not isinstance(payload, dict):
++                return None
++            if not payload.get("completion_only"):
++                observed.append(payload)
++    except (OSError, UnicodeError, json.JSONDecodeError):
++        return None
++    return observed
++
++
++def _panel_evidence_start_reservation(root: Path, business_date: str) -> tuple[int, datetime | None] | None:
++    """Read high-water start authorization; process exits without receipts still consume a try."""
++    observations = root / "scheduler_observations" / "live" / business_date / PANEL_EVIDENCE_SLOT
++    from infrastructure.scheduling.execution_ledger import _ledger_digest
++
++    attempts: dict[int, datetime] = {}
++    deadline = _slot_retry_deadline(business_date, PANEL_EVIDENCE_SLOT)
++    start = deadline.replace(minute=30, second=0, microsecond=0)
++    try:
++        for path in observations.glob("*.observation.json"):
++            payload = json.loads(path.read_bytes())
++            if not isinstance(payload, dict):
++                return None
++            if payload.get("status") != "START_AUTHORIZED":
++                continue
++            number = payload["retry_attempt_number"]
++            observed = datetime.fromisoformat(payload["observed_at"])
++            if (payload["schema_version"] != "v4.scheduler_observation.v1"
++                    or payload["business_date"] != business_date or payload["slot"] != PANEL_EVIDENCE_SLOT
++                    or type(number) is not int or not 0 < number <= PANEL_EVIDENCE_MAX_ATTEMPTS
++                    or payload.get("ledger_sha256") != _ledger_digest(payload)
++                    or observed.tzinfo is None or not start <= observed <= deadline
++                    or number in attempts):
++                return None
++            attempts[number] = observed
++    except (OSError, UnicodeError, ValueError, KeyError, TypeError):
++        return None
++    if not attempts:
++        return (0, None)
++    ordered = sorted(attempts)
++    if any(attempts[previous] >= attempts[current] for previous, current in zip(ordered, ordered[1:])):
++        return None
++    return ordered[-1], attempts[ordered[-1]]
++
++
++def panel_evidence_retry_contract(root: Path, business_date: str, moment: datetime) -> dict[str, Any]:
++    observed = _primary_dispatch_receipts(root, business_date, PANEL_EVIDENCE_SLOT)
++    reserved = _panel_evidence_start_reservation(root, business_date)
++    return _panel_evidence_retry_contract(business_date, moment, observed, reserved)
++
++
++def _panel_evidence_retry_contract(
++    business_date: str, moment: datetime, observed: list[dict[str, Any]] | None,
++    reserved: tuple[int, datetime | None] | None,
++) -> dict[str, Any]:
++    deadline = _slot_retry_deadline(business_date, PANEL_EVIDENCE_SLOT) + timedelta(microseconds=1)
++    result = {
++        "workload_id": "research_panel_runtime_evidence",
++        "slot": PANEL_EVIDENCE_SLOT,
++        "counted_attempts": None if observed is None or reserved is None else max(len(observed), reserved[0]),
++        "max_attempts": PANEL_EVIDENCE_MAX_ATTEMPTS,
++        "retry_backoff_seconds": PANEL_EVIDENCE_RETRY_BACKOFF_SECONDS,
++        "deadline_exclusive": deadline.isoformat(),
++    }
++    if observed is None:
++        return {**result, "status": "CANNOT_CONFIRM", "reason": "DISPATCH_RECEIPT_UNREADABLE"}
++    if reserved is None:
++        return {**result, "status": "CANNOT_CONFIRM", "reason": "START_AUTHORIZATION_UNREADABLE"}
++    classes = {str(receipt.get("failure_class") or "").upper() for receipt in observed}
++    if any(str(receipt.get("status") or "") != "FAILED" for receipt in observed):
++        return {**result, "status": "DISPATCH_RECEIPT_FINAL"}
++    if classes & TERMINAL_FAILURE_CLASSES:
++        return {**result, "status": "RETRY_TERMINAL_FAILURE"}
++    if classes - RETRYABLE_FAILURE_CLASSES - {""}:
++        return {**result, "status": "CANNOT_CONFIRM", "reason": "DISPATCH_FAILURE_CLASS_UNKNOWN"}
++    if result["counted_attempts"] >= PANEL_EVIDENCE_MAX_ATTEMPTS:
++        return {**result, "status": "RETRY_LIMIT_REACHED"}
++    if moment >= deadline:
++        return {**result, "status": "RETRY_DEADLINE_REACHED"}
++    if reserved[1] is not None and moment - reserved[1] < timedelta(seconds=PANEL_EVIDENCE_RETRY_BACKOFF_SECONDS):
++        return {**result, "status": "RETRY_BACKOFF"}
++    return {**result, "status": "WITHIN_RETRY_BUDGET"}
+ 
+ 
+ def _slot_blocks_retry(
+@@ -114,18 +210,15 @@
+     from infrastructure.scheduling.execution_ledger import ExecutionLedger
+     if claim.is_file() and ExecutionLedger(ledger_root).dispatch_claim_blocks_retry(business_date, slot):
+         return True
+-    receipts = ledger_root / "receipts" / "live" / business_date / slot
+-    if not receipts.is_dir():
+-        return False
+-    observed: list[dict[str, Any]] = []
+-    for path in receipts.glob("*.dispatch-receipt.json"):
+-        try:
+-            payload = json.loads(path.read_text(encoding="utf-8"))
+-        except (OSError, UnicodeError, json.JSONDecodeError):
++    observed = _primary_dispatch_receipts(ledger_root, business_date, slot)
++    if observed is None:
++        return True
++    if slot == PANEL_EVIDENCE_SLOT:
++        reserved = _panel_evidence_start_reservation(ledger_root, business_date)
++        contract = _panel_evidence_retry_contract(business_date, moment, observed, reserved)
++        if contract["status"] != "WITHIN_RETRY_BUDGET":
+             return True
+-        if not isinstance(payload, dict):
+-            return True
+-        if not payload.get('completion_only'): observed.append(payload)
++        retry_backoff_seconds = PANEL_EVIDENCE_RETRY_BACKOFF_SECONDS
+     if not observed:
+         return False
+     if any(str(payload.get("status") or "") != "FAILED" for payload in observed):
+@@ -139,6 +232,10 @@
+         except (KeyError, ValueError):
+             return datetime.max.replace(tzinfo=UTC)
+     observed.sort(key=finished_at)
++    if slot == PANEL_EVIDENCE_SLOT and (
++        moment.astimezone(UTC) - finished_at(observed[-1]) < timedelta(seconds=retry_backoff_seconds)
++    ):
++        return True
+     data_classes = {"UPSTREAM_NOT_READY", "INPUT_MISSING"}
+     if str(observed[-1].get("failure_class") or "").upper() in data_classes:
+         # Current continuous data-failure episode only: an older NETWORK
+@@ -263,7 +360,7 @@
+     return False
+ 
+ 
+-def resolve_due_slot(
++def _resolve_due_slot(
+     *,
+     ledger_root: Path,
+     now: datetime | None = None,
+@@ -588,3 +685,25 @@
+             "lag_minutes": lag_minutes,
+         }
+     return exact
++
++
++def resolve_due_slot(
++    *,
++    ledger_root: Path,
++    now: datetime | None = None,
++    catchup_window_minutes: int = DEFAULT_CATCHUP_WINDOW_MINUTES,
++    upstream_fingerprint: str | None = None,
++    release_id: str | None = None,
++    excluded_slots: frozenset[str] = frozenset(),
++) -> dict[str, Any]:
++    """Expose the dated 17:30 research-evidence disposition alongside due work."""
++    moment = now or datetime.now(SHANGHAI)
++    moment = moment.replace(tzinfo=SHANGHAI) if moment.tzinfo is None else moment.astimezone(SHANGHAI)
++    due = _resolve_due_slot(
++        ledger_root=ledger_root, now=moment, catchup_window_minutes=catchup_window_minutes,
++        upstream_fingerprint=upstream_fingerprint, release_id=release_id, excluded_slots=excluded_slots,
++    )
++    if due["observed_slot"] >= PANEL_EVIDENCE_SLOT:
++        day = due["business_date"]
++        due["research_panel_runtime_evidence_retry"] = panel_evidence_retry_contract(Path(ledger_root), day, moment)
++    return due
+--- a/app/ops/run_v4_macos_scheduler_daemon.py
++++ b/app/ops/run_v4_macos_scheduler_daemon.py
+@@ -985,7 +985,7 @@
+         try: _emit(payload)
+         except Exception: pass  # a log sink cannot revoke a child owner
+ 
+-    def _observe(self, job, state, moment, **extra):
++    def _observe(self, job, state, moment, *, required=False, **extra):
+         payload = {"status": state, "lane": self.lane(job["slot"]),
+             "planned_at": job["planned_at"], "queued_at": job["queued_at"],
+             "observed_at": moment.isoformat(), "cutoff_at": job["cutoff_at"],
+@@ -995,6 +995,8 @@
+         except Exception as error:
+             self._log({"status": "SCHEDULER_OBSERVATION_CANNOT_CONFIRM", "state": state,
+                        "slot": job["slot"], "pid": extra.get("pid"), "error_code": type(error).__name__})
++            if required:
++                raise
+         return payload
+ 
+     def enqueue_due(self, moment):
+@@ -1104,6 +1106,21 @@
+                     self._observe(job, "EXPIRED", started_at, reason="QUEUED_PAST_ORIGINAL_CUTOFF")
+                     del self.queued[key]
+                     continue
++                if job["slot"] == scheduler.PANEL_EVIDENCE_SLOT:
++                    retry = scheduler.panel_evidence_retry_contract(self.ledger.root, job["business_date"], started_at)
++                    if retry["status"] != "WITHIN_RETRY_BUDGET":
++                        self._observe(job, "CLAIM_OR_RECEIPT_BLOCKED", started_at, reason=retry["status"])
++                        del self.queued[key]
++                        continue
++                    # Consume the high-water ticket before launching while the existing lane lock is held,
++                    # including startup failure before the child writes a dispatch receipt.
++                    self._observe(job, "START_AUTHORIZED", started_at, required=True,
++                                  retry_attempt_number=retry["counted_attempts"] + 1)
++                    started_at = _as_shanghai(self.clock())
++                    if started_at > cutoff:
++                        self._observe(job, "EXPIRED", started_at, reason="START_AUTHORIZATION_PAST_ORIGINAL_CUTOFF")
++                        del self.queued[key]
++                        continue
+                 child = self.popen_factory(command, cwd=str(self.app_root), env=environment,
+                     stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True,
+                     close_fds=True, pass_fds=(lane_fd,))
+@@ -1412,10 +1429,9 @@
+                     if process_lanes is not None:
+                         due = process_lanes.enqueue_due(moment)
+                         process_lanes.pulse(moment)
+-                        SlotProcessLanes._log({"schema_version": DAEMON_SCHEMA, "status": "DAEMON_DISPATCH_CYCLE",
+-                            "minute": minute, "slot": due.get("slot"), "active_children": len(process_lanes.active),
+-                            "queued_slots": len(process_lanes.queued), "production_allowed": False,
+-                            "buy_gate_updated": False, "orders_sent": False})
++                        SlotProcessLanes._log(_dispatch_cycle_message(
++                            minute, due, len(process_lanes.active), len(process_lanes.queued),
++                        ))
+                     else:
+                         _run_one_cycle(
+                         scheduler_argv,
+@@ -1475,6 +1491,16 @@
+             _restore_signal_handlers(previous_handlers)
+ 
+ 
++def _dispatch_cycle_message(minute, due, active_children, queued_slots):
++    payload = {"schema_version": DAEMON_SCHEMA, "status": "DAEMON_DISPATCH_CYCLE",
++               "minute": minute, "slot": due.get("slot"), "active_children": active_children,
++               "queued_slots": queued_slots, "production_allowed": False,
++               "buy_gate_updated": False, "orders_sent": False}
++    if "research_panel_runtime_evidence_retry" in due:
++        payload["research_panel_runtime_evidence_retry"] = due["research_panel_runtime_evidence_retry"]
++    return payload
++
++
+ def main(argv: list[str] | None = None) -> int:
+     try:
+         cache_policy = require_source_only_cache_policy()
