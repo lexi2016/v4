@@ -1,0 +1,159 @@
+--- a/apps/api/v4_api/preselection_service.py
++++ b/apps/api/v4_api/preselection_service.py
+@@ -11,7 +11,6 @@
+ import hashlib
+ import os
+ import re
+-from datetime import datetime, timedelta
+ from pathlib import Path
+ from typing import Any, Mapping
+ 
+@@ -68,7 +67,6 @@
+     "graph_expected_missing_v1": "V4 预期缺失",
+     "shared_data.baimao_observations.v1": "V4 白毛研究",
+ }
+-_A_NAME_CACHE: dict[str, tuple[str, dict[str, str]]] = {}
+ 
+ 
+ def _a_code(value: Any) -> str:
+@@ -94,102 +92,8 @@
+     )
+ 
+ 
+-def _month_ranges_backwards(trade_date: str):
+-    try:
+-        current = datetime.strptime(trade_date, "%Y%m%d").date()
+-    except (TypeError, ValueError):
+-        return
+-    for _ in range(12):
+-        month_end = current.replace(day=1) - timedelta(days=1)
+-        month_start = month_end.replace(day=1)
+-        yield month_start.strftime("%Y%m%d"), month_end.strftime("%Y%m%d")
+-        current = month_start
+-
+-
+-def _load_a_name_map(trade_date: str) -> tuple[str, dict[str, str]]:
+-    from ops.research_storage_pair import request_binding
+-    root = os.environ.get('V4_A_SHARE_HISTORY_DATA_ROOT')
+-    if not root:return '', {}
+-    try:
+-        with request_binding(root):
+-            return _load_a_name_map_bound(trade_date)
+-    except (OSError,ValueError,RuntimeError):
+-        # Preserve this display-only fallback's established empty-name behavior
+-        # on unavailable binding; never fall back to a newly resolved pointer.
+-        return '', {}
+-
+-
+-def _load_a_name_map_bound(trade_date: str) -> tuple[str, dict[str, str]]:
+-    """Load a display-only A-share name fallback from the selector history.
+-
+-    The live A panel's recent ``name`` column can be empty while older exact
+-    selector dates still carry names.  This reads only a historical name
+-    column; it never rewrites a pool artifact or claims PIT certification.
+-    The returned date is the exact latest non-empty selector date in the
+-    first month that has a usable name population, not a month-end guess.
+-    """
+-    root_value = os.environ.get("V4_A_SHARE_HISTORY_DATA_ROOT")
+-    if not root_value:
+-        return "", {}
+-    root = Path(root_value)
+-    pointer = root / "data_layer_interface_current" / "CURRENT_SELECTOR_READY_PANEL.txt"
+-    try:
+-        from ops.research_storage_pair import current_binding
+-        pair = current_binding(root)
+-        selector = pair.paths['selector'] if pair else Path(pointer.read_text(encoding='utf-8').strip())
+-        if not selector.is_absolute():
+-            selector = root / selector
+-        cache_key = f"{selector}|{selector.stat().st_mtime_ns}|{trade_date}"
+-    except (OSError, ValueError):
+-        return "", {}
+-    if cache_key in _A_NAME_CACHE:
+-        return _A_NAME_CACHE[cache_key]
+-    try:
+-        import pyarrow.dataset as dataset_module
+-    except ImportError:
+-        return "", {}
+-    try:
+-        from ops.research_panel_logical import dataset as panel_dataset
+-        dataset = panel_dataset(selector, format="parquet")
+-    except (OSError, ValueError):
+-        return "", {}
+-    for month_start, month_end in _month_ranges_backwards(trade_date):
+-        try:
+-            from ops.research_panel_logical import parquet as pq
+-            table = pq.read_table(selector,columns=["trade_date","ts_code","name"],
+-                filters=[('trade_date','>=',month_start),('trade_date','<=',month_end)])
+-        except (OSError, ValueError, TypeError):
+-            continue
+-        by_date: dict[str, dict[str, str]] = {}
+-        for row_date, code, name in zip(
+-            table.column("trade_date").to_pylist(),
+-            table.column("ts_code").to_pylist(),
+-            table.column("name").to_pylist(),
+-        ):
+-            code_text = _a_code(code)
+-            date_text = str(row_date or "").strip()
+-            name_text = str(name or "").strip()
+-            if not date_text or not name_text or not code_text:
+-                continue
+-            if _is_placeholder_a_name(name_text, code_text):
+-                continue
+-            by_date.setdefault(date_text, {})[code_text] = name_text
+-        for exact_date in sorted(by_date, reverse=True):
+-            names = by_date[exact_date]
+-            if len(names) >= 100:
+-                _A_NAME_CACHE[cache_key] = (exact_date, names)
+-                return exact_date, names
+-    return "", {}
+-
+-
+-def _apply_v4_display_projection(
+-    response: dict[str, Any], trade_date: str, *,
+-    name_map: dict[str, str] | None = None,
+-    name_date: str = "",
+-) -> dict[str, Any]:
+-    """Add V4 display labels and A-name fallbacks at the API boundary."""
+-    if name_map is None:
+-        name_date, name_map = _load_a_name_map(trade_date)
++def _apply_v4_display_projection(response: dict[str, Any]) -> dict[str, Any]:
++    """Format V4 labels and names already bound by the dated source readers."""
+     row_groups: list[Any] = [
+         response.get("rows"),
+         response.get("unified_rows"),
+@@ -284,19 +188,6 @@
+                     "source": "EXISTING_A_POOL_NAME",
+                 }
+                 continue
+-            if not name_map or code not in name_map:
+-                continue
+-            historical = name_map[code]
+-            row["raw_stock_name"] = str(stock_name_value or "")
+-            row["raw_name"] = str(name_value or "")
+-            row["stock_name"] = historical
+-            row["name"] = historical
+-            if display_missing:
+-                row["display_name"] = historical + suffix
+-            row["name_resolution"] = {
+-                "status": "HISTORICAL_SELECTOR_PANEL_NAME",
+-                "source_date": name_date,
+-            }
+     return response
+ 
+ 
+@@ -576,7 +467,7 @@
+     response["daily_readiness_status"] = payload.get("daily_readiness_status", status)
+     response["mandatory_pool_ids"] = list(payload.get("mandatory_pool_ids", ()))
+     response["optional_pool_ids"] = list(payload.get("optional_pool_ids", OPTIONAL_DAILY_POOL_IDS))
+-    return _apply_v4_display_projection(response, trade_date)
++    return _apply_v4_display_projection(response)
+ 
+ 
+ def _project_dated_hk_name_response(
+@@ -962,5 +853,5 @@
+         from domains._preselection_parts.source_validation import project_a_display_names
+         response = project_a_display_names(response, selected, resolved_pool_source)
+         response = _project_wechat_input_gap(response, resolved_pool_source, selected)
+-        response = _apply_v4_display_projection(response, selected)
++        response = _apply_v4_display_projection(response)
+         return _project_dated_hk_name_response(response, selected)

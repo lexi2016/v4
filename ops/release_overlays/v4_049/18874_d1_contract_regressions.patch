@@ -1,0 +1,64 @@
+--- a/r16_v4_core/tests/test_v4_act032p_d1_chain.py
++++ b/r16_v4_core/tests/test_v4_act032p_d1_chain.py
+@@ -288,20 +288,33 @@
+ def test_holiday_split_and_unbound_pool_is_not_manufactured(capture_home, pinned_calendar):
+     cfg = config(capture_home)
+     day = "2026-12-24"
+-    now = at(day, "19:00")
++    clock = [at(day, "19:00")]
+     ledger = PlanLedger(cfg.data_dir / "plan-fixture")
+-    bindings = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: now, ledger=ledger)
+-    dispatch = PlanDispatcher(ledger, clock=lambda: now, release_sha256=RELEASE,
++    bindings = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: clock[0], ledger=ledger)
++    dispatch = PlanDispatcher(ledger, clock=lambda: clock[0], release_sha256=RELEASE,
+                               resolve_source=bindings.resolve_source, owners=bindings.tasks)
+     key = "fixed:1900:evening"
+     run = dispatch.tick()["events"][f"{day}/{key}"]
+-    assert run["status"] == "FAILED"
+-    scopes = ledger.read(day)["events"][key]["attempts"][0]["session_scopes"]
+-    assert scopes == [
+-        {"market": "A", "source_session": day, "observation_date": "2026-12-25"},
+-        {"market": "HK_CONNECT", "source_session": day, "observation_date": "2026-12-28"},
++    waiting = ledger.read(day)["events"][key]
++    assert run["status"] == "WAITING_INPUT"
++    assert waiting["attempts"] == []
++    decision = bindings.resolve_source(waiting["spec"], clock[0], "NATURAL")
++    assert decision.status == "WAITING_INPUT"
++    assert [(item.market, item.source_session, item.observation_date) for item in decision.session_scopes] == [
++        ("A", day, "2026-12-25"),
++        ("HK_CONNECT", day, "2026-12-28"),
+     ]
+-    assert not WorkflowOwner(cfg).publications.dates_for("pool", "d1")
++    assert decision.reason.split("|") == [
++        f"d1/{target}:NATIVE_D1_EXACT_STAGED_SOURCE_UNAVAILABLE"
++        for target in ("2026-12-25", "2026-12-28")
++    ]
++    owner = WorkflowOwner(cfg)
++    assert not owner.publications.dates_for("pool", "d1")
++    clock[0] = datetime.fromisoformat(waiting["spec"]["claim_before"])
++    dispatch.tick()
++    missed = ledger.read(day)["events"][key]
++    assert missed["state"] == "MISSED" and missed["attempts"] == []
++    assert not owner.publications.dates_for("pool", "d1")
+ 
+ 
+ @pytest.mark.parametrize(("case", "recover"), [("complete", False), ("complete", True), ("snapshot", False), ("late_raw", False)])
+--- a/r16_v4_core/tests/test_v4_act032f_default_and_d1.py
++++ b/r16_v4_core/tests/test_v4_act032f_default_and_d1.py
+@@ -349,10 +349,14 @@
+     assert hk_pool["status"] == "STRICT_0_2_READY" and hk_pool["source_role"] == "SHARED_VERIFIED_HK_0_2"
+     assert hk_pool["returned_rows"] == 100 and hk_pool["rows"][0]["trade_date"] == "20261201"
+     missing = complete["unavailable_pools"]
+-    for name in ("video", "trend", "bridge", "quant"):
++    missing_reasons = {
++        "video": "D1_VIDEO_SECOND_REVIEW_UNAVAILABLE",
++        **dict.fromkeys(("trend", "bridge", "quant"), "D1_LANE_RULE_AUTHORITY_UNAVAILABLE"),
++    }
++    for name, reason in missing_reasons.items():
+         assert missing[f"a_share_{name}_pool"] == {
+             "status": "CANNOT_CONFIRM", "row_count": None, "rows": [],
+-            "cannot_confirm": ["NATIVE_D1_OWNER_SOURCE_UNAVAILABLE"],
++            "cannot_confirm": [reason],
+         }
+     history = client.get("/api/v4/research/workbench/history").json()
+     assert history["dates"] == history["days"] == []

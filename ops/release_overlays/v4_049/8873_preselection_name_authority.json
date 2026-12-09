@@ -1,0 +1,13 @@
+{
+  "base": "v4-034-8873-dynamic-workbench-20261208-3d99ec1/app",
+  "files": {
+    "apps/api/v4_api/preselection_service.py": {
+      "after": "8cc690704b220d4be2045de1febac133dc69b041d69503dcaea99368c3d46e40",
+      "before": "f72fa010c52a51a8cca629037731cb8fdbc588c252b74a6bd9fdbcb68559cee3",
+      "bytes": 42850
+    }
+  },
+  "patch_sha256": "b3ef9196752777c082b181c301d4c0150d11a0315a01ba270225de6534f1d453",
+  "path": "ops/release_overlays/v4_049/8873_preselection_name_authority.patch",
+  "schema": "v4.release_overlay.file_bindings.v1"
+}

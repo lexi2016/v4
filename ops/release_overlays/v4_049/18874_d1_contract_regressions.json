@@ -1,0 +1,18 @@
+{
+  "base": "v4-041-offline-18874-web-20261209/source",
+  "files": {
+    "r16_v4_core/tests/test_v4_act032f_default_and_d1.py": {
+      "after": "61a5cf02e0559f72078cb8cd45cd30aa87ff9a2c739c9856954c61b4a045f3d7",
+      "before": "148e471bcc0372be9aae6bde0c5cc5722f8b462f7aca614dbf11715ddb982170",
+      "bytes": 29635
+    },
+    "r16_v4_core/tests/test_v4_act032p_d1_chain.py": {
+      "after": "fd4ebb2182f42eee086196583fffe39ec2f2a6aefd54adfc69dc2faa34ce5c3a",
+      "before": "10a15f7afe99265a7f217bb1af065e6623a1c840bf4b2969e9d8dc5c15719021",
+      "bytes": 28162
+    }
+  },
+  "patch_sha256": "8e8db0fbc552a5904f880acfed388e082689e4d2375bd76aa568c537be99bd51",
+  "path": "ops/release_overlays/v4_049/18874_d1_contract_regressions.patch",
+  "schema": "v4.release_overlay.file_bindings.v1"
+}
