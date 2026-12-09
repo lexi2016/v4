@@ -1,0 +1,261 @@
+--- a/members/v4_core/runner/zsxq_owner_export.py
++++ b/members/v4_core/runner/zsxq_owner_export.py
+@@ -20,7 +20,7 @@
+ from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SAFE, SHA256, ZONE, aware_timestamp, timestamp
+ from v4_core.publications import NativePublications
+ from v4_core.runner.native_capture import (
+-    MEMBER_LIMIT, REAL_CAPTURE, STAGING_SCHEMA, ZSXQ_CAPTURE_OWNER, _object, _read_local,
++    MEMBER_LIMIT, REAL_CAPTURE, STAGING_SCHEMA, ZSXQ_CAPTURE_OWNER, _object, _read_local, _staged,
+     role_cutoff, validate_capture_member, window_staged_pin,
+ )
+ from v4_core.runner.native_capture_scope import require_capture_config
+@@ -414,20 +414,46 @@
+     day = trade_date(day)
+     if now.date().isoformat() != day:
+         return None
++    recovery_slot = None
+     for slot in sorted(OWNER_SLOTS):
+-        next_role = _next_role(slot)
+-        if not next_role:
++        roles = _target_roles(slot)
++        if not roles:
+             continue
+         delay = now - role_cutoff(day, f"research/{slot}")
+-        next_cutoff = role_cutoff(day, next_role)
+-        if timedelta(minutes=5) <= delay < MAX_SCHEDULED_WAKE_DELAY and now < next_cutoff - MIN_PRE_CUTOFF_MARGIN:
++        primary_cutoff = role_cutoff(day, roles[0])
++        if timedelta(minutes=5) <= delay < MAX_SCHEDULED_WAKE_DELAY and now < primary_cutoff - MIN_PRE_CUTOFF_MARGIN:
+             return slot
+-    return None
++        # A delayed wake can resume only a later role after the primary cutoff.
++        # A normal owner window takes precedence over any recovery window.
++        if primary_cutoff <= now and any(
++            now < role_cutoff(day, role) - MIN_PRE_CUTOFF_MARGIN for role in roles[1:]
++        ):
++            recovery_slot = slot
++    return recovery_slot
++
++
++def _verified_role_drop(
++    cfg: V4Config, day: str, role: str, deadline: datetime, now: datetime,
++) -> dict | None:
++    from v4_core.runner.workflow_owner import _INGRESS_ROLES
++
++    roles = frozenset({role})
++    pin = window_staged_pin(cfg, deadline, roles=roles)
++    if pin is None:
++        return None
++    staged = cfg.data_dir / "native_inputs" / day / "staged"
++    before = min(now, deadline - timedelta(microseconds=1))
++    _, evidence = _staged(staged, pin, day, before, _INGRESS_ROLES, role_filter=roles,
++                          earliest=deadline - timedelta(minutes=15))
++    proof = evidence[role]
++    return {"role": role, "status": "ALREADY_BOUND", "stage_manifest_sha256": pin,
++            "source_sha256": proof["sha256"], "observed_at": proof["observed_at"]}
+ 
+ 
+ def _publish_role_drop(
+-    cfg: V4Config, day: str, role: str, deadline: datetime, payload: dict, now: datetime, *, lease_name: str,
+-) -> tuple[bool, str, str]:
++    cfg: V4Config, day: str, role: str, deadline: datetime, payload: dict, now: datetime,
++) -> dict:
++    require_capture_config(cfg, day, roles=frozenset({role}))
+     validate_capture_member(payload, day, role, now)
+     staged = cfg.data_dir / "native_inputs" / day / "staged"
+     raw = json_bytes(payload)
+@@ -439,38 +465,93 @@
+         "sources": {role: {"path": f"{data_sha}.json", "sha256": data_sha}}, **SAFE,
+     })
+     pin = sha256(index).hexdigest()
+-    with writer_lease(staged, cfg.logs_dir, lease_name):
+-        if window_staged_pin(cfg, deadline, roles=frozenset({role}), exclude=pin) is not None:
+-            return False, "", data_sha
++    # All owners share the staging directory's kernel lock. Recheck before
++    # either immutable write so a second owner cannot bind this role twice.
++    with writer_lease(staged, cfg.logs_dir, f"native-zsxq-owner-export-{day}-{role.replace('/', '-')}"):
++        existing = _verified_role_drop(cfg, day, role, deadline, now)
++        if existing is not None:
++            return existing
+         for digest, content in ((data_sha, raw), (pin, index)):
+             target = staged / f"{digest}.json"
+-            if target.exists():
++            if target.exists() or target.is_symlink():
+                 _read_local(staged, target.name, digest)
+             else:
+                 publish_bytes(target, content)
+-    return True, pin, data_sha
++    return {"role": role, "status": "STAGED_EXISTING_OWNER_CAPTURE", "stage_manifest_sha256": pin,
++            "source_sha256": data_sha, "observed_at": payload["observed_at"]}
++
++
++def _role_failure(role: str, error: Exception) -> dict:
++    reason = str(error)
++    if not reason.startswith(("ZSXQ_", "CAPTURE_")):
++        reason = type(error).__name__
++    return {"role": role, "status": "CANNOT_CONFIRM", "reason": reason}
++
++
++def _role_outcome(record: dict, roles: tuple[str, ...], outcomes: dict[str, dict]) -> dict:
++    results = [outcomes[role] for role in roles]
++    statuses = {item["status"] for item in results}
++    completed = {"STAGED_EXISTING_OWNER_CAPTURE", "ALREADY_BOUND"}
++    if statuses == {"ALREADY_BOUND"}:
++        status, reason = "ALREADY_BOUND", "ZSXQ_OWNER_TARGET_ROLES_ALREADY_BOUND"
++    elif statuses <= completed:
++        status, reason = "STAGED_EXISTING_OWNER_CAPTURE", "ZSXQ_OWNER_TARGET_ROLES_STAGED"
++    elif statuses & completed:
++        status, reason = "PARTIAL_ROLE_CAPTURE", "ZSXQ_NATIVE_TARGET_ROLES_INCOMPLETE"
++    else:
++        status, reason = "CANNOT_CONFIRM", results[0]["reason"]
++    primary = results[0]
++    primary_pin = {field: primary[field] for field in ("stage_manifest_sha256", "source_sha256") if field in primary}
++    return {**record, **primary_pin, "status": status, "reason": reason, "role_results": results,
++            "secondary_staged_roles": results[1:]}
+ 
+ 
+ def export_owner(root: Path, day: str, slot: str, now: datetime, *, cfg: V4Config | None = None):
+-    """Observe real owner data. Optionally publish only for the next unexpired native slot."""
++    """Reuse committed owner data to complete only missing, eligible native roles."""
+     now = aware_timestamp(now.isoformat())
+     day = trade_date(day)
+-    rows, groups, evidence, cutoff, observed = _load(root, day, slot, now)
+-    evidence.update(_installed_binary_identity())
+-    converted = _native_rows(rows, groups, day, cutoff, observed)
+-    role = _next_role(slot)
+-    record = {**evidence, "next_role": role, "exact_day_bounded_rows": len(converted),
+-              "capture_performed": False, "status": "ARCHIVE_VERIFIED_NO_LIVE_PROMOTION"}
++    roles = _target_roles(slot)
++    record = {"trade_date": day, "owner_slot": slot, "next_role": roles[0] if roles else None,
++              "capture_performed": False, "RESEARCH_ONLY": True, **SAFE}
+     if cfg is None:
+-        return record
+-    if role is None:
++        rows, groups, evidence, cutoff, observed = _load(root, day, slot, now)
++        evidence.update(_installed_binary_identity())
++        converted = _native_rows(rows, groups, day, cutoff, observed)
++        return {**record, **evidence, "status": "ARCHIVE_VERIFIED_NO_LIVE_PROMOTION",
++                "exact_day_bounded_rows": len(converted)}
++    if not roles:
+         return {**record, "status": "CANNOT_CONFIRM", "reason": "ZSXQ_NO_LATER_SAME_DAY_ROLE"}
+-    deadline = role_cutoff(day, role)
+-    if now.date().isoformat() != day or not deadline - timedelta(minutes=65) <= observed <= now < deadline:
+-        return {**record, "status": "CANNOT_CONFIRM", "reason": "ZSXQ_NATIVE_SLOT_OUTSIDE_FRESH_OWNER_WINDOW"}
+-    if not converted:
+-        return {**record, "status": "CANNOT_CONFIRM", "reason": "ZSXQ_OWNER_NO_EXACT_DAY_TOPICS"}
+-    require_capture_config(cfg, day, roles=frozenset({role}))
++
++    outcomes, pending = {}, {}
++    outside = "ZSXQ_NATIVE_SLOT_OUTSIDE_FRESH_OWNER_WINDOW"
++    for role in roles:
++        deadline = role_cutoff(day, role)
++        try:
++            if now.date().isoformat() == day:
++                existing = _verified_role_drop(cfg, day, role, deadline, now)
++                if existing is not None:
++                    outcomes[role] = existing
++                    continue
++                if now < deadline:
++                    pending[role] = deadline
++                    continue
++            outcomes[role] = {"role": role, "status": "SKIPPED_OUTSIDE_FRESH_WINDOW", "reason": outside}
++        except (OSError, ValueError, KeyError, TypeError) as exc:
++            outcomes[role] = _role_failure(role, exc)
++    if not pending:
++        return _role_outcome(record, roles, outcomes)
++
++    try:
++        rows, groups, evidence, cutoff, observed = _load(root, day, slot, now)
++        evidence.update(_installed_binary_identity())
++        converted = _native_rows(rows, groups, day, cutoff, observed)
++        if not converted:
++            raise ValueError("ZSXQ_OWNER_NO_EXACT_DAY_TOPICS")
++        assert_disk_space(cfg.base_dir, cfg.min_free_gib)
++    except (OSError, ValueError, KeyError, TypeError) as exc:
++        outcomes.update({role: _role_failure(role, exc) for role in pending})
++        return _role_outcome(record, roles, outcomes)
++
+     gaps = []
+     try:
+         names, master = _stock_master_at(NativePublications(cfg.data_dir, cfg.logs_dir), day, now)
+@@ -485,7 +566,7 @@
+     elif not stocks:
+         gaps.append("NATIVE_ZSXQ_BODY_STOCK_EVIDENCE_UNAVAILABLE")
+     source = {
+-        "role": role, "trade_date": day, "capture_mode": REAL_CAPTURE, "status": "PARTIAL_WITH_ROWS",
++        "trade_date": day, "capture_mode": REAL_CAPTURE, "status": "PARTIAL_WITH_ROWS",
+         "observed_at": bound.isoformat(), "source_timestamp": bound.isoformat(), "source_rows": converted,
+         "stock_master": stocks, "pool_rows": [], "upstream_evidence": {
+             **evidence, "export_mode": "OWNER_OUTPUT_REUSE", "exact_day_bounded_rows": len(converted),
+@@ -493,43 +574,19 @@
+         },
+         "cannot_confirm": gaps, "RESEARCH_ONLY": True, **SAFE,
+     }
+-    assert_disk_space(cfg.base_dir, cfg.min_free_gib)
+-    published, pin, data_sha = _publish_role_drop(
+-        cfg, day, role, deadline, source, now, lease_name=f"native-zsxq-owner-export-{day}-{slot}",
++    for role, deadline in pending.items():
++        if not deadline - timedelta(minutes=65) <= observed <= bound <= now < deadline:
++            outcomes[role] = {"role": role, "status": "SKIPPED_OUTSIDE_FRESH_WINDOW", "reason": outside}
++            continue
++        try:
++            outcomes[role] = _publish_role_drop(cfg, day, role, deadline, {**source, "role": role}, now)
++        except (OSError, ValueError, KeyError, TypeError, WriterBusy) as exc:
++            outcomes[role] = _role_failure(role, exc)
++    return _role_outcome(
++        {**record, **evidence, "exact_day_bounded_rows": len(converted), "stock_master_binding": master or None,
++         "stock_master_projected_count": len(stocks), "cannot_confirm": gaps},
++        roles, outcomes,
+     )
+-    if not published:
+-        return {**record, "status": "CANNOT_CONFIRM", "reason": "ZSXQ_NATIVE_SLOT_ALREADY_BOUND"}
+-
+-    secondary_staged_roles: list[dict] = []
+-    for sec_role in _target_roles(slot)[1:]:
+-        sec_deadline = role_cutoff(day, sec_role)
+-        if sec_deadline is None or not sec_deadline - timedelta(minutes=65) <= observed <= now < sec_deadline:
+-            secondary_staged_roles.append({"role": sec_role, "status": "SKIPPED_OUTSIDE_FRESH_WINDOW"})
+-            continue
+-        require_capture_config(cfg, day, roles=frozenset({sec_role}))
+-        sec_source = {**source, "role": sec_role}
+-        sec_pub, sec_pin, sec_sha = _publish_role_drop(
+-            cfg, day, sec_role, sec_deadline, sec_source, now,
+-            lease_name=f"native-zsxq-owner-export-{day}-{slot}-{sec_role.replace('/', '-')}",
+-        )
+-        if not sec_pub:
+-            secondary_staged_roles.append({"role": sec_role, "status": "ALREADY_BOUND"})
+-        else:
+-            secondary_staged_roles.append({
+-                "role": sec_role,
+-                "status": "STAGED_EXISTING_OWNER_CAPTURE",
+-                "stage_manifest_sha256": sec_pin,
+-                "source_sha256": sec_sha,
+-            })
+-
+-    result = {
+-        **record, "status": "STAGED_EXISTING_OWNER_CAPTURE", "stage_manifest_sha256": pin, "source_sha256": data_sha,
+-        "stock_master_binding": master or None, "stock_master_projected_count": len(stocks),
+-        "cannot_confirm": gaps,
+-    }
+-    if secondary_staged_roles:
+-        result["secondary_staged_roles"] = secondary_staged_roles
+-    return result
+ 
+ 
+ def main():
+--- a/run_zsxq_owner_export_overlay.py
++++ b/run_zsxq_owner_export_overlay.py
+@@ -111,6 +111,14 @@
+     status = result.get("status")
+     if status in {"STAGED_EXISTING_OWNER_CAPTURE", "ARCHIVE_VERIFIED_NO_LIVE_PROMOTION"}:
+         return {**result, "exit_disposition": "SUCCESS"}, 0
++    if status == "ALREADY_BOUND" and result.get("reason") == "ZSXQ_OWNER_TARGET_ROLES_ALREADY_BOUND":
++        roles = result.get("role_results")
++        if isinstance(roles, list) and roles and all(
++            isinstance(role, dict) and role.get("status") == "ALREADY_BOUND"
++            and _pin(role.get("stage_manifest_sha256")) and _pin(role.get("source_sha256"))
++            for role in roles
++        ):
++            return {**result, "exit_disposition": "NOOP"}, 0
+     if status == "NOT_RUN" and result.get("reason") in {
+         "ZSXQ_EXPORT_CALENDAR_CLOSED", "ZSXQ_EXPORT_OUTSIDE_EXACT_CLOCK",
+     }:
