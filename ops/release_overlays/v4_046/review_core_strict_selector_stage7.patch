@@ -1,0 +1,670 @@
+--- a/app/components/review_daily/20260901T145725Z-review-core-selector-cutoff-v5/app/review_core/macos_daily.py
++++ b/app/components/review_daily/20260901T145725Z-review-core-selector-cutoff-v5/app/review_core/macos_daily.py
+@@ -22,8 +22,10 @@
+ import tempfile
+ import uuid
+ from dataclasses import dataclass
+-from datetime import datetime
++from datetime import date, datetime
++from functools import lru_cache
+ from pathlib import Path
++from types import ModuleType
+ from typing import Any, Mapping
+ from zoneinfo import ZoneInfo
+ 
+@@ -438,102 +440,133 @@
+     return parsed.strftime("%Y%m%d")
+ 
+ 
+-_LOGICAL_PANEL_MAGIC = b"V4_LOGICAL_PANEL_V1\n"
+-_LOGICAL_PANEL_SCHEMA = "v4.original_panel.arrow_blocks.v1"
+-_QFQ_DIR_GEN_RE = re.compile(r"_qfq_([0-9a-f]{8,64})$")
+-
+-
+-def _load_logical_panel_manifest(path: Path) -> dict[str, Any] | None:
+-    try:
+-        with path.open("rb") as handle:
+-            head = handle.read(len(_LOGICAL_PANEL_MAGIC))
+-            if head != _LOGICAL_PANEL_MAGIC:
+-                return None
+-            payload = json.loads(handle.read().decode("utf-8"))
+-        if not isinstance(payload, Mapping) or payload.get("schema_version") != _LOGICAL_PANEL_SCHEMA:
+-            return None
+-        blocks = payload.get("blocks")
+-        if not isinstance(blocks, list) or not blocks:
+-            return None
+-        return dict(payload)
+-    except Exception:
+-        return None
+-
+-
+-def _physical_parquet_metadata(path: Path) -> dict[str, Any] | None:
+-    import pyarrow.parquet as parquet
+-
+-    metadata = parquet.ParquetFile(path).metadata
+-    if metadata is None:
+-        return None
+-    trade_date_index = None
+-    for index in range(len(metadata.schema)):
+-        if metadata.schema.column(index).name == "trade_date":
+-            trade_date_index = index
+-            break
+-    if trade_date_index is None:
+-        return None
+-    min_date: str | None = None
+-    max_date: str | None = None
+-    for row_group_index in range(metadata.num_row_groups):
+-        column = metadata.row_group(row_group_index).column(trade_date_index)
+-        statistics = column.statistics
+-        if statistics is None or not bool(getattr(statistics, "has_min_max", False)):
+-            return None
+-        if statistics.min is None or statistics.max is None:
+-            return None
+-        if getattr(statistics, "null_count", 0) not in (None, 0):
+-            return None
+-        minimum = _selector_date(statistics.min)
+-        maximum = _selector_date(statistics.max)
+-        if minimum is None or maximum is None or minimum > maximum:
+-            return None
+-        if min_date is None or minimum < min_date:
+-            min_date = minimum
+-        if max_date is None or maximum > max_date:
+-            max_date = maximum
+-    if max_date is None or min_date is None:
+-        return None
+-    return {"rows": int(metadata.num_rows), "min_date": min_date, "max_date": max_date}
++_LOGICAL_SELECTOR_MAGIC = b"V4_LOGICAL_PANEL_V1\n"
++_LOGICAL_SELECTOR_READER_SHA256 = "b73cb6e3164b81a77620c431229f1e77184d8be18a82a2b598961a05b0637cb6"
++_LOGICAL_QFQ_METADATA = b"a_share_qfq_contract_v1"
++
++
++def is_logical_selector(path: Path) -> bool:
++    with path.open("rb") as handle:
++        return handle.read(len(_LOGICAL_SELECTOR_MAGIC)) == _LOGICAL_SELECTOR_MAGIC
++
++
++class LogicalSelectorError(ValueError):
++    """A logical selector did not prove exact, certified authority."""
++
++
++@lru_cache(maxsize=1)
++def _verified_selector_reader(path: Path) -> ModuleType:
++    if not path.is_absolute() or path.resolve() != path or _regular_file_status(path) != "regular":
++        raise LogicalSelectorError("SELECTOR_LOGICAL_READER_UNBOUND")
++    with path.open("rb") as handle:
++        source = handle.read(256 * 1024 + 1)
++    if len(source) > 256 * 1024 or hashlib.sha256(source).hexdigest() != _LOGICAL_SELECTOR_READER_SHA256:
++        raise LogicalSelectorError("SELECTOR_LOGICAL_READER_UNBOUND")
++    reader = ModuleType("_review_core_canonical_logical_selector_reader")
++    reader.__file__ = str(path)
++    exec(compile(source, str(path), "exec"), reader.__dict__)
++    return reader
++
++
++def _logical_owner_proof(binding: Mapping[str, Any]) -> Mapping[str, Any]:
++    path = Path(str(binding.get("authority_path") or ""))
++    expected = str(binding.get("authority_sha256") or "")
++    if (not path.is_absolute() or path.resolve() != path or _regular_file_status(path) != "regular"
++            or re.fullmatch(r"[a-f0-9]{64}", expected) is None):
++        raise LogicalSelectorError("SELECTOR_LOGICAL_AUTHORITY_UNBOUND")
++    with path.open("rb") as handle:
++        raw = handle.read(32 * 1024 * 1024 + 1)
++    if len(raw) > 32 * 1024 * 1024 or hashlib.sha256(raw).hexdigest() != expected:
++        raise LogicalSelectorError("SELECTOR_OWNER_MANIFEST_SHA_MISMATCH")
++    owner = json.loads(raw)
++    if not isinstance(owner, Mapping) or owner.get("schema") != "a_share_qfq_panel_v1":
++        raise LogicalSelectorError("SELECTOR_OWNER_MANIFEST_UNVERIFIED")
++    if owner.get("pit_certified") is not True:
++        raise LogicalSelectorError("SELECTOR_PIT_UNVERIFIED")
++    if (owner.get("RESEARCH_ONLY") is not True or any(owner.get(key) is not value for key, value in SAFETY_FLAGS.items())
++            or owner.get("status") != "READY" or owner.get("final_status") not in {
++                "PASS_QFQ_FULL_HISTORY", "PASS_QFQ_FULL_HISTORY_IDEMPOTENT",
++            }):
++        raise LogicalSelectorError("SELECTOR_OWNER_MANIFEST_UNVERIFIED")
++    return owner
++
++
++def open_verified_logical_selector(path: Path, source_date: str, binding: Mapping[str, Any] | None):
++    """Use the sealed QFQ Reader, checking the same pinned owner at both Review Core entrypoints."""
++    if not isinstance(binding, Mapping):
++        raise LogicalSelectorError("SELECTOR_LOGICAL_AUTHORITY_UNBOUND")
++    try:
++        if (str(path) != binding.get("path") or path.resolve() != path
++                or _regular_file_status(path) != "regular" or source_date != binding.get("source_date")
++                or not is_logical_selector(path)
++                or _sha256_file(path) != binding.get("selector_sha256")):
++            raise LogicalSelectorError("SELECTOR_LOGICAL_SOURCE_UNBOUND")
++        reader = _verified_selector_reader(Path(os.environ.get("REVIEW_CORE_LOGICAL_SELECTOR_READER", "")))
++        logical_file = reader.parquet.ParquetFile(path)
++        raw_footer = (logical_file.schema_arrow.metadata or {}).get(_LOGICAL_QFQ_METADATA)
++        footer = json.loads(raw_footer) if raw_footer else {}
++        if not isinstance(footer, Mapping) or footer.get("pit_certified") is not True:
++            raise LogicalSelectorError("SELECTOR_PIT_UNVERIFIED")
++        generation = binding.get("generation_id")
++        if (not isinstance(generation, str) or re.fullmatch(r"[a-f0-9]{64}", generation) is None
++                or footer.get("generation_id") != generation
++                or _selector_date(footer.get("asof_date")) != source_date):
++            raise LogicalSelectorError("SELECTOR_GENERATION_MISMATCH")
++        if footer.get("logical_reader_sha256") != _LOGICAL_SELECTOR_READER_SHA256:
++            raise LogicalSelectorError("SELECTOR_LOGICAL_READER_UNBOUND")
++        if not binding.get("authority_path"):
++            raise LogicalSelectorError("SELECTOR_LOGICAL_AUTHORITY_UNBOUND")
++        if footer.get("generation_manifest_path") != binding["authority_path"]:
++            raise LogicalSelectorError("SELECTOR_OWNER_BINDING_MISMATCH")
++        owner = _logical_owner_proof(binding)
++        authority, candidates = owner.get("authority"), owner.get("candidate_sha256")
++        cutoff = datetime.fromisoformat(str(binding.get("cutoff")))
++        if (not isinstance(authority, Mapping) or authority.get("generation_id") != generation
++                or owner.get("generation_id") != generation or _selector_date(owner.get("asof_date")) != source_date
++                or _selector_date(owner.get("target_trade_date")) != binding.get("target_trade_date")
++                or str(binding.get("target_trade_date") or "") <= source_date
++                or cutoff.utcoffset() is None or cutoff.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d") != source_date
++                or datetime.fromisoformat(str(owner.get("cutoff"))) != cutoff
++                or owner.get("selector") != str(path) or not isinstance(candidates, Mapping)
++                or candidates.get("selector") != binding.get("selector_sha256")
++                or owner.get("logical_reader_sha256") != _LOGICAL_SELECTOR_READER_SHA256):
++            raise LogicalSelectorError("SELECTOR_OWNER_BINDING_MISMATCH")
++        reader.validate_closure(path)
++        return logical_file
++    except LogicalSelectorError:
++        raise
++    except (OSError, KeyError, TypeError, ValueError, AttributeError) as error:
++        raise LogicalSelectorError("SELECTOR_LOGICAL_READ_FAILED") from error
++
++
++def read_exact_logical_selector(logical_file: Any, source_date: str, columns):
++    import pyarrow as pa
++
++    try:
++        kind = logical_file.schema_arrow.field("trade_date").type
++        kind = kind.value_type if pa.types.is_dictionary(kind) else kind
++        day = date.fromisoformat(source_date)
++        if pa.types.is_integer(kind):
++            comparison = ("=", int(source_date))
++        elif pa.types.is_string(kind) or pa.types.is_large_string(kind):
++            comparison = ("in", [source_date, day.isoformat()])
++        elif pa.types.is_date(kind):
++            comparison = ("=", day)
++        else:
++            raise LogicalSelectorError("SELECTOR_DATE_FORMAT_UNSUPPORTED")
++        result = logical_file.read(columns=columns, filters=[("trade_date", *comparison)])
++    except LogicalSelectorError:
++        raise
++    except (OSError, KeyError, TypeError, ValueError, AttributeError, pa.ArrowException) as error:
++        raise LogicalSelectorError("SELECTOR_LOGICAL_READ_FAILED") from error
++    if not result.num_rows:
++        raise LogicalSelectorError("SELECTOR_EXACT_DATE_MISSING")
++    return result
+ 
+ 
+ def _parquet_has_date(path: Path, target_date: str) -> bool:
+     try:
+         import pyarrow.parquet as parquet
+-
+-        with path.open("rb") as handle:
+-            is_logical = handle.read(len(_LOGICAL_PANEL_MAGIC)) == _LOGICAL_PANEL_MAGIC
+-        if is_logical:
+-            manifest = _load_logical_panel_manifest(path)
+-            if manifest is None:
+-                return False
+-            excluded = set(manifest.get("excluded_symbols") or [])
+-            for block in manifest["blocks"]:
+-                if not isinstance(block, Mapping) or not block.get("path"):
+-                    return False
+-                block_path = Path(str(block["path"]))
+-                if _regular_file_status(block_path) != "regular":
+-                    return False
+-                block_meta = _physical_parquet_metadata(block_path)
+-                if block_meta is not None and (target_date < block_meta["min_date"] or target_date > block_meta["max_date"]):
+-                    continue
+-                cols = ["trade_date", "ts_code"] if excluded or block.get("symbols") is not None else ["trade_date"]
+-                table = parquet.read_table(block_path, columns=cols)
+-                dates = table.column("trade_date").to_pylist()
+-                if cols == ["trade_date"]:
+-                    if any(str(v).replace("-", "")[:8] == target_date for v in dates):
+-                        return True
+-                else:
+-                    allowed = set(block["symbols"]) if block.get("symbols") is not None else None
+-                    codes = table.column("ts_code").to_pylist()
+-                    for dt_val, code in zip(dates, codes):
+-                        if str(dt_val).replace("-", "")[:8] != target_date:
+-                            continue
+-                        if code in excluded:
+-                            continue
+-                        if allowed is None or code in allowed:
+-                            return True
+-            return False
+ 
+         table = parquet.read_table(path, columns=["trade_date"])
+         values = table.column("trade_date").to_pylist()
+@@ -552,30 +585,37 @@
+     """
+ 
+     try:
+-        with path.open("rb") as handle:
+-            is_logical = handle.read(len(_LOGICAL_PANEL_MAGIC)) == _LOGICAL_PANEL_MAGIC
+-        if is_logical:
+-            manifest = _load_logical_panel_manifest(path)
+-            if manifest is None:
++        import pyarrow.parquet as parquet
++
++        metadata = parquet.ParquetFile(path).metadata
++        if metadata is None:
++            return None
++        trade_date_index = None
++        for index in range(len(metadata.schema)):
++            if metadata.schema.column(index).name == "trade_date":
++                trade_date_index = index
++                break
++        if trade_date_index is None:
++            return None
++        max_date: str | None = None
++        for row_group_index in range(metadata.num_row_groups):
++            column = metadata.row_group(row_group_index).column(trade_date_index)
++            statistics = column.statistics
++            if statistics is None or not bool(getattr(statistics, "has_min_max", False)):
+                 return None
+-            max_date: str | None = None
+-            for block in manifest["blocks"]:
+-                if not isinstance(block, Mapping) or not block.get("path"):
+-                    return None
+-                block_path = Path(str(block["path"]))
+-                if _regular_file_status(block_path) != "regular":
+-                    return None
+-                block_meta = _physical_parquet_metadata(block_path)
+-                if block_meta is None:
+-                    return None
+-                if max_date is None or block_meta["max_date"] > max_date:
+-                    max_date = block_meta["max_date"]
+-            if max_date is None:
++            if statistics.min is None or statistics.max is None:
+                 return None
+-            return {"rows": int(manifest["rows"]), "max_date": max_date}
+-
+-        meta = _physical_parquet_metadata(path)
+-        return {"rows": meta["rows"], "max_date": meta["max_date"]} if meta is not None else None
++            if getattr(statistics, "null_count", 0) not in (None, 0):
++                return None
++            minimum = _selector_date(statistics.min)
++            maximum = _selector_date(statistics.max)
++            if minimum is None or maximum is None or minimum > maximum:
++                return None
++            if max_date is None or maximum > max_date:
++                max_date = maximum
++        if max_date is None:
++            return None
++        return {"rows": int(metadata.num_rows), "max_date": max_date}
+     except Exception:
+         return None
+ 
+@@ -1616,7 +1656,6 @@
+     expected_sha256: str | None = None,
+     expected_target_trade_date: str | None = None,
+     expected_cutoff: str | None = None,
+-    expected_generation: str | None = None,
+     shared_package_root: Path | None = None,
+ ) -> dict[str, Any]:
+     """Validate the exact upstream selector contract without changing it.
+@@ -1750,25 +1789,6 @@
+     if not pit_values or any(value is not True for value in pit_values):
+         return {"ready": False, "reason": "SELECTOR_PIT_UNVERIFIED"}
+ 
+-    generation = str(_selector_field(document, "generation", "generation_id") or "").strip()
+-    if not generation:
+-        return {"ready": False, "reason": "SELECTOR_GENERATION_MISSING"}
+-    if expected_generation is not None and generation != str(expected_generation):
+-        return {
+-            "ready": False,
+-            "reason": "SELECTOR_GENERATION_MISMATCH",
+-            "generation": generation,
+-            "expected_generation": str(expected_generation),
+-        }
+-    dir_gen_match = _QFQ_DIR_GEN_RE.search(pointed.parent.name)
+-    if dir_gen_match and not generation.lower().startswith(dir_gen_match.group(1).lower()):
+-        return {
+-            "ready": False,
+-            "reason": "SELECTOR_GENERATION_MISMATCH",
+-            "generation": generation,
+-            "dir_prefix": dir_gen_match.group(1),
+-        }
+-
+     declared_sha = str(
+         _selector_field(document, "selector_sha256", "sha256", "artifact_sha256", "target_sha256") or ""
+     ).lower()
+@@ -1787,9 +1807,26 @@
+             "selector_sha256": declared_sha,
+             "actual_sha256": actual_sha,
+         }
+-    if not _parquet_has_date(pointed, target):
+-        return {"ready": False, "reason": "SELECTOR_EXACT_DATE_MISSING", "source_date": target}
++    binding = None
++    try:
++        if is_logical_selector(pointed):
++            binding = {
++                "path": str(pointed), "selector_sha256": actual_sha,
++                "source_date": target, "target_trade_date": target_trade_date,
++                "cutoff": str(cutoff_value), "generation_id": document.get("generation_id") or document.get("generation"),
++                "authority_path": document.get("source_manifest_path"), "authority_sha256": document.get("source_manifest_sha256"),
++            }
++            logical_file = open_verified_logical_selector(pointed, target, binding)
++            read_exact_logical_selector(logical_file, target, ["trade_date"])
++        elif not _parquet_has_date(pointed, target):
++            return {"ready": False, "reason": "SELECTOR_EXACT_DATE_MISSING", "source_date": target}
++    except LogicalSelectorError as error:
++        return {"ready": False, "reason": str(error), "source_date": target}
++    except (OSError, TypeError, ValueError) as error:
++        return {"ready": False, "reason": "SELECTOR_LOGICAL_READ_FAILED", "source_date": target,
++                "error_type": type(error).__name__}
+     return {
++        **({"selector_logical_binding": binding} if binding is not None else {}),
+         "ready": True,
+         "reason": "SELECTOR_EXACT_PIT_READY",
+         "path": str(pointed),
+@@ -1797,7 +1834,6 @@
+         "source_date": target,
+         "target_trade_date": target_trade_date,
+         "cutoff": str(cutoff_value),
+-        "generation": generation,
+         "pit_safe": True,
+     }
+ 
+@@ -2385,6 +2421,8 @@
+                     "tdx_root": paths.tdx_root,
+                 }
+             )
++        if selector_validation.get("selector_logical_binding") is not None:
++            scheduler_kwargs["selector_metadata"] = selector_validation
+         _graph_notify("REVIEW_CORE_DAILY", "review_core_daily", target, "EXECUTOR_ENTERED",
+                       run_id=_run_id(target, paths, selector_path))
+         scheduled = scheduler.run_once(
+--- a/app/components/review_daily/20260901T145725Z-review-core-selector-cutoff-v5/app/review_core/review_pipeline.py
++++ b/app/components/review_daily/20260901T145725Z-review-core-selector-cutoff-v5/app/review_core/review_pipeline.py
+@@ -573,13 +573,39 @@
+                 raise LocalReviewPipelineError(f"POOL_STATUS_NOT_READY:{pool_id}")
+             if artifact.get("producer_id") != "graph_expected_missing_v1":
+                 raise LocalReviewPipelineError(f"POOL_SOURCE_ROLE_MISMATCH:{pool_id}")
+-            if str(artifact.get("source_path") or "").strip():
++            if artifact.get("source_path") != "":
+                 raise LocalReviewPipelineError(f"POOL_SOURCE_PATH_MISMATCH:{pool_id}")
++            if (
++                artifact.get("market") != "A"
++                or artifact.get("rows") != []
++                or receipt.get("market", "A") != "A"
++                or ("status" in receipt and receipt["status"] != "CANNOT_CONFIRM")
++                or ("source_path" in receipt and receipt["source_path"] != "")
++                or ("producer_id" in receipt and receipt["producer_id"] != "graph_expected_missing_v1")
++                or any(
++                    type(claim["row_count"]) is not int or claim["row_count"] != 0
++                    for claim in (artifact, receipt) if "row_count" in claim
++                )
++            ):
++                raise LocalReviewPipelineError(f"POOL_EXPECTED_MISSING_CONTRADICTION:{pool_id}")
++            reasons = artifact.get("cannot_confirm")
++            allowed_reasons = {"A_D1_STAGE7_FENSHI_EVIDENCE_MISSING", "RESEARCH_STAGE_EVIDENCE_MISSING"}
++            if (
++                not isinstance(reasons, list)
++                or any(
++                    not isinstance(reason, str)
++                    or (reason not in allowed_reasons and not re.fullmatch(
++                        r"A_MEMBERSHIP_IDENTITIES_UNKNOWN:A\.[0-9]{6}", reason
++                    ))
++                    for reason in reasons
++                )
++                or "A_D1_STAGE7_FENSHI_EVIDENCE_MISSING" not in reasons
++                or len(set(reasons)) != len(reasons)
++                or ("cannot_confirm" in receipt and receipt["cannot_confirm"] != reasons)
++            ):
++                raise LocalReviewPipelineError(f"POOL_EXPECTED_MISSING_REASON_INVALID:{pool_id}")
+             if declared_source_sha != hashlib.sha256(b"").hexdigest():
+                 raise LocalReviewPipelineError(f"POOL_SOURCE_SHA_MISMATCH:{pool_id}")
+-            raw_missing_rows = artifact.get("rows")
+-            if raw_missing_rows not in (None, []):
+-                raise LocalReviewPipelineError(f"POOL_ROWS_NOT_EMPTY:{pool_id}")
+             loaded[pool_id] = {
+                 "artifact": artifact,
+                 "receipt": receipt,
+@@ -594,7 +620,7 @@
+                 "source_path": "",
+                 "source_paths": [],
+                 "verified_source_sha256": declared_source_sha,
+-                "cannot_confirm": list(artifact.get("cannot_confirm") or ["A_D1_STAGE7_FENSHI_EVIDENCE_MISSING"]),
++                "cannot_confirm": reasons,
+             }
+             continue
+         if not status.startswith(spec["status_prefix"]):
+@@ -698,6 +724,7 @@
+                 "trade_date": target,
+                 "signal_date": source_date,
+                 "row_count": len(item["rows"]),
++                **({"cannot_confirm": list(item["cannot_confirm"])} if "cannot_confirm" in item else {}),
+                 "source_role": item["source_role"],
+                 "source_sha256": item["source_sha256"],
+                 "source_path": item["source_path"],
+@@ -1051,131 +1078,57 @@
+     return number if math.isfinite(number) else None
+ 
+ 
+-def _load_selector_name_map(dataset: Any, trade_date: str) -> dict[str, str]:
++def _selector_name_map_from_batches(batches: Any, trade_date: str) -> dict[str, str]:
+     target = _date8(trade_date)
+     names: dict[str, str] = {}
++    for batch in batches:
++        for row in batch.to_pylist():
++            raw_date = row.get("trade_date")
++            if not raw_date:
++                raise LocalReviewPipelineError("SELECTOR_NAME_DATE_MISSING")
++            row_date = _date8(str(raw_date))
++            if row_date > target:
++                raise LocalReviewPipelineError(f"SELECTOR_FUTURE_DATE:{row_date}:{target}")
++            code = str(row.get("ts_code") or "").strip()
++            name = str(row.get("name") or "").strip()
++            if code and name:
++                names.setdefault(code.split(".", 1)[0], name)
++    return names
++
++
++def _load_selector_name_map(dataset: Any, trade_date: str) -> dict[str, str]:
+     try:
+         scanner = dataset.scanner(columns=_SELECTOR_NAME_COLUMNS, batch_size=65_536)
+-        for batch in scanner.to_batches():
+-            for raw in batch.to_pylist():
+-                raw_date = raw.get("trade_date")
+-                if not raw_date:
+-                    raise LocalReviewPipelineError("SELECTOR_NAME_DATE_MISSING")
+-                row_date = _date8(str(raw_date))
+-                if row_date > target:
+-                    raise LocalReviewPipelineError(f"SELECTOR_FUTURE_DATE:{row_date}:{target}")
+-                code = str(raw.get("ts_code") or "").strip()
+-                name = str(raw.get("name") or "").strip()
+-                if code and name:
+-                    # Frozen page name-map semantics: first historical name wins.
+-                    names.setdefault(code.split(".", 1)[0], name)
++        return _selector_name_map_from_batches(scanner.to_batches(), trade_date)
+     except LocalReviewPipelineError:
+         raise
+     except Exception as exc:  # pragma: no cover - environment/read failures
+         raise LocalReviewPipelineError(f"SELECTOR_NAME_MAP_READ_FAILED:{exc}") from exc
+-    return names
+-
+-
+-_LOGICAL_PANEL_MAGIC = b"V4_LOGICAL_PANEL_V1\n"
+-_LOGICAL_PANEL_SCHEMA = "v4.original_panel.arrow_blocks.v1"
+-
+-
+-def _logical_block_date_bounds(pf: Any) -> tuple[str | None, str | None]:
+-    metadata = pf.metadata
+-    if metadata is None:
+-        return None, None
+-    td_idx = None
+-    for idx in range(len(metadata.schema)):
+-        if metadata.schema.column(idx).name == "trade_date":
+-            td_idx = idx
+-            break
+-    if td_idx is None:
+-        return None, None
+-    min_d: str | None = None
+-    max_d: str | None = None
+-    for rg_idx in range(metadata.num_row_groups):
+-        stats = metadata.row_group(rg_idx).column(td_idx).statistics
+-        if stats is None or not getattr(stats, "has_min_max", False) or stats.min is None or stats.max is None:
+-            return None, None
+-        rg_min = _date8(str(stats.min))
+-        rg_max = _date8(str(stats.max))
+-        min_d = rg_min if min_d is None or rg_min < min_d else min_d
+-        max_d = rg_max if max_d is None or rg_max > max_d else max_d
+-    return min_d, max_d
+-
+-
+-def _load_logical_selector_rows(path: Path, trade_date: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
+-    import pyarrow.parquet as pq
+-
+-    target = _date8(trade_date)
+-    raw = path.read_bytes()
+-    payload = json.loads(raw[len(_LOGICAL_PANEL_MAGIC):].decode("utf-8"))
+-    if not isinstance(payload, Mapping) or payload.get("schema_version") != _LOGICAL_PANEL_SCHEMA:
+-        raise LocalReviewPipelineError(f"SELECTOR_LOGICAL_SCHEMA_INVALID:{path}")
+-    blocks = payload.get("blocks")
+-    if not isinstance(blocks, list) or not blocks:
+-        raise LocalReviewPipelineError(f"SELECTOR_LOGICAL_BLOCKS_EMPTY:{path}")
+-
+-    excluded = set(payload.get("excluded_symbols") or [])
+-    needed_cols = list(dict.fromkeys([*_SELECTOR_CURRENT_COLUMNS, *_SELECTOR_MAPPING_COLUMNS]))
+-    seen_codes: set[str] = set()
+-    current: list[dict[str, Any]] = []
+-    mapping_rows: list[dict[str, Any]] = []
+-    selector_names: dict[str, str] = {}
+-
+-    for block in reversed(blocks):
+-        block_path = Path(str(block["path"]))
+-        allowed = set(block["symbols"]) if block.get("symbols") is not None else None
+-        pf = pq.ParquetFile(block_path)
+-        min_d, max_d = _logical_block_date_bounds(pf)
+-        if max_d is not None and max_d > target:
+-            raise LocalReviewPipelineError(f"SELECTOR_FUTURE_DATE:{max_d}:{target}")
+-        if min_d is not None and max_d is not None and (target < min_d or target > max_d):
+-            continue
+-        table = pf.read(columns=needed_cols)
+-        for row in table.to_pylist():
+-            raw_date = row.get("trade_date")
+-            if not raw_date or _date8(str(raw_date)) != target:
+-                continue
+-            code = str(row.get("ts_code") or "").strip()
+-            if not code or code in excluded or (allowed is not None and code not in allowed):
+-                continue
+-            if code in seen_codes:
+-                continue
+-            seen_codes.add(code)
+-            current.append({col: row.get(col) for col in _SELECTOR_CURRENT_COLUMNS})
+-            mapping_rows.append({col: row.get(col) for col in _SELECTOR_MAPPING_COLUMNS})
+-
+-    for block in blocks:
+-        block_path = Path(str(block["path"]))
+-        allowed = set(block["symbols"]) if block.get("symbols") is not None else None
+-        pf = pq.ParquetFile(block_path)
+-        for batch in pf.iter_batches(columns=_SELECTOR_NAME_COLUMNS, batch_size=65_536):
+-            dates = batch.column("trade_date").to_pylist()
+-            codes = batch.column("ts_code").to_pylist()
+-            names_col = batch.column("name").to_pylist()
+-            for raw_date, code, name_val in zip(dates, codes, names_col):
+-                if not raw_date:
+-                    raise LocalReviewPipelineError("SELECTOR_NAME_DATE_MISSING")
+-                row_date = _date8(str(raw_date))
+-                if row_date > target:
+-                    raise LocalReviewPipelineError(f"SELECTOR_FUTURE_DATE:{row_date}:{target}")
+-                code_str = str(code or "").strip()
+-                if not code_str or code_str in excluded or (allowed is not None and code_str not in allowed):
+-                    continue
+-                name_str = str(name_val or "").strip()
+-                if name_str:
+-                    selector_names.setdefault(code_str.split(".", 1)[0], name_str)
+-
+-    return current, mapping_rows, selector_names
+-
+-
+-def _load_selector_rows(path: Path, trade_date: str) -> tuple[list[dict[str, Any]], dict[str, str]]:
++
++
++def _load_logical_selector_rows(path: Path, trade_date: str, binding: Mapping[str, Any] | None):
++    from .macos_daily import LogicalSelectorError, open_verified_logical_selector, read_exact_logical_selector
++
+     try:
+-        with path.open("rb") as handle:
+-            is_logical = handle.read(len(_LOGICAL_PANEL_MAGIC)) == _LOGICAL_PANEL_MAGIC
+-        if is_logical:
+-            current, mapping_rows, selector_names = _load_logical_selector_rows(path, trade_date)
++        logical_file = open_verified_logical_selector(path, _date8(trade_date), binding)
++        columns = list(dict.fromkeys([*_SELECTOR_CURRENT_COLUMNS, *_SELECTOR_MAPPING_COLUMNS]))
++        exact = read_exact_logical_selector(logical_file, _date8(trade_date), columns)
++        names = _selector_name_map_from_batches(
++            logical_file.iter_batches(columns=_SELECTOR_NAME_COLUMNS, batch_size=65_536), trade_date,
++        )
++        return exact.select(_SELECTOR_CURRENT_COLUMNS).to_pylist(), exact.select(_SELECTOR_MAPPING_COLUMNS).to_pylist(), names
++    except LogicalSelectorError as error:
++        raise LocalReviewPipelineError(str(error)) from error
++
++
++def _load_selector_rows(
++    path: Path, trade_date: str, *, selector_logical_binding: Mapping[str, Any] | None = None,
++) -> tuple[list[dict[str, Any]], dict[str, str]]:
++    from .macos_daily import is_logical_selector
++
++    try:
++        if is_logical_selector(path):
++            current, mapping_rows, selector_names = _load_logical_selector_rows(path, trade_date, selector_logical_binding)
+         else:
+             import pyarrow.dataset as ds
+ 
+@@ -1479,7 +1432,11 @@
+         selector_metadata=selector_metadata,
+     )
+     selector_file = Path(selector_identity["path"])
+-    selector_rows, selector_names = _load_selector_rows(selector_file, trade_date)
++    logical_binding = (selector_metadata or {}).get("selector_logical_binding")
++    selector_rows, selector_names = _load_selector_rows(
++        selector_file, trade_date,
++        **({"selector_logical_binding": logical_binding} if logical_binding is not None else {}),
++    )
+     selector_dates = [
+         _date8(row.get("trade_date"))
+         for row in selector_rows
+@@ -1731,6 +1688,7 @@
+                     "source": f"preselection:{item['pool_id']}",
+                     "status": item["status"],
+                     "usable": item["source_role"] != "EXPECTED_MISSING",
++                    **({"cannot_confirm": list(item["cannot_confirm"])} if "cannot_confirm" in item else {}),
+                     "rows": item["row_count"],
+                     "row_count": item["row_count"],
+                     "source_role": item["source_role"],
+@@ -1798,7 +1756,13 @@
+             "morning_news_acceptance": {},
+             "source_status_rows": source_status_rows,
+             "source_status": copy.deepcopy(source_status_rows),
+-            "cannot_confirm_items": [],
++            "cannot_confirm_items": [
++                *list(raw.get("cannot_confirm_items") or []),
++                *(
++                    {"trade_date": trade_date, "status": reason, "source": source["source"]}
++                    for source in pool_source_status for reason in source.get("cannot_confirm", [])
++                ),
++            ],
+             MARKET_SCOPE_FIELD: FULL_MARKET_SCOPE,
+             MARKET_COMPLETENESS_FIELD: "FULL_MARKET_VERIFIED",
+             "selector_identity": copy.deepcopy(after_selector_identity),
+--- a/app/components/review_daily/20260901T145725Z-review-core-selector-cutoff-v5/app/review_core/scheduler.py
++++ b/app/components/review_daily/20260901T145725Z-review-core-selector-cutoff-v5/app/review_core/scheduler.py
+@@ -271,6 +271,7 @@
+     selector_sha256: str | None = None,
+     selector_target_trade_date: str | None = None,
+     selector_cutoff: str | None = None,
++    selector_metadata: Mapping[str, Any] | None = None,
+ ) -> dict[str, Any]:
+     """Process exact date plus at most five incomplete prior weekdays.
+ 
+@@ -382,6 +383,7 @@
+                 selector_sha256=selector_sha256,
+                 selector_target_trade_date=selector_target_trade_date,
+                 selector_cutoff=selector_cutoff,
++                **({"selector_metadata": selector_metadata} if selector_metadata is not None else {}),
+             )
+             item["review_status"] = review_result.get("status")
+             item["review_run_id"] = review_result.get("run_id")
