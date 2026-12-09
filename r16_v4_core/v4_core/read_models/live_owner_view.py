@@ -118,7 +118,12 @@ class LiveOwnerView:
         if start > self.now:
             return payload
         root = self.root.parent.parent / "com.lexi.v4.local/state/stage"
+        recovery_fallback = False
         observed = owner_read(observe_stage_receipt, root, start, stage, self.now)
+        if observed is None:
+            observed = owner_read(observe_stage_receipt, root, start, stage, self.now, repair=True)
+            if observed is not None:
+                recovery_fallback = True
         receipt, owner = observed if observed is not None else (None, None)
         groups, index, bindings, gaps = {}, {}, {}, {}
         if receipt is not None:
@@ -138,7 +143,7 @@ class LiveOwnerView:
                     "raw": {part: raw[part] for part in ("artifact", "manifest", "receipt")},
                 }
                 index[f"{key}/{stage}"] = {
-                    "execution_mode": "OWNER_NATURAL_READ_ONLY",
+                    "execution_mode": "OWNER_RECOVERY_READ_ONLY" if recovery_fallback else "OWNER_NATURAL_READ_ONLY",
                     "cutoff_at": raw["cutoff_at"] if "STAGE_RAW_TEMPORAL_CUTOFF_UNVERIFIED" not in groups[key]["gaps"] else None,
                     "source_rows": raw["row_count"], "manifest_sha256": selection["manifest_canonical_sha256"],
                     "artifact_sha256": selection["artifact"]["sha256"],
@@ -172,7 +177,7 @@ class LiveOwnerView:
             gaps=tuple(gap for gap in publication.gaps if gap != "STAGE_PUBLICATION_UNAVAILABLE"),
         )
         result = VerticalReads(view, stage).stage(market, limit)
-        if stage != "STAGE_0925" and index.get(f"A/{stage}", {}).get("execution_mode") == "OWNER_NATURAL_READ_ONLY":
+        if stage != "STAGE_0925" and index.get(f"A/{stage}", {}).get("execution_mode") in {"OWNER_NATURAL_READ_ONLY", "OWNER_RECOVERY_READ_ONLY"}:
             missing_names = [row for row in result["rows"] if row["market"] == "A" and not row.get("name")]
             if missing_names:
                 from v4_core.runner.zsxq_owner_export import _stock_master_at
