@@ -294,15 +294,20 @@ def test_negative_stale_observed_skips_secondary_and_tampered_overlay_rejected(
     finally:
         _restore_meta_path(env["prior_meta"])
 
-    # Tampered overlay member must fail closed with ZSXQ_OWNER_OVERLAY_SHA_MISMATCH
-    copy_dir = tmp_path / "tampered_overlay"
+    # Tampered overlay member must fail closed with ZSXQ_OWNER_OVERLAY_SHA_MISMATCH,
+    # and detached base-release directory must fail closed with ZSXQ_OWNER_OVERLAY_MEMBER_PATH_UNBOUND.
+    copy_dir = tmp_path.resolve() / "tampered_overlay"
     shutil.copytree(overlay_dir, copy_dir)
-    member = copy_dir / "members/v4_core/runner/zsxq_owner_export.py"
+    member = (copy_dir / "members/v4_core/runner/zsxq_owner_export.py").resolve()
     os.chmod(member, 0o600)
     member.write_text(member.read_text(encoding="utf-8") + "\n# tamper\n", encoding="utf-8")
     tamper_mod = _load_overlay_module(copy_dir, name="_v4_042_tampered_loader")
-    seal = hashlib.sha256((copy_dir / "owner-overlay.json").read_bytes()).hexdigest()
+    packet = json.loads((copy_dir / "owner-overlay.json").read_bytes())
+    expected_sha = packet["members"]["v4_core.runner.zsxq_owner_export"]["sha256"]
     with pytest.raises(ValueError, match="ZSXQ_OWNER_OVERLAY_SHA_MISMATCH"):
+        tamper_mod._bound_bytes(member, expected_sha, tamper_mod.MAX_CODE_BYTES)
+    seal = hashlib.sha256((copy_dir / "owner-overlay.json").read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="ZSXQ_OWNER_OVERLAY_MEMBER_PATH_UNBOUND"):
         tamper_mod.supervisor(copy_dir, seal)
 
 
