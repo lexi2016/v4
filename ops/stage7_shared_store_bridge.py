@@ -88,7 +88,8 @@ def _validate_stage7_raw_rows(trade_date: str, rows: Sequence[Mapping[str, Any]]
     for raw in rows:
         if not isinstance(raw, Mapping):
             raise ValueError("STAGE7_RAW_ROW_NOT_MAPPING")
-        if str(raw.get("trade_date") or "").strip() != trade_date:
+        raw_td = str(raw.get("trade_date") or "").strip().replace("-", "")
+        if raw_td != trade_date:
             raise ValueError("STAGE7_RAW_ROW_TRADE_DATE_MISMATCH")
         code = str(raw.get("code") or raw.get("symbol") or "").strip().upper()
         if not code or code in seen_codes:
@@ -126,7 +127,7 @@ def publish_stage7_shared_store(
     day = _validate_date8(trade_date, "trade_date")
     if cutoff_at != "15:00:00":
         raise ValueError("STAGE7_CUTOFF_INVALID")
-    if source_status not in {"READY", "PARTIAL_WITH_ROWS"}:
+    if source_status not in {"READY", "PARTIAL", "PARTIAL_WITH_ROWS"}:
         raise ValueError(f"STAGE7_SOURCE_STATUS_REJECTED:{source_status}")
     validated_rows = _validate_stage7_raw_rows(day, rows)
 
@@ -376,3 +377,76 @@ def export_stage7_preselection_input(
             "target_date": target,
             "reason": str(exc),
         }
+
+
+def publish_stage7_chain_from_stage1445(
+    shared_store_root: Path | str,
+    stage7_store_root: Path | str | None,
+    preselection_inputs_root: Path | str | None,
+    trade_date: str,
+    target_date: str | None,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    upstream_manifest_sha256: str = "",
+    cutoff_at: str = "15:00:00",
+    source_status: str = "READY",
+    shared_package_root: Path | str | None = None,
+    review_core_package_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Weld Hop 2 (shared store) -> Hop 2.5 (stage7_store) -> Hop 3 (preselection_inputs)."""
+    hop2 = publish_stage7_shared_store(
+        shared_store_root,
+        trade_date,
+        rows,
+        upstream_manifest_sha256=upstream_manifest_sha256,
+        cutoff_at=cutoff_at,
+        source_status=source_status,
+        shared_package_root=shared_package_root,
+    )
+    out: dict[str, Any] = {
+        "status": hop2.get("status", "CANNOT_CONFIRM"),
+        "trade_date": _validate_date8(trade_date, "trade_date"),
+        "hop2_shared_store": hop2,
+        "production_allowed": False,
+        "buy_gate_updated": False,
+        "orders_sent": False,
+    }
+    if hop2.get("status") != "READY" or not stage7_store_root or not target_date:
+        return out
+    target = _validate_date8(target_date, "target_date")
+    out["target_date"] = target
+    import importlib
+    import sys
+
+    pkg_root = (
+        Path(review_core_package_root).expanduser().resolve()
+        if review_core_package_root is not None
+        else Path(__file__).resolve().parents[1] / "upstreams"
+    )
+    if str(pkg_root) not in sys.path:
+        sys.path.insert(0, str(pkg_root))
+    sp_root = (
+        Path(shared_package_root).expanduser().resolve()
+        if shared_package_root is not None
+        else Path(__file__).resolve().parents[1] / "upstreams" / "v3_shared_data"
+    )
+    os.environ["V3_SHARED_DATA_PACKAGE_ROOT"] = str(sp_root)
+    os.environ["V3_SHARED_DATA_STORE_ROOT"] = str(Path(shared_store_root).expanduser().resolve())
+    stage7_pool_mod = importlib.import_module("review_core.stage7_pool")
+    hop25 = stage7_pool_mod.publish_stage7_replay_pool(
+        stage7_store_root,
+        trade_date,
+        target,
+        shared_store_root,
+    )
+    out["hop25_stage7_pool"] = hop25
+    if hop25.get("status") not in {"READY", "READY_EMPTY"}:
+        out["status"] = "CANNOT_CONFIRM"
+        return out
+    if preselection_inputs_root:
+        hop3 = export_stage7_preselection_input(stage7_store_root, preselection_inputs_root, target)
+        out["hop3_preselection_input"] = hop3
+        if hop3.get("status") != "READY":
+            out["status"] = "CANNOT_CONFIRM"
+            return out
+    return out

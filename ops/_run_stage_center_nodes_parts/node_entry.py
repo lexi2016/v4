@@ -322,6 +322,43 @@ def __exact_hk_d1_dependency_rearm_body(_v4_scope, /, config, trade_date, receip
     }
 
 
+def _imminent_natural_stage_exists(_v4_scope, config, trade_date, current):
+    defer_window = _v4_global(_v4_scope, '_config_int')(
+        config, "node_recovery_defer_before_natural_seconds", 360
+    )
+    if defer_window <= 0:
+        return False
+    stage_by_id = _v4_global(_v4_scope, 'STAGE_BY_ID')
+    shanghai = _v4_global(_v4_scope, 'SHANGHAI')
+    dt_cls = _v4_global(_v4_scope, 'datetime')
+    for candidate_node in _v4_global(_v4_scope, 'NODES'):
+        if candidate_node.is_prep or not candidate_node.stage_id:
+            continue
+        stage = stage_by_id.get(candidate_node.stage_id)
+        if stage is None:
+            continue
+        try:
+            cutoff = dt_cls.strptime(f"{trade_date} {stage.cutoff}", "%Y%m%d %H:%M:%S").replace(tzinfo=shanghai)
+        except Exception:
+            continue
+        seconds_to_cutoff = (cutoff - current).total_seconds()
+        if 0 < seconds_to_cutoff <= defer_window:
+            receipt = _v4_global(_v4_scope, '_read_receipt')(config, trade_date, candidate_node.stage_id)
+            if not _v4_global(_v4_scope, '_stage_settled')(receipt):
+                return True
+    return False
+
+
+def _node_priority_tier(_v4_scope, node, trade_date, current):
+    if node.node_id in _v4_global(_v4_scope, 'PRECAPTURE_NODE_IDS'):
+        return 0
+    if not node.is_prep and _v4_global(_v4_scope, '_node_mode')(node, trade_date, current) == "NATURAL":
+        return 1
+    if node.is_prep:
+        return 2
+    return 3
+
+
 def __node_candidates_body(_v4_scope, /, trade_date, evaluated_at, *, explicit_node, config):
     current = _v4_global(_v4_scope, '_as_shanghai')(evaluated_at)
     if explicit_node is not None:
@@ -329,20 +366,35 @@ def __node_candidates_body(_v4_scope, /, trade_date, evaluated_at, *, explicit_n
         if node is None:
             raise _v4_global(_v4_scope, 'ValueError')(f"unknown node {explicit_node!r}")
         return (node,) if _v4_global(_v4_scope, '_node_due')(node, trade_date, current) else ()
-    due = [node for node in _v4_global(_v4_scope, 'NODES') if _v4_global(_v4_scope, '_node_due')(node, trade_date, current)]
+    excluded_id = _v4_scope.get('A_PRECAPTURE_NODE_ID')
+    due = [
+        node for node in _v4_global(_v4_scope, 'NODES')
+        if (excluded_id is None or node.node_id != excluded_id)
+        and _v4_global(_v4_scope, '_node_due')(node, trade_date, current)
+    ]
     unsettled = []
     for node in due:
         if node.is_prep:
             unsettled.append(node)
             continue
         receipt = _v4_global(_v4_scope, '_read_receipt')(config, trade_date, node.stage_id or "")
-        if not _v4_global(_v4_scope, '_stage_settled')(receipt) or __same_day_hk_0930_0935_recovery_candidate_body(
-            _v4_scope, trade_date, current, node, receipt, config=config
+        if (
+            not _v4_global(_v4_scope, '_stage_settled')(receipt)
+            or __same_day_hk_0930_0935_recovery_candidate_body(
+                _v4_scope, trade_date, current, node, receipt, config=config
+            )
         ):
             unsettled.append(node)
-    # Capture the live window before retrying older stages or pool preparation.
-    due = sorted(unsettled, key=lambda node: node.node_id not in _v4_global(_v4_scope, 'PRECAPTURE_NODE_IDS'))
-    return _v4_global(_v4_scope, 'tuple')(due[: _v4_global(_v4_scope, '_config_int')(config, "node_max_nodes_per_run", _v4_global(_v4_scope, 'DEFAULT_MAX_NODES_PER_RUN'))])
+    imminent_natural = _imminent_natural_stage_exists(_v4_scope, config, trade_date, current)
+    filtered = []
+    for idx, node in enumerate(unsettled):
+        tier = _node_priority_tier(_v4_scope, node, trade_date, current)
+        if imminent_natural and tier == 3:
+            continue
+        filtered.append((tier, idx, node))
+    filtered.sort(key=lambda item: (item[0], item[1]))
+    due_ordered = [item[2] for item in filtered]
+    return _v4_global(_v4_scope, 'tuple')(due_ordered[: _v4_global(_v4_scope, '_config_int')(config, "node_max_nodes_per_run", _v4_global(_v4_scope, 'DEFAULT_MAX_NODES_PER_RUN'))])
 
 
 def __same_day_hk_0930_0935_recovery_candidate_body(
@@ -365,7 +417,7 @@ def __same_day_hk_0930_0935_recovery_candidate_body(
     )
 
 
-def _run_nodes_body(_v4_scope, /, config, *, trade_date, evaluated_at, explicit_node, materializer, runner, sleep):
+def _run_nodes_body(_v4_scope, /, config, *, trade_date, evaluated_at, explicit_node, materializer, runner, sleep, clock=None):
     """Run prep and/or serial due nodes, returning a bounded typed receipt."""
 
     evaluated = _v4_global(_v4_scope, '_as_shanghai')(evaluated_at)
@@ -394,90 +446,129 @@ def _run_nodes_body(_v4_scope, /, config, *, trade_date, evaluated_at, explicit_
 
     results: list[dict[str, Any]] = []
     prepared_snapshots: dict[str, list[Mapping[str, Any]]] = {}
-    for node in nodes:
-        if node.is_prep:
-            if node.node_id == _v4_global(_v4_scope, 'PREP_NODE_ID'):
-                gate = _v4_global(_v4_scope, '_calendar_gate')(trade_date, markets=("A_SHARE",))
-                if gate["status"] != "ELIGIBLE":
-                    result = {**gate, "node_id": node.node_id, "dispatch_mode": _v4_global(_v4_scope, '_node_mode')(node, trade_date, evaluated)}
-                else:
-                    result = _v4_global(_v4_scope, 'materialize_candidate')(config, trade_date, materializer=materializer)
-                    result["dispatch_mode"] = _v4_global(_v4_scope, '_node_mode')(node, trade_date, evaluated)
-                    result["node_id"] = node.node_id
-            else:
-                stage_id = node.stage_id or ""
-                gate = _v4_global(_v4_scope, '_calendar_gate')(trade_date, markets=("HK_CONNECT",))
-                if gate["status"] != "ELIGIBLE":
-                    result = {**gate, "node_id": node.node_id, "stage_id": stage_id, "dispatch_mode": _v4_global(_v4_scope, '_node_mode')(node, trade_date, evaluated)}
-                else:
-                    runner = runner or _v4_global(_v4_scope, '_build_runner')(config)
-                    captures = _v4_global(_v4_scope, 'list')(
-                        runner._prepare_hk_active_snapshots(
-                            trade_date,
-                            evaluated,
-                            stage_id=stage_id,
-                        )
+    attempted_node_ids: set[str] = set()
+    deferred_recovery_nodes: list[str] = []
+    convergence_passes = 0
+    max_nodes = _v4_global(_v4_scope, '_config_int')(config, "node_max_nodes_per_run", _v4_global(_v4_scope, 'DEFAULT_MAX_NODES_PER_RUN'))
+    active_nodes = list(nodes)
+    while active_nodes and len(results) < max_nodes:
+        convergence_passes += 1
+        preempted_for_rescan = False
+        for node in active_nodes:
+            if explicit_node is None and clock is not None and not node.is_prep and _v4_global(_v4_scope, '_node_mode')(node, trade_date, evaluated) == "RECOVERY":
+                live_eval = _v4_global(_v4_scope, '_as_shanghai')(clock())
+                evaluated = live_eval
+                fresh = [
+                    cand for cand in _v4_global(_v4_scope, '_node_candidates')(
+                        trade_date, live_eval, explicit_node=None, config=config
                     )
-                    prepared_snapshots[stage_id] = captures
-                    capture_statuses = {_v4_global(_v4_scope, 'str')(item.get("status") or "") for item in captures}
-                    if "CANNOT_CONFIRM" in capture_statuses:
-                        capture_status = "CANNOT_CONFIRM"
-                    elif "PARTIAL_WITH_ROWS" in capture_statuses:
-                        capture_status = "PRECAPTURE_PARTIAL_WITH_ROWS"
-                    elif captures and capture_statuses <= {"READY", "NOOP_ALREADY_VERIFIED"}:
-                        capture_status = "PRECAPTURE_COMPLETE"
+                    if cand.node_id not in attempted_node_ids
+                ]
+                if any(_node_priority_tier(_v4_scope, cand, trade_date, live_eval) < 3 for cand in fresh):
+                    preempted_for_rescan = True
+                    break
+                if _imminent_natural_stage_exists(_v4_scope, config, trade_date, live_eval):
+                    deferred_recovery_nodes.append(node.node_id)
+                    attempted_node_ids.add(node.node_id)
+                    continue
+            if node.node_id in attempted_node_ids:
+                continue
+            attempted_node_ids.add(node.node_id)
+            if node.is_prep:
+                if node.node_id == _v4_global(_v4_scope, 'PREP_NODE_ID'):
+                    gate = _v4_global(_v4_scope, '_calendar_gate')(trade_date, markets=("A_SHARE",))
+                    if gate["status"] != "ELIGIBLE":
+                        result = {**gate, "node_id": node.node_id, "dispatch_mode": _v4_global(_v4_scope, '_node_mode')(node, trade_date, evaluated)}
                     else:
-                        capture_status = "PRECAPTURE_NOT_DUE"
-                    result = {
-                        "status": capture_status,
-                        "node_id": node.node_id,
-                        "stage_id": stage_id,
-                        "trade_date": trade_date,
-                        "evaluated_at": evaluated.isoformat(),
-                        "dispatch_mode": _v4_global(_v4_scope, '_node_mode')(node, trade_date, evaluated),
-                        "pre_captures": captures,
-                        **_v4_global(_v4_scope, '_safe_flags')(),
-                    }
-            if node.node_id in _v4_global(_v4_scope, 'PRECAPTURE_NODE_IDS'):
-                result.update(__write_precapture_diagnostic_body(_v4_scope, config, result))
-            results.append(result)
-            continue
+                        result = _v4_global(_v4_scope, 'materialize_candidate')(config, trade_date, materializer=materializer)
+                        result["dispatch_mode"] = _v4_global(_v4_scope, '_node_mode')(node, trade_date, evaluated)
+                        result["node_id"] = node.node_id
+                else:
+                    stage_id = node.stage_id or ""
+                    gate = _v4_global(_v4_scope, '_calendar_gate')(trade_date, markets=("HK_CONNECT",))
+                    if gate["status"] != "ELIGIBLE":
+                        result = {**gate, "node_id": node.node_id, "stage_id": stage_id, "dispatch_mode": _v4_global(_v4_scope, '_node_mode')(node, trade_date, evaluated)}
+                    else:
+                        runner = runner or _v4_global(_v4_scope, '_build_runner')(config)
+                        captures = _v4_global(_v4_scope, 'list')(
+                            runner._prepare_hk_active_snapshots(
+                                trade_date,
+                                evaluated,
+                                stage_id=stage_id,
+                            )
+                        )
+                        prepared_snapshots[stage_id] = captures
+                        capture_statuses = {_v4_global(_v4_scope, 'str')(item.get("status") or "") for item in captures}
+                        if "CANNOT_CONFIRM" in capture_statuses:
+                            capture_status = "CANNOT_CONFIRM"
+                        elif "PARTIAL_WITH_ROWS" in capture_statuses:
+                            capture_status = "PRECAPTURE_PARTIAL_WITH_ROWS"
+                        elif captures and capture_statuses <= {"READY", "NOOP_ALREADY_VERIFIED"}:
+                            capture_status = "PRECAPTURE_COMPLETE"
+                        else:
+                            capture_status = "PRECAPTURE_NOT_DUE"
+                        result = {
+                            "status": capture_status,
+                            "node_id": node.node_id,
+                            "stage_id": stage_id,
+                            "trade_date": trade_date,
+                            "evaluated_at": evaluated.isoformat(),
+                            "dispatch_mode": _v4_global(_v4_scope, '_node_mode')(node, trade_date, evaluated),
+                            "pre_captures": captures,
+                            **_v4_global(_v4_scope, '_safe_flags')(),
+                        }
+                if node.node_id in _v4_global(_v4_scope, 'PRECAPTURE_NODE_IDS'):
+                    result.update(__write_precapture_diagnostic_body(_v4_scope, config, result))
+                results.append(result)
+                continue
 
-        stage = _v4_global(_v4_scope, 'STAGE_BY_ID')[node.stage_id or ""]
-        mode = _v4_global(_v4_scope, '_node_mode')(node, trade_date, evaluated)
-        target = _v4_global(_v4_scope, 'datetime').strptime(
-            f"{trade_date} {stage.cutoff}", "%Y%m%d %H:%M:%S"
-        ).replace(tzinfo=_v4_global(_v4_scope, 'SHANGHAI'))
-        after_wait, waited = _v4_global(_v4_scope, '_bounded_wait_until')(target, evaluated, sleep=sleep)
-        if waited:
-            evaluated = after_wait
-            mode = "NATURAL"
-        stage_precaptures = prepared_snapshots.get(node.stage_id or "")
-        if (
-            node.stage_id == "STAGE_1545_1555"
-            and stage_precaptures is None
-            and evaluated <= target.replace(second=0)
-        ):
-            runner = runner or _v4_global(_v4_scope, '_build_runner')(config)
-            stage_precaptures = _v4_global(_v4_scope, 'list')(
-                runner._prepare_hk_active_snapshots(
-                    trade_date,
-                    evaluated,
-                    stage_id=node.stage_id,
+            stage = _v4_global(_v4_scope, 'STAGE_BY_ID')[node.stage_id or ""]
+            mode = _v4_global(_v4_scope, '_node_mode')(node, trade_date, evaluated)
+            target = _v4_global(_v4_scope, 'datetime').strptime(
+                f"{trade_date} {stage.cutoff}", "%Y%m%d %H:%M:%S"
+            ).replace(tzinfo=_v4_global(_v4_scope, 'SHANGHAI'))
+            after_wait, waited = _v4_global(_v4_scope, '_bounded_wait_until')(target, evaluated, sleep=sleep)
+            if waited:
+                evaluated = after_wait
+                mode = "NATURAL"
+            stage_precaptures = prepared_snapshots.get(node.stage_id or "")
+            if (
+                node.stage_id == "STAGE_1545_1555"
+                and stage_precaptures is None
+                and evaluated <= target.replace(second=0)
+            ):
+                runner = runner or _v4_global(_v4_scope, '_build_runner')(config)
+                stage_precaptures = _v4_global(_v4_scope, 'list')(
+                    runner._prepare_hk_active_snapshots(
+                        trade_date,
+                        evaluated,
+                        stage_id=node.stage_id,
+                    )
                 )
+                prepared_snapshots[node.stage_id] = stage_precaptures
+            result = _v4_global(_v4_scope, '_dispatch_stage')(
+                config,
+                trade_date,
+                node.stage_id or node.node_id,
+                evaluated,
+                mode=mode,
+                runner=runner,
+                precaptures=stage_precaptures,
             )
-            prepared_snapshots[node.stage_id] = stage_precaptures
-        result = _v4_global(_v4_scope, '_dispatch_stage')(
-            config,
-            trade_date,
-            node.stage_id or node.node_id,
-            evaluated,
-            mode=mode,
-            runner=runner,
-            precaptures=stage_precaptures,
-        )
-        results.append(result)
+            results.append(result)
 
+        if explicit_node is not None or clock is None or len(results) >= max_nodes:
+            break
+        evaluated = _v4_global(_v4_scope, '_as_shanghai')(clock())
+        next_candidates = [
+            cand for cand in _v4_global(_v4_scope, '_node_candidates')(
+                trade_date, evaluated, explicit_node=None, config=config
+            )
+            if cand.node_id not in attempted_node_ids
+        ]
+        if not next_candidates:
+            break
+        active_nodes = next_candidates[: max(0, max_nodes - len(results))]
     statuses = {_v4_global(_v4_scope, 'str')(item.get("status") or "") for item in results}
     exhausted = [item for item in results if item.get("status") == "SKIPPED_RETRY_EXHAUSTED"]
     if exhausted:
@@ -496,6 +587,8 @@ def _run_nodes_body(_v4_scope, /, config, *, trade_date, evaluated_at, explicit_
         "node_schedule_version": _v4_global(_v4_scope, 'NODE_SCHEDULE_VERSION'),
         "nodes": results,
         "node_count": _v4_global(_v4_scope, 'len')(results),
+        "convergence_passes": convergence_passes,
+        "deferred_recovery_nodes": deferred_recovery_nodes,
         "recovery": _v4_global(_v4_scope, 'any')(item.get("dispatch_mode") == "RECOVERY" for item in results),
         "exhausted_stages": [
             {
@@ -707,6 +800,11 @@ def _main_body(_v4_scope, /, argv):
                 trade_date=trade_date,
                 evaluated_at=evaluated,
                 explicit_node=args.node,
+                clock=(
+                    (lambda: _v4_global(_v4_scope, 'datetime').now(_v4_global(_v4_scope, 'SHANGHAI')))
+                    if args.evaluated_at is None
+                    else None
+                ),
             )
     except (_v4_global(_v4_scope, 'OSError'), _v4_global(_v4_scope, 'RuntimeError'), _v4_global(_v4_scope, 'TypeError'), _v4_global(_v4_scope, 'ValueError')) as error:
         result = {

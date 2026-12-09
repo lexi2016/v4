@@ -1335,6 +1335,29 @@ def __dispatch_stage_body(_v4_scope, /, config, trade_date, stage_id, evaluated_
             dispatch_mode=mode,
         )
         _v4_global(_v4_scope, '_deadline').checkpoint("BUSINESS_START", trade_date=trade_date, stage_id=stage_id)
+        def _run_slot_with_timeout():
+            if mode == "RECOVERY":
+                slot_timeout = _v4_global(_v4_scope, '_config_float')(config, "node_recovery_slot_timeout_seconds", 90.0)
+            else:
+                slot_timeout = _v4_global(_v4_scope, '_config_float')(config, "node_natural_slot_timeout_seconds", 0.0)
+            if slot_timeout <= 0:
+                return _v4_global(_v4_scope, 'dict')(runner._run_one(decision))
+            import threading as _slot_threading
+            holder: dict[str, Any] = {}
+            def _worker():
+                try:
+                    holder["value"] = _v4_global(_v4_scope, 'dict')(runner._run_one(decision))
+                except BaseException as exc:
+                    holder["error"] = exc
+            t = _slot_threading.Thread(target=_worker, name=f"stage-slot-{stage_id}", daemon=True)
+            t.start()
+            t.join(timeout=slot_timeout)
+            if t.is_alive():
+                raise TimeoutError(f"SLOT_TIMEOUT_ISOLATED:{stage_id}:{slot_timeout:g}s")
+            if "error" in holder:
+                raise holder["error"]
+            return holder["value"]
+
         # Diagnostics only; slot lock, attempt budget and cutoff policy are unchanged.
         from stage_center.attempt_evidence import capture_attempt
         with capture_attempt(
@@ -1343,7 +1366,17 @@ def __dispatch_stage_body(_v4_scope, /, config, trade_date, stage_id, evaluated_
             evaluated_at=_v4_global(_v4_scope, '_as_shanghai')(evaluated_at).isoformat(),
             due_status=decision.status,
         ) as attempt_journal:
-            result = _v4_global(_v4_scope, 'dict')(runner._run_one(decision))
+            try:
+                result = _run_slot_with_timeout()
+            except TimeoutError as error:
+                result = runner._write_receipt({
+                    "status": "CANNOT_CONFIRM", "trade_date": trade_date, "stage_id": stage_id,
+                    "error": _v4_global(_v4_scope, 'str')(error),
+                    "first_failed_layer": "SLOT_TIMEOUT_ISOLATED",
+                    "slot_timeout_isolated": True,
+                    "markets": {},
+                    "write_performed": False,
+                }, trade_date, stage_id)
             if futu_hk_recovery:
                 result = _clear_stale_scoped_recovery_failure(
                     receipt or {}, result, origin="HK_ORIGINAL_BUDGET_RECOVERY"

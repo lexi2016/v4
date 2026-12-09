@@ -897,6 +897,37 @@ def _StageCenterRunner__run_one_body(_v4_scope, /, self, decision, *, historical
             published[market] = selection_store.publish(envelope, market=market)
             _v4_global(_v4_scope, '_deadline').end_write("SELECTION_PUBLISH", market=market, run_id=published[market].get("run_id"))
             write_performed = True
+        if (
+            stage_id == "STAGE_1445_1500"
+            and "A_SHARE" in raw_markets
+            and sources.get("A_SHARE") is not None
+            and sources["A_SHARE"].rows
+            and getattr(self.config, "v4_morning_news_root", None) is not None
+        ):
+            try:
+                from ops.stage7_shared_store_bridge import publish_stage7_shared_store
+                stage7_rows = projected_rows.get("A_SHARE") or sources["A_SHARE"].rows
+                shared_export = publish_stage7_shared_store(
+                    self.config.v4_morning_news_root,
+                    trade_date,
+                    stage7_rows,
+                    upstream_manifest_sha256=str(raw_markets["A_SHARE"].get("manifest_sha256") or ""),
+                    source_status=sources["A_SHARE"].status,
+                    shared_package_root=self.config.shared_data_root,
+                )
+                if isinstance(published.get("A_SHARE"), dict):
+                    published["A_SHARE"]["stage7_shared_store_export"] = shared_export
+                    if shared_export.get("status") != "READY":
+                        published["A_SHARE"].setdefault("cannot_confirm", []).append("STAGE7_SHARED_STORE_EXPORT_FAILED")
+            except Exception as bridge_error:
+                if isinstance(published.get("A_SHARE"), dict):
+                    published["A_SHARE"]["stage7_shared_store_export"] = {
+                        "status": "CANNOT_CONFIRM",
+                        "reason": f"{type(bridge_error).__name__}:{bridge_error}",
+                    }
+                    published["A_SHARE"].setdefault("cannot_confirm", []).append(
+                        f"STAGE7_SHARED_STORE_EXPORT_FAILED:{type(bridge_error).__name__}"
+                    )
         statuses = {_v4_global(_v4_scope, 'str')(item.get("selection_status")) for item in published.values()}
         status = "READY" if statuses == {"READY"} and _v4_global(_v4_scope, 'len')(published) == _v4_global(_v4_scope, 'len')(markets) else "READY_EMPTY" if statuses == {"READY_EMPTY"} and _v4_global(_v4_scope, 'len')(published) == _v4_global(_v4_scope, 'len')(markets) else "PARTIAL_WITH_ROWS" if statuses and ("PARTIAL_WITH_ROWS" in statuses or _v4_global(_v4_scope, 'len')(published) < _v4_global(_v4_scope, 'len')(markets) or "READY" in statuses) else "CANNOT_CONFIRM"
         source_evidence = [f"candidate_current_sha256={candidate.current_sha256}", f"candidate_run_id={candidate.run_id}", *exact_evidence]

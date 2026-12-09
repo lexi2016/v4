@@ -362,10 +362,11 @@ def run_nodes(
     materializer: Callable[..., Mapping[str, Any]] | None = None,
     runner: Any | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
     """Run prep and/or serial due nodes, returning a bounded typed receipt."""
     from ops._run_stage_center_nodes_parts.node_entry import _run_nodes_body as _v4_impl
-    return _v4_impl(globals(), config, trade_date=trade_date, evaluated_at=evaluated_at, explicit_node=explicit_node, materializer=materializer, runner=runner, sleep=sleep)
+    return _v4_impl(globals(), config, trade_date=trade_date, evaluated_at=evaluated_at, explicit_node=explicit_node, materializer=materializer, runner=runner, sleep=sleep, clock=clock)
 
 
 def _compact(value: Any, *, key: str | None = None) -> Any:
