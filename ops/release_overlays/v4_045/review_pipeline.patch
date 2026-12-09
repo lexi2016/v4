@@ -1,0 +1,86 @@
+--- a/app/components/review_daily/20260901T145725Z-review-core-selector-cutoff-v5/app/review_core/review_pipeline.py
++++ b/app/components/review_daily/20260901T145725Z-review-core-selector-cutoff-v5/app/review_core/review_pipeline.py
+@@ -573,13 +573,39 @@
+                 raise LocalReviewPipelineError(f"POOL_STATUS_NOT_READY:{pool_id}")
+             if artifact.get("producer_id") != "graph_expected_missing_v1":
+                 raise LocalReviewPipelineError(f"POOL_SOURCE_ROLE_MISMATCH:{pool_id}")
+-            if str(artifact.get("source_path") or "").strip():
++            if artifact.get("source_path") != "":
+                 raise LocalReviewPipelineError(f"POOL_SOURCE_PATH_MISMATCH:{pool_id}")
++            if (
++                artifact.get("market") != "A"
++                or artifact.get("rows") != []
++                or receipt.get("market", "A") != "A"
++                or ("status" in receipt and receipt["status"] != "CANNOT_CONFIRM")
++                or ("source_path" in receipt and receipt["source_path"] != "")
++                or ("producer_id" in receipt and receipt["producer_id"] != "graph_expected_missing_v1")
++                or any(
++                    type(claim["row_count"]) is not int or claim["row_count"] != 0
++                    for claim in (artifact, receipt) if "row_count" in claim
++                )
++            ):
++                raise LocalReviewPipelineError(f"POOL_EXPECTED_MISSING_CONTRADICTION:{pool_id}")
++            reasons = artifact.get("cannot_confirm")
++            allowed_reasons = {"A_D1_STAGE7_FENSHI_EVIDENCE_MISSING", "RESEARCH_STAGE_EVIDENCE_MISSING"}
++            if (
++                not isinstance(reasons, list)
++                or any(
++                    not isinstance(reason, str)
++                    or (reason not in allowed_reasons and not re.fullmatch(
++                        r"A_MEMBERSHIP_IDENTITIES_UNKNOWN:A\.[0-9]{6}", reason
++                    ))
++                    for reason in reasons
++                )
++                or "A_D1_STAGE7_FENSHI_EVIDENCE_MISSING" not in reasons
++                or len(set(reasons)) != len(reasons)
++                or ("cannot_confirm" in receipt and receipt["cannot_confirm"] != reasons)
++            ):
++                raise LocalReviewPipelineError(f"POOL_EXPECTED_MISSING_REASON_INVALID:{pool_id}")
+             if declared_source_sha != hashlib.sha256(b"").hexdigest():
+                 raise LocalReviewPipelineError(f"POOL_SOURCE_SHA_MISMATCH:{pool_id}")
+-            raw_missing_rows = artifact.get("rows")
+-            if raw_missing_rows not in (None, []):
+-                raise LocalReviewPipelineError(f"POOL_ROWS_NOT_EMPTY:{pool_id}")
+             loaded[pool_id] = {
+                 "artifact": artifact,
+                 "receipt": receipt,
+@@ -594,7 +620,7 @@
+                 "source_path": "",
+                 "source_paths": [],
+                 "verified_source_sha256": declared_source_sha,
+-                "cannot_confirm": list(artifact.get("cannot_confirm") or ["A_D1_STAGE7_FENSHI_EVIDENCE_MISSING"]),
++                "cannot_confirm": reasons,
+             }
+             continue
+         if not status.startswith(spec["status_prefix"]):
+@@ -698,6 +724,7 @@
+                 "trade_date": target,
+                 "signal_date": source_date,
+                 "row_count": len(item["rows"]),
++                **({"cannot_confirm": list(item["cannot_confirm"])} if "cannot_confirm" in item else {}),
+                 "source_role": item["source_role"],
+                 "source_sha256": item["source_sha256"],
+                 "source_path": item["source_path"],
+@@ -1731,6 +1758,7 @@
+                     "source": f"preselection:{item['pool_id']}",
+                     "status": item["status"],
+                     "usable": item["source_role"] != "EXPECTED_MISSING",
++                    **({"cannot_confirm": list(item["cannot_confirm"])} if "cannot_confirm" in item else {}),
+                     "rows": item["row_count"],
+                     "row_count": item["row_count"],
+                     "source_role": item["source_role"],
+@@ -1798,7 +1826,13 @@
+             "morning_news_acceptance": {},
+             "source_status_rows": source_status_rows,
+             "source_status": copy.deepcopy(source_status_rows),
+-            "cannot_confirm_items": [],
++            "cannot_confirm_items": [
++                *list(raw.get("cannot_confirm_items") or []),
++                *(
++                    {"trade_date": trade_date, "status": reason, "source": source["source"]}
++                    for source in pool_source_status for reason in source.get("cannot_confirm", [])
++                ),
++            ],
+             MARKET_SCOPE_FIELD: FULL_MARKET_SCOPE,
+             MARKET_COMPLETENESS_FIELD: "FULL_MARKET_VERIFIED",
+             "selector_identity": copy.deepcopy(after_selector_identity),

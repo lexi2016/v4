@@ -344,25 +344,40 @@ def test_wechat_morning_probe_is_same_day_but_evening_sync_targets_next_trade_da
     assert evening["target_date"] == "20260825"
 
 
-def test_registry_dispatches_research_panel_evidence_to_fixed_entry(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("a_status", "defect", "expected"), [
+    ("PARTIAL", None, "PARTIAL"),
+    ("READY", None, "READY"),
+    ("READY", "unsafe_string", "CANNOT_CONFIRM"),
+    ("READY", "missing_flag", "CANNOT_CONFIRM"),
+    ("READY", "unknown_schema", "CANNOT_CONFIRM"),
+    ("READY", "publisher_rc", "CANNOT_CONFIRM"),
+])
+def test_registry_dispatches_research_panel_evidence_to_fixed_entry(
+    tmp_path: Path, a_status: str, defect: str | None, expected: str,
+) -> None:
     calls: list[tuple[list[str], Path | None, dict[str, str] | None]] = []
+    safety = {"production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
+    payload = {
+        "schema_version": "v3_5.runtime_graph.research_panel_status.v1",
+        "business_date": "20260821",
+        **safety,
+        "lanes": {lane: {"status": status, "effective_status": status, "publication_status": "PUBLISHED",
+                         "business_date": "20260821", "schema_version": "v3_5.runtime_graph.research_panel_status.v1",
+                         "node_id": node, "row_count": 1, "coverage_rate": 1.0, **safety} for lane, status, node in (
+                             ("A", a_status, "ashare_research_panel"), ("HK", "READY", "hkconnect_research_panel"),
+                         )},
+    }
+    if defect == "unsafe_string":
+        payload["lanes"]["A"]["production_allowed"] = "true"
+    elif defect == "missing_flag":
+        del payload["lanes"]["A"]["orders_sent"]
+    elif defect == "unknown_schema":
+        payload["schema_version"] = "other"
 
     def runner(command, *, cwd, timeout_seconds, env):
         del timeout_seconds
         calls.append((command, cwd, env))
-        return subprocess.CompletedProcess(
-            command,
-            0,
-            json.dumps(
-                {
-                    "lanes": {
-                        "A": {"status": "PARTIAL"},
-                        "HK": {"status": "READY"},
-                    }
-                }
-            ),
-            "",
-        )
+        return subprocess.CompletedProcess(command, 2 if defect == "publisher_rc" else 0, json.dumps(payload), "")
 
     registry = FixedExecutorRegistry(
         data_root=tmp_path / "data",
@@ -382,10 +397,15 @@ def test_registry_dispatches_research_panel_evidence_to_fixed_entry(tmp_path: Pa
         if item.workload_id == "research_panel_runtime_evidence"
     )
 
-    result = registry(workload, request)
-
-    assert result["status"] == "SUCCEEDED"
-    assert result["evidence_status"] == "PARTIAL"
+    if expected == "CANNOT_CONFIRM":
+        with pytest.raises(WorkloadExecutionError) as raised:
+            registry(workload, request)
+        result = raised.value.result
+        assert result["status"] == "FAILED"
+    else:
+        result = registry(workload, request)
+        assert result["status"] == "SUCCEEDED"
+    assert result["evidence_status"] == expected
     assert calls[0][0][1:4] == ["-m", "ops.publish_research_panel_runtime_receipt", "--date"]
     assert "--producer-receipt-root" in calls[0][0]
     assert all(result[field] is False for field in ("production_allowed", "buy_gate_updated", "orders_sent"))

@@ -1,0 +1,50 @@
+[
+  {
+    "relative": "app/components/hk_rollup_child/app/upstreams/v3_shared_data/shared_data/v192_selector.py",
+    "before": "b89073be6ebce8aade7f175a9ef18c5ceeb825e5d6b65acdd840bd563e0cc2ec",
+    "after": "371d91d307579b07422ba3ecc03dbec10cda87c1957b88fffeedff905a946a67",
+    "wire_bool": "0/1"
+  },
+  {
+    "relative": "app/components/hk_rollup_child/app/v3_shared_data/shared_data/v192_selector.py",
+    "before": "b89073be6ebce8aade7f175a9ef18c5ceeb825e5d6b65acdd840bd563e0cc2ec",
+    "after": "371d91d307579b07422ba3ecc03dbec10cda87c1957b88fffeedff905a946a67",
+    "wire_bool": "0/1"
+  },
+  {
+    "relative": "app/components/hk_rollup_shared/shared_data/v192_selector.py",
+    "before": "716996f7384d41e9d1e13f7d57b716dce7e2f3c53eafde5fc3703f7bdd75fd0a",
+    "after": "d01c9e7cf6892f87d8781571ee46bf250649e8df5e9ac8ca5de4355f6f085b3e",
+    "wire_bool": "false/true"
+  },
+  {
+    "relative": "app/components/hk_rollup_updater/shared_data/v192_selector.py",
+    "before": "04c968828613e7d1ada716da7aac790d36a889bd6892eb3e4f56428ce588b056",
+    "after": "8e2d10ad3e282faced1d6e0171a882725ceecd23e97497267634a749f97c921a",
+    "wire_bool": "false/true"
+  },
+  {
+    "relative": "app/components/hk_updater/shared_data/v192_selector.py",
+    "before": "04c968828613e7d1ada716da7aac790d36a889bd6892eb3e4f56428ce588b056",
+    "after": "8e2d10ad3e282faced1d6e0171a882725ceecd23e97497267634a749f97c921a",
+    "wire_bool": "false/true"
+  },
+  {
+    "relative": "app/upstreams/v3_shared_data/shared_data/v192_selector.py",
+    "before": "04c968828613e7d1ada716da7aac790d36a889bd6892eb3e4f56428ce588b056",
+    "after": "8e2d10ad3e282faced1d6e0171a882725ceecd23e97497267634a749f97c921a",
+    "wire_bool": "false/true"
+  },
+  {
+    "relative": "app/v3_shared_data/shared_data/v192_selector.py",
+    "before": "04c968828613e7d1ada716da7aac790d36a889bd6892eb3e4f56428ce588b056",
+    "after": "8e2d10ad3e282faced1d6e0171a882725ceecd23e97497267634a749f97c921a",
+    "wire_bool": "false/true"
+  },
+  {
+    "relative": "app/v5_morning_shared/shared_data/v192_selector.py",
+    "before": "716996f7384d41e9d1e13f7d57b716dce7e2f3c53eafde5fc3703f7bdd75fd0a",
+    "after": "d01c9e7cf6892f87d8781571ee46bf250649e8df5e9ac8ca5de4355f6f085b3e",
+    "wire_bool": "false/true"
+  }
+]

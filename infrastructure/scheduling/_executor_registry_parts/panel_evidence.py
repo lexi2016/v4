@@ -1,6 +1,8 @@
 """infrastructure.scheduling.executor_registry: panel_evidence (review candidate, not deployment)."""
 from __future__ import annotations
 from ._namespace import read_global as _v4_global
+from ops.publish_research_panel_runtime_receipt import _canonical_sha
+from ops.research_panel_runtime_cas import accepted_lane_statuses, lane_supersedes
 
 
 def _FixedExecutorRegistry__research_panel_runtime_evidence_body(_v4_scope, /, self, request):
@@ -45,6 +47,7 @@ def _FixedExecutorRegistry__research_panel_runtime_evidence_body(_v4_scope, /, s
     generation_pointer = _v4_global(_v4_scope, 'str')(
         _v4_global(_v4_scope, 'os').environ.get("V35_RESEARCH_PANEL_A_FORMULA_GENERATION_POINTER") or ""
     ).strip()
+    supersedes = lane_supersedes(self.data_root, request.business_date, _canonical_sha)
     result = self._run(
         module,
         [
@@ -57,31 +60,14 @@ def _FixedExecutorRegistry__research_panel_runtime_evidence_body(_v4_scope, /, s
             "--close-review-path", _v4_global(_v4_scope, 'str')(close_path),
             "--close-review-receipt", _v4_global(_v4_scope, 'str')(close_receipt),
             *(["--formula-generation-pointer", generation_pointer] if generation_pointer else []),
+            *(["--supersedes-sha256", _v4_global(_v4_scope, 'json').dumps(supersedes, sort_keys=True)] if supersedes else []),
         ],
     )
     payload = self._decoded_stdout(result)
-    lane_status = self._safe_lane_status(payload)
-    lanes = payload.get("lanes")
-    a_status = (
-        _v4_global(_v4_scope, 'str')(lanes.get("A", {}).get("status") or "CANNOT_CONFIRM").upper()
-        if _v4_global(_v4_scope, 'isinstance')(lanes, _v4_global(_v4_scope, 'dict')) and _v4_global(_v4_scope, 'isinstance')(lanes.get("A"), _v4_global(_v4_scope, 'dict'))
-        else "CANNOT_CONFIRM"
-    )
-    hk_status = (
-        _v4_global(_v4_scope, 'str')(lanes.get("HK", {}).get("status") or "CANNOT_CONFIRM").upper()
-        if _v4_global(_v4_scope, 'isinstance')(lanes, _v4_global(_v4_scope, 'dict')) and _v4_global(_v4_scope, 'isinstance')(lanes.get("HK"), _v4_global(_v4_scope, 'dict'))
-        else "CANNOT_CONFIRM"
-    )
-    # The publisher's accepted semantic is exit 0 with a verified HK lane
-    # and an A lane that may be READY or PARTIAL.  A non-zero publisher
-    # exit, missing lanes, or CANNOT_CONFIRM must remain a retryable
-    # failure so the five-minute catch-up can run after the source recovers.
-    accepted = (
-        result["status"] == "SUCCEEDED"
-        and _v4_global(_v4_scope, 'isinstance')(lanes, _v4_global(_v4_scope, 'dict'))
-        and a_status in {"READY", "PARTIAL"}
-        and hk_status == "READY"
-    )
+    statuses = accepted_lane_statuses(payload, request.business_date)
+    accepted = result["status"] == "SUCCEEDED" and statuses is not None
+    a_status, hk_status = statuses or ("CANNOT_CONFIRM", "CANNOT_CONFIRM")
+    lane_status = ("PARTIAL" if "PARTIAL" in statuses else "READY") if accepted else "CANNOT_CONFIRM"
     result.update(
         {
             "lane_status": lane_status,

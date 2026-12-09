@@ -1,0 +1,258 @@
+--- a/app/ops/publish_research_panel_runtime_receipt.py
++++ b/app/ops/publish_research_panel_runtime_receipt.py
+@@ -20,6 +20,10 @@
+ from datetime import datetime
+ from pathlib import Path
+ from typing import Any
++
++
++from ops.research_panel_runtime_cas import accepted_lane_statuses, commit_lane
++from ops.research_panel_runtime_coverage import verify_a_qfq_coverage
+ 
+ 
+ SCHEMA = "v3_5.runtime_graph.research_panel_status.v1"
+@@ -43,7 +47,6 @@
+         "supersession_rejected",
+     }
+ )
+-_STATUS_RANK = {"CANNOT_CONFIRM": 0, "PARTIAL": 1, "READY": 2}
+ _MISSING = object()
+ 
+ 
+@@ -459,6 +462,21 @@
+                 raise EvidenceError("A_PRODUCER_PARTIAL_EMPTY_ROWS")
+             if not coverage_unavailable and coverage_rate <= 0.0:
+                 raise EvidenceError("A_PRODUCER_PARTIAL_ZERO_COVERAGE")
++        if ((row_count_source != "unavailable" and row_count <= 0)
++                or (not coverage_unavailable and coverage_rate <= 0)):
++            raise EvidenceError("A_PRODUCER_EMPTY_OUTPUT")
++        qfq = verify_a_qfq_coverage(
++            receipt, business_date=business_date, row_count=row_count, coverage_rate=coverage_rate,
++            artifact_hashes={role: evidence["artifact_sha256"] for role, evidence in
++                             (("selector", selector), ("backtest", backtest))},
++            allowed_input_path=_allowed_input_path,
++        )
++        if row_count <= 0 or coverage_unavailable or coverage_rate < 1 or (
++            qfq and qfq["qfq_accepted_coverage_rate"] < 1
++        ):
++            result.update(status="PARTIAL", effective_status="PARTIAL",
++                          reason=reason or "A_ACCEPTED_COVERAGE_PARTIAL")
++        result.update(qfq)
+         if row_count_source == "unavailable":
+             result["reason"] = f"{result['reason']};A_ROW_COUNT_UNAVAILABLE"
+         if coverage_unavailable:
+@@ -593,107 +611,16 @@
+     return raw.lower()
+ 
+ 
+-def _existing_hashes(path: Path, existing: Mapping[str, Any]) -> set[str]:
+-    hashes = set()
+-    current = existing.get("canonical_sha256")
+-    if isinstance(current, str) and _SHA256.fullmatch(current):
+-        hashes.add(current.lower())
+-    try:
+-        hashes.add(_sha256(path).lower())
+-    except EvidenceError:
+-        pass
+-    for field in ("receipt_sha256", "canonical_sha256"):
+-        raw = existing.get(field)
+-        if isinstance(raw, str) and _SHA256.fullmatch(raw):
+-            hashes.add(raw.lower())
+-    return hashes
+-
+-
+ def _commit_lane(
+     destination: Path,
+     attempted: Mapping[str, Any],
+     *,
+     supersedes_sha256: str | None,
+ ) -> dict[str, Any]:
+-    candidate = dict(attempted)
+-    candidate["canonical_sha256"] = _canonical_sha(candidate)
+-    candidate.setdefault("attempt_status", candidate.get("status"))
+-    candidate.setdefault("degradation_rejected", False)
+-    candidate.setdefault("conflict_rejected", False)
+-    candidate.setdefault("supersession_rejected", False)
+-    candidate.setdefault("no_op", False)
+-    _assert_no_symlink_ancestors(destination.parent)
+-    if destination.is_symlink():
+-        raise EvidenceError(f"OUTPUT_PATH_UNSAFE:{destination}")
+-    if not destination.exists():
+-        candidate["publication_status"] = "PUBLISHED"
+-        _atomic_json(destination, candidate)
+-        return candidate
+-    existing = _read_json(destination)
+-    existing_status = str(existing.get("effective_status") or existing.get("status") or "")
+-    if existing_status not in _STATUS_RANK or existing.get("business_date") != candidate.get("business_date") or existing.get("node_id") != candidate.get("node_id"):
+-        candidate.update(
+-            {
+-                "attempt_status": candidate.get("status"),
+-                "reason": "CONFLICT_REJECTED:EXISTING_RECEIPT_IDENTITY_INVALID",
+-                "conflict_rejected": True,
+-                "publication_status": "CONFLICT_REJECTED",
+-            }
+-        )
+-        return candidate
+-    existing_canonical = str(existing.get("canonical_sha256") or _canonical_sha(existing))
+-    if existing_canonical == candidate["canonical_sha256"]:
+-        candidate.update(
+-            {
+-                "no_op": True,
+-                "publication_status": "NOOP",
+-                "effective_status": existing_status or candidate.get("status"),
+-            }
+-        )
+-        return candidate
+-    candidate_status = str(candidate.get("status") or "")
+-    existing_rank = _STATUS_RANK.get(existing_status, -1)
+-    candidate_rank = _STATUS_RANK.get(candidate_status, -1)
+-    if existing_rank == candidate_rank:
+-        candidate.update(
+-            {
+-                "status": existing_status or candidate_status,
+-                "effective_status": existing_status or candidate_status,
+-                "attempt_status": candidate_status,
+-                "reason": f"CONFLICT_REJECTED:{candidate.get('reason') or 'PROVENANCE_CHANGED'}",
+-                "conflict_rejected": True,
+-                "publication_status": "CONFLICT_REJECTED",
+-            }
+-        )
+-        return candidate
+-    if candidate_rank > existing_rank:
+-        if supersedes_sha256 is None or supersedes_sha256 not in _existing_hashes(destination, existing):
+-            candidate.update(
+-                {
+-                    "status": existing_status or candidate_status,
+-                    "effective_status": existing_status or candidate_status,
+-                    "attempt_status": candidate_status,
+-                    "reason": f"SUPERSESSION_REJECTED:{candidate.get('reason') or 'SUPERSEDES_SHA256_REQUIRED'}",
+-                    "supersession_rejected": True,
+-                    "publication_status": "SUPERSESSION_REJECTED",
+-                }
+-            )
+-            return candidate
+-        candidate["supersedes_sha256"] = supersedes_sha256
+-        candidate["publication_status"] = "PUBLISHED"
+-        _atomic_json(destination, candidate)
+-        return candidate
+-    candidate.update(
+-        {
+-            "status": existing_status or candidate_status,
+-            "effective_status": existing_status or candidate_status,
+-            "attempt_status": candidate_status,
+-            "reason": f"DEGRADATION_REJECTED:{candidate.get('reason') or 'STATUS_REGRESSION'}",
+-            "degradation_rejected": True,
+-            "publication_status": "DEGRADATION_REJECTED",
+-        }
++    return commit_lane(
++        destination, attempted, supersedes_sha256=supersedes_sha256,
++        canonical_sha=_canonical_sha, atomic_json=_atomic_json,
+     )
+-    return candidate
+ 
+ 
+ def publish_research_panel_status(
+@@ -744,7 +671,7 @@
+         supersedes_arg: str | Mapping[str, Any] | None = args.supersedes_sha256
+         if isinstance(supersedes_arg, str) and supersedes_arg.strip().startswith("{"):
+             parsed_supersedes = json.loads(supersedes_arg)
+-            if not isinstance(parsed_supersedes, Mapping):
++            if not isinstance(parsed_supersedes, Mapping) or set(parsed_supersedes) - {"A", "HK"}:
+                 raise EvidenceError("SUPERSEDES_SHA256_INVALID")
+             supersedes_arg = parsed_supersedes
+         result = publish_research_panel_status(
+@@ -758,16 +685,7 @@
+             supersedes_sha256=supersedes_arg,
+         )
+         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+-        rejected = any(
+-            lane.get(flag) is True
+-            for lane in result["lanes"].values()
+-            for flag in ("degradation_rejected", "conflict_rejected", "supersession_rejected")
+-        )
+-        return 0 if (
+-            not rejected
+-            and result["lanes"]["A"]["status"] in {"READY", "PARTIAL"}
+-            and result["lanes"]["HK"]["status"] in {"READY", "PARTIAL"}
+-        ) else 2
++        return 0 if accepted_lane_statuses(result, args.date) is not None else 2
+     except Exception as error:
+         print(json.dumps({"schema_version": SCHEMA, "status": "CANNOT_CONFIRM", "reason": str(error), **SAFETY_FLAGS}, ensure_ascii=False))
+         return 2
+--- a/app/infrastructure/scheduling/executor_registry_review.py
++++ b/app/infrastructure/scheduling/executor_registry_review.py
+@@ -14,6 +14,8 @@
+ 
+ from contracts.runtime_tasks import DispatchRequest, WorkloadDefinition
+ from ops.daily_materialize import resolve_selector_panel
++from ops.publish_research_panel_runtime_receipt import _canonical_sha
++from ops.research_panel_runtime_cas import accepted_lane_statuses, lane_supersedes
+ 
+ _HK_CLOSE_RETRY_INTERVAL_SECONDS = 120
+ _HK_CLOSE_MAX_WAIT_SECONDS = 1200
+@@ -479,31 +481,7 @@
+             str(self.data_root / "receipts" / "close_reviews" / f"{request.business_date}.json"),
+         )
+     )
+-    supersedes_map: dict[str, str] = {}
+-    status_dir = (
+-        self.data_root
+-        / "runtime_graph"
+-        / "evidence"
+-        / "research_panel_status"
+-        / request.business_date
+-    )
+-    for lane_key, filename in (
+-        ("A", "ashare_research_panel.json"),
+-        ("HK", "hkconnect_research_panel.json"),
+-    ):
+-        lane_path = status_dir / filename
+-        if lane_path.is_file() and not lane_path.is_symlink():
+-            try:
+-                existing_lane = json.loads(lane_path.read_text(encoding="utf-8-sig"))
+-            except (OSError, UnicodeError, json.JSONDecodeError):
+-                existing_lane = None
+-            if (
+-                isinstance(existing_lane, dict)
+-                and str(existing_lane.get("effective_status") or existing_lane.get("status") or "").upper() == "CANNOT_CONFIRM"
+-                and isinstance(existing_lane.get("canonical_sha256"), str)
+-                and len(existing_lane["canonical_sha256"]) == 64
+-            ):
+-                supersedes_map[lane_key] = existing_lane["canonical_sha256"].lower()
++    supersedes_map = lane_supersedes(self.data_root, request.business_date, _canonical_sha)
+     cli_args = [
+         "--date", request.business_date,
+         "--data-root", str(self.data_root),
+@@ -517,28 +495,10 @@
+         cli_args.extend(["--supersedes-sha256", json.dumps(supersedes_map, sort_keys=True)])
+     result = self._run(module, cli_args)
+     payload = self._decoded_stdout(result)
+-    lane_status = self._safe_lane_status(payload)
+-    lanes = payload.get("lanes")
+-    a_status = (
+-        str(lanes.get("A", {}).get("status") or "CANNOT_CONFIRM").upper()
+-        if isinstance(lanes, dict) and isinstance(lanes.get("A"), dict)
+-        else "CANNOT_CONFIRM"
+-    )
+-    hk_status = (
+-        str(lanes.get("HK", {}).get("status") or "CANNOT_CONFIRM").upper()
+-        if isinstance(lanes, dict) and isinstance(lanes.get("HK"), dict)
+-        else "CANNOT_CONFIRM"
+-    )
+-    # The publisher's accepted semantic is exit 0 with verified A/HK lanes
+-    # that may be READY or PARTIAL.  A non-zero publisher exit, missing lanes,
+-    # or CANNOT_CONFIRM must remain a retryable failure so the five-minute
+-    # catch-up can run after the source recovers.
+-    accepted = (
+-        result["status"] == "SUCCEEDED"
+-        and isinstance(lanes, dict)
+-        and a_status in {"READY", "PARTIAL"}
+-        and hk_status in {"READY", "PARTIAL"}
+-    )
++    lanes = accepted_lane_statuses(payload, request.business_date)
++    accepted = result["status"] == "SUCCEEDED" and lanes is not None
++    a_status, hk_status = lanes or ("CANNOT_CONFIRM", "CANNOT_CONFIRM")
++    lane_status = ("PARTIAL" if "PARTIAL" in lanes else "READY") if accepted else "CANNOT_CONFIRM"
+     result.update(
+         {
+             "lane_status": lane_status,

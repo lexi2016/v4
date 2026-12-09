@@ -37,6 +37,9 @@ if __name__ == "__main__" and not __package__:
 
 
 
+from ops.research_panel_runtime_cas import commit_lane
+
+
 SCHEMA = "v3_5.runtime_graph.research_panel_status.v1"
 SAFETY_FLAGS = {
     "production_allowed": False,
@@ -58,7 +61,6 @@ _CAS_FIELDS = frozenset(
         "supersession_rejected",
     }
 )
-_STATUS_RANK = {"CANNOT_CONFIRM": 0, "PARTIAL": 1, "READY": 2}
 _MISSING = object()
 
 
@@ -335,19 +337,16 @@ def _supersedes_for_lane(value: str | Mapping[str, Any] | None, lane: str) -> st
     return raw.lower()
 
 
-def _existing_hashes(path: Path, existing: Mapping[str, Any]) -> set[str]:
-    from ops._publish_research_panel_runtime_receipt_parts.cli import __existing_hashes_body as _v4_impl
-    return _v4_impl(globals(), path, existing)
-
-
 def _commit_lane(
     destination: Path,
     attempted: Mapping[str, Any],
     *,
     supersedes_sha256: str | None,
 ) -> dict[str, Any]:
-    from ops._publish_research_panel_runtime_receipt_parts.cli import __commit_lane_body as _v4_impl
-    return _v4_impl(globals(), destination, attempted, supersedes_sha256=supersedes_sha256)
+    return commit_lane(
+        destination, attempted, supersedes_sha256=supersedes_sha256,
+        canonical_sha=_canonical_sha, atomic_json=_atomic_json,
+    )
 
 
 def publish_research_panel_status(

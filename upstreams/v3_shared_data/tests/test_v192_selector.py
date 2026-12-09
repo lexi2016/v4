@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import csv
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -220,6 +222,117 @@ class TestV192SharedSelector(unittest.TestCase):
         self.assertIs(pool.production_allowed, False)
         self.assertIs(pool.buy_gate_updated, False)
         self.assertIs(pool.orders_sent, False)
+
+    def test_missing_optional_values_match_json_and_csv_publication(self) -> None:
+        nullable = _candidate()
+        nullable.update(
+            stock_code=pd.NA, stock_name=float("nan"), review_rank_v19=pd.NA,
+            premarket_signal_policy=pd.NA, ref_hold_score=float("nan"),
+            formal_recommendation_allowed=pd.NA,
+        )
+        json_row = json.loads(json.dumps(_candidate() | {
+            "stock_code": None, "stock_name": None, "review_rank_v19": None,
+            "premarket_signal_policy": None, "ref_hold_score": None,
+            "formal_recommendation_allowed": None,
+        }, allow_nan=False))
+        verified_rows = []
+        csv_stream = io.StringIO()
+        writer = csv.DictWriter(csv_stream, fieldnames=json_row)
+        writer.writeheader()
+        writer.writerow(json_row)
+        csv_stream.seek(0)
+        csv_row = next(csv.DictReader(csv_stream))
+        for index, row in enumerate((nullable, json_row, csv_row)):
+            store = self.tmp / f"parity-{index}"
+            publish_v192_rows(
+                store, panel_path=self.panel, signal_date="20260807",
+                target_date="20260810", rows=[row], oracle_sha256s=FROZEN_ORACLE_SHA256S,
+            )
+            verified_rows.append(read_verified_v192_pool(
+                store, target_date="20260810", expected_signal_date="20260807",
+            ).rows)
+        self.assertEqual(verified_rows[0], verified_rows[1])
+        self.assertEqual(verified_rows[0], verified_rows[2])
+        self.assertEqual(verified_rows[0][0]["premarket_pool_score"], "122.0")
+        self.assertEqual(verified_rows[0][0]["formal_recommendation_allowed"], "0")
+        self.assertEqual(verified_rows[0][0]["stock_code"], "000661")
+        self.assertEqual(verified_rows[0][0]["stock_name"], "")
+        self.assertEqual(verified_rows[0][0]["review_rank_v19"], "1")
+
+    def test_binary_signal_cells_match_json_and_csv(self) -> None:
+        row = _candidate()
+        row.update(secondary_buy_signal=False, brick_buy=True, brick_resonance=False, B2=True, BG=True)
+        for primary, policy in ((True, "EXPLICIT_PRIMARY_SECONDARY"), (False, "DERIVED_FROM_B1_B2_B3_BG")):
+            row["primary_buy_signal"] = primary
+            csv_stream = io.StringIO()
+            writer = csv.DictWriter(csv_stream, fieldnames=row)
+            writer.writeheader()
+            writer.writerow(row)
+            csv_stream.seek(0)
+            with self.subTest(policy=policy):
+                rows = []
+                for index, variant in enumerate((json.loads(json.dumps(row)), next(csv.DictReader(csv_stream)))):
+                    store = self.store / policy / str(index)
+                    publish_v192_rows(
+                        store, panel_path=self.panel, signal_date="20260807", target_date="20260810",
+                        rows=[variant], oracle_sha256s=FROZEN_ORACLE_SHA256S,
+                    )
+                    pool = read_verified_v192_pool(store, target_date="20260810", expected_signal_date="20260807")
+                    rows.append(pool.rows[0])
+                self.assertEqual(rows[0], rows[1])
+                self.assertEqual(rows[0]["premarket_signal_policy"], policy)
+                self.assertEqual(rows[0]["premarket_pool_score"], "134.0")
+                self.assertEqual(rows[0]["brick_buy"], "1")
+        for invalid in ("yes", "2", "unknown"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(StoreError, "signal field invalid: brick_buy"):
+                publish_v192_rows(
+                    self.store / "invalid", panel_path=self.panel, signal_date="20260807", target_date="20260810",
+                    rows=[row | {"brick_buy": invalid}], oracle_sha256s=FROZEN_ORACLE_SHA256S,
+                )
+
+    def test_zero_rank_defaults_identically_in_json_and_csv(self) -> None:
+        json_row = json.loads(json.dumps(_candidate() | {"review_rank_v19": 0}))
+        csv_stream = io.StringIO()
+        writer = csv.DictWriter(csv_stream, fieldnames=json_row)
+        writer.writeheader()
+        writer.writerow(json_row)
+        csv_stream.seek(0)
+        csv_row = next(csv.DictReader(csv_stream))
+        for index, row in enumerate((json_row, csv_row)):
+            store = self.tmp / f"rank-{index}"
+            publish_v192_rows(
+                store, panel_path=self.panel, signal_date="20260807",
+                target_date="20260810", rows=[row], oracle_sha256s=FROZEN_ORACLE_SHA256S,
+            )
+            readback = read_verified_v192_pool(
+                store, target_date="20260810", expected_signal_date="20260807",
+            )
+            self.assertEqual(readback.rows[0]["review_rank_v19"], "1")
+
+    def test_rejects_missing_identity_before_publishing(self) -> None:
+        for identity in (None, float("nan"), pd.NA):
+            with self.subTest(identity=identity), self.assertRaisesRegex(StoreError, "ts_code is missing"):
+                publish_v192_rows(
+                    self.store, panel_path=self.panel, signal_date="20260807",
+                    target_date="20260810", rows=[_candidate() | {"ts_code": identity}],
+                    oracle_sha256s=FROZEN_ORACLE_SHA256S,
+                )
+        self.assertFalse((self.store / "latest.json").exists())
+
+    def test_requires_iterable_of_mapping_rows(self) -> None:
+        for rows in (None, {}, pd.DataFrame(), [None]):
+            with self.subTest(rows=rows), self.assertRaisesRegex(StoreError, "candidate rows must"):
+                publish_v192_rows(
+                    self.store, panel_path=self.panel, signal_date="20260807",
+                    target_date="20260810", rows=rows, oracle_sha256s=FROZEN_ORACLE_SHA256S,
+                )
+        self.assertFalse((self.store / "latest.json").exists())
+
+    def test_empty_selector_panel_has_no_signal_date_evidence(self) -> None:
+        _write_long_oracle_fixture(self.panel)
+        pd.read_parquet(self.panel).iloc[:0].to_parquet(self.panel, index=False)
+        with self.assertRaisesRegex(StoreError, "no A-share rows for signal_date=20260807"):
+            run_frozen_v192_oracle(self.panel, "20260807")
 
     def test_publish_freezes_v3_role_and_safety_flags_in_manifest_and_receipt(self) -> None:
         publish_v192_rows(

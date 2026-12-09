@@ -1,6 +1,7 @@
 """ops.publish_research_panel_runtime_receipt: a_receipts (review candidate, not deployment)."""
 from __future__ import annotations
 from ._namespace import read_global as _v4_global
+from ops.research_panel_runtime_coverage import verify_a_qfq_coverage
 
 
 def __publish_a_body(_v4_scope, /, business_date, producer_receipt_root, selector_pointer, backtest_pointer, formula_generation_pointer, *, owner_bound):
@@ -15,7 +16,8 @@ def __publish_a_body(_v4_scope, /, business_date, producer_receipt_root, selecto
         receipt = _v4_global(_v4_scope, '_read_json')(source)
         if receipt.get("target_date") != business_date:
             raise _v4_global(_v4_scope, 'EvidenceError')("A_RECEIPT_DATE_MISMATCH")
-        if receipt.get("status") != "READY":
+        producer_status = receipt.get("status")
+        if producer_status not in {"READY", "PARTIAL"}:
             raise _v4_global(_v4_scope, 'EvidenceError')(f"A_PRODUCER_NOT_READY:{receipt.get('status')}")
         if not _v4_global(_v4_scope, '_safe_false')(receipt):
             raise _v4_global(_v4_scope, 'EvidenceError')("A_RECEIPT_SAFETY_MISMATCH")
@@ -85,7 +87,10 @@ def __publish_a_body(_v4_scope, /, business_date, producer_receipt_root, selecto
                     if _v4_global(_v4_scope, 'type')(claimed_bytes) is not _v4_global(_v4_scope, 'int') or claimed_bytes != generation["bytes"]:
                         raise _v4_global(_v4_scope, 'EvidenceError')("A_PRODUCER_GENERATION_BYTES_MISMATCH")
             producer_generation = claims[0]
-        reason = _v4_global(_v4_scope, '_nested_rebuild_reason')(receipt.get("sync", receipt))
+        rebuild_reason = _v4_global(_v4_scope, '_nested_rebuild_reason')
+        reason = rebuild_reason(receipt.get("sync", receipt)) or rebuild_reason(receipt)
+        if producer_status == "PARTIAL" and not reason:
+            raise _v4_global(_v4_scope, 'EvidenceError')("A_PRODUCER_PARTIAL_REASON_MISSING")
         status = "PARTIAL" if reason else "READY"
         result = _v4_global(_v4_scope, '_base')("ashare_research_panel", business_date, source, source_sha, status=status, reason=reason or "READY")
         row_count, row_count_source, row_count_authority_file_count = _v4_global(_v4_scope, '_a_row_count')(receipt)
@@ -95,6 +100,24 @@ def __publish_a_body(_v4_scope, /, business_date, producer_receipt_root, selecto
             if coverage_unavailable
             else _v4_global(_v4_scope, '_finite_number')(receipt.get("coverage_rate"), "A_COVERAGE_RATE", maximum=1.0)
         )
+        if ((row_count_source != "unavailable" and row_count <= 0)
+                or (not coverage_unavailable and coverage_rate <= 0)):
+            raise _v4_global(_v4_scope, 'EvidenceError')("A_PRODUCER_EMPTY_OUTPUT")
+        qfq = verify_a_qfq_coverage(
+            receipt,
+            business_date=business_date,
+            row_count=row_count,
+            coverage_rate=coverage_rate,
+            artifact_hashes={role: evidence["artifact_sha256"] for role, evidence in
+                             (("selector", selector), ("backtest", backtest))},
+            allowed_input_path=_v4_global(_v4_scope, '_allowed_input_path'),
+        )
+        if row_count <= 0 or coverage_unavailable or coverage_rate < 1 or (
+            qfq and qfq["qfq_accepted_coverage_rate"] < 1
+        ):
+            result.update(status="PARTIAL", effective_status="PARTIAL",
+                          reason=reason or "A_ACCEPTED_COVERAGE_PARTIAL")
+        result.update(qfq)
         if row_count_source == "unavailable":
             result["reason"] = f"{result['reason']};A_ROW_COUNT_UNAVAILABLE"
         if coverage_unavailable:

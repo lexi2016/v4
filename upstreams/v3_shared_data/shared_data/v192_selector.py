@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
+from pandas import DataFrame
+
 from .allowlist import AllowlistRegistry, SourceSpec
 from .consumer import VerifiedRun, read_verified_latest
 from .hashing import sha256_file, sha256_json
@@ -49,6 +51,10 @@ V192_INTERMEDIATE_FIELDS = (
     "brick_resonance2",
     "brick_resonance",
 )
+_BINARY_ENTRY_FIELDS = tuple(
+    field for field in (*V192_ENTRY_FIELDS, *V192_INTERMEDIATE_FIELDS) if field != "gold_brick_context"
+)
+_PREMARKET_BOOL_FIELDS = (*_BINARY_ENTRY_FIELDS, "B1", "B2", "B3", "BG")
 
 # These fields are part of the selector-ready panel contract used by the
 # frozen V3 premarket observation pool.  They are retained in the shared
@@ -179,17 +185,24 @@ def _truthy(value: Any) -> bool:
     return str(value).strip().upper() in {"1", "1.0", "TRUE", "YES", "Y", "是"}
 
 
+def _binary_transport_value(value: Any) -> Any:
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token in {"true", "false"}:
+            return token == "true"
+    return value
+
+
 def _entry_contract_issues(row: Mapping[str, Any]) -> list[str]:
     required = (*V192_ENTRY_FIELDS, *V192_INTERMEDIATE_FIELDS, "formula_source")
     missing = [field for field in required if field not in row]
     issues = [f"v1.9.2 entry fields missing: {','.join(missing)}"] if missing else []
-    if str(row.get("formula_source") or "").strip() != CANONICAL_FORMULA_SOURCE:
+    if _cell(row.get("formula_source")).strip() != CANONICAL_FORMULA_SOURCE:
         issues.append("v1.9.2 formula_source must be computed_main_chart_formula_20260515")
-    gold = str(row.get("gold_brick_context") or "").strip()
+    gold = _cell(row.get("gold_brick_context")).strip()
     if gold not in {"none", "old_gold_candidate"}:
         issues.append("v1.9.2 gold_brick_context must be none/old_gold_candidate")
-    numeric_fields = [field for field in (*V192_ENTRY_FIELDS, *V192_INTERMEDIATE_FIELDS) if field != "gold_brick_context"]
-    for field in numeric_fields:
+    for field in _BINARY_ENTRY_FIELDS:
         if field not in row:
             continue
         value = row.get(field)
@@ -197,7 +210,7 @@ def _entry_contract_issues(row: Mapping[str, Any]) -> list[str]:
             issues.append(f"v1.9.2 signal field missing: {field}")
             continue
         try:
-            numeric = float(value)
+            numeric = float(_binary_transport_value(value))
         except (TypeError, ValueError):
             issues.append(f"v1.9.2 signal field invalid: {field}")
             continue
@@ -209,9 +222,7 @@ def _entry_contract_issues(row: Mapping[str, Any]) -> list[str]:
 def _falsey(value: Any) -> bool:
     if isinstance(value, bool):
         return not value
-    if value is None:
-        return True
-    return str(value).strip().upper() in {"", "0", "0.0", "FALSE", "NO", "N", "否"}
+    return _cell(value).strip().upper() in {"", "0", "0.0", "FALSE", "NO", "N", "否"}
 
 
 def _cell(value: Any) -> str:
@@ -265,7 +276,7 @@ def _missing_premarket_source_fields(source: Mapping[str, Any]) -> list[str]:
 def _number(value: Any) -> float:
     if isinstance(value, bool):
         return 1.0 if value else 0.0
-    if value in (None, ""):
+    if _is_empty(value):
         return 0.0
     try:
         return float(value)
@@ -330,9 +341,7 @@ def _premarket_score_fields(
 
 def _premarket_signal_policy(rows: list[Mapping[str, Any]]) -> str:
     markers = {
-        str(row.get("premarket_signal_policy") or "").strip()
-        for row in rows
-        if str(row.get("premarket_signal_policy") or "").strip()
+        _cell(row.get("premarket_signal_policy")).strip() for row in rows
     }
     if "DERIVED_FROM_B1_B2_B3_BG" in markers:
         return "DERIVED_FROM_B1_B2_B3_BG"
@@ -373,42 +382,55 @@ def _require_frozen_hashes(values: Mapping[str, str]) -> dict[str, str]:
 def _normalize_rows(
     rows: Iterable[Mapping[str, Any]], *, signal_date: str, target_date: str
 ) -> list[dict[str, str]]:
-    source_rows = [dict(source) for source in rows]
+    if isinstance(rows, (Mapping, str, bytes, DataFrame)) or not isinstance(rows, Iterable):
+        raise StoreError("v1.9.2 candidate rows must be an iterable of mappings")
+    source_rows = []
+    for source in rows:
+        if not isinstance(source, Mapping):
+            raise StoreError("v1.9.2 candidate rows must contain only mappings")
+        source_rows.append({
+            field: _binary_transport_value(value) if field in _PREMARKET_BOOL_FIELDS else value
+            for field, value in source.items()
+        })
     signal_policy = _premarket_signal_policy(source_rows)
     normalized: list[dict[str, str]] = []
     seen: set[str] = set()
     for index, source in enumerate(source_rows, start=1):
         row = dict(source)
-        code = str(row.get("ts_code") or "").strip().upper()
+        code = _cell(row.get("ts_code")).strip().upper()
         if not code or code in seen:
             raise StoreError("v1.9.2 candidate ts_code is missing or duplicated")
         contract_issues = _entry_contract_issues(row)
         if contract_issues:
             raise StoreError("; ".join(contract_issues))
-        if str(row.get("candidate_role") or "") != V192_CANDIDATE_ROLE:
+        if _cell(row.get("candidate_role")) != V192_CANDIDATE_ROLE:
             raise StoreError("v1.9.2 candidate_role must be TEST_ONLY_BUY_CANDIDATE")
-        model_role = str(row.get("multi_head_final_role") or "").upper()
+        model_role = _cell(row.get("multi_head_final_role")).upper()
         if "B2_FRESH" not in model_role and "B3_CONTINUATION" not in model_role:
             raise StoreError("v1.9.2 model role is outside the frozen B2/B3 candidate contract")
         expected_entry_pool = any(_truthy(row.get(field)) for field in V192_ENTRY_FIELDS)
         if _truthy(row.get("entry_pool")) != expected_entry_pool:
             raise StoreError("v1.9.2 candidate must satisfy entry_pool")
-        if str(row.get("rank_usage_boundary") or "") != V192_RANK_BOUNDARY:
+        if _cell(row.get("rank_usage_boundary")) != V192_RANK_BOUNDARY:
             raise StoreError("v1.9.2 rank boundary mismatch")
         if not _falsey(row.get("formal_recommendation_allowed")):
             raise StoreError("v1.9.2 candidate cannot enable formal recommendation")
         seen.add(code)
+        rank = row.get("review_rank_v19")
+        if _cell(rank).strip() in {"", "0", "0.0"}:
+            rank = index
         row.update(
             trade_date=target_date,
             signal_date=signal_date,
             target_date=target_date,
             bar_time="17:30",
             candidate_id=f"FMLA04_TRACE_AWARE_WAIT_SPLIT_{signal_date}_{code}",
+            entry_pool=expected_entry_pool,
             ts_code=code,
-            stock_code=str(row.get("stock_code") or code.split(".", 1)[0]).zfill(6),
+            stock_code=(_cell(row.get("stock_code")).strip() or code.split(".", 1)[0]).zfill(6),
             source_kind=V192_SOURCE_KIND,
             selector_version=V192_SELECTOR_VERSION,
-            review_rank_v19=row.get("review_rank_v19") or index,
+            review_rank_v19=rank,
             formal_recommendation_allowed=False,
             test_only_notice="TEST_ONLY_CANDIDATE_NOT_RECOMMENDATION",
         )
@@ -723,7 +745,7 @@ def _read_selector_panel_source_rows(
         return {}
 
     def _matches_date(value: Any) -> bool:
-        text = str(value or "").strip()
+        text = _cell(value).strip()
         if text == signal_date:
             return True
         digits = "".join(char for char in text if char.isdigit())
@@ -732,7 +754,7 @@ def _read_selector_panel_source_rows(
     frame = frame.loc[frame["trade_date"].map(_matches_date)]
     rows: dict[str, dict[str, Any]] = {}
     for raw in frame.to_dict("records"):
-        code = str(raw.get("ts_code") or "").strip().upper()
+        code = _cell(raw.get("ts_code")).strip().upper()
         if not code or code in rows:
             continue
         rows[code] = {
@@ -799,6 +821,8 @@ def run_frozen_v192_oracle(
         raw = feature.read_window(bounded_panel, 20260101, int(signal_date))
     symbols = raw["ts_code"].astype(str).str.upper()
     raw = raw.loc[symbols.str.endswith((".SH", ".SZ", ".BJ"))].copy()
+    if raw.empty:
+        raise StoreError(f"v1.9.2 has no A-share rows for signal_date={signal_date}")
     # The exact signal-date selector-ready panel is authoritative for every
     # premarket source field.  ``feature.read_window`` and the frozen scorer
     # may carry stale/legacy projections of those fields; they are used only
@@ -836,7 +860,7 @@ def run_frozen_v192_oracle(
     )
     output: list[dict[str, Any]] = []
     for _, row in selected.iterrows():
-        code = str(row.get("ts_code") or "").strip().upper()
+        code = _cell(row.get("ts_code")).strip().upper()
         panel_source = panel_rows.get(code)
         if panel_source is None:
             raise StoreError(

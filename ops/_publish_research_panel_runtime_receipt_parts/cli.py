@@ -1,6 +1,7 @@
 """ops.publish_research_panel_runtime_receipt: cli (review candidate, not deployment)."""
 from __future__ import annotations
 from ._namespace import read_global as _v4_global
+from ops.research_panel_runtime_cas import accepted_lane_statuses
 
 
 def __assert_no_symlink_ancestors_body(_v4_scope, /, path):
@@ -218,7 +219,8 @@ def __close_review_evidence_body(_v4_scope, /, business_date, review_path, recei
     payload = _v4_global(_v4_scope, '_read_json')(review)
     if payload.get("trade_date") != business_date:
         raise _v4_global(_v4_scope, 'EvidenceError')("HK_CLOSE_REVIEW_DATE_MISMATCH")
-    if payload.get("status") != "MODEL_REVIEW_READY":
+    status = payload.get("status")
+    if status not in {"MODEL_REVIEW_READY", "MODEL_REVIEW_PARTIAL_STAGE_EVIDENCE"}:
         raise _v4_global(_v4_scope, 'EvidenceError')(f"HK_CLOSE_REVIEW_NOT_READY:{payload.get('status')}")
     if not _v4_global(_v4_scope, '_safe_false')(payload):
         raise _v4_global(_v4_scope, 'EvidenceError')("HK_CLOSE_REVIEW_SAFETY_MISMATCH")
@@ -231,109 +233,12 @@ def __close_review_evidence_body(_v4_scope, /, business_date, review_path, recei
     ):
         raise _v4_global(_v4_scope, 'EvidenceError')("HK_CLOSE_REVIEW_RECEIPT_MISMATCH")
     return {
+        "close_review_status": status,
         "close_review_path": _v4_global(_v4_scope, 'str')(review),
         "close_review_sha256": review_sha,
         "close_review_receipt_path": _v4_global(_v4_scope, 'str')(receipt),
         "close_review_receipt_sha256": _v4_global(_v4_scope, '_sha256')(receipt),
     }
-
-
-def __existing_hashes_body(_v4_scope, /, path, existing):
-    hashes = _v4_global(_v4_scope, 'set')()
-    current = existing.get("canonical_sha256")
-    if _v4_global(_v4_scope, 'isinstance')(current, _v4_global(_v4_scope, 'str')) and _v4_global(_v4_scope, '_SHA256').fullmatch(current):
-        hashes.add(current.lower())
-    try:
-        hashes.add(_v4_global(_v4_scope, '_sha256')(path).lower())
-    except _v4_global(_v4_scope, 'EvidenceError'):
-        pass
-    for field in ("receipt_sha256", "canonical_sha256"):
-        raw = existing.get(field)
-        if _v4_global(_v4_scope, 'isinstance')(raw, _v4_global(_v4_scope, 'str')) and _v4_global(_v4_scope, '_SHA256').fullmatch(raw):
-            hashes.add(raw.lower())
-    return hashes
-
-
-def __commit_lane_body(_v4_scope, /, destination, attempted, *, supersedes_sha256):
-    candidate = _v4_global(_v4_scope, 'dict')(attempted)
-    candidate["canonical_sha256"] = _v4_global(_v4_scope, '_canonical_sha')(candidate)
-    candidate.setdefault("attempt_status", candidate.get("status"))
-    candidate.setdefault("degradation_rejected", False)
-    candidate.setdefault("conflict_rejected", False)
-    candidate.setdefault("supersession_rejected", False)
-    candidate.setdefault("no_op", False)
-    _v4_global(_v4_scope, '_assert_no_symlink_ancestors')(destination.parent)
-    if destination.is_symlink():
-        raise _v4_global(_v4_scope, 'EvidenceError')(f"OUTPUT_PATH_UNSAFE:{destination}")
-    if not destination.exists():
-        candidate["publication_status"] = "PUBLISHED"
-        _v4_global(_v4_scope, '_atomic_json')(destination, candidate)
-        return candidate
-    existing = _v4_global(_v4_scope, '_read_json')(destination)
-    existing_status = _v4_global(_v4_scope, 'str')(existing.get("effective_status") or existing.get("status") or "")
-    if existing_status not in _v4_global(_v4_scope, '_STATUS_RANK') or existing.get("business_date") != candidate.get("business_date") or existing.get("node_id") != candidate.get("node_id"):
-        candidate.update(
-            {
-                "attempt_status": candidate.get("status"),
-                "reason": "CONFLICT_REJECTED:EXISTING_RECEIPT_IDENTITY_INVALID",
-                "conflict_rejected": True,
-                "publication_status": "CONFLICT_REJECTED",
-            }
-        )
-        return candidate
-    existing_canonical = _v4_global(_v4_scope, 'str')(existing.get("canonical_sha256") or _v4_global(_v4_scope, '_canonical_sha')(existing))
-    if existing_canonical == candidate["canonical_sha256"]:
-        candidate.update(
-            {
-                "no_op": True,
-                "publication_status": "NOOP",
-                "effective_status": existing_status or candidate.get("status"),
-            }
-        )
-        return candidate
-    candidate_status = _v4_global(_v4_scope, 'str')(candidate.get("status") or "")
-    existing_rank = _v4_global(_v4_scope, '_STATUS_RANK').get(existing_status, -1)
-    candidate_rank = _v4_global(_v4_scope, '_STATUS_RANK').get(candidate_status, -1)
-    if existing_rank == candidate_rank:
-        candidate.update(
-            {
-                "status": existing_status or candidate_status,
-                "effective_status": existing_status or candidate_status,
-                "attempt_status": candidate_status,
-                "reason": f"CONFLICT_REJECTED:{candidate.get('reason') or 'PROVENANCE_CHANGED'}",
-                "conflict_rejected": True,
-                "publication_status": "CONFLICT_REJECTED",
-            }
-        )
-        return candidate
-    if candidate_rank > existing_rank:
-        if supersedes_sha256 is None or supersedes_sha256 not in _v4_global(_v4_scope, '_existing_hashes')(destination, existing):
-            candidate.update(
-                {
-                    "status": existing_status or candidate_status,
-                    "effective_status": existing_status or candidate_status,
-                    "attempt_status": candidate_status,
-                    "reason": f"SUPERSESSION_REJECTED:{candidate.get('reason') or 'SUPERSEDES_SHA256_REQUIRED'}",
-                    "supersession_rejected": True,
-                    "publication_status": "SUPERSESSION_REJECTED",
-                }
-            )
-            return candidate
-        candidate["supersedes_sha256"] = supersedes_sha256
-        candidate["publication_status"] = "PUBLISHED"
-        _v4_global(_v4_scope, '_atomic_json')(destination, candidate)
-        return candidate
-    candidate.update(
-        {
-            "status": existing_status or candidate_status,
-            "effective_status": existing_status or candidate_status,
-            "attempt_status": candidate_status,
-            "reason": f"DEGRADATION_REJECTED:{candidate.get('reason') or 'STATUS_REGRESSION'}",
-            "degradation_rejected": True,
-            "publication_status": "DEGRADATION_REJECTED",
-        }
-    )
-    return candidate
 
 
 def _main_body(_v4_scope, /, argv):
@@ -350,6 +255,11 @@ def _main_body(_v4_scope, /, argv):
     parser.add_argument("--supersedes-sha256")
     try:
         args = parser.parse_args(argv)
+        supersedes = args.supersedes_sha256
+        if supersedes and supersedes.strip().startswith("{"):
+            supersedes = _v4_global(_v4_scope, 'json').loads(supersedes)
+            if set(supersedes) - {"A", "HK"}:
+                raise _v4_global(_v4_scope, 'EvidenceError')("SUPERSEDES_SHA256_INVALID")
         result = _v4_global(_v4_scope, 'publish_research_panel_status')(
             business_date=args.date,
             data_root=args.data_root,
@@ -360,15 +270,10 @@ def _main_body(_v4_scope, /, argv):
             formula_generation_pointer=args.formula_generation_pointer,
             close_review_path=args.close_review_path,
             close_review_receipt_path=args.close_review_receipt_path,
-            supersedes_sha256=args.supersedes_sha256,
+            supersedes_sha256=supersedes,
         )
         _v4_global(_v4_scope, 'print')(_v4_global(_v4_scope, 'json').dumps(result, ensure_ascii=False, sort_keys=True))
-        rejected = _v4_global(_v4_scope, 'any')(
-            lane.get(flag) is True
-            for lane in result["lanes"].values()
-            for flag in ("degradation_rejected", "conflict_rejected", "supersession_rejected")
-        )
-        return 0 if not rejected and result["lanes"]["A"]["status"] in {"READY", "PARTIAL"} and result["lanes"]["HK"]["status"] == "READY" else 2
+        return 0 if accepted_lane_statuses(result, args.date) is not None else 2
     except _v4_global(_v4_scope, 'Exception') as error:
         _v4_global(_v4_scope, 'print')(_v4_global(_v4_scope, 'json').dumps({"schema_version": _v4_global(_v4_scope, 'SCHEMA'), "status": "CANNOT_CONFIRM", "reason": _v4_global(_v4_scope, 'str')(error), **_v4_global(_v4_scope, 'SAFETY_FLAGS')}, ensure_ascii=False))
         return 2
