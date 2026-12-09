@@ -54,6 +54,7 @@ def _bootstrap_pinned_exporter(monkeypatch: pytest.MonkeyPatch, overlay_dir: Pat
 
     import v4_core.runner.zsxq_owner_export as zsxq_owner_export
     import v4_core.runner.native_capture as native_capture
+    import v4_core.runner.workflow_owner as workflow_owner
     import v4_core.config as v4_config
 
     return {
@@ -66,14 +67,16 @@ def _bootstrap_pinned_exporter(monkeypatch: pytest.MonkeyPatch, overlay_dir: Pat
         "calendar_sha": calendar_sha,
         "zsxq": zsxq_owner_export,
         "native_capture": native_capture,
+        "workflow_owner": workflow_owner,
         "V4Config": v4_config.V4Config,
         "prior_meta": prior_meta,
     }
 
 
-def _patch_sandbox_scope(monkeypatch: pytest.MonkeyPatch, zsxq, native_capture) -> None:
-    monkeypatch.setattr(zsxq, "require_capture_config", lambda c, d, *, roles: None)
-    monkeypatch.setattr(native_capture, "require_capture_config", lambda c, d, *, roles: None)
+def _patch_sandbox_scope(monkeypatch: pytest.MonkeyPatch, env: dict) -> None:
+    monkeypatch.setattr(env["zsxq"], "require_capture_config", lambda c, d, *, roles: None)
+    monkeypatch.setattr(env["native_capture"], "require_capture_config", lambda c, d, *, roles: None)
+    monkeypatch.setattr(env["workflow_owner"], "require_capture_config", lambda c, d, *, roles: None)
 
 
 def _restore_meta_path(prior_meta):
@@ -132,7 +135,7 @@ def test_b1_slot_1500_stages_both_1530_and_1600_and_admits_via_native_capture(
         cfg = V4Config.from_env(home, api_port=18874, enable_native_workflows=True)
 
         # Redirect capture scope fence strictly to sandbox tmp_path (never live home)
-        _patch_sandbox_scope(monkeypatch, zsxq, native_capture)
+        _patch_sandbox_scope(monkeypatch, env)
 
         assert zsxq._next_role("1500") == "research/1530"
         assert zsxq._target_roles("1500") == ("research/1530", "research/1600")
@@ -202,7 +205,7 @@ def test_b2_jittered_1709_stages_1800_and_admits_via_native_capture(
         day = "2026-12-09"
         home = _setup_sandbox_home(tmp_path, day)
         cfg = V4Config.from_env(home, api_port=18874, enable_native_workflows=True)
-        _patch_sandbox_scope(monkeypatch, zsxq, native_capture)
+        _patch_sandbox_scope(monkeypatch, env)
 
         now_1709 = datetime(2026, 12, 9, 17, 9, 30, tzinfo=zsxq.ZONE)
         slot = zsxq.scheduled_owner_slot(day, now_1709)
@@ -253,7 +256,7 @@ def test_negative_stale_observed_skips_secondary_and_tampered_overlay_rejected(
         day = "2026-12-09"
         home = _setup_sandbox_home(tmp_path, day)
         cfg = V4Config.from_env(home, api_port=18874, enable_native_workflows=True)
-        _patch_sandbox_scope(monkeypatch, zsxq, native_capture)
+        _patch_sandbox_scope(monkeypatch, env)
         monkeypatch.setattr(
             zsxq,
             "_stock_master_at",
@@ -295,6 +298,7 @@ def test_negative_stale_observed_skips_secondary_and_tampered_overlay_rejected(
     copy_dir = tmp_path / "tampered_overlay"
     shutil.copytree(overlay_dir, copy_dir)
     member = copy_dir / "members/v4_core/runner/zsxq_owner_export.py"
+    os.chmod(member, 0o600)
     member.write_text(member.read_text(encoding="utf-8") + "\n# tamper\n", encoding="utf-8")
     tamper_mod = _load_overlay_module(copy_dir, name="_v4_042_tampered_loader")
     seal = hashlib.sha256((copy_dir / "owner-overlay.json").read_bytes()).hexdigest()
