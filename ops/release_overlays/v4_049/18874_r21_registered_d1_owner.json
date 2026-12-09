@@ -1,0 +1,24 @@
+{
+  "base": "R21 effective R03/A-early overlay",
+  "files": {
+    "v4_core/runner/native_capture.py": {
+      "after": "3c028f8df9e69198ef855c469ef7914f91a1fb0461f9f24875baf27669e086b8",
+      "base": "v4-041-hk-stage-addon-20261209/addon",
+      "before": "60a6e339bdf10aef04d3fbfa9e57e67c7cec8434cd67467841e01b791cd937a0",
+      "bytes": 88366
+    },
+    "v4_core/runner/workflow_owner.py": {
+      "after": "36d8b9213d02f8969e3c2bf9cb7ad2ce2d73bad62ed7773bfd3db3a5222713fc",
+      "base": "v4-18874-a-daily-1555-20261207-55725a91/addon",
+      "before": "a29b85cea1bc13f31443fa53b6d8e8fcc79ab0020f0162f44bc36ea0634b8df7",
+      "bytes": 129142
+    }
+  },
+  "launcher": {
+    "path": "ops/release_overlays/v4_049/plan_r21_d1_display_addon.py",
+    "sha256": "a7b2b6eeb47a4e7cc10eeef6852f3f3548f5ffa2d072cb63d70d1a0da4c52447"
+  },
+  "patch_sha256": "afefe97679bc21670e78289b7c533b53eff5aaac7ac3e202dbc9364b1e327b63",
+  "path": "ops/release_overlays/v4_049/18874_r21_registered_d1_owner.patch",
+  "schema": "v4.release_overlay.file_bindings.v1"
+}

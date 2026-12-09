@@ -1,0 +1,13 @@
+{
+  "base": "v4-041-offline-18874-web-20261209/source",
+  "files": {
+    "r16_v4_core/v4_core/read_models/workflows.py": {
+      "after": "7bbec114d386f2e4097e817b959dfe300269fe556e018b95b462c68043221340",
+      "before": "23458a2c321c435c5b4d40f4e5c24a09241c2dcbc2a05637d468909051d57e8a",
+      "bytes": 45235
+    }
+  },
+  "patch_sha256": "2e9bde795a2a97fd25f348bdcb4705b21afcf552d5fd3e560ba169e6defa87d2",
+  "path": "ops/release_overlays/v4_049/18874_registered_d1_display_reader.patch",
+  "schema": "v4.release_overlay.file_bindings.v1"
+}

@@ -1,0 +1,232 @@
+--- a/v4_core/runner/native_capture.py
++++ b/v4_core/runner/native_capture.py
+@@ -227,6 +227,88 @@
+     return {"observed_at": item["observed_at"], "source_timestamp": item["source_timestamp"]}
+ 
+ 
++_D1_DISPLAY_OWNER = "v4_core.r21_registered_d1_display"
++_D1_DISPLAY_PINS_ENV = "V4_R21_D1_DISPLAY_PINS"
++_D1_DISPLAY_SCHEMA = "v4.d1.registered_display_projection.v1"
++_D1_DISPLAY_BASE_LANES = ("a_share_main_pool", "hk_connect_pool")
++
++
++def registered_d1_display(source: dict, day: str, member_sha: str) -> dict | None:
++    """Validate the dated compact projection admitted by the sealed R21 add-on."""
++    admission = source.get("shared_display_admission")
++    if admission is None:
++        return None
++    pinned_profile = os.environ.get(_D1_DISPLAY_PINS_ENV)
++    if not pinned_profile:
++        raise ValueError("D1_REGISTERED_DISPLAY_ADDON_INACTIVE")
++    profile = _object(pinned_profile.encode())
++    if (not isinstance(admission, dict) or admission.get("schema") != _D1_DISPLAY_SCHEMA
++            or any(admission.get(key) is not False for key in SAFE)
++            or source.get("role") != "pool/d1" or source.get("trade_date") != day
++            or source.get("d1_preparation") is not True or profile.get("target_date") != day
++            or not SHA256.fullmatch(member_sha) or member_sha != profile.get("member_sha256")
++            or not SHA256.fullmatch(str(admission.get("prior_member_sha256") or ""))
++            or admission["prior_member_sha256"] != profile.get("prior_member_sha256")):
++        raise ValueError("D1_REGISTERED_DISPLAY_MEMBER_UNBOUND")
++    display, proof = admission.get("display"), admission.get("proof")
++    for value in (display, proof):
++        if (not isinstance(value, dict) or any(value.get(key) is not False for key in SAFE)
++                or value.get("target_date") != day or value.get("signal_date") != profile.get("signal_date")):
++            raise ValueError("D1_REGISTERED_DISPLAY_SCOPE_UNBOUND")
++    signal_day = trade_date(profile["signal_date"])
++    observation = aware_timestamp(proof.get("observed_at"))
++    if not signal_day < day or not signal_day <= observation.date().isoformat() <= day or (
++            observation > aware_timestamp(source["observed_at"]) or observation >= d1_preparation_cutoff(day)):
++        raise ValueError("D1_REGISTERED_DISPLAY_OBSERVATION_UNBOUND")
++    records = proof.get("records")
++    if (not isinstance(records, dict) or not 0 < len(records) <= 64
++            or len(records) != profile.get("refs_count")
++            or sha256(json_bytes(records)).hexdigest() != profile.get("original_refs_sha256")
++            or any(not isinstance(ref, dict) or set(ref) != {"sha256", "bytes"}
++                   or not SHA256.fullmatch(str(ref["sha256"])) or type(ref["bytes"]) is not int
++                   or not 0 < ref["bytes"] <= MEMBER_LIMIT for ref in records.values())):
++        raise ValueError("D1_REGISTERED_DISPLAY_ORIGINAL_REFERENCES_UNBOUND")
++    groups = display.get("groups")
++    if (sha256(json_bytes(display)).hexdigest() != profile.get("display_sha256")
++            or not SHA256.fullmatch(str(display.get("manifest_sha256") or ""))
++            or not isinstance(groups, dict) or not set(_D1_DISPLAY_BASE_LANES) <= groups.keys()):
++        raise ValueError("D1_REGISTERED_DISPLAY_PROJECTION_UNBOUND")
++    for lane in groups.values():
++        if (not isinstance(lane, dict) or lane.get("market") not in {"A", "HK"}
++                or not isinstance(lane.get("rows"), list) or len(lane["rows"]) > STAGE_SNAPSHOT_A_LIMIT
++                or any(not isinstance(row, dict) or not row.get("symbol")
++                       or row.get("source_merge_role") != "SOURCE_ONLY" or row.get("stage_selection_eligible") is not False
++                       for row in lane["rows"])):
++            raise ValueError("D1_REGISTERED_DISPLAY_SELECTION_BOUNDARY_UNVERIFIED")
++    return display
++
++
++def attach_registered_d1_display(payload: dict, source: dict, day: str, signal: str, member_sha: str) -> dict:
++    """Attach admitted display evidence without changing native selection lanes."""
++    try:
++        display = registered_d1_display(source, day, member_sha)
++        if display is None or display["signal_date"] != signal:
++            raise ValueError("D1_REGISTERED_DISPLAY_CALENDAR_SIGNAL_UNBOUND")
++        for key in _D1_DISPLAY_BASE_LANES:
++            expected = payload["pools"].get(key, {})
++            actual = display["groups"][key]
++            original_binding, shown_binding = expected.get("source_binding", {}), actual.get("source_binding", {})
++            if (not expected.get("rows") or expected.get("market") != actual.get("market")
++                    or original_binding.get("signal_date") != signal
++                    or original_binding.get("source_sha256") != shown_binding.get("source_sha256")
++                    or {row["symbol"] for row in expected["rows"]} != {row["symbol"] for row in actual["rows"]}):
++                raise ValueError("D1_SHARED_DISPLAY_BASE_POOL_DIVERGES:" + key)
++    except (TypeError, ValueError, KeyError) as exc:
++        reason = str(exc)
++        if not reason.startswith(("D1_REGISTERED_DISPLAY_", "D1_SHARED_DISPLAY_")):
++            reason = "D1_REGISTERED_DISPLAY_OWNER_EVIDENCE_UNAVAILABLE"
++        payload.setdefault("rejected_pools", {})["shared_display"] = reason
++        payload["cannot_confirm"].append("shared_display:" + reason)
++    else:
++        payload["shared_display"] = display
++    return payload
++
++
+ def _member(raw: bytes, day: str, role: str, observed_before: datetime) -> dict:
+     return validate_capture_member(_object(raw), day, role, observed_before)
+ 
+@@ -254,6 +336,15 @@
+         if size > PACKAGE_LIMIT:
+             raise ValueError("CAPTURE_PACKAGE_TOO_LARGE")
+         evidence[role] = {**_member(raw, day, role, before), "sha256": ref["sha256"], "capture_owner": owner}
++        if role == "pool/d1":
++            source = _object(raw)
++            registered = "shared_display_admission" in source
++            if registered != (owner == _D1_DISPLAY_OWNER):
++                raise ValueError("D1_REGISTERED_DISPLAY_STAGING_OWNER_UNBOUND")
++            if registered:
++                attached = registered_d1_display(source, day, ref["sha256"])
++                if attached is None:
++                    raise ValueError("D1_REGISTERED_DISPLAY_PROJECTION_MISSING")
+         if owner == A_WORKBENCH_COMPLETION_OWNER:
+             value = _object(raw)
+             authority = value.get("authority_panel") or {}
+@@ -1043,6 +1134,79 @@
+     }, **SAFE}
+ 
+ 
++def recover_registered_d1(cfg: V4Config, profile: dict, member: bytes, index: bytes, *,
++                          calendar: SessionCalendar, clock=_now) -> dict:
++    """Stage the approved member and invoke the original owner in operator recovery."""
++    from v4_core.runner.native_d1 import authority_bound_prior, build_d1
++    from v4_core.runner.workflow_owner import WorkflowOwner
++
++    day = trade_date(profile["target_date"])
++    now = aware_timestamp(clock().isoformat())
++    role = "pool/d1"
++    if now.date().isoformat() != day or now >= d1_preparation_cutoff(day):
++        raise ValueError("D1_REGISTERED_DISPLAY_RECOVERY_WINDOW_CLOSED")
++    require_capture_config(cfg, day, roles=frozenset({role}))
++    member_sha, index_sha = sha256(member).hexdigest(), sha256(index).hexdigest()
++    if member_sha != profile["member_sha256"] or index_sha != profile["staged_index_sha256"]:
++        raise ValueError("D1_REGISTERED_DISPLAY_RECOVERY_DIGEST_UNBOUND")
++    relative = f"{member_sha}.json"
++    expected_index = {"schema": STAGING_SCHEMA, "capture_mode": REAL_CAPTURE, "trade_date": day,
++                      "capture_owner": _D1_DISPLAY_OWNER, "sources": {role: {"path": relative, "sha256": member_sha}},
++                      "fixture": False, **SAFE}
++    if _object(index) != expected_index:
++        raise ValueError("D1_REGISTERED_DISPLAY_RECOVERY_INDEX_UNBOUND")
++    _member(member, day, role, now)
++    source = _object(member)
++    inputs = source["native_d1_inputs"]
++    observed = aware_timestamp(source["observed_at"])
++    lanes, _ = build_d1(day, inputs, observed, calendar=calendar)
++    prior = authority_bound_prior(day, "A", inputs["calendars"]["A"], calendar)
++    projection = attach_registered_d1_display({"pools": lanes, "cannot_confirm": []}, source, day, prior, member_sha)
++    if "shared_display" not in projection:
++        raise ValueError(projection["rejected_pools"]["shared_display"])
++
++    owner = WorkflowOwner(cfg)
++    binding, generation = owner._d1_source_at(day, now)
++    current, current_sha = owner._source(day, role, binding, now)
++    resumed = current_sha == member_sha
++    if resumed:
++        if generation is None or generation["generation"] < 2:
++            raise ValueError("D1_REGISTERED_DISPLAY_RESUME_UNBOUND")
++        before_admission = aware_timestamp(generation["available_at"]) - timedelta(microseconds=1)
++        prior_binding, prior_generation = owner._d1_source_at(day, before_admission)
++        if (prior_generation is None or prior_binding["sha256"] != profile["prior_member_sha256"]
++                or prior_generation["generation"] + 1 != generation["generation"]):
++            raise ValueError("D1_REGISTERED_DISPLAY_PREDECESSOR_UNBOUND")
++        admission = {"status": "ALREADY_ADMITTED_EXACT_SOURCE", "d1_generation": generation["generation"],
++                     "sha256": generation["drop_sha256"], **SAFE}
++    else:
++        if (generation is None or current_sha != profile["prior_member_sha256"]
++                or inputs != current.get("native_d1_inputs")
++                or source.get("source_timestamp") != current.get("source_timestamp")):
++            raise ValueError("D1_REGISTERED_DISPLAY_PREDECESSOR_UNBOUND")
++
++        folder = owner.inputs / day / "staged"
++        with writer_lease(folder, cfg.logs_dir, f"native-registered-d1-{day}"):
++            for name, raw, digest in ((relative, member, member_sha), (f"{index_sha}.json", index, index_sha)):
++                file = folder / name
++                if file.exists():
++                    _read_local(folder, name, digest)
++                else:
++                    publish_bytes(file, raw)
++
++        staged = owner.staged_d1_source(day, asof=aware_timestamp(clock().isoformat()), calendar=calendar)
++        if staged != (index_sha, member_sha):
++            raise ValueError("D1_REGISTERED_DISPLAY_RECOVERY_NOT_STAGED")
++        capture = collect_native_inputs(cfg, day, staged_pin=index_sha, admit=True, prepare_d1=True, clock=clock)
++        admission = capture.get("admission")
++        if not isinstance(admission, dict) or admission.get("status") != "ADMITTED":
++            raise ValueError("D1_REGISTERED_DISPLAY_RECOVERY_NOT_ADMITTED")
++    outcome = owner.prepare_d1(day, asof=clock(), calendar=calendar, expected_source_sha256=member_sha)
++    return {"trade_date": day, "staged_index_sha256": index_sha, "native_source_sha256": member_sha,
++            "source_refs_count": profile["refs_count"], "source_generation": admission["d1_generation"],
++            "admission": admission, "prepare_d1": outcome, **SAFE}
++
++
+ def collect_native_inputs(cfg: V4Config, day: str, *, staged_pin=None, futu=False, futu_history=False, hkex=False,
+                           hkex_issuers=(), hkex_max_documents=48, admit=False,
+                           materialize=False, prepare_d1=False, clock=_now, open_quote=None,
+--- a/v4_core/runner/workflow_owner.py
++++ b/v4_core/runner/workflow_owner.py
+@@ -404,6 +404,12 @@
+         return {"status": "ADMITTED", "trade_date": day, **receipt, **SAFE}
+ 
+     def _extend_d1_sources(self, day, versions, previous, ledger, binding, drop_sha, source, asof):
++        if source.get("shared_display_admission") is not None:
++            from v4_core.runner.native_capture import registered_d1_display
++
++            registered_d1_display(source, day, binding["sha256"])
++            if not previous or previous.get("sha256") != source["shared_display_admission"]["prior_member_sha256"]:
++                raise ValueError("D1_REGISTERED_DISPLAY_PREDECESSOR_UNBOUND")
+         previous_source = None
+         if previous is not None:
+             previous_source, _ = self._source(day, "pool/d1", previous, asof)
+@@ -692,6 +698,7 @@
+                 if source.get("pools"):
+                     raise ValueError("NATIVE_D1_SOURCE_AMBIGUOUS")
+                 lane_cutoff = aware_timestamp(source["observed_at"]) if source.get("d1_preparation") is True else asof
++                source_member_sha = digest
+                 pools, rejected = build_d1(day, source["native_d1_inputs"], lane_cutoff, calendar=calendar)
+                 stage7_ref = None
+                 try:
+@@ -727,6 +734,11 @@
+                 }
+                 if stage7_ref is not None:
+                     payload["stage7_carry_publication_id"] = stage7_ref
++                if source.get("shared_display_admission") is not None:
++                    from v4_core.runner.native_capture import attach_registered_d1_display
++
++                    signal = authority_bound_prior(day, "A", source["native_d1_inputs"]["calendars"]["A"], calendar)
++                    attach_registered_d1_display(payload, source, day, signal, source_member_sha)
+             else:
+                 payload = _pools(day, source) if source.get("pools") else {"pools": {}, "cannot_confirm": list(_POOL_MARKETS)}
+             if source.get("a_session_binding") is not None:
+@@ -1268,6 +1280,9 @@
+             if match is not None or observed == previous_at:
+                 raise ValueError("D1_STAGED_GENERATION_AMBIGUOUS")
+             source = json.loads(members[role])
++            if (registered := source.get("shared_display_admission")) is not None and (
++                    previous_sha != registered["prior_member_sha256"]):
++                raise ValueError("D1_REGISTERED_DISPLAY_PREDECESSOR_UNBOUND")
+             lanes, _ = build_d1(day, source["native_d1_inputs"], observed, calendar=calendar)
+             if not lanes or any(lane["source_binding"]["signal_date"] !=
+                     sessions.get("HK_CONNECT" if lane["market"] == "HK" else lane["market"])
