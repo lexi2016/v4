@@ -1,0 +1,408 @@
+--- a/app/stage_center/hk_stage8/rtdata.py
++++ b/app/stage_center/hk_stage8/rtdata.py
+@@ -6,7 +6,8 @@
+ import os
+ import re
+ import time
+-from datetime import datetime
++from collections import deque
++from datetime import datetime, timedelta
+ from pathlib import Path
+ from typing import Any, Callable, Mapping, Sequence
+ from zoneinfo import ZoneInfo
+@@ -26,6 +27,9 @@
+ _STAGE8_CAPTURE_START_AT = "15:50:00"
+ _STAGE8_CUTOFF_AT = "15:55:00"
+ _STAGE8_RT_DATA_BATCH_SIZE = 30
++# Installed Futu sync requests wait for at most 20 seconds for a reply.
++_FUTU_SYNC_WAIT_SECONDS = 20.0
++_FUTU_CONNECT_WAIT_SECONDS = 1.0
+ _STAGE8_NATURAL_SOURCE = "FUTU_RTDATA_NATURAL"
+ 
+ 
+@@ -35,13 +39,22 @@
+     from infrastructure.owned_io import SafeRoot
+     if not re.fullmatch(r"\d{8}", trade_date) or stage_id != "STAGE_1545_1555":
+         raise ValueError("invalid Stage8 capture scope")
++    release_id = os.environ.get("V4_RELEASE_ID")
++    release_sha = os.environ.get("V4_RELEASE_MANIFEST_SHA256")
++    if any((release_id, release_sha)) and not (release_id and release_sha and re.fullmatch(r"[0-9a-f]{64}", release_sha)):
++        raise ValueError("Stage8 release binding incomplete")
++    generation = ({"stage_release_id": release_id, "stage_release_manifest_sha256": release_sha}
++                  if release_id else {})
+     payload = {
+         "schema_version": "stage_center.hk_stage8_rtdata_capture.v1",
+         "source_role": "FUTU_RTDATA_NATURAL",
++        **generation,
+         "trade_date": trade_date, "stage_id": stage_id, "market": "HK_CONNECT",
+         "codes": list(codes), "provider_started_at": provider_started_at,
+         "provider_finished_at": provider_finished_at, "captured_at": provider_finished_at,
+-        "rows": list(fetched.get("rows") or ()), "errors": list(fetched.get("errors") or ()),
++        "rows": list(fetched.get("rows") or ()),
++        "raw_rows": list(fetched.get("raw_rows", fetched.get("rows")) or ()),
++        "duplicate_rows_discarded": fetched.get("duplicate_rows", 0), "errors": list(fetched.get("errors") or ()),
+         "cleanup_warnings": list(fetched.get("cleanup_warnings") or ()),
+         "missing_codes": list(fetched.get("missing_codes") or ()),
+         "batch_evidence": list(fetched.get("batch_evidence") or ()),
+@@ -64,7 +77,8 @@
+     return (f"stage8_rtdata_capture_path={root / relative}",
+             f"stage8_rtdata_capture_sha256={digest}",
+             f"stage8_rtdata_provider_started_at={provider_started_at}",
+-            f"stage8_rtdata_provider_finished_at={provider_finished_at}")
++            f"stage8_rtdata_provider_finished_at={provider_finished_at}",
++            *(f"stage8_rtdata_{key}={value}" for key, value in generation.items()))
+ 
+ def _stage8_market_timestamp(value: Any, trade_date: str) -> datetime | None:
+     """Parse an RT_DATA timestamp and normalize explicit offsets to Shanghai."""
+@@ -102,6 +116,31 @@
+     return []
+ 
+ 
++def _subscribe_stage8_batch(context, batch, subtype, ret_ok, observation):
++    try:
++        ret, message = context.subscribe(batch, [subtype], subscribe_push=False)
++    except Exception as error:
++        observation.update(exception_type=type(error).__name__, message=str(error))
++        return False
++    observation.update(return_code=str(ret), message=None if message is None else str(message))
++    return ret == ret_ok
++
++
++def _record_stage8_batch_cleanup(context, batch, subtype, ret_ok, age, observation):
++    if age < 60:
++        observation.update(operation="cleanup", status="DEFERRED_TO_CONTEXT_CLOSE",
++                           subscription_age_seconds=age, server_quota_release_verified=False)
++        return None
++    try:
++        response = context.unsubscribe(batch, [subtype])
++        observation.update(operation="unsubscribe", return_value=repr(response))
++        code = response[0] if isinstance(response, (tuple, list)) and response else response
++        return None if code is None or code == ret_ok or code is True else "UNSUBSCRIBE_FAILED"
++    except Exception as error:
++        observation.update(operation="unsubscribe", exception_type=type(error).__name__, message=str(error))
++        return "UNSUBSCRIBE_ERROR"
++
++
+ def _fetch_hk_stage8_rtdata(
+     codes: Sequence[str],
+     *,
+@@ -109,167 +148,157 @@
+     quote_context_factory: Callable[..., Any] | None = None,
+     futu_module: Any | None = None,
+     clock: Callable[[], float] = time.monotonic,
++    deadline: float | None = None,
+ ) -> dict[str, Any]:
+-    """Read exact-window RT_DATA in bounded subscribe/get/unsubscribe batches.
+-
+-    The production path uses the installed read-only Futu package.  Tests can
+-    inject both the module and context factory, keeping this seam deterministic
+-    and preventing any real OpenD access during regression runs.
+-    """
++    """Acquire fixed batches, with at most one retry for an unaccepted subscription."""
+     requested = _canonical_snapshot_codes(codes)
+-    if not requested:
+-        return {
+-            "rows": (),
+-            "errors": ("HK_STAGE8_RTDATA_CODE_SET_EMPTY",),
+-            "cleanup_warnings": (),
+-            "missing_codes": (),
+-            "batch_evidence": (),
+-        }
+     if batch_size != _STAGE8_RT_DATA_BATCH_SIZE:
+         raise ValueError("Stage 8 RT_DATA batch size must remain 30")
+-    if futu_module is None:
+-        try:
+-            import futu as futu_module  # type: ignore[import-not-found]
+-        except Exception as error:
+-            return {
+-                "rows": (),
+-                "errors": (f"HK_STAGE8_RTDATA_FUTU_IMPORT:{type(error).__name__}",),
+-                "cleanup_warnings": (),
+-                "missing_codes": requested,
+-                "batch_evidence": (),
+-                "provider_diagnostics": ({"operation": "futu_import", "exception_type": type(error).__name__,
+-                                          "message": str(error)},),
+-            }
+-    factory = quote_context_factory or futu_module.OpenQuoteContext
+-    try:
+-        try:
+-            quote_ctx = factory(host="127.0.0.1", port=11111)
+-        except TypeError:
+-            quote_ctx = factory()
+-    except Exception as error:
+-        return {
+-            "rows": (),
+-            "errors": (f"HK_STAGE8_RTDATA_CONTEXT:{type(error).__name__}",),
+-            "cleanup_warnings": (),
+-            "missing_codes": requested,
+-            "batch_evidence": (),
+-            "provider_diagnostics": ({"operation": "context", "exception_type": type(error).__name__,
+-                                      "message": str(error)},),
+-        }
+-
+-    ret_ok = getattr(futu_module, "RET_OK", 0)
+-    subtype = getattr(getattr(futu_module, "SubType", object), "RT_DATA", "RT_DATA")
+-    rows: list[dict[str, Any]] = []
+-    missing: set[str] = set()
+     errors: list[str] = []
+     cleanup_warnings: list[str] = []
+-    batch_evidence: list[str] = []
+-    provider_diagnostics: list[dict[str, Any]] = []
+-    try:
+-        for offset in range(0, len(requested), batch_size):
+-            batch = list(requested[offset : offset + batch_size])
+-            batch_no = offset // batch_size + 1
+-            subscribed = False
+-            ret = None
+-            message: Any = ""
++    diagnostics: list[dict[str, Any]] = []
++    batches: list[str] = []
++    raw_rows: list[dict[str, Any]] = []
++    rows: dict[tuple[str, str], dict[str, Any]] = {}
++    conflicts: set[str] = set()
++    duplicates = 0
++
++    def result():
++        accepted = tuple(row for (code, _), row in rows.items() if code not in conflicts)
++        completed = {code for code, _ in rows if code not in conflicts}
++        return {"rows": accepted, "raw_rows": tuple(raw_rows), "duplicate_rows": duplicates,
++                "errors": tuple(dict.fromkeys(errors)), "cleanup_warnings": tuple(cleanup_warnings),
++                "missing_codes": tuple(code for code in requested if code not in completed),
++                "batch_evidence": tuple(batches), "provider_diagnostics": tuple(diagnostics),
++                "requested_code_count": len(requested), "completed_code_count": len(completed)}
++
++    def expired():
++        return deadline is not None and clock() >= deadline
++
++    def has_request_budget(at):
++        return deadline is None or at + _FUTU_CONNECT_WAIT_SECONDS + _FUTU_SYNC_WAIT_SECONDS < deadline
++
++    if not requested or not has_request_budget(clock()):
++        errors.append("HK_STAGE8_RTDATA_CODE_SET_EMPTY" if not requested else "HK_STAGE8_RTDATA_ACQUISITION_DEADLINE")
++        return result()
++    try:
++        if futu_module is None:
++            import futu as futu_module  # type: ignore[import-not-found]
++    except Exception as error:
++        errors.append(f"HK_STAGE8_RTDATA_FUTU_IMPORT:{type(error).__name__}")
++        diagnostics.append({"operation": "futu_import", "exception_type": type(error).__name__, "message": str(error)})
++        return result()
++    try:
++        if quote_context_factory is None:
++            # The default synchronous Futu constructor reconnects until ready.
++            # Use its own async-connect mode and cap each sync query's ready wait.
++            context = futu_module.OpenQuoteContext(host="127.0.0.1", port=11111, is_async_connect=True)
+             try:
+-                ret, message = quote_ctx.subscribe(
+-                    batch,
+-                    [subtype],
+-                    subscribe_push=False,
+-                )
+-                subscribed = ret == ret_ok
+-                subscribed_at = clock() if subscribed else None
+-                provider_diagnostics.append({"batch":batch_no,"operation":"subscribe","codes":batch,
+-                    "return_code":str(ret),"message":None if message is None else str(message)})
+-                batch_evidence.append(
+-                    f"stage8_rtdata_batch={batch_no};requested={len(batch)};subscribe_ok={str(subscribed).lower()}"
+-                )
+-                if not subscribed:
++                context.set_sync_query_connect_timeout(_FUTU_CONNECT_WAIT_SECONDS)
++            except Exception:
++                context.close()
++                raise
++        else:
++            try:
++                context = quote_context_factory(host="127.0.0.1", port=11111)
++            except TypeError:
++                context = quote_context_factory()
++    except Exception as error:
++        errors.append(f"HK_STAGE8_RTDATA_CONTEXT:{type(error).__name__}")
++        diagnostics.append({"operation": "context", "exception_type": type(error).__name__, "message": str(error)})
++        return result()
++
++    subtype = getattr(getattr(futu_module, "SubType", object), "RT_DATA", "RT_DATA")
++    ret_ok = getattr(futu_module, "RET_OK", 0)
++    queue = deque((offset // batch_size + 1, list(requested[offset:offset + batch_size]), 1)
++                  for offset in range(0, len(requested), batch_size))
++    try:
++        while queue:
++            batch_no, batch, attempt = queue.popleft()
++            scope = {"batch": batch_no, "attempt": attempt, "codes": batch}
++            started = clock()
++            if not has_request_budget(started):
++                diagnostics.append({**scope, "operation": "skipped", "status": "ACQUISITION_DEADLINE",
++                                    "missing_codes": batch})
++                errors.append("HK_STAGE8_RTDATA_ACQUISITION_DEADLINE")
++                continue
++            observation = {**scope, "operation": "subscribe", "request_monotonic": started}
++            subscribed = _subscribe_stage8_batch(context, batch, subtype, ret_ok, observation)
++            subscribed_at = clock()
++            observation.update(response_monotonic=subscribed_at, expired=expired())
++            diagnostics.append(observation)
++            batches.append(f"stage8_rtdata_batch={batch_no};attempt={attempt};requested={len(batch)};subscribe_ok={str(subscribed).lower()}")
++            if not subscribed:
++                diagnostics.append({**scope, "operation": "cleanup", "status": "SUBSCRIPTION_NOT_CONFIRMED"})
++                diagnostics.append({**scope, "operation": "batch_finished", "missing_codes": batch})
++                if not has_request_budget(clock()):
++                    errors.append("HK_STAGE8_RTDATA_ACQUISITION_DEADLINE")
++                elif attempt == 1 and deadline is not None:
++                    queue.append((batch_no, batch, 2))
++                else:
+                     errors.append(f"HK_STAGE8_RTDATA_SUBSCRIBE_FAILED:batch={batch_no}")
+-                    missing.update(batch)
+-                    continue
++                continue
++            received = set()
++            try:
+                 for code in batch:
++                    request_at = clock()
++                    if not has_request_budget(request_at):
++                        errors.append("HK_STAGE8_RTDATA_ACQUISITION_DEADLINE")
++                        break
++                    got = {"batch": batch_no, "attempt": attempt, "operation": "get_rt_data", "code": code,
++                           "request_monotonic": request_at}
++                    diagnostics.append(got)
+                     try:
+-                        row_ret, data = quote_ctx.get_rt_data(code)
++                        code_ret, response = context.get_rt_data(code)
++                        records = _rt_data_records(response) if code_ret == ret_ok else []
+                     except Exception as error:
+-                        provider_diagnostics.append({"batch":batch_no,"operation":"get_rt_data","code":code,
+-                            "exception_type":type(error).__name__,"message":str(error)})
++                        got.update(exception_type=type(error).__name__, message=str(error), response_monotonic=clock())
+                         errors.append(f"HK_STAGE8_RTDATA_GET_ERROR:{code}:{type(error).__name__}")
+-                        missing.add(code)
+                         continue
+-                    provider_diagnostics.append({"batch":batch_no,"operation":"get_rt_data","code":code,
+-                        "return_code":str(row_ret),"message":None if row_ret == ret_ok else str(data)})
+-                    if row_ret != ret_ok:
+-                        errors.append(f"HK_STAGE8_RTDATA_GET_FAILED:{code}")
+-                        missing.add(code)
+-                        continue
+-                    records = _rt_data_records(data)
++                    got.update(return_code=str(code_ret), response_monotonic=clock(),
++                               message=None if code_ret == ret_ok else str(response), returned_rows=len(records))
++                    raw_rows.extend(records)
++                    if expired():
++                        got["expired"] = True
++                        errors.append("HK_STAGE8_RTDATA_ACQUISITION_DEADLINE")
++                        break
+                     if not records:
+-                        errors.append(f"HK_STAGE8_RTDATA_EMPTY:{code}")
+-                        missing.add(code)
+-                        continue
+-                    rows.extend(records)
+-            except Exception as error:
+-                provider_diagnostics.append({"batch":batch_no,"operation":"subscribe_or_batch",
+-                    "exception_type":type(error).__name__,"message":str(error)})
+-                errors.append(f"HK_STAGE8_RTDATA_SUBSCRIBE_ERROR:batch={batch_no}:{type(error).__name__}")
+-                missing.update(batch)
++                        prefix = "EMPTY" if code_ret == ret_ok else "GET_FAILED"
++                        errors.append(f"HK_STAGE8_RTDATA_{prefix}:{code}")
++                    for row in records:
++                        reported = _canonical_hk_code(row.get("code") or row.get("symbol") or row.get("stock_code"))
++                        if reported != code:
++                            errors.append(f"HK_STAGE8_RTDATA_CODE_MISMATCH:{code}")
++                            continue
++                        key = (code, str(row.get("time") or row.get("update_time") or ""))
++                        if key in rows:
++                            if rows[key] == row:
++                                duplicates += 1
++                            else:
++                                conflicts.add(code)
++                                errors.append(f"HK_STAGE8_RTDATA_CONFLICTING_DUPLICATE:{code}")
++                            continue
++                        rows[key] = row
++                        received.add(code)
+             finally:
+-                if subscribed:
+-                    age = clock() - subscribed_at
+-                    # OpenD requires at least60s before unsubscribe. Never wait
+-                    # across the original window or pretend close frees quota.
+-                    if age < 60:
+-                        provider_diagnostics.append({"batch":batch_no,"operation":"cleanup",
+-                            "status":"DEFERRED_TO_CONTEXT_CLOSE","subscription_age_seconds":age,
+-                            "server_quota_release_verified":False})
+-                        batch_evidence.append(f"stage8_rtdata_batch={batch_no};unsubscribe_deferred=min_subscription_age_not_met")
+-                    else:
+-                        try:
+-                            unsub_ret = quote_ctx.unsubscribe(batch, [subtype])
+-                            provider_diagnostics.append({"batch":batch_no,"operation":"unsubscribe","return_value":repr(unsub_ret)})
+-                            if unsub_ret is None:
+-                                unsub_ok = True
+-                            elif isinstance(unsub_ret, (tuple, list)):
+-                                unsub_ok = not unsub_ret or unsub_ret[0] == ret_ok
+-                            else:
+-                                unsub_ok = unsub_ret == ret_ok or unsub_ret is True
+-                            batch_evidence.append(f"stage8_rtdata_batch={batch_no};unsubscribe_ok={str(unsub_ok).lower()}")
+-                            if not unsub_ok:
+-                                warning = f"HK_STAGE8_RTDATA_UNSUBSCRIBE_FAILED:batch={batch_no}"
+-                                errors.append(warning);cleanup_warnings.append(warning)
+-                        except Exception as error:
+-                            provider_diagnostics.append({"batch":batch_no,"operation":"unsubscribe",
+-                                "exception_type":type(error).__name__,"message":str(error)})
+-                            warning = f"HK_STAGE8_RTDATA_UNSUBSCRIBE_ERROR:batch={batch_no}:{type(error).__name__}"
+-                            errors.append(warning);cleanup_warnings.append(warning)
++                cleanup = dict(scope)
++                warning = _record_stage8_batch_cleanup(context, batch, subtype, ret_ok, clock() - subscribed_at, cleanup)
++                diagnostics.extend((cleanup, {**scope, "operation": "batch_finished",
++                                              "missing_codes": [code for code in batch if code not in received or code in conflicts]}))
++                if warning:
++                    message = f"HK_STAGE8_RTDATA_{warning}:batch={batch_no}"
++                    errors.append(message)
++                    cleanup_warnings.append(message)
+     finally:
+         try:
+-            result = quote_ctx.close()
+-            provider_diagnostics.append({"operation":"close","return_value":repr(result),"server_quota_release_verified":False})
++            context.close()
++            diagnostics.append({"operation": "close", "status": "CLOSED", "server_quota_release_verified": False})
+         except Exception as error:
+-            provider_diagnostics.append({"operation": "close", "exception_type": type(error).__name__,
+-                                         "message": str(error), "server_quota_release_verified": False})
+             warning = f"HK_STAGE8_RTDATA_CLOSE_ERROR:{type(error).__name__}"
++            diagnostics.append({"operation": "close", "exception_type": type(error).__name__, "message": str(error)})
+             errors.append(warning)
+             cleanup_warnings.append(warning)
+-    rows_by_code = {
+-        _canonical_hk_code(row.get("code") or row.get("symbol")): row
+-        for row in rows
+-        if _canonical_hk_code(row.get("code") or row.get("symbol"))
+-    }
+-    missing.update(code for code in requested if code not in rows_by_code)
+-    return {
+-        "rows": tuple(rows),
+-        "errors": tuple(dict.fromkeys(errors)),
+-        "cleanup_warnings": tuple(dict.fromkeys(cleanup_warnings)),
+-        "missing_codes": tuple(sorted(missing)),
+-        "batch_evidence": tuple(batch_evidence),
+-        "provider_diagnostics": tuple(provider_diagnostics),
+-        "requested_code_count": len(requested),
+-        "completed_code_count": len(rows_by_code),
+-    }
++    return result()
+ 
+ 
+ def _stage8_active_snapshot_codes(rows: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
+@@ -457,10 +486,17 @@
+         *(f"stage8_snapshot_quarantined_code={code}" for code in excluded_codes),
+         *loaded.get("source_evidence", ()),
+     )
+-    provider = rtdata_provider or _fetch_hk_stage8_rtdata
+-    try:
+-        provider_started_at = datetime.now(_SHANGHAI).isoformat()
+-        fetched = dict(provider(eligible_codes, batch_size=_STAGE8_RT_DATA_BATCH_SIZE))
++    try:
++        provider_start = datetime.now(_SHANGHAI)
++        provider_started_at = provider_start.isoformat()
++        if rtdata_provider is None:
++            # Stage's existing 15:56 deadline finalizes a partially captured 15:55 slot.
++            # Anchor a local monotonic budget to that wall time without moving the data cutoff.
++            acquisition_end = cutoff.replace(tzinfo=_SHANGHAI) + timedelta(minutes=1)
++            deadline = time.monotonic() + (acquisition_end - provider_start).total_seconds()
++            fetched = _fetch_hk_stage8_rtdata(eligible_codes, deadline=deadline)
++        else:
++            fetched = dict(rtdata_provider(eligible_codes, batch_size=_STAGE8_RT_DATA_BATCH_SIZE))
+         provider_finished_at = datetime.now(_SHANGHAI).isoformat()
+     except Exception as error:
+         provider_finished_at = datetime.now(_SHANGHAI).isoformat()

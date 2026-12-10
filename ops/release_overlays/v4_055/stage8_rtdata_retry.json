@@ -1,0 +1,11 @@
+{
+  "base_startup_manifest_sha256": "2fba89d76a3225ce4e2e9917c7eccfada30aaca51b7dfb8dc49bb56e16fc7d4b",
+  "files": [
+    {
+      "path": "stage_center/hk_stage8/rtdata.py",
+      "pre_sha256": "d3769751317edec43021ea688236e30f043733f8f33fe1e88053c14e44ec03e0",
+      "post_sha256": "19d82ac2ec2aa00a4d8ca30643c7ee83d84eb38b7c5a6f88185379c0ba75a901"
+    }
+  ],
+  "patch_sha256": "a9d3563288d087df52eed09343dd7921e433dde0314b51d301355338a1a94d01"
+}
