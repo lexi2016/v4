@@ -1,7 +1,7 @@
 diff --git a/v4_core/runner/native_capture.py b/v4_core/runner/native_capture.py
 --- a/v4_core/runner/native_capture.py
 +++ b/v4_core/runner/native_capture.py
-@@ -307,6 +307,100 @@
+@@ -307,6 +307,102 @@
      else:
          payload["shared_display"] = display
      return payload
@@ -19,8 +19,10 @@ diff --git a/v4_core/runner/native_capture.py b/v4_core/runner/native_capture.py
 +def research_display_advance(candidate: dict, *, prior_base_sha: str | None, previous: dict | None) -> bool:
 +    digest = candidate["group"]["source_binding"]["artifact_sha256"]
 +    ancestors = candidate["ancestor_artifact_sha256"]
++    if prior_base_sha is not None and (prior_base_sha == digest or prior_base_sha not in ancestors):
++        return False
 +    if previous is None:
-+        return prior_base_sha != digest and (prior_base_sha is None or prior_base_sha in ancestors)
++        return True
 +    current = previous["group"]["source_binding"]["artifact_sha256"]
 +    return (digest != current and current in ancestors
 +            and set(previous["source_paths"]) < set(candidate["source_paths"])
@@ -105,7 +107,7 @@ diff --git a/v4_core/runner/native_capture.py b/v4_core/runner/native_capture.py
 diff --git a/v4_core/runner/workflow_owner.py b/v4_core/runner/workflow_owner.py
 --- a/v4_core/runner/workflow_owner.py
 +++ b/v4_core/runner/workflow_owner.py
-@@ -1291,6 +1291,53 @@
+@@ -1291,6 +1291,57 @@
              match = (pin, evidence[role]["sha256"])
          return match
  
@@ -139,8 +141,12 @@ diff --git a/v4_core/runner/workflow_owner.py b/v4_core/runner/workflow_owner.py
 +            if not refreshed_d1 and aware_timestamp(original["observed_at"]) > upper:
 +                return None
 +            shared = original["payload"].get("shared_display") or {}
-+            imported = (shared.get("groups") or {}).get(RESEARCH_DISPLAY_POOL) or {}
++            imported = (original["payload"]["pools"].get(RESEARCH_DISPLAY_POOL)
++                        or (shared.get("groups") or {}).get(RESEARCH_DISPLAY_POOL) or {})
 +            base_sha = (imported.get("source_binding") or {}).get("artifact_sha256")
++            if ((imported.get("rows") and not isinstance(base_sha, str))
++                    or not research_display_advance(payload, prior_base_sha=base_sha, previous=None)):
++                return None
 +            existing = self.publications.read(day, "pool", RESEARCH_DISPLAY_SLOT)
 +            last = existing["payload"] if existing is not None else None
 +            if last is not None and existing["input_sha256"] == digest and (
@@ -159,7 +165,7 @@ diff --git a/v4_core/runner/workflow_owner.py b/v4_core/runner/workflow_owner.py
      def prepare_d1(self, day: str, *, asof: datetime, calendar: SessionCalendar | None = None,
                     expected_source_sha256: str | None = None) -> dict:
          """Publish only prior-session D-1 evidence ahead of an authorized target."""
-@@ -1689,8 +1736,15 @@
+@@ -1689,8 +1740,15 @@
                  refs["formal_delivery"] = delivered["publication_id"]
                  gaps.extend(f"0810:{gap}" for gap in body["cannot_confirm"])
  

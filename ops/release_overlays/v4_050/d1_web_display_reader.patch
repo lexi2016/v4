@@ -1,7 +1,7 @@
 diff --git a/v4_core/read_models/workflows.py b/v4_core/read_models/workflows.py
 --- a/v4_core/read_models/workflows.py
 +++ b/v4_core/read_models/workflows.py
-@@ -145,12 +145,31 @@
+@@ -145,12 +145,37 @@
              gaps.extend(f"{STAGE7_POOL}:{gap}" for gap in attached["cannot_confirm"])
          shared = payload.get("shared_display")
          shared_groups = shared["groups"] if shared and shared["target_date"] == self.day else {}
@@ -10,7 +10,13 @@ diff --git a/v4_core/read_models/workflows.py b/v4_core/read_models/workflows.py
 +        if research_display:
 +            transfer = research_display["payload"]
 +            source = (transfer.get("group") or {}).get("source_binding") or {}
-+            if (transfer.get("schema") == "v4.d1.research_display_transfer.v1"
++            base_lane = groups.get(research_lane) or shared_groups.get(research_lane) or {}
++            base_sha = (base_lane.get("source_binding") or {}).get("artifact_sha256")
++            preserves_base = ((base_sha is None and not base_lane.get("rows"))
++                              or (isinstance(base_sha, str)
++                                  and base_sha != source.get("artifact_sha256")
++                                  and base_sha in transfer.get("ancestor_artifact_sha256", ())))
++            if (preserves_base and transfer.get("schema") == "v4.d1.research_display_transfer.v1"
 +                    and transfer.get("target_date") == self.day and transfer.get("pool_id") == research_lane
 +                    and source.get("stage_selection_eligible") is False
 +                    and transfer.get("calendar_sha256") == payload.get("calendar_sha256")
@@ -33,7 +39,7 @@ diff --git a/v4_core/read_models/workflows.py b/v4_core/read_models/workflows.py
          start = offset if offset > 0 else max(0, (page - 1) * limit)
          effective_rows, memberships, pools, pool_pages = {}, [], [], {}
          official_a_names = set()
-@@ -169,7 +188,8 @@
+@@ -169,7 +194,8 @@
              except EvidenceError as exc:
                  rejected.setdefault(lane, str(exc))
                  continue

@@ -88,5 +88,9 @@ def test_strict_research_only_advance_uses_verified_predecessor(staged):
         **payload["group"]["source_binding"], "artifact_sha256":PRIOR}},
       "source_paths":payload["source_paths"][:1], "source_available_at":instant("08:45:00").isoformat()}
     assert advance(payload, prior_base_sha=PRIOR, previous=old_payload)
+    assert advance(payload, prior_base_sha=None, previous=old_payload)
+    assert not advance(payload, prior_base_sha=ARTIFACT, previous=old_payload)
+    unrelated = "9" * 64
+    assert not advance(payload, prior_base_sha=unrelated, previous=old_payload)
     unproved = {**payload, "ancestor_artifact_sha256":[]}
     assert not advance(unproved, prior_base_sha=PRIOR, previous=old_payload)
