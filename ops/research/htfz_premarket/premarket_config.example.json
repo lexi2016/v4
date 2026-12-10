@@ -1,0 +1,83 @@
+{
+  "base_date": "2026-12-04",
+  "engine": {
+    "path": "inputs/frozen_3leg_engine.py",
+    "sha256": "90fde48d6b10fa27a5e443e9b8450c9c8da3379f674b3ec39fdb0fc557b2b429"
+  },
+  "owner": {
+    "path": "inputs/run_day1_dualcore_1208.py",
+    "sha256": "a9dd67e8ed84ca8b6b5b41c33d2e821ead6bf94b0866271a200e7c1f26e4c8f8"
+  },
+  "b157": "inputs/b1_frozen_source",
+  "signed_inputs": "inputs/signed_inputs",
+  "outputs": "premarket_runs",
+  "names": {
+    "path": "inputs/PK20Y_PROP_QFQ_PINNED_STATIC_STATUS.csv",
+    "sha256": "8c5b69dda4955f660307d9821a7adb783bd8617f569aed0e278e14ccf17a795f"
+  },
+  "base_pins": {
+    "PK20Y_PROP_QFQ_DAILY_BASE_2006_2026.parquet": "31320677beb5bf2de8925d57f03318d1f0218a3727680f860f13dc849f0dc868",
+    "PK20Y_PROP_QFQ_COMMON_POOL_2006_2026.parquet": "0b90b21cfde5ffb065dd8110a997172f633e779ee83ed7ef82431e9282696c72",
+    "TC20Y_PROP_QFQ_DAILY_ROUTING.csv": "cf2b0308da5cffbfebec349a7a0ea11090750db2bcd384bfa4898949b9ba6a12"
+  },
+  "core_dependencies": {
+    "b1_57_d2_score.py": {
+      "path": "inputs/b1_57_d2_score.py",
+      "sha256": "67d2bdcac3cb167ed0437b0d297d6bc4bad250f40527cfb33c74608744f465ac"
+    },
+    "b159_input.py": {
+      "path": "inputs/b159_input.py",
+      "sha256": "d2f37e55e87dc76c65d8cf7009d162a190c53a672cc402d9478eee3b25f06a19"
+    },
+    "edge_rolling.py": {
+      "path": "inputs/edge_rolling.py",
+      "sha256": "6686485bb97b394a724a09e2e7d66999631a36e63dab1add71da351ba0419ca4"
+    },
+    "final_fit.py": {
+      "path": "inputs/final_fit.py",
+      "sha256": "fc60126d3ebdbb18087c4f38530d1a232f1d38700c9c989626420556f540e29f"
+    },
+    "final_context.py": {
+      "path": "inputs/final_context.py",
+      "sha256": "be7e90f1b73404cd6e544a1b14ab6df0ef50efb8e4b3d97bcbb2c10d1b53e002"
+    },
+    "same_start_progress.json": {
+      "path": "inputs/same_start_progress.json",
+      "sha256": "53f07cb458efb2daa15b1deae06dcdabd872ec727789d8d2c82f34c7636965fb"
+    }
+  },
+  "calendars": {
+    "2026": {
+      "path": "inputs/market_calendar_2026.json",
+      "sha256": "9e2638b69e25495478cecb6ed551713178fcb989a63ebb4ecfd59689615f0acb"
+    }
+  },
+  "physical_day_pins": {
+    "2026-12-07": {
+      "base": "d28dc71d21f2abeabd25bf58a7e0417d0c2b31a2a6062a5625e9a22c6709064c",
+      "pool": "3b7c82525bce1a0790f716c86c2099503ecb8be4daea94641cd1b1b7f021595e"
+    },
+    "2026-12-08": {
+      "base": "acac3baf87ce90f76d56c237c520458e5d87e80eddedf61f4eede57868dffbf5",
+      "pool": "d8e4c559a01d9badfde129e34ed8677a07335665f172ace4b3bef6e28c4c8443"
+    },
+    "2026-12-09": {
+      "base": "f86556859c955c0f2063621a9563e445aba6e06084733512aa1fe82eea04fa33",
+      "pool": "3932b03cddc32a7f997417c6f3f94a8b320bf946a80aa3acef06193a62792dc1"
+    }
+  },
+  "v193": {
+    "script": {
+      "path": "run_v193_daily_prop_qfq_infer.py",
+      "sha256": "793ec6c628b498f3c35218aa7cbab67d05f59a8a85aeb05400de7a3e4c115efa"
+    },
+    "config": {
+      "path": "v193_prop_qfq_config.json",
+      "sha256": "<sha256-of-local-v193-config>"
+    },
+    "regression_receipt": {
+      "path": "verify/2026-10-15/v193_result.json",
+      "sha256": "<sha256-of-local-1015-regression-receipt>"
+    }
+  }
+}

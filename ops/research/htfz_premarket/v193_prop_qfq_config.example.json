@@ -1,0 +1,90 @@
+{
+  "history_start": "2025-01-01",
+  "history_end": "2026-12-04",
+  "history_manifest": {
+    "path": "inputs/PK20Y_PROP_QFQ_POOL_MANIFEST.json",
+    "sha256": "b3900c17d07b52c9e71868a907d424c485792ef026dd8ae2be46771e9639512b"
+  },
+  "history": {
+    "path": "inputs/PK20Y_PROP_QFQ_DAILY_BASE_2006_2026.parquet",
+    "sha256": "31320677beb5bf2de8925d57f03318d1f0218a3727680f860f13dc849f0dc868"
+  },
+  "model": {
+    "path": "inputs/model_t5_fold6.pkl",
+    "sha256": "a3c7d1e66b3674ceda81f70bd5724c30ace6c0a40e29eda931932734b76adaa1"
+  },
+  "signed_input_dir": "inputs/signed_inputs",
+  "calendars": {
+    "2026": {
+      "path": "inputs/market_calendar_2026.json",
+      "sha256": "9e2638b69e25495478cecb6ed551713178fcb989a63ebb4ecfd59689615f0acb"
+    }
+  },
+  "names": {
+    "path": "inputs/PK20Y_PROP_QFQ_PINNED_STATIC_STATUS.csv",
+    "sha256": "8c5b69dda4955f660307d9821a7adb783bd8617f569aed0e278e14ccf17a795f"
+  },
+  "oracles": {
+    "fast_loops": {
+      "path": "inputs/fast_loops.so",
+      "sha256": "a172807b85771097e0aaf86b821748dc885dddccc1e7eb9bd249453ad734f4ec"
+    },
+    "builder": {
+      "path": "inputs/fast_builder_c.py",
+      "sha256": "21aa7ec6bbd0698d056a8b8137cdc9ebfd08e73f8f8223030263a16504698348"
+    },
+    "step1": {
+      "path": "inputs/step1_extract_true192_and_universe.py",
+      "sha256": "34803636fc0f598fdebe615920ca782ca2d45d99e9603dc93d3a0f8dbf7a13d6"
+    },
+    "feature": {
+      "path": "inputs/run_v192_transparent_backtest_20260730.py",
+      "sha256": "1685327e016ce7a12ff7982379b91463c7c2bfb311e0b892385e692926970e74"
+    },
+    "scorer": {
+      "path": "inputs/run_small_test_multihead_vs_v19_20260516.py",
+      "sha256": "2a28049399043194b2f8523c8a2da7248708bf49e01f1d7e167fed933b92e4f2"
+    },
+    "roles": {
+      "path": "inputs/run_fmla04_return_driven_self_iteration_20260518.py",
+      "sha256": "950b14447cb61049fb44efa46a10dfa6b3d5374188e212f8aff06fee1ab326c1"
+    }
+  },
+  "regression": {
+    "date": "2026-10-15",
+    "original_features": {
+      "path": "inputs/1015_common_candidate_7feature_diff.csv",
+      "sha256": "71981fcecc70dc20572787bee89a4cc4ec04ef1c2b43ce0bf09667c7072ec724"
+    },
+    "proportional_projection": {
+      "path": "inputs/candidate_projection.csv",
+      "sha256": "3c7f150b41b909a94c34ec2609e46d49b6d376fc5645daeba1eda7786a84c74d"
+    }
+  },
+  "capital": {
+    "path": "inputs/v193_capital_20261209_shsz.csv",
+    "sha256": "5f43fcd242a11245b44abef23df70e4d092bc8ae7a79c0686b3a729c1f7ef990",
+    "data_basis": "PROPORTIONAL_QFQ_SH_SZ_RESEARCH",
+    "exchanges": [
+      "SH",
+      "SZ"
+    ],
+    "bj_excluded": true,
+    "pit_certified": false,
+    "non_a_rows": 0
+  },
+  "names_by_day": {
+    "2026-12-09": {
+      "path": "inputs/v193_names_20261209_shsz.csv",
+      "sha256": "65f151b96865c4e6eac4d7ff944c34066883411d631f45afef9a9fc9673bd437",
+      "data_basis": "PROPORTIONAL_QFQ_SH_SZ_RESEARCH",
+      "exchanges": [
+        "SH",
+        "SZ"
+      ],
+      "bj_excluded": true,
+      "non_a_rows": 0,
+      "pit_certified": false
+    }
+  }
+}
