@@ -101,6 +101,50 @@ def current_candidate_sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def validate_existing_candidate(app, candidate):
+    sys.path.insert(0, str(app))
+    load("ops.a_qfq_recovery", "a_recovery.py")
+    tx = load("ops.a_qfq_recovery_publish", "a_recovery_publish.py")
+    from ops import research_panel_qfq as qfq, research_storage_pair as pair
+    from ops.research_panel_logical import parquet
+
+    raw = json.loads(candidate.read_bytes())
+    snapshot_path = Path(raw["adjustment_snapshot"]["path"])
+    identity = {key: value for key, value in raw.items() if key.endswith("_sha256") and isinstance(value, str)}
+    intent = {"snapshot_sha256": raw["snapshot_file_sha256"], "generation_id": raw["generation_id"]}
+    owner = SimpleNamespace(qfq=qfq, pair=pair, run_path=candidate.parent, target=raw["target_date"],
+                            intent=intent, snapshot_path=snapshot_path)
+    paths, described, refs = tx._validate_candidate(owner, json.loads(snapshot_path.read_bytes()), identity)
+    receipt = {role: {"trade_date_type": str(parquet.read_schema(path).field("trade_date").type),
+                      "rows": raw["counts"][role]["target_date_symbols"],
+                      "sha256": described["roles"][role]["sha256"]} for role, path in paths.items()}
+    assert refs["candidate"]["sha256"] == current_candidate_sha(candidate)
+    print(json.dumps(receipt, sort_keys=True))
+
+
+def test_mixed_role_date_types_on_existing_signed_candidate():
+    names = ("V4_V056_RECOVERY_BASE_APP", "V4_V056_BUILT_CANDIDATE", "V4_QFQ_CONVENTION_ACCEPTANCE_PATH",
+             "V4_QFQ_CONVENTION_ACCEPTANCE_SHA256")
+    values = [os.environ.get(name) for name in names]
+    if not all(values) or sys.platform != "darwin":
+        pytest.skip("requires admitted Main app and signed mixed-type candidate")
+    app, candidate, _, _ = values
+    originals = [Path(candidate), Path(candidate).with_name("stage_status.json")]
+    before = [current_candidate_sha(path) for path in originals]
+    completed = subprocess.run(
+        ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)(deny file-write*)",
+         sys.executable, "-B", str(Path(__file__).resolve()), "validate-existing", app, candidate],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert completed.returncode == 0, completed.stderr
+    result = json.loads(completed.stdout)
+    assert {role: (value["trade_date_type"], value["rows"]) for role, value in result.items()} == {
+        "selector": ("string", 5483), "backtest": ("int32", 5483),
+    }
+    assert [current_candidate_sha(path) for path in originals] == before
+    print(completed.stdout.strip())
+
+
 def test_process_death_after_real_sidecar_write_recovers_pair(tmp_path):
     names = ("V4_V056_RECOVERY_BASE_APP", "V4_V056_HISTORICAL_CANDIDATE", "V4_V056_HISTORICAL_BASELINE")
     values = [os.environ.get(name) for name in names]
@@ -126,4 +170,7 @@ def test_process_death_after_real_sidecar_write_recovers_pair(tmp_path):
 
 
 if __name__ == "__main__":
-    replay(Path(sys.argv[1]), sys.argv[2], *map(Path, sys.argv[3:]))
+    if sys.argv[1] == "validate-existing":
+        validate_existing_candidate(*map(Path, sys.argv[2:]))
+    else:
+        replay(Path(sys.argv[1]), sys.argv[2], *map(Path, sys.argv[3:]))

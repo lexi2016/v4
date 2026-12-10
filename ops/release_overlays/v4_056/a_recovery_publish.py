@@ -53,6 +53,8 @@ def _append(path, value):
 
 
 def _validate_candidate(owner, snapshot, identity):
+    import pyarrow as pa
+
     from ops.a_qfq_recovery import _read, _require
     from ops.research_panel_logical import parquet
 
@@ -73,7 +75,12 @@ def _validate_candidate(owner, snapshot, identity):
     pair = owner.pair.describe(paths)
     symbols = set(snapshot["daily_symbol_coverage"]["accepted_target_codes"])
     for role, path in paths.items():
-        observed = parquet.read_table(path, columns=["ts_code"], filters=[("trade_date", "=", owner.target)])
+        date_type = parquet.read_schema(path).field("trade_date").type
+        _require(pa.types.is_string(date_type) or pa.types.is_integer(date_type),
+                 "A_RECOVERY_CANDIDATE_TRADE_DATE_TYPE_UNSUPPORTED")
+        value = str(owner.target) if pa.types.is_string(date_type) else owner.target
+        date = pa.scalar(value, type=date_type)
+        observed = parquet.read_table(path, columns=["ts_code"], filters=[("trade_date", "=", date)])
         codes = observed.column("ts_code").to_pylist()
         _require(qfq.sha(path) == candidate["candidate_sha256"][role] == pair["roles"][role]["sha256"]
                  and stage["candidate_sha256"][role] == candidate["candidate_sha256"][role]
