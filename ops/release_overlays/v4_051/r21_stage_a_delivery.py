@@ -30,7 +30,7 @@ def deliver_stage_a(config, compact, stage):
     raw = owner.verify_latest(compact, stage, "A_SHARE")["verified"]
     bundle = owner.read_verified_bundle(compact, stage)
     files = SafeRoot(raw_root)
-    receipt = files.read_bytes(raw["receipt_relative"], max_bytes=256 * 1024)
+    receipt = files.read_bytes(raw["receipt_relative"], max_bytes=2 * 1024 * 1024)
     if sha256(receipt).hexdigest() != raw["receipt_file_sha256"]:
         raise ValueError("STAGE_A_DELIVERY_RAW_RECEIPT_CHANGED")
     artifact = files.read_bytes(raw["artifact_relative"], max_bytes=MAX_ARTIFACT)

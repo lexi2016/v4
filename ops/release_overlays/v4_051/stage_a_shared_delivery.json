@@ -8,7 +8,7 @@
     {
       "path": "ops/r21_stage_a_delivery.py",
       "portable_source": "ops/release_overlays/v4_051/r21_stage_a_delivery.py",
-      "post_sha256": "4ee0b8deaad892a7adaae9d10ec4873b9f6c29d87f8f08efa7a1d9f85c2f924e"
+      "post_sha256": "93be65eff392a6c3c3f7c67a6e7a59291e44b50dce3d4f7b94f3497aa4f66763"
     },
     {
       "path": "ops/stage_a_shared_handoff.py",
