@@ -1,0 +1,11 @@
+{
+  "patch_sha256": "08015a3ad7a93cede73cc3f12936da664a4ec7b76a77042d9882bd59e4f921cc",
+  "base_startup_manifest_sha256": "53c4e10f950c0739625b05f7edb5155eb210bb8d54d0f46dba41f8c8a9a66068",
+  "files": [
+    {
+      "path": "ops/publish_research_panel_runtime_receipt.py",
+      "pre_sha256": "64222b6dbd91a68610f6f0cd07a980db95c02d03da68ddf346ab5e317325b866",
+      "post_sha256": "74ee53a38fd055913319bcce19b6f6ce336d4e616d6f8bdcd4f430cb949ce157"
+    }
+  ]
+}

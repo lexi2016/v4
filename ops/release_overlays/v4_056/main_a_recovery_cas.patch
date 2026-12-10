@@ -1,0 +1,32 @@
+--- a/app/ops/publish_research_panel_runtime_receipt.py
++++ b/app/ops/publish_research_panel_runtime_receipt.py
+@@ -666,6 +666,8 @@
+     parser.add_argument("--close-review-path", type=Path)
+     parser.add_argument("--close-review-receipt", dest="close_review_receipt_path", type=Path)
+     parser.add_argument("--supersedes-sha256")
++    parser.add_argument("--a-recovery-receipt", type=Path)
++    parser.add_argument("--a-recovery-sha256")
+     try:
+         args = parser.parse_args(argv)
+         supersedes_arg: str | Mapping[str, Any] | None = args.supersedes_sha256
+@@ -674,6 +676,20 @@
+             if not isinstance(parsed_supersedes, Mapping) or set(parsed_supersedes) - {"A", "HK"}:
+                 raise EvidenceError("SUPERSEDES_SHA256_INVALID")
+             supersedes_arg = parsed_supersedes
++        if args.a_recovery_receipt is not None or args.a_recovery_sha256 is not None:
++            if args.a_recovery_receipt is None or args.a_recovery_sha256 is None:
++                raise EvidenceError("A_RECOVERY_RECEIPT_AND_SHA_REQUIRED")
++            import sys
++            from ops.a_qfq_recovery_cas import publish as publish_recovery
++
++            result = publish_recovery(
++                sys.modules[__name__], date=args.date, source=args.a_recovery_receipt,
++                source_sha=args.a_recovery_sha256, root=args.data_root,
++                producer_root=args.producer_receipt_root, selector=args.selector_pointer,
++                backtest=args.backtest_pointer, supersedes=supersedes_arg,
++            )
++            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
++            return 0
+         result = publish_research_panel_status(
+             business_date=args.date,
+             data_root=args.data_root,
