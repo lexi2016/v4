@@ -87,3 +87,62 @@ def test_partial_shared_stage_valid_right_open_rows_remain_partial():
     assert group["candidate_rows"][0]["stage_window_complete"] is False
     assert proof["shared_aggregate_pit"] is False
     assert proof["raw_available_at"] == at("09:35:03").isoformat()
+
+
+def test_native_shared_a_survives_failed_hk_subprocess(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from v4_core import publications
+    from v4_core.runner import native_capture
+
+    root = tmp_path
+    cfg = SimpleNamespace(data_dir=root, logs_dir=root, base_dir=root, min_free_gib=0)
+    events = []
+    a_row = {"symbol": "000001.SZ", "name": "平安银行"}
+    hk_rows = [{"symbol": f"{i:05d}.HK", "target_date": DAY} for i in range(1, 101)]
+    pool = {"publication_id": "d1", "observed_at": at("08:10:00").isoformat(), "payload": {"pools": {
+        "native_pool": {"market": "A", "rows": [a_row]},
+        "hk_connect_pool": {"market": "HK", "rows": hk_rows, "status": "READY",
+                            "source_binding": {"role": "HK_CONNECT_D1_TOP100_0_2"}},
+    }}}
+
+    class Publications:
+        manifests = SimpleNamespace(active=lambda: SimpleNamespace(publication_id="composite"))
+
+        def __init__(self, *_):
+            pass
+
+        def read_pinned(self, _, day, domain, slot):
+            assert day == DAY and domain == "pool"
+            return pool if slot == "d1" else None
+
+        def read(self, day, domain, slot):
+            return self.read_pinned(None, day, domain, slot)
+
+    def hk_child(_, request, budget):
+        events.append("HK")
+        assert set(request["candidates"]) == {"HK"} and budget > 0
+        raise native_capture._SnapshotWorkerFailed("FUTU_STAGE_WORKER_CHILD_FAILED", pid=9823, status=6)
+
+    def shared_a(d1):
+        events.append("A")
+        original = build_stage_packet(*packet(aggregate=False, partial=True), day=DAY, stage=STAGE,
+            owner_manifest_sha=PIN, now=at("09:35:05"))
+        return stage_group_for_d1(original, day=DAY, stage=STAGE, owner_manifest_sha=PIN,
+                                  now=at("09:35:06"), d1=d1)
+
+    monkeypatch.setattr(publications, "NativePublications", Publications)
+    monkeypatch.setattr(native_capture, "require_capture_config", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(native_capture, "assert_disk_space", lambda *_args: None)
+    monkeypatch.setattr(native_capture, "writer_lease", lambda *_args: nullcontext())
+    monkeypatch.setattr(native_capture, "publish_bytes", lambda path, content: (
+        path.parent.mkdir(parents=True, exist_ok=True), path.write_bytes(content)))
+    monkeypatch.setattr(native_capture, "_sealed_stage_pull", hk_child)
+    got = native_capture.prepare_futu_stage_snapshot(cfg, at("09:35:00"), "stage/" + STAGE,
+        clock=lambda: at("09:35:06"), market_scope=frozenset({"HK"}), shared_a_reader=shared_a)
+    assert got["status"] == "STAGED", got.get("reason")
+    assert events == ["HK", "A"]
+    assert got["sdk_process"]["reaped"] is True
+    assert got["sdk_process"]["returncode"] == 6
+    assert got["history_requests"] == 0
+    assert got["market_counts"]["A"]["same_window_verified"] == 1
