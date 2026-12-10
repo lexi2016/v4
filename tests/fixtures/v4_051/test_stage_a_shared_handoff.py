@@ -89,8 +89,10 @@ def test_partial_shared_stage_valid_right_open_rows_remain_partial():
     assert proof["raw_available_at"] == at("09:35:03").isoformat()
 
 
-def test_native_shared_a_survives_failed_hk_subprocess(monkeypatch, tmp_path):
+@pytest.mark.parametrize("hk", ["failed", "disabled", "ready"])
+def test_native_shared_a_records_real_providers_and_keeps_valid_a(hk, monkeypatch, tmp_path):
     from contextlib import nullcontext
+    import json
     from types import SimpleNamespace
     from v4_core import publications
     from v4_core.runner import native_capture
@@ -122,7 +124,11 @@ def test_native_shared_a_survives_failed_hk_subprocess(monkeypatch, tmp_path):
     def hk_child(_, request, budget):
         events.append("HK")
         assert set(request["candidates"]) == {"HK"} and budget > 0
-        raise native_capture._SnapshotWorkerFailed("FUTU_STAGE_WORKER_CHILD_FAILED", pid=9823, status=6)
+        if hk == "failed":
+            raise native_capture._SnapshotWorkerFailed("FUTU_STAGE_WORKER_CHILD_FAILED", pid=9823, status=6)
+        return ({"HK": {"candidate_rows": [
+            {"symbol": "00001.HK", "market": "HK", "available_at": at("09:35:00").isoformat()}
+        ]}}, {}, [{"market": "HK"}]), {"mode": "SEALED_SUBPROCESS", "pid": 9823, "returncode": 0, "reaped": True}
 
     def shared_a(d1):
         events.append("A")
@@ -138,11 +144,28 @@ def test_native_shared_a_survives_failed_hk_subprocess(monkeypatch, tmp_path):
     monkeypatch.setattr(native_capture, "publish_bytes", lambda path, content: (
         path.parent.mkdir(parents=True, exist_ok=True), path.write_bytes(content)))
     monkeypatch.setattr(native_capture, "_sealed_stage_pull", hk_child)
+    scope = frozenset() if hk == "disabled" else frozenset({"HK"})
     got = native_capture.prepare_futu_stage_snapshot(cfg, at("09:35:00"), "stage/" + STAGE,
-        clock=lambda: at("09:35:06"), market_scope=frozenset({"HK"}), shared_a_reader=shared_a)
+        clock=lambda: at("09:35:06"), market_scope=scope, shared_a_reader=shared_a)
     assert got["status"] == "STAGED", got.get("reason")
-    assert events == ["HK", "A"]
-    assert got["sdk_process"]["reaped"] is True
-    assert got["sdk_process"]["returncode"] == 6
+    assert events == (["A"] if hk == "disabled" else ["HK", "A"])
+    if hk == "failed":
+        assert got["sdk_process"]["reaped"] is True
+        assert got["sdk_process"]["returncode"] == 6
+    elif hk == "disabled":
+        assert got["sdk_process"] == {"mode": "NOT_INVOKED"}
+        assert got["collector_invoked"] is False
     assert got["history_requests"] == 0
     assert got["market_counts"]["A"]["same_window_verified"] == 1
+    expected_providers = {"A": "STAGECENTER_PYTDX_HQ"}
+    if hk == "ready":
+        expected_providers["HK"] = "FUTU_OPENAPI_GET_MARKET_SNAPSHOT"
+    expected_mode = "MIXED_STAGECENTER_PYTDX_AND_FUTU_SNAPSHOT" if hk == "ready" else "STAGECENTER_PYTDX_HQ"
+    assert got["acquisition_mode"] == expected_mode
+    assert got["market_acquisition_sources"] == expected_providers
+    staged = root / "native_inputs" / DAY / "staged"
+    receipt = json.loads((staged / f"{got['stage_manifest_sha256']}.json").read_text())
+    assert receipt["capture_owner"] == "v4_core.native_stage_owner_intake"
+    member = json.loads((staged / receipt["sources"]["stage/" + STAGE]["path"]).read_text())
+    assert member["upstream_evidence"]["acquisition_mode"] == expected_mode
+    assert member["upstream_evidence"]["market_acquisition_sources"] == expected_providers

@@ -2,7 +2,7 @@
   "files": [
     {
       "path": "v4_core/runner/native_capture.py",
-      "post_sha256": "0222a031f4af090fb6f0bc8d252075f54614935a48f5164494d0925f60678971",
+      "post_sha256": "b9cab75f8a98be5a5e168ff01d68a9a664acc47728c54f3cc988012f8d1b5353",
       "pre_sha256": "36eaad5d66ffcfe963c3887f300ff26064efb26cf457e8738f704b8e2f1adca7"
     },
     {
@@ -26,5 +26,5 @@
       "post_sha256": "39f7a1ead5a8a199f8eda3abe2b942d4ec85504300a658aed20a4291b0dccde6"
     }
   ],
-  "patch_sha256": "8a325c26874611dcf04b55a1004d883d07ba3333954fafa06d5db975738a2c69"
+  "patch_sha256": "ca45e318c8457cb31c05546f884d73abc887a1ca6a54b00e4b969b1cfa83da17"
 }

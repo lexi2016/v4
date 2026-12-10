@@ -1,6 +1,14 @@
 --- a/v4_core/runner/native_capture.py
 +++ b/v4_core/runner/native_capture.py
-@@ -994,7 +994,8 @@
+@@ -34,6 +34,7 @@
+ REAL_CAPTURE = "REAL_OBSERVATION"
+ ZSXQ_CAPTURE_OWNER = "v4_core.native_zsxq_capture"
+ FUTU_STAGE_CAPTURE_OWNER = "v4_core.native_futu_stage_snapshot"
++SHARED_STAGE_CAPTURE_OWNER = "v4_core.native_stage_owner_intake"
+ A_WORKBENCH_COMPLETION_OWNER = "v4_core.a_workbench_owner_completion"
+ PLATES = ("HK.GangGuTong", "HK.LIST1922")
+ CLOSE_CUTOFF = time(16, 10)
+@@ -994,7 +995,8 @@
  
  def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
                                  open_quote=None, budget_seconds=STAGE_SNAPSHOT_BUDGET_SECONDS,
@@ -10,7 +18,7 @@
      """Stage a bounded, unadjusted quote observation for the existing native stage owner."""
      from v4_core.publications import NativePublications
  
-@@ -1046,7 +1047,7 @@
+@@ -1046,7 +1048,7 @@
          # verified A-stage remains at 15:00 on its own publication.
          candidates = {"HK": hk_rows} if role == "stage/STAGE_1545_1555" else {"A": a_rows, "HK": hk_rows}
          if market_scope is not None:
@@ -19,7 +27,7 @@
                  raise ValueError("FUTU_STAGE_MARKET_SCOPE_UNBOUND")
              candidates = {market: rows for market, rows in candidates.items() if market in market_scope}
          totals = {"A": len(a_scope), "HK": len(hk_rows)}
-@@ -1054,13 +1055,16 @@
+@@ -1054,13 +1056,16 @@
              candidates[market] = {f"{exchange}.{code}": item for item in candidates[market]
                                    for code, exchange in [item["symbol"].split(".")]
                                    if exchange in {"SH", "SZ", "HK"}}
@@ -38,7 +46,7 @@
              base["collector_invoked"] = True
              def pull(ensure_budget):
                  return _pull_futu_stage_rows(candidates, totals, day, cutoff, lower, clock=clock,
-@@ -1076,7 +1080,18 @@
+@@ -1076,7 +1081,18 @@
                                                  for code, item in entries.items()]
                                        for market, entries in candidates.items()},
                         "totals": totals}
@@ -58,7 +66,7 @@
              base["collector_invoked"] = True
              if (not isinstance(markets, dict) or not isinstance(counts, dict) or not isinstance(batches, list)
                      or not set(markets) <= candidates.keys()):
-@@ -1088,7 +1103,20 @@
+@@ -1088,10 +1104,33 @@
                          or any(row.get("market") != market for row in group["candidate_rows"])):
                      raise ValueError("FUTU_STAGE_WORKER_RESULT_SYMBOL_UNBOUND")
          base["sdk_process"] = process
@@ -80,17 +88,39 @@
          if not markets:
              return {**base, "status": "CANNOT_CONFIRM", "reason": "FUTU_STAGE_NO_QUALIFIED_WINDOW_QUOTES",
                      "market_counts": counts, "batches": batches}
-@@ -1103,7 +1131,8 @@
++        capture_owner = FUTU_STAGE_CAPTURE_OWNER
++        if shared_a_reader is not None:
++            futu_provider = base["acquisition_mode"]
++            providers = {market: futu_provider for market in markets}
++            if shared_a and shared_a.get("raw_artifact_sha256"):
++                providers["A"] = "STAGECENTER_PYTDX_HQ"
++                capture_owner = SHARED_STAGE_CAPTURE_OWNER
++            base["market_acquisition_sources"] = providers
++            base["acquisition_mode"] = ("MIXED_STAGECENTER_PYTDX_AND_FUTU_SNAPSHOT"
++                                        if len(set(providers.values())) > 1 else next(iter(providers.values())))
+         observed = timestamp(clock().isoformat(), day)
+         source_at = max((row["available_at"] for group in markets.values() for row in group["candidate_rows"]),
+                         key=aware_timestamp)
+@@ -1103,13 +1142,16 @@
                                          "market_counts": counts, "d1_publication_id": pool["publication_id"],
                                          "d1_composite_id": snapshot.publication_id,
                                          "a_source_only_excluded_count": excluded_source_only,
 -                                        "history_requests": 0, "sdk_process": process}, **SAFE}
 +                                        "history_requests": 0, "sdk_process": process,
-+                                        **({"shared_stage_a": shared_a} if shared_a is not None else {})}, **SAFE}
++                                        **({"shared_stage_a": shared_a,
++                                            "market_acquisition_sources": base["market_acquisition_sources"]}
++                                           if shared_a is not None else {})}, **SAFE}
          validate_capture_member(member, day, role, observed)
          assert_disk_space(cfg.base_dir, cfg.min_free_gib)
          raw = json_bytes(member)
-@@ -1546,7 +1575,7 @@
+         source_sha = sha256(raw).hexdigest()
+         index_raw = json_bytes({"schema": STAGING_SCHEMA, "trade_date": day, "capture_mode": REAL_CAPTURE,
+-                                "capture_owner": FUTU_STAGE_CAPTURE_OWNER,
++                                "capture_owner": capture_owner,
+                                 "sources": {role: {"path": f"{source_sha}.json", "sha256": source_sha}}, **SAFE})
+         pin = sha256(index_raw).hexdigest()
+         staged = cfg.data_dir / "native_inputs" / day / "staged"
+@@ -1546,7 +1588,7 @@
                            a_daily_retry_calendar: SessionCalendar | None = None,
                            a_daily_require_managed: bool = False, a_daily_recovery_attempt_id: str | None = None,
                            futu_stage_clock=None,
@@ -99,7 +129,7 @@
      """Admit exact-window evidence, optionally collecting a continuous stage via its sealed worker."""
      day, window = start.date().isoformat(), start.strftime("%H%M")
      allowed = _native_window_roles(start, include_primary_workbench=requested_roles is not None
-@@ -1579,10 +1608,11 @@
+@@ -1579,10 +1621,11 @@
          if staged_pin is None and futu_stage_clock is not None:
              stage_role = futu_stage_role(start)
              if (stage_role is None or roles != {stage_role} or start != role_cutoff(day, stage_role)
