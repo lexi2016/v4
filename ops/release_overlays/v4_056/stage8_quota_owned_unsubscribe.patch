@@ -16,12 +16,6 @@
 -    if age < 60:
 -        observation.update(operation="cleanup", status="DEFERRED_TO_CONTEXT_CLOSE",
 -                           subscription_age_seconds=age, server_quota_release_verified=False)
--        return None
--    try:
--        response = context.unsubscribe(batch, [subtype])
--        observation.update(operation="unsubscribe", return_value=repr(response))
--        code = response[0] if isinstance(response, (tuple, list)) and response else response
--        return None if code is None or code == ret_ok or code is True else "UNSUBSCRIBE_FAILED"
 +def _query_stage8_quota(context, subtype, ret_ok, scope, phase, clock, deadline, has_request_budget, diagnostics):
 +    started = clock()
 +    observation = {**scope, "operation": "query_subscription", "phase": phase,
@@ -29,8 +23,12 @@
 +    diagnostics.append(observation)
 +    if not has_request_budget(started):
 +        observation["status"] = "ACQUISITION_DEADLINE"
-+        return None
-+    try:
+         return None
+     try:
+-        response = context.unsubscribe(batch, [subtype])
+-        observation.update(operation="unsubscribe", return_value=repr(response))
+-        code = response[0] if isinstance(response, (tuple, list)) and response else response
+-        return None if code is None or code == ret_ok or code is True else "UNSUBSCRIBE_FAILED"
 +        # False scopes the code list to this connection. total_used and
 +        # remain still come from the global QotGetSubInfo response.
 +        code, reply = context.query_subscription(is_all_conn=False)
@@ -121,7 +119,7 @@
      requested = _canonical_snapshot_codes(codes)
      if batch_size != _STAGE8_RT_DATA_BATCH_SIZE:
          raise ValueError("Stage 8 RT_DATA batch size must remain 30")
-@@ -212,18 +283,44 @@
+@@ -212,32 +283,78 @@
      ret_ok = getattr(futu_module, "RET_OK", 0)
      queue = deque((offset // batch_size + 1, list(requested[offset:offset + batch_size]), 1)
                    for offset in range(0, len(requested), batch_size))
@@ -170,7 +168,50 @@
              subscribed_at = clock()
              observation.update(response_monotonic=subscribed_at, expired=expired())
              diagnostics.append(observation)
-@@ -281,10 +378,10 @@
+             batches.append(f"stage8_rtdata_batch={batch_no};attempt={attempt};requested={len(batch)};subscribe_ok={str(subscribed).lower()}")
+             if not subscribed:
+-                diagnostics.append({**scope, "operation": "cleanup", "status": "SUBSCRIPTION_NOT_CONFIRMED"})
+-                diagnostics.append({**scope, "operation": "batch_finished", "missing_codes": batch})
+-                if not has_request_budget(clock()):
+-                    errors.append("HK_STAGE8_RTDATA_ACQUISITION_DEADLINE")
+-                elif attempt == 1 and deadline is not None:
+-                    queue.append((batch_no, batch, 2))
+-                else:
+-                    errors.append(f"HK_STAGE8_RTDATA_SUBSCRIBE_FAILED:batch={batch_no}")
+-                continue
++                reconciled = _query_stage8_quota(context, subtype, ret_ok, scope, "negative_subscribe_ack",
++                                                 clock, deadline, has_request_budget, diagnostics)
++                if reconciled is None:
++                    diagnostics.append({**scope, "operation": "cleanup", "status": "SUBSCRIPTION_OWNERSHIP_UNKNOWN",
++                                        "possibly_subscribed_codes": fresh, "missing_codes": batch})
++                    errors.append("HK_STAGE8_RTDATA_ACQUISITION_DEADLINE" if not has_request_budget(clock())
++                                  else "HK_STAGE8_RTDATA_QUOTA_UNVERIFIED_AFTER_SUBSCRIBE")
++                    break
++                confirmed = [code for code in batch if code in reconciled[2]]
++                absent = [code for code in batch if code not in reconciled[2]]
++                observation["gateway_confirmed_after_negative_ack"] = confirmed
++                if absent:
++                    if not has_request_budget(clock()):
++                        errors.append("HK_STAGE8_RTDATA_ACQUISITION_DEADLINE")
++                    elif attempt == 1 and deadline is not None:
++                        queue.append((batch_no, absent, 2))
++                    else:
++                        errors.append(f"HK_STAGE8_RTDATA_SUBSCRIBE_FAILED:batch={batch_no}")
++                if not confirmed:
++                    diagnostics.append({**scope, "operation": "cleanup", "status": "SUBSCRIPTION_NOT_CONFIRMED"})
++                    diagnostics.append({**scope, "operation": "batch_finished", "missing_codes": batch})
++                    quota = reconciled
++                    continue
++                # This connection's pre-submit list proved these were absent.
++                # The gateway can apply the request even if SDK delivery of
++                # its ACK timed out. Retire exactly the newly confirmed delta.
++                fresh = [code for code in fresh if code in reconciled[2]]
++                batch = confirmed
++                scope = {**scope, "codes": batch}
+             received = set()
+             try:
+                 for code in batch:
+@@ -281,10 +398,10 @@
                          rows[key] = row
                          received.add(code)
              finally:

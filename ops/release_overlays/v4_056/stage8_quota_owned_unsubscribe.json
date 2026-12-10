@@ -1,12 +1,12 @@
 {
   "base_startup_manifest_sha256": "5b419d3898a85c3ee0f0197b18ce374f9a1d10a9b9744efc29bdc3b320d98f8b",
-  "patch_sha256": "bcf241a229c0baf712ff42f46c77cb5a22213150fb0af61529851ce354df3544",
+  "patch_sha256": "b10c73ed46d3ed6990bfe8721446198b889a0137ccd0d4a5658198e51655a389",
   "patch_strip": 2,
   "files": [
     {
       "path": "stage_center/hk_stage8/rtdata.py",
       "pre_sha256": "19d82ac2ec2aa00a4d8ca30643c7ee83d84eb38b7c5a6f88185379c0ba75a901",
-      "post_sha256": "34428aab24128c0b1586a33a3aaf1488b06c59314e349f7e0b39e2989db1f10a"
+      "post_sha256": "227ac8bda7e79a2739edb7f6280b420b1723d9471d280addbf57d5a4b1c9a088"
     }
   ]
 }

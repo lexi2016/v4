@@ -37,6 +37,8 @@ def replay(case, root):
                 self.now = 61.0
             if case == "invalid_quota":
                 return 0, {"remain": True, "total_used": 70, "own_used": 0, "sub_list": {}}
+            if case == "unknown_after_timeout" and self.subscribe_batches:
+                return -1, "gateway observation unavailable after negative ACK"
             return 0, {"total_used": 100 - self.limit + len(self.own), "remain": self.limit - len(self.own),
                        "own_used": len(self.own), "sub_list": {"RT_DATA": sorted(self.own)}}
 
@@ -47,6 +49,8 @@ def replay(case, root):
             if len(self.own | set(codes)) > self.limit:
                 return -1, "insufficient quota"
             self.own.update(codes)
+            if case in {"ambiguous_ack", "unknown_after_timeout"} and len(self.subscribe_batches) == 1:
+                return -1, "SDK ACK timed out, server applied request"
             return 0, None
 
         def get_rt_data(self, code):
@@ -72,7 +76,8 @@ def replay(case, root):
                                      futu_module=SimpleNamespace(RET_OK=0), clock=context.clock, deadline=60)
     assert context.closed
     assert all(1 <= len(batch) <= 30 for batch in context.subscribe_batches)
-    assert context.unsubscribe_batches == context.subscribe_batches
+    expected_unsubs = [] if case == "unknown_after_timeout" else context.subscribe_batches
+    assert context.unsubscribe_batches == expected_unsubs
     assert context.original.isdisjoint({code for batch in context.unsubscribe_batches for code in batch})
     refs = _persist_stage8_rtdata_capture(root, trade_date="20261210", stage_id="STAGE_1545_1555", codes=CODES,
         fetched=fetched, provider_started_at="2026-12-10T15:55:01+08:00",
@@ -81,6 +86,11 @@ def replay(case, root):
     quota = [row for row in raw["provider_diagnostics"] if row["operation"] == "query_subscription"]
     cleanup = [row for row in raw["provider_diagnostics"] if row["operation"] == "unsubscribe"]
     assert quota
+    if case == "unknown_after_timeout":
+        assert raw["missing_codes"] == list(CODES) and fetched["completed_code_count"] == 0
+        uncertain = [row for row in raw["provider_diagnostics"] if row.get("status") == "SUBSCRIPTION_OWNERSHIP_UNKNOWN"]
+        assert len(uncertain) == 1 and uncertain[0]["possibly_subscribed_codes"] == list(CODES[:30])
+        return
     if case in {"late_quota", "invalid_quota"}:
         assert not cleanup and not context.subscribe_batches
         assert raw["missing_codes"] == list(CODES) and fetched["completed_code_count"] == 0
@@ -103,10 +113,14 @@ def replay(case, root):
                             "dynamic_remainder": [15, 15, 15, 15, 15, 15, 10]}
         assert [len(batch) for batch in context.subscribe_batches] == expected_batches.get(case, [30, 30, 30, 10])
         assert all(item["server_quota_release_verified"] for item in cleanup)
+        if case == "ambiguous_ack":
+            observed = [row for row in raw["provider_diagnostics"] if row.get("operation") == "subscribe"]
+            assert observed[0]["return_code"] == "-1"
+            assert observed[0]["gateway_confirmed_after_negative_ack"] == list(CODES[:30])
 
 
 @pytest.mark.parametrize("case", ["release", "mandatory_min_age", "ack_without_release", "preexisting_owner",
-                                  "dynamic_remainder", "late_quota", "invalid_quota"])
+                                  "dynamic_remainder", "late_quota", "invalid_quota", "ambiguous_ack", "unknown_after_timeout"])
 def test_stage8_batches_use_observed_gateway_quota_and_only_retire_owned(tmp_path, case):
     app = os.environ.get("V4_V056_STAGE_REPLAY_APP")
     if not app:
