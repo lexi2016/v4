@@ -1,0 +1,11 @@
+{
+  "base_startup_manifest_sha256": "b998c9cc69169aad8de56d54b64340d208c0b25ee0ecc9e656ece5e531876f27",
+  "files": [
+    {
+      "path": "infrastructure/scheduling/executor_registry_review.py",
+      "pre_sha256": "708e98ea60d1b2b6aea6f2a5358ffd97c7c424201dca3903cd1f651e41677d56",
+      "post_sha256": "3d1789987e9d0f997b5097dd5cfca9bf3a6f7ed4a0e91dfbcde8aabd8c47d33f"
+    }
+  ],
+  "patch_sha256": "3d536e865d8ecfe3a45b1376fb8a7b278ed1d27351cbc96db04d5f665457201d"
+}

@@ -1,0 +1,23 @@
+--- a/app/infrastructure/scheduling/executor_registry_review.py
++++ b/app/infrastructure/scheduling/executor_registry_review.py
+@@ -14,8 +14,6 @@
+ 
+ from contracts.runtime_tasks import DispatchRequest, WorkloadDefinition
+ from ops.daily_materialize import resolve_selector_panel
+-from ops.publish_research_panel_runtime_receipt import _canonical_sha
+-from ops.research_panel_runtime_cas import accepted_lane_statuses, lane_supersedes
+ 
+ _HK_CLOSE_RETRY_INTERVAL_SECONDS = 120
+ _HK_CLOSE_MAX_WAIT_SECONDS = 1200
+@@ -449,6 +447,11 @@
+         This workload only publishes lineage metadata.  It never invokes the
+         A/H producer and never turns a missing receipt into a successful lane.
+         """
++    # The fixed registry binds this handler into its facade namespace.
++    # Keep the publisher dependencies local to the handler.
++    from ops.publish_research_panel_runtime_receipt import _canonical_sha
++    from ops.research_panel_runtime_cas import accepted_lane_statuses, lane_supersedes
++
+     module = "ops.publish_research_panel_runtime_receipt"
+     selector_root = self.selector_data_root or self.data_root / "selector"
+     producer_root = Path(
