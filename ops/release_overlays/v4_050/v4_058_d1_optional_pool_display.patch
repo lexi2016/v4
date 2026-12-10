@@ -1,0 +1,301 @@
+diff --git a/r16_v4_core/launch/serve_act032_read_only.py b/r16_v4_core/launch/serve_act032_read_only.py
+index 928be8c..8489126 100644
+--- a/r16_v4_core/launch/serve_act032_read_only.py
++++ b/r16_v4_core/launch/serve_act032_read_only.py
+@@ -228,13 +228,15 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
+         SchedulerRegistration(inputs["scheduler_registration"]) if "scheduler_registration" in inputs else None
+     )
+     return (config, commit, release_sha, publication_root, frontend_root, identity, replay,
+-            workbench_owner, scheduler_registration, mapping_catalog, owner_research_peripherals, release_projections)
++            workbench_owner, scheduler_registration, mapping_catalog, owner_research_peripherals, release_projections,
++            inputs.get('d1_owner_display'))
+ 
+ 
+ def build_app(manifest_path: Path, expected_sha: str | None = None):
+     _install_network_guard()
+     (config, commit, release_sha, publication_root, frontend_root, identity, replay,
+-     workbench_owner, scheduler_registration, mapping_catalog, owner_research_peripherals, release_projections) = _verified_release(
++     workbench_owner, scheduler_registration, mapping_catalog, owner_research_peripherals, release_projections,
++     d1_owner_display_scope) = _verified_release(
+         manifest_path, expected_sha)
+ 
+     from v4_core.api.app import create_app
+@@ -258,7 +260,7 @@ def build_app(manifest_path: Path, expected_sha: str | None = None):
+         "buy_gate_updated": False,
+         "orders_sent": False,
+     }
+-    return create_app(
++    app = create_app(
+         config=config,
+         web_dist=frontend_root / "dist",
+         research_panel_root=frontend_root / "panel",
+@@ -273,6 +275,9 @@ def build_app(manifest_path: Path, expected_sha: str | None = None):
+         mapping_catalog=mapping_catalog,
+         owner_research_peripherals=owner_research_peripherals,
+     )
++    # Only the verified release manifest can opt this isolated read-only instance in.
++    app.state.d1_owner_display_scope = d1_owner_display_scope
++    return app
+ 
+ 
+ def worker_app():
+diff --git a/r16_v4_core/v4_core/api/routes_stage.py b/r16_v4_core/v4_core/api/routes_stage.py
+index 4a14bfb..59049f9 100644
+--- a/r16_v4_core/v4_core/api/routes_stage.py
++++ b/r16_v4_core/v4_core/api/routes_stage.py
+@@ -9,7 +9,7 @@ from collections import OrderedDict
+ from threading import Lock
+ from typing import Annotated, Any, Literal
+ 
+-from fastapi import APIRouter, HTTPException, Query, Response
++from fastapi import APIRouter, HTTPException, Query, Request, Response
+ from fastapi.responses import JSONResponse
+ from pydantic import StringConstraints
+ 
+@@ -20,6 +20,7 @@ from v4_core.contracts.workflows import SAFE, STAGE_CLOCKS, shanghai_request_dat
+ from v4_core.api.vertical import publication_reads, request_day
+ from v4_core.publication_index import SLICE_STAGE
+ from v4_core.read_models.live_owner_view import LiveOwnerView
++from v4_core.read_models.workflows import registered_optional_pool_display
+ from v4_core.runner.a_share_intraday_quote_fallback import read_intraday_quote_fallback_receipt
+ from v4_core.runner.cache_lanes import STAGE7_ID, read_stage7
+ from v4_core.runner.evidence import EvidenceError
+@@ -282,16 +283,18 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False,
+             payload["export_markets"] = [market for market in ("A", "HK") if result["market_totals"][market]]
+         return payload
+ 
+-    def compat_pool_response(reads, limit, offset, page):
++    def compat_pool_response(reads, limit, offset, page, owner_display):
+         snapshot = reads.snapshot
+         if snapshot is None:
+-            return compat_pool_payload(reads.pools(limit=limit, offset=offset, page=page))
++            return compat_pool_payload(reads.pools(limit=limit, offset=offset, page=page, owner_display=owner_display))
+         names = tuple((day, bound["publication_id"] if bound else None) for day, bound in reads.pool_names.items())
+-        key = (snapshot.publication_id, reads.day, names, limit, offset, page)
++        key = (snapshot.publication_id, reads.day, names, limit, offset, page,
++               owner_display['sha256'] if owner_display else None)
+         with pool_pages_lock:
+             body = pool_pages.get(key)
+             if body is None:
+-                body = JSONResponse(compat_pool_payload(reads.pools(limit=limit, offset=offset, page=page))).body
++                result = reads.pools(limit=limit, offset=offset, page=page, owner_display=owner_display)
++                body = JSONResponse(compat_pool_payload(result)).body
+                 if len(body) <= 3 * 1024**2:
+                     pool_pages[key] = body
+                     if len(pool_pages) > 8:
+@@ -302,6 +305,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False,
+ 
+     @router.get("/preselection-pools")
+     def get_preselection_pools(
++        request: Request,
+         date: str | None = Query(default=None),
+         limit: int = Query(default=200, ge=1),
+         offset: int = Query(default=0, ge=0),
+@@ -321,7 +325,8 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False,
+         if native:
+             reads = workflow_reads(publication_index, req_date, publication_id, snapshot=snapshot,
+                                    kinds=frozenset({"pool"}) if composite else None, include_bindings=not composite)
+-            result = (compat_pool_response(reads, limit, offset, page) if default_ui_compat
++            owner_display = registered_optional_pool_display(request.app.state, reads, same_source_replay)
++            result = (compat_pool_response(reads, limit, offset, page, owner_display) if default_ui_compat
+                       else reads.pools(limit=limit, offset=offset, page=page))
+             if result is not None:
+                 return result
+@@ -465,6 +470,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False,
+     if native:
+         @router.get("/preselection-pools/export")
+         def export_preselection_pool(
++            request: Request,
+             date: str,
+             market: Literal["A", "HK"],
+             publication_id: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")],
+@@ -472,7 +478,8 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False,
+             include_coverage: bool = False,
+         ):
+             reads = workflow_reads(publication_index, date, publication_id)
+-            payload = reads.pools(limit=sys.maxsize, offset=0, page=1)
++            owner_display = registered_optional_pool_display(request.app.state, reads, same_source_replay)
++            payload = reads.pools(limit=sys.maxsize, offset=0, page=1, owner_display=owner_display)
+             if not payload or payload.get("input_fingerprint") != input_fingerprint:
+                 raise HTTPException(404, "D1_EXPORT_EXACT_SCOPE_UNAVAILABLE")
+             rows = {}
+diff --git a/r16_v4_core/v4_core/read_models/workflows.py b/r16_v4_core/v4_core/read_models/workflows.py
+index e4c93d5..0f396c9 100644
+--- a/r16_v4_core/v4_core/read_models/workflows.py
++++ b/r16_v4_core/v4_core/read_models/workflows.py
+@@ -3,10 +3,11 @@ from dataclasses import replace
+ from datetime import datetime
+ from functools import cached_property
+ from hashlib import sha256
++import json
+ from pathlib import Path
+ import re
+ 
+-from v4_core.composite_manifest import PublicationUnavailable
++from v4_core.composite_manifest import PublicationUnavailable, read_json_file
+ from v4_core.contracts.native_stock_evidence import native_stock_evidence, post_close_quote
+ from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SAFE, SHA256, STAGE_CLOCKS, WORKFLOWS, ZONE, timestamp
+ from v4_core.read_models.a_close_review import a_close_intersections
+@@ -30,6 +31,104 @@ _POOL_MARKET_ALIASES = {"A": "A", "A_SHARE": "A", "HK": "HK", "HK_CONNECT": "HK"
+ _POOL_UNAVAILABLE = {"CANNOT_CONFIRM", "NOT_MATERIALIZED", "MISSING", "DATA_BLOCKED_EMPTY", "FAILED", "ERROR"}
+ 
+ 
++_OWNER_DISPLAY_POOLS = {
++    "a_d1_fupan_watchlist_pool": (
++        "a_share_fupan_observation_pool", "VERIFIED_D1_FUPAN_REVIEW", "FUPAN_WATCHLIST_POOL_READY_DATA_PARTIAL"),
++    "a_share_research_recommendation_pool": (
++        "a_share_research_recommendation_pool", "VERIFIED_HOURLY_RESEARCH", "RESEARCH_RECOMMENDATION_POOL_READY"),
++}
++_OWNER_DISPLAY_FIELDS = ("pool_score", "source_tag", "source_tags", "role", "theme", "research_title")
++
++
++def _owner_display_symbol(row):
++    raw = row.get("ts_code") or row["symbol"]
++    if re.fullmatch(r"(?:A\.)?[0-9]{6}", raw):
++        code = raw.rsplit(".", 1)[-1]
++        exchange = "SH" if code.startswith(("51", "52", "56", "58", "60", "68")) else (
++            "SZ" if code.startswith(("00", "15", "16", "18", "30")) else (
++                "BJ" if code.startswith(("43", "83", "87", "88", "92")) else ""))
++        raw = f"{code}.{exchange}"
++    return pool_symbol(raw, "A")
++
++
++def _owner_display_group(root, registry, pool, expected_sha, day, signal):
++    lane, role, status = _OWNER_DISPLAY_POOLS[pool]
++    compact = day.replace("-", "")
++    directory = Path("preselection_pools") / compact
++    artifact_ref = directory / f"{pool}.json"
++    artifact, digest = read_json_file(root, artifact_ref)
++    receipt, receipt_sha = read_json_file(root, directory / "receipts" / f"{pool}.json")
++    identity = {"trade_date": compact, "pool_id": pool, "source_role": role}
++    source_sha = artifact.get("source_sha256")
++    if (artifact.get("schema_version") != "v3_5.preselection_pool.v1"
++            or receipt.get("schema_version") != "v3_5.preselection_pool_receipt.v1"
++            or any(artifact.get(k) != v or receipt.get(k) != v for k, v in identity.items())
++            or artifact.get("market") != "A" or artifact.get("status") != status
++            or any(artifact.get(k) is not v for k, v in SAFE.items())
++            or digest != expected_sha or registry.get(pool) != digest
++            or receipt.get("artifact_sha256") != digest or receipt.get("artifact_path") != artifact_ref.as_posix()
++            or not SHA256.fullmatch(str(source_sha)) or receipt.get("source_sha256") != source_sha):
++        raise ValueError("D1_OWNER_DISPLAY_AUTHORITY_UNBOUND")
++    source_rows, reasons = artifact.get("rows"), artifact.get("cannot_confirm")
++    if (not isinstance(source_rows, list) or not 0 < len(source_rows) <= 1500
++            or not isinstance(reasons, list) or not all(isinstance(reason, str) and reason for reason in reasons)):
++        raise ValueError("D1_OWNER_DISPLAY_ROWS_UNBOUND")
++    rows, seen = [], set()
++    for rank, row in enumerate(source_rows, 1):
++        if (row.get("market") != "A" or row.get("pool_id") != pool
++                or row.get("target_date") != compact or row.get("signal_date") != signal.replace("-", "")
++                or row.get("pool_rank") != rank or any(row.get(k) is not v for k, v in SAFE.items())):
++            raise ValueError("D1_OWNER_DISPLAY_ROW_SCOPE_UNBOUND")
++        code = _owner_display_symbol(row)
++        if code in seen:
++            raise ValueError("D1_OWNER_DISPLAY_DUPLICATE_SYMBOL")
++        seen.add(code)
++        rows.append({**{k: row[k] for k in _OWNER_DISPLAY_FIELDS if k in row},
++                     "market": "A", "symbol": code, "name": row.get("stock_name") or code,
++                     "signal_date": signal, "target_date": day, "trade_date": day,
++                     "rank": rank, "pool_rank": rank, "source_merge_role": "SOURCE_ONLY",
++                     "stage_selection_eligible": False, "recommendation_status": "WATCH_ONLY", **SAFE})
++    return lane, {"market": "A", "rows": rows, "status": "PARTIAL_WITH_ROWS" if "PARTIAL" in status else "READY",
++                  "data_origin": "VERIFIED_SHARED_PRESELECTION_DISPLAY", "cannot_confirm": reasons[:8],
++                  "source_binding": {**identity, "role": role, "signal_date": signal, "target_date": day,
++                                     "artifact_sha256": digest, "receipt_sha256": receipt_sha,
++                                     "source_sha256": source_sha, "upstream_status": status,
++                                     "stage_selection_eligible": False}}
++
++
++def registered_optional_pool_display(state, reads, owner):
++    """Read only the two exact-day, release-pinned display artifacts from the existing owner."""
++    scope = getattr(state, "d1_owner_display_scope", None)
++    base = reads.publication.owned.get("pool", {}).get("d1")
++    if (owner is None or not isinstance(scope, dict) or reads.day != scope.get("day")
++            or not base or base["publication_id"] != scope.get("native_base_publication_id")):
++        return None
++    pins = scope.get("artifacts")
++    if not isinstance(pins, dict) or set(pins) != _OWNER_DISPLAY_POOLS.keys():
++        return None
++    signal = scope.get("signal_date")
++    main = base["payload"]["pools"].get("a_share_main_pool") or {}
++    if signal != (main.get("source_binding") or {}).get("signal_date"):
++        return None
++    root = owner.root / "data"
++    try:
++        registry, registry_sha = read_json_file(root, Path("preselection_pools") / reads.compact / "manifest.json")
++    except (PublicationUnavailable, OSError, ValueError):
++        return None
++    groups = {}
++    for pool, digest in pins.items():
++        try:
++            lane, group = _owner_display_group(root, registry, pool, digest, reads.day, signal)
++        except (PublicationUnavailable, OSError, ValueError, TypeError, KeyError, AttributeError):
++            continue
++        groups[lane] = group
++    if not groups:
++        return None
++    authority = {"manifest_sha256": registry_sha, "sources": {lane: g["source_binding"] for lane, g in groups.items()}}
++    sha = sha256(json.dumps(authority, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
++    return {"groups": groups, "sha256": sha}
++
++
+ def match_trade_date(value: str | None) -> str:
+     if value is not None:
+         from v4_core.contracts.publication import trade_date
+@@ -128,7 +227,7 @@ class WorkflowReads:
+             }
+         return result
+ 
+-    def pools(self, *, limit: int, offset: int, page: int) -> dict | None:
++    def pools(self, *, limit: int, offset: int, page: int, owner_display=None) -> dict | None:
+         owned_pools = self.publication.owned.get("pool", {})
+         record = owned_pools.get("d1")
+         if not record:
+@@ -176,6 +275,15 @@ class WorkflowReads:
+             groups = {**shared_groups, **groups}
+             if research_display:
+                 groups[research_lane] = shared_groups[research_lane]
++        display_groups = {}
++        if owner_display:
++            display_groups = {lane: group for lane, group in owner_display["groups"].items()
++                              if not (groups.get(lane) or {}).get("rows")}
++            groups = {**groups, **display_groups}
++            rejected = {lane: reason for lane, reason in rejected.items() if lane not in display_groups}
++            gaps = [gap for gap in gaps if gap.partition(":")[0] not in display_groups]
++            gaps.extend(f"{lane}:{reason}" for lane, group in display_groups.items()
++                        for reason in group["cannot_confirm"])
+         start = offset if offset > 0 else max(0, (page - 1) * limit)
+         effective_rows, memberships, pools, pool_pages = {}, [], [], {}
+         official_a_names = set()
+@@ -196,12 +304,18 @@ class WorkflowReads:
+                 continue
+             lineage = (research_display if research_display and lane == research_lane
+                        else supplement if attached and lane == STAGE7_POOL else record)
++            launch = {"input_sha256": lineage["input_sha256"], "publication_id": lineage["publication_id"]}
++            if lane in display_groups:
++                binding = data["source_binding"]
++                launch = {"input_sha256": binding["source_sha256"], "publication_id": None,
++                          "source_owner": "VERIFIED_SHARED_PRESELECTION_DISPLAY",
++                          "artifact_sha256": binding["artifact_sha256"], "receipt_sha256": binding["receipt_sha256"],
++                          "source_role": binding["role"], "display_projection_sha256": owner_display["sha256"]}
+             items = []
+             for selected, code in zip(data["rows"], codes, strict=True):
+                 row = {**selected, "symbol": code, "market": market, "canonical_symbol": code,
+                        "display_name": selected["name"], "pool_name": lane,
+-                       "status": "READY", "source_launch": {"input_sha256": lineage["input_sha256"],
+-                                                            "publication_id": lineage["publication_id"]}}
++                       "status": "READY", "source_launch": launch}
+                 if shared_groups and market == "A":
+                     name = display_name_binding["names"].get(code) if display_name_binding else None
+                     if isinstance(name, str) and re.search(r"[\u3400-\u9fff]", name):
+@@ -325,7 +439,10 @@ class WorkflowReads:
+             "market_totals": {"A": len(aa), "HK": len(effective_rows) - len(aa)},
+             "pagination": {**root_page, "arrays": {"unified_rows": root_page,
+                            "a_all_pool_rows": a_page, "a_source_only_rows": a_page}, "pools": pool_pages},
+-            "source_mode": "NATIVE_D1_PRESELECTION", "input_fingerprint": record["publication_id"],
++            "source_mode": "NATIVE_D1_PRESELECTION",
++            "input_fingerprint": (sha256(f'{record["publication_id"]}:{owner_display["sha256"]}'.encode()).hexdigest()
++                                  if display_groups else record["publication_id"]),
++            **({"owner_display_projection_sha256": owner_display["sha256"]} if display_groups else {}),
+             "cannot_confirm": gaps,
+             "execution_mode": record["execution_mode"],
+             "prepared_evidence_asof": record["payload"].get("prepared_evidence_asof"),
