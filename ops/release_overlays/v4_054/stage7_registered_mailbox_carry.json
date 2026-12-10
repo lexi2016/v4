@@ -1,0 +1,11 @@
+{
+  "base_addon_manifest_sha256": "8c76d2e4da6a420fdacde8e798f3925ad67685a97eec776a777ce53fc7761100",
+  "files": [
+    {
+      "path": "v4_core/runner/workflow_owner.py",
+      "pre_sha256": "4cf04281148a21389e950eff216647000c8122d96bb46cecb4871f8df5560b14",
+      "post_sha256": "7f8e31d7ebc3963fea00dd691197d7189804868957b90bfb1ba5b12ac319c356"
+    }
+  ],
+  "patch_sha256": "a2f03de75bd83655f6297900155a27f314b24fa722a3c449d112d40111ba6040"
+}

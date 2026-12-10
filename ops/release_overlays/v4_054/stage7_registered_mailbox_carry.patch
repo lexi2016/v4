@@ -1,0 +1,71 @@
+--- a/v4_core/runner/workflow_owner.py
++++ b/v4_core/runner/workflow_owner.py
+@@ -1451,7 +1451,8 @@
+     def _prepare_next_stage7(self, record, binding, asof, *, calendar: SessionCalendar | None = None,
+                              available_at: datetime | None = None, recovery_sha: str | None = None):
+         day = record["trade_date"]
+-        source, source_sha, proof = self._stage7_input(record, binding, asof)
++        source, source_sha, proof = self._stage7_input(
++            record, binding, asof, shared_a_at=available_at if recovery_sha is None else None)
+         if recovery_sha is not None and recovery_sha not in {record["publication_id"], proof["raw_receipt_sha256"]}:
+             raise ValueError("NATIVE_STAGE7_RECOVERY_SOURCE_PIN_MISMATCH")
+         if calendar is None:
+@@ -1482,12 +1483,54 @@
+         return self.publications.publish(target, "pool", "d1_stage7", carry, input_sha256=digest,
+             observed_at=observed_at, mode=PREPARED_MODE, run_id=f"d1-stage7-{digest[:16]}")
+ 
+-    def _stage7_input(self, record, binding, asof):
++    def _stage7_input(self, record, binding, asof, *, shared_a_at=None):
+         day = record["trade_date"]
+         source, source_sha = self._source(day, "stage/STAGE_1445_1500", binding, asof)
+-        if record["input_sha256"] != source_sha or not source.get("upstream_evidence", {}).get("A"):
+-            raise ValueError("D1_STAGE7_EXACT_A_MINUTE_SOURCE_UNAVAILABLE")
+-        return source, source_sha, verify_native_stage7_minutes(self.inputs / day, day, source)
++        if record["input_sha256"] == source_sha and source.get("upstream_evidence", {}).get("A"):
++            return source, source_sha, verify_native_stage7_minutes(self.inputs / day, day, source)
++        if shared_a_at is not None:
++            return self._registered_stage7_a_input(record, source, source_sha, shared_a_at)
++        raise ValueError("D1_STAGE7_EXACT_A_MINUTE_SOURCE_UNAVAILABLE")
++
++    def _registered_stage7_a_input(self, record, source, source_sha, now):
++        from v4_core.runner import stage_a_shared_handoff
++        from v4_core.runner.plan import plan_for_date
++
++        day, stage = record["trade_date"], "STAGE_1445_1500"
++        carry = next(event for event in plan_for_date(day) if event.key == "dynamic:stage7_carry:close-stage")
++        if not carry.scheduled_for <= now < carry.claim_before:
++            raise ValueError("D1_STAGE7_SHARED_A_CARRY_WINDOW_CLOSED")
++        observed = timestamp(record["observed_at"], day)
++        evidence = source.get("upstream_evidence", {})
++        claimed = record["payload"].get("shared_a_source")
++        pin = stage_a_shared_handoff.owner_pin(day, stage)
++        if (record["execution_mode"] != "NATURAL" or record["input_sha256"] != source_sha
++                or source.get("capture_mode") != REAL_CAPTURE or timestamp(source["observed_at"], day) > observed
++                or not pin or not isinstance(claimed, dict) or evidence.get("shared_stage_a") != claimed):
++            raise ValueError("D1_STAGE7_SHARED_A_ORIGINAL_PROOF_UNBOUND")
++        original_group = source["markets"]["A"]
++        original_rows = original_group["candidate_rows"]
++        native_counts = evidence["market_counts"]["A"]
++        native_requested = native_counts["eligible_d1_rows"]
++        if (claimed["status"] != "READY" or original_group["status"] != "READY"
++                or type(native_requested) is not int or native_requested != len(original_rows)
++                or native_counts["same_window_verified"] != native_requested):
++            raise ValueError("D1_STAGE7_SHARED_A_COVERAGE_UNVERIFIED")
++        packet = stage_a_shared_handoff.read_packet(self.config.data_dir, day, stage)
++        group, proof = stage_a_shared_handoff.stage_group_for_d1(
++            packet, day=day, stage=stage, owner_manifest_sha=pin, now=observed,
++            d1={row["symbol"]: row for row in original_rows})
++        if claimed != {"status": group["status"], **proof} or group["candidate_rows"] != original_rows:
++            raise ValueError("D1_STAGE7_SHARED_A_ORIGINAL_PROOF_UNBOUND")
++        if (proof["shared_aggregate_pit"] is not True or proof["rejected_rows"]
++                or proof["shared_raw_rows"] != proof["shared_requested_rows"]):
++            raise ValueError("D1_STAGE7_SHARED_A_COVERAGE_UNVERIFIED")
++        artifact, manifest = proof["raw_artifact_sha256"], proof["manifest_sha256"]
++        rows = [{**row, "raw_artifact_sha256": artifact, "raw_manifest_sha256": manifest} for row in original_rows]
++        bound = {**source, "markets": {**source["markets"], "A": {**group, "candidate_rows": rows}},
++                 "upstream_evidence": {**evidence, "A": {"artifact_ref": {"sha256": artifact},
++                     "manifest_ref": {"sha256": manifest}, "eligible": len(rows), "requested": native_requested}}}
++        return bound, source_sha, proof
+ 
+     def _stage7_carry_scope(self, day, stage_publication_id, bound, calendar):
+         role = "stage/STAGE_1445_1500"
