@@ -1,0 +1,58 @@
+diff --git a/r16_v4_core/v4_core/read_models/workflows.py b/r16_v4_core/v4_core/read_models/workflows.py
+--- a/r16_v4_core/v4_core/read_models/workflows.py
++++ b/r16_v4_core/v4_core/read_models/workflows.py
+@@ -36,6 +36,7 @@
+         "a_share_fupan_observation_pool", "VERIFIED_D1_FUPAN_REVIEW", "FUPAN_WATCHLIST_POOL_READY_DATA_PARTIAL"),
+     "a_share_research_recommendation_pool": (
+         "a_share_research_recommendation_pool", "VERIFIED_HOURLY_RESEARCH", "RESEARCH_RECOMMENDATION_POOL_READY"),
++    STAGE7_POOL: (STAGE7_POOL, "VERIFIED_D1_STAGE7_REPLAY", "CANNOT_CONFIRM"),
+ }
+ _OWNER_DISPLAY_FIELDS = ("pool_score", "source_tag", "source_tags", "role", "theme", "research_title")
+ 
+@@ -69,6 +70,9 @@
+             or receipt.get("artifact_sha256") != digest or receipt.get("artifact_path") != artifact_ref.as_posix()
+             or not SHA256.fullmatch(str(source_sha)) or receipt.get("source_sha256") != source_sha):
+         raise ValueError("D1_OWNER_DISPLAY_AUTHORITY_UNBOUND")
++    if pool == STAGE7_POOL and (artifact.get("source_merge_role") != "SOURCE_ONLY"
++                               or artifact.get("stage_selection_eligible") is not False):
++        raise ValueError("D1_OWNER_STAGE7_DISPLAY_SCOPE_UNBOUND")
+     source_rows, reasons = artifact.get("rows"), artifact.get("cannot_confirm")
+     if (not isinstance(source_rows, list) or not 0 < len(source_rows) <= 1500
+             or not isinstance(reasons, list) or not all(isinstance(reason, str) and reason for reason in reasons)):
+@@ -79,6 +83,9 @@
+                 or row.get("target_date") != compact or row.get("signal_date") != signal.replace("-", "")
+                 or row.get("pool_rank") != rank or any(row.get(k) is not v for k, v in SAFE.items())):
+             raise ValueError("D1_OWNER_DISPLAY_ROW_SCOPE_UNBOUND")
++        if pool == STAGE7_POOL and (row.get("source_merge_role") != "SOURCE_ONLY"
++                                   or row.get("stage_selection_eligible") is not False):
++            raise ValueError("D1_OWNER_STAGE7_DISPLAY_ROW_UNBOUND")
+         code = _owner_display_symbol(row)
+         if code in seen:
+             raise ValueError("D1_OWNER_DISPLAY_DUPLICATE_SYMBOL")
+@@ -88,7 +95,8 @@
+                      "signal_date": signal, "target_date": day, "trade_date": day,
+                      "rank": rank, "pool_rank": rank, "source_merge_role": "SOURCE_ONLY",
+                      "stage_selection_eligible": False, "recommendation_status": "WATCH_ONLY", **SAFE})
+-    return lane, {"market": "A", "rows": rows, "status": "PARTIAL_WITH_ROWS" if "PARTIAL" in status else "READY",
++    partial = pool == STAGE7_POOL or "PARTIAL" in status
++    return lane, {"market": "A", "rows": rows, "status": "PARTIAL_WITH_ROWS" if partial else "READY",
+                   "data_origin": "VERIFIED_SHARED_PRESELECTION_DISPLAY", "cannot_confirm": reasons[:8],
+                   "source_binding": {**identity, "role": role, "signal_date": signal, "target_date": day,
+                                      "artifact_sha256": digest, "receipt_sha256": receipt_sha,
+@@ -97,14 +105,14 @@
+ 
+ 
+ def registered_optional_pool_display(state, reads, owner):
+-    """Read only the two exact-day, release-pinned display artifacts from the existing owner."""
++    """Read only exact-day, release-pinned display artifacts from the existing owner."""
+     scope = getattr(state, "d1_owner_display_scope", None)
+     base = reads.publication.owned.get("pool", {}).get("d1")
+     if (owner is None or not isinstance(scope, dict) or reads.day != scope.get("day")
+             or not base or base["publication_id"] != scope.get("native_base_publication_id")):
+         return None
+     pins = scope.get("artifacts")
+-    if not isinstance(pins, dict) or set(pins) != _OWNER_DISPLAY_POOLS.keys():
++    if not isinstance(pins, dict) or not pins or not pins.keys() <= _OWNER_DISPLAY_POOLS.keys():
+         return None
+     signal = scope.get("signal_date")
+     main = base["payload"]["pools"].get("a_share_main_pool") or {}
