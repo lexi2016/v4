@@ -1,0 +1,18 @@
+{
+  "files": {
+    "v4_core/runner/preopen_board_gate.cjs": {
+      "bytes": 12935,
+      "prior_bytes": 11981,
+      "prior_sha256": "00ec5d07a295c4596c74172c169e6ace6deb38e33430eb87da56ae30b9ce56ee",
+      "sha256": "21728e3bb130b5c5b96c6edbb4e7853ccd3a68cb87fc314025c5fe504a7188cb"
+    },
+    "v4_core/runner/preopen_board_gate.py": {
+      "bytes": 30267,
+      "prior_bytes": 29704,
+      "prior_sha256": "34085a40bee1cee409aab6cf2eb0268c56214422f2acf925d793281cbb1a0bed",
+      "sha256": "1766f995ddbdc537a11270031bbc2d3752e5369b3e9159c0d76de817a610022c"
+    }
+  },
+  "patch_sha256": "e988e0032c46625e73edb02b0cf10be9d652e328ceed6f48fdeb3fa4f2a41eb2",
+  "schema": "v4.exact_overlay.v1"
+}

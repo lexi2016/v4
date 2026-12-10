@@ -1,0 +1,18 @@
+{
+  "files": {
+    "v4_core/runner/native_capture.py": {
+      "bytes": 94953,
+      "prior_bytes": 94210,
+      "prior_sha256": "680054ac69028392f5f19aa128248b24c7d33e636a069914c64a3684f796db9b",
+      "sha256": "c2cac85c578fe37d89cced499e723b75bc190939c37cf06b962f366d6fafa106"
+    },
+    "v4_core/runner/plan_native_owner.py": {
+      "bytes": 92347,
+      "prior_bytes": 91649,
+      "prior_sha256": "30c5336333df7bc2a065edad3cb0c8f84a167ab983bbfd2487286c21b375303c",
+      "sha256": "561a4fd53658c71ccd45b0ceec3b5bcadf0a4de126ab9a28acd260f66cc0db9e"
+    }
+  },
+  "patch_sha256": "cc60b027c847a376012d6d8dbf049d2de6780c85bd509eb2bcd231f58cdfd946",
+  "schema": "v4.exact_overlay.v1"
+}

@@ -1,0 +1,108 @@
+diff --git a/v4_core/runner/preopen_board_gate.py b/v4_core/runner/preopen_board_gate.py
+--- a/v4_core/runner/preopen_board_gate.py
++++ b/v4_core/runner/preopen_board_gate.py
+@@ -5,7 +5,7 @@
+ from contextlib import contextmanager
+ from datetime import datetime
+ from hashlib import sha256
+-from http.client import HTTPConnection, HTTPException
++from http.client import HTTPConnection, HTTPException, IncompleteRead
+ import fcntl
+ import json
+ import os
+@@ -59,6 +59,7 @@
+ )
+ _STATIC = re.compile(r"/(?:assets|research-panel)/(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*/)*"
+                      r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.(?:js|mjs|css|html|json|svg|png|jpg|ico|woff2)")
++_WORKBENCH_MODULE = re.compile(r"/research-panel/workbench-host/[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.mjs")
+ _STAGE_IDS = frozenset({"STAGE_0930_0935"})
+ 
+ 
+@@ -239,15 +240,19 @@
+             headers = {key.lower(): value for key, value in response.getheaders()
+                        if key.lower() in {"content-type", "content-security-policy", "x-content-type-options"}}
+             data = bytearray()
+-            while True:
++            while not response.isclosed():
++                timeout = min(2.0, _remaining(deadline))
+                 if sock is not None:
+-                    sock.settimeout(min(2.0, _remaining(deadline)))
++                    sock.settimeout(timeout)
+                 chunk = response.read1(min(65536, _BODY_LIMIT + 1 - len(data)))
+                 if not chunk:
+-                    return response.status, headers, bytes(data)
++                    break
+                 data.extend(chunk)
+                 if len(data) > _BODY_LIMIT:
+                     raise ValueError("PREOPEN_GATE_BROKER_BODY_LIMIT")
++            if response.length is not None and response.length > 0:
++                raise IncompleteRead(bytes(data), response.length)
++            return response.status, headers, bytes(data)
+     finally:
+         connection.close()
+ 
+@@ -289,7 +294,7 @@
+ 
+     def _target(self, path: str, query: dict) -> str:
+         compact = self.day.replace("-", "")
+-        if path in {_HISTORY, "/api/v1/runs/date-list"}:
++        if path in {_HISTORY, "/api/v1/runs/date-list", "/api/v4/runtime-graph/frontend-build"}:
+             self._query_keys(query, set())
+         elif path == "/":
+             self._query_keys(query, {"stage", "date"})
+@@ -300,6 +305,10 @@
+             if (not self.source or query.get("source_date") != self.source
+                     or query.get("observation_date") != self.day
+                     or not re.fullmatch(_SYMBOL, query.get("symbol", ""))):
++                raise ValueError
++        elif _WORKBENCH_MODULE.fullmatch(path):
++            self._query_keys(query, {"v"})
++            if "v" in query and query["v"] != "workbench-archive-binding-v1":
+                 raise ValueError
+         elif _STATIC.fullmatch(path):
+             self._query_keys(query, set())
+diff --git a/v4_core/runner/preopen_board_gate.cjs b/v4_core/runner/preopen_board_gate.cjs
+--- a/v4_core/runner/preopen_board_gate.cjs
++++ b/v4_core/runner/preopen_board_gate.cjs
+@@ -157,18 +157,32 @@
+     return {status:'GAP_ONLY', reason, other_effective_pools:other};
+   }
+   const evidence=stage.source_binding;
+-  requireValue(source && evidence?.role==='A_SHARE_1MIN_STAGE_1445_1500' &&
+-    evidence.signal_date===source && evidence.target_date===target && SHA.test(evidence.source_sha256) &&
+-    SHA.test(evidence.artifact_sha256) && SHA.test(evidence.manifest_sha256),'D1_STAGE7_SOURCE_BINDING_INVALID');
+-  const start=Date.parse(source+'T14:45:00+08:00');
+-  const end=Date.parse(source+'T15:00:00+08:00');
+-  requireValue(stage.rows.every(row=>row.market==='A' && row.stage_selection_eligible===false &&
+-    row.signal_date===source && row.target_date===target && row.data_cutoff?.startsWith(source+'T') &&
+-    Date.parse(row.data_cutoff)>=start && Date.parse(row.data_cutoff)<=end), 'D1_STAGE7_SOURCE_WINDOW_INVALID');
++  const replayReason='D1_STAGE7_SHARED_REPLAY_DISPLAY_ONLY';
++  const sharedReplay=pools.shared_d1_display?.stage7_native_product_bound===false &&
++    stage.data_origin==='VERIFIED_SHARED_PRESELECTION_DISPLAY' && stage.cannot_confirm?.includes(replayReason) &&
++    evidence?.role==='VERIFIED_D1_STAGE7_REPLAY' && evidence.natural_carry_verified===false;
++  const datedRows=stage.rows.every(row=>row.market==='A' && row.stage_selection_eligible===false &&
++    row.signal_date===source && row.target_date===target);
++  if(sharedReplay){
++    requireValue(other>0 && source && evidence.stage_selection_eligible===false &&
++      evidence.signal_date===source && evidence.target_date===target &&
++      [evidence.source_sha256,evidence.artifact_sha256,evidence.manifest_sha256,evidence.receipt_sha256]
++        .every(value=>SHA.test(value)) && datedRows, 'D1_STAGE7_SOURCE_BINDING_INVALID');
++  }else{
++    requireValue(source && pools.shared_d1_display?.stage7_native_product_bound!==false &&
++      evidence?.role==='A_SHARE_1MIN_STAGE_1445_1500' &&
++      evidence.signal_date===source && evidence.target_date===target && SHA.test(evidence.source_sha256) &&
++      SHA.test(evidence.artifact_sha256) && SHA.test(evidence.manifest_sha256),'D1_STAGE7_SOURCE_BINDING_INVALID');
++    const start=Date.parse(source+'T14:45:00+08:00');
++    const end=Date.parse(source+'T15:00:00+08:00');
++    requireValue(datedRows && stage.rows.every(row=>row.data_cutoff?.startsWith(source+'T') &&
++      Date.parse(row.data_cutoff)>=start && Date.parse(row.data_cutoff)<=end), 'D1_STAGE7_SOURCE_WINDOW_INVALID');
++  }
+   const expand=card.getByRole('button',{name:'展开',exact:true});
+   if(await expand.count())await expand.click({timeout:TIMEOUT});
+   await card.getByText(stage.rows[0].symbol.replace(/\.(SH|SZ|BJ)$/, '')).first().waitFor({timeout:TIMEOUT});
+-  return {status:'PASS', rows:stage.pool_size, sampled_rows:stage.rows.length,
++  return {status:sharedReplay?'GAP_ONLY':'PASS', ...(sharedReplay ? {reason:replayReason} : {}),
++          rows:stage.pool_size, sampled_rows:stage.rows.length,
+           source_sha256:evidence.source_sha256, other_effective_pools:other};
+ }
+ 
