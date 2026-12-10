@@ -1,0 +1,14 @@
+--- a/app/ops/_run_stage_center_nodes_parts/node_entry.py
++++ b/app/ops/_run_stage_center_nodes_parts/node_entry.py
+@@ -721,8 +721,10 @@
+             "trade_date": payload.get("trade_date"),
+             "node_schedule_version": _v4_global(_v4_scope, 'NODE_SCHEDULE_VERSION'),
+             "output_truncated": True,
++            "evaluated_at": payload.get("evaluated_at"),
+             "first_failed_layer": payload.get("first_failed_layer"),
+-            "nodes": [{"stage_id": node.get("stage_id"), "status": node.get("status"),
++            "nodes": [{"stage_id": node.get("stage_id"), "node_id": node.get("node_id"),
++                       "dispatch_mode": node.get("dispatch_mode"), "status": node.get("status"),
+                        "error": _v4_global(_v4_scope, 'str')(node.get("error") or "")[:100],
+                        "first_failed_layer": node.get("first_failed_layer"),
+                        "precapture_diagnostic": __precapture_stdout_summary_body(_v4_scope, node)

@@ -1,0 +1,11 @@
+{
+  "base_startup_manifest_sha256": "2fba89d76a3225ce4e2e9917c7eccfada30aaca51b7dfb8dc49bb56e16fc7d4b",
+  "patch_sha256": "9164a2ba2b50da7f3f2bbd60a062446e79c0a204ac21ae8c86d2f8d253f3404f",
+  "files": [
+    {
+      "path": "ops/_run_stage_center_nodes_parts/node_entry.py",
+      "pre_sha256": "55e8933d4601918abe76a17062cf991f72c214f507a6a67738dcacafb8f3c57c",
+      "post_sha256": "ce1b62557a31c687889416f8d7f0642c773bd489a099bcc2155247f34ad92f21"
+    }
+  ]
+}

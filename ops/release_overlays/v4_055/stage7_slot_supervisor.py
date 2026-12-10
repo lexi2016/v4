@@ -78,10 +78,13 @@ def wait_stage7(command, *, env, cwd, started):
         result = {}
     nodes = result.get("nodes")
     node = nodes[0] if isinstance(nodes, list) and len(nodes) == 1 and isinstance(nodes[0], dict) else {}
-    exact_node = (node.get("node_id") == NODE and node.get("dispatch_mode") == "NATURAL"
-                  or result.get("output_truncated") is True and node.get("stage_id") == NODE
-                  and node.get("dispatch_mode") is None)
-    bound = (_stage7_window(started) and result.get("trade_date") == day and exact_node
+    try:
+        evaluated = datetime.fromisoformat(result["evaluated_at"])
+        valid_eval = evaluated.utcoffset() is not None and started <= evaluated and _stage7_window(evaluated)
+    except (KeyError, TypeError, ValueError):
+        valid_eval = False
+    bound = (valid_eval and result.get("trade_date") == day and node.get("node_id") == NODE
+             and node.get("dispatch_mode") == "NATURAL"
              and all(result.get(key) is SAFE[key] for key in ("production_allowed", "buy_gate_updated", "orders_sent")))
     return {"schema": "stage_center.stage7_slot_process_receipt.v1", "trade_date": day, "stage_id": NODE,
             "started_at": started.isoformat(), "finished_at": datetime.now(ZONE).isoformat(),
