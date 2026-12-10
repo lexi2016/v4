@@ -66,3 +66,24 @@ def test_same_role_is_never_claimed_after_natural_window(lane):
     adapters, spec, folder = lane
     stage(folder)
     assert adapters.resolve_source(spec, when("09:02:00"), "NATURAL").status == "BLOCKED"
+
+
+def test_0800_combined_owner_waits_for_both_eligible_sources(lane, monkeypatch):
+    adapters, _, _ = lane
+    daily = "workbench/hk-daily"
+    membership = "announcements/connect-membership"
+    roles = (daily, membership)
+    monkeypatch.setattr(adapters, "_domain_scope", lambda *_: (roles, ()))
+    monkeypatch.setattr(adapters, "owner_factory", lambda _: object())
+    ready = {membership}
+    monkeypatch.setattr(adapters, "_domain_input", lambda _owner, role, *_args:
+                        (None, "a" * 64, False) if role in ready else (None, None, False))
+
+    pending = adapters._resolve_domains("preopen_market_inputs", when("08:00:00"), when("08:00:40"), "NATURAL", None)
+    assert pending.status == "WAITING_INPUT"
+    assert daily in pending.reason
+    ready.add(daily)
+    both = adapters._resolve_domains("preopen_market_inputs", when("08:00:00"), when("08:01:59"), "NATURAL", None)
+    assert both.status == "READY"
+    expired = adapters._resolve_domains("preopen_market_inputs", when("08:00:00"), when("08:02:00"), "NATURAL", None)
+    assert expired.status == "BLOCKED"

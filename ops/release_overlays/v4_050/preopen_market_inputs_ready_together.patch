@@ -1,0 +1,81 @@
+diff --git a/v4_core/runner/native_capture.py b/v4_core/runner/native_capture.py
+--- a/v4_core/runner/native_capture.py
++++ b/v4_core/runner/native_capture.py
+@@ -1507,17 +1507,17 @@
+     return next(iter(pins), None)
+ 
+ 
+-def verify_hourly_staged(cfg: V4Config, start: datetime, asof: datetime, role: str, pin: str) -> None:
++def verify_window_staged(cfg: V4Config, start: datetime, asof: datetime, role: str, pin: str,
++                         *, earliest: datetime) -> None:
+     """Open the same exact member affinity and capture cutoff as natural admission."""
+     allowed = _native_window_roles(start)
+     day = start.date().isoformat()
+-    if role not in allowed or not role.startswith("research/") or asof.date().isoformat() != day:
+-        raise ValueError("CAPTURE_HOURLY_PRECLAIM_SCOPE_INVALID")
++    if role not in allowed or asof.date().isoformat() != day:
++        raise ValueError("CAPTURE_PRECLAIM_SCOPE_INVALID")
+     folder = cfg.data_dir / "native_inputs" / day / "staged"
+-    members, _ = _staged(folder, pin, day, asof, allowed, role_filter=frozenset({role}),
+-                         earliest=start - timedelta(minutes=15))
++    members, _ = _staged(folder, pin, day, asof, allowed, role_filter=frozenset({role}), earliest=earliest)
+     if role not in members:
+-        raise ValueError("CAPTURE_HOURLY_PRECLAIM_MEMBER_MISSING")
++        raise ValueError("CAPTURE_PRECLAIM_MEMBER_MISSING")
+ 
+ 
+ def post_close_review_staged(cfg: V4Config, close: datetime, asof: datetime) -> tuple[str, str] | None:
+diff --git a/v4_core/runner/plan_native_owner.py b/v4_core/runner/plan_native_owner.py
+--- a/v4_core/runner/plan_native_owner.py
++++ b/v4_core/runner/plan_native_owner.py
+@@ -14,7 +14,7 @@
+ from v4_core.runner.native_capture import (
+     bounded_error_reason, collect_native_inputs, collect_window_inputs, d1_preparation_cutoff,
+     futu_stage_role, futu_stage_worker_runtime_ready, post_close_review_staged, replay_asof, role_cutoff,
+-    verify_hourly_staged, window_staged_pin,
++    verify_window_staged, window_staged_pin,
+ )
+ from v4_core.runner.native_capture_scope import require_capture_config
+ from v4_core.runner.native_d1 import PREPARED_MODE, available_adjacent_sessions
+@@ -402,7 +402,8 @@
+                     pin = self.find_staged(self.config, start, roles=frozenset({role}))
+                     if not pin:
+                         return SourceDecision("WAITING_INPUT", "NATIVE_EXACT_RESEARCH_OWNER_DROP_UNAVAILABLE")
+-                    verify_hourly_staged(self.config, start, now, role, pin)
++                    verify_window_staged(self.config, start, now, role, pin,
++                                         earliest=start - timedelta(minutes=15))
+                 except (KeyError, OSError, TypeError, ValueError) as exc:
+                     return SourceDecision("WAITING_INPUT", bounded_error_reason(exc))
+             return SourceDecision("READY", "NATIVE_EXACT_RESEARCH_ADMISSION")
+@@ -674,6 +675,8 @@
+         # published stage product, but must prove its exact dependency.
+         pin = self.find_staged(self.config, start, roles=frozenset({role}))
+         if pin is not None:
++            if mode == "NATURAL" and task in {"preopen_market_inputs", "preopen_market_context"}:
++                verify_window_staged(self.config, start, asof, role, pin, earliest=start)
+             return None, pin, False
+         if role in _DERIVED_DOMAINS:
+             stage = owner.latest_stage(day, asof=asof, cutoff=role_cutoff(day, role))
+@@ -688,6 +691,9 @@
+         roles, scopes = self._domain_scope(task, start)
+         if not roles:
+             return SourceDecision("BLOCKED", "NATIVE_DOMAIN_SESSION_UNAVAILABLE")
++        morning_inputs = task == "preopen_market_inputs" and mode == "NATURAL"
++        if morning_inputs and not start <= now < start + CLAIM_WINDOW:
++            return SourceDecision("BLOCKED", "NATIVE_PREOPEN_MARKET_INPUTS_OUTSIDE_CLAIM", scopes)
+         day = start.date().isoformat()
+         asof = replay_asof(day, now)
+         owner = self.owner_factory(self.config)
+@@ -720,9 +726,10 @@
+                     ready.append(role)
+             except (OSError, ValueError, TypeError, KeyError):
+                 continue
+-        if ready:
++        missing = [role for role in roles if role not in ready]
++        if ready and (not morning_inputs or not missing):
+             return SourceDecision("READY", "NATIVE_DOMAIN_INPUT_AVAILABLE:" + ",".join(ready), scopes)
+-        return SourceDecision("WAITING_INPUT", "NATIVE_DOMAIN_EXACT_INPUT_UNAVAILABLE:" + ",".join(roles), scopes)
++        return SourceDecision("WAITING_INPUT", "NATIVE_DOMAIN_EXACT_INPUT_UNAVAILABLE:" + ",".join(missing), scopes)
+ 
+     def _execute_domain_product(self, owner, role, context, asof):
+         day, start, mode = context.execution_date, context.scheduled_for, context.execution_mode
