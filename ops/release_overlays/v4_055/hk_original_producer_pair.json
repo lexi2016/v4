@@ -1,0 +1,16 @@
+{
+  "base_addon_manifest_sha256": "1e18aecccc98e3d2b0a21ad3948947ff414c6adffc3ffae81e56b412acc0b259",
+  "patch_sha256": "87562a0ae23a5056d4ef0d65160b77c45f2334b22f8684e0132401eebadf48cd",
+  "files": [
+    {
+      "path": "launch/plan_hk_r03_addon.py",
+      "pre_sha256": "ec0df1bf134444d5b25c13bc18ade2999554423d5c7cb723f8341d6f27bb2c25",
+      "post_sha256": "375b334585f9f8ee6e3347b3da2ff27cd420986f2d82f1f2b1b3d88d910644fe"
+    },
+    {
+      "path": "v4_core/runner/hk_original_owner.py",
+      "pre_sha256": "59660c9bc6d3465de33054821b230115e77ed3e027bdf790b6889968b53c248c",
+      "post_sha256": "47607c16d9c04169277ab0dd9bb0ac0aefd96525f65bfbe6cca4ec2266254584"
+    }
+  ]
+}

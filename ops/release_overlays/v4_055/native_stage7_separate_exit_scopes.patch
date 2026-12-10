@@ -1,0 +1,100 @@
+--- a/addon/v4_core/runner/native_capture.py
++++ b/addon/v4_core/runner/native_capture.py
+@@ -995,6 +995,18 @@
+     return markets, counts, batches
+ 
+ 
++def _stage7_process_exit_evidence(sdk_process):
++    """Legacy SDK status is never substituted for the native in-process slot."""
++    exit_code = sdk_process.get("process_exit_code")
++    pid = sdk_process.get("pid")
++    reaped_sdk = (sdk_process.get("mode") == "SEALED_SUBPROCESS" and sdk_process.get("reaped") is True
++                  and type(exit_code) is int and type(pid) is int and pid > 0)
++    return {"futu_sdk_process_exit_code": exit_code if reaped_sdk else None,
++            "futu_sdk_process_pid": pid if reaped_sdk else None,
++            "futu_sdk_exit_scope": "WAITED_FUTU_SDK_CHILD" if reaped_sdk else "CANNOT_CONFIRM_SDK_EXIT",
++            "slot_os_exit_code": None, "slot_os_exit_scope": "CANNOT_CONFIRM_NATIVE_SLOT_IN_PROCESS"}
++
++
+ def prepare_futu_stage_snapshot(cfg, start: datetime, role: str, *, clock=_now,
+                                 open_quote=None, budget_seconds=STAGE_SNAPSHOT_BUDGET_SECONDS,
+                                 market_scope: frozenset[str] | None = None,
+@@ -1003,9 +1015,12 @@
+     from v4_core.publications import NativePublications
+ 
+     day = start.date().isoformat()
++    stage7 = role == "stage/STAGE_1445_1500"
+     base = {"role": role, "collector_invoked": False, "capture_performed": False,
+             "new_capture_verified": False, "acquisition_mode": "FUTU_OPENAPI_GET_MARKET_SNAPSHOT",
+             "history_requests": 0, **SAFE}
++    if stage7:
++        base.update(_stage7_process_exit_evidence({}))
+     try:
+         require_capture_config(cfg, day, roles=frozenset({role}))
+         if futu_stage_role(start) != role:
+@@ -1109,6 +1124,8 @@
+                         or any(row.get("market") != market for row in group["candidate_rows"])):
+                     raise ValueError("FUTU_STAGE_WORKER_RESULT_SYMBOL_UNBOUND")
+         base["sdk_process"] = process
++        if stage7:
++            base.update(_stage7_process_exit_evidence(process))
+         shared_a = None
+         if shared_a_reader is not None:
+             try:
+@@ -1148,6 +1165,7 @@
+                                         "d1_composite_id": snapshot.publication_id,
+                                         "a_source_only_excluded_count": excluded_source_only,
+                                         "history_requests": 0, "sdk_process": process,
++                                        **(_stage7_process_exit_evidence(process) if stage7 else {}),
+                                         **({"shared_stage_a": shared_a,
+                                             "market_acquisition_sources": base["market_acquisition_sources"]}
+                                            if shared_a is not None else {})}, **SAFE}
+@@ -1183,15 +1201,18 @@
+         if exc.worker_exit_code is not None:
+             base["sdk_process"] = {"mode": "SEALED_SUBPROCESS", "pid": exc.worker_pid, "reaped": True,
+                                    "process_exit_code": exc.worker_exit_code}
++            if stage7:
++                base.update(_stage7_process_exit_evidence(base["sdk_process"]))
+         return {**base, "status": "CANNOT_CONFIRM", "reason": str(exc),
+                 "collector_invoked": base["collector_invoked"] or exc.worker_pid is not None,
+                 "sdk_worker_still_running": exc.worker_still_running,
+                 "sdk_cancellation_confirmed": not exc.worker_still_running,
+                 "sdk_worker_pid": exc.worker_pid, "sdk_worker_reaped": exc.worker_reaped}
+     except _SnapshotWorkerFailed as exc:
++        sdk_process = {"mode": "SEALED_SUBPROCESS", "pid": exc.pid, "returncode": exc.status,
++                       "process_exit_code": exc.status, "reaped": True}
+         return {**base, "status": "CANNOT_CONFIRM", "reason": str(exc), "collector_invoked": True,
+-                "sdk_process": {"mode": "SEALED_SUBPROCESS", "pid": exc.pid, "returncode": exc.status,
+-                                "process_exit_code": exc.status, "reaped": True}}
++                "sdk_process": sdk_process, **(_stage7_process_exit_evidence(sdk_process) if stage7 else {})}
+     except (OSError, TypeError, ValueError, KeyError, AttributeError, WriterBusy) as exc:
+         return {**base, "status": "CANNOT_CONFIRM", "reason": bounded_error_reason(exc)}
+ 
+--- a/addon/v4_core/runner/plan_native_owner.py
++++ b/addon/v4_core/runner/plan_native_owner.py
+@@ -1676,7 +1676,9 @@
+                                             asof=self.clock(), calendar=self.calendar,
+                                             recovery_sha=recovery_sha)
+             except ValueError as exc:
+-                if "D1_STAGE7_EXACT_A_MINUTE_SOURCE_UNAVAILABLE" not in str(exc) or context.execution_mode == "RECOVERY":
++                if (context.execution_mode == "RECOVERY"
++                        or stage_a_shared_handoff.owner_pin(day, "STAGE_1445_1500")
++                        or "D1_STAGE7_EXACT_A_MINUTE_SOURCE_UNAVAILABLE" not in str(exc)):
+                     raise
+                 result = _carry_stage7_from_verified_shared_store(owner, day, stage, self.calendar, self.clock())
+             refs = self._refs(result, f"pool/d1_stage7:{result['trade_date']}", mode=PREPARED_MODE)
+--- a/addon/v4_core/runner/workflow_owner.py
++++ b/addon/v4_core/runner/workflow_owner.py
+@@ -1486,6 +1486,12 @@
+     def _stage7_input(self, record, binding, asof, *, shared_a_at=None):
+         day = record["trade_date"]
+         source, source_sha = self._source(day, "stage/STAGE_1445_1500", binding, asof)
++        from v4_core.runner import stage_a_shared_handoff
++
++        if stage_a_shared_handoff.owner_pin(day, "STAGE_1445_1500"):
++            if shared_a_at is None:
++                raise ValueError("D1_STAGE7_EXACT_A_MINUTE_SOURCE_UNAVAILABLE")
++            return self._registered_stage7_a_input(record, source, source_sha, shared_a_at)
+         if record["input_sha256"] == source_sha and source.get("upstream_evidence", {}).get("A"):
+             return source, source_sha, verify_native_stage7_minutes(self.inputs / day, day, source)
+         if shared_a_at is not None:

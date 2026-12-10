@@ -1,0 +1,21 @@
+{
+  "base_addon_manifest_sha256": "236576935252d746ba8c323de93d2418d23bd658ef16b6072860bd853a10215c",
+  "patch_sha256": "d293e33d8cdafaf1a9d0672514f063a0cb17340235af11b9cd89056594c15390",
+  "files": [
+    {
+      "path": "v4_core/runner/native_capture.py",
+      "pre_sha256": "24e340c3f5e2a87d81937d9e0089649c6fd8aeb251ced5d088c499148910697a",
+      "post_sha256": "5436ce24bd619974f3f2f3bbc36b5598311053ffd800861b575695c9ffe0d437"
+    },
+    {
+      "path": "v4_core/runner/plan_native_owner.py",
+      "pre_sha256": "467fbec44808e6f79a45dce4f92e783a25083ed0e9d3071e46965b3112eec914",
+      "post_sha256": "0cd98a2206128115e53fceebe934d740bcd6215d25040edd365eeebc8290cef1"
+    },
+    {
+      "path": "v4_core/runner/workflow_owner.py",
+      "pre_sha256": "7f8e31d7ebc3963fea00dd691197d7189804868957b90bfb1ba5b12ac319c356",
+      "post_sha256": "f742e8bb7e8414bce04d32cf4eb046508a641e5dd65ced98554d6ce535aae6b7"
+    }
+  ]
+}

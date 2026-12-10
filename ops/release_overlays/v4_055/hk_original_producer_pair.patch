@@ -1,0 +1,82 @@
+--- a/addon/launch/plan_hk_r03_addon.py
++++ b/addon/launch/plan_hk_r03_addon.py
+@@ -52,6 +52,18 @@
+         if key == HK_OWNER and release.get(relative) != hashes["original_sha256"]:
+             raise ValueError("R03_HK_ORIGINAL_PREIMAGE_UNBOUND")
+         result[key] = (relative, sealed_bytes(addon / relative, hashes["sha256"], 512 * 1024), hashes["original_sha256"])
++    pair = pins.get("main_producer_pair")
++    if (not isinstance(pair, dict) or set(pair) != {"release_id", "startup_manifest_sha256"}
++            or not isinstance(pair["release_id"], str)
++            or not re.fullmatch(r"v4-[a-z0-9][a-z0-9-]{0,115}", pair["release_id"])
++            or not isinstance(pair["startup_manifest_sha256"], str)
++            or not re.fullmatch(r"[a-f0-9]{64}", pair["startup_manifest_sha256"])):
++        raise ValueError("R03_ADDON_MAIN_PRODUCER_PAIR_UNBOUND")
++    for key, value in (("V4_HK_MAIN_RELEASE_ID", pair["release_id"]),
++                       ("V4_HK_MAIN_STARTUP_MANIFEST_SHA256", pair["startup_manifest_sha256"])):
++        if os.environ.get(key, value) != value:
++            raise ValueError("R03_ADDON_MAIN_PRODUCER_PAIR_CONFLICT")
++        os.environ[key] = value
+     return result
+ 
+ 
+--- a/addon/v4_core/runner/hk_original_owner.py
++++ b/addon/v4_core/runner/hk_original_owner.py
+@@ -15,28 +15,9 @@
+ from v4_core.runner.state import json_bytes, publish_bytes
+ 
+ CAPTURE_OWNER = "v4_core.hk_original_owner_export"
+-LEGACY_RELEASE = "v4-r2-20261201-workbench-perfect-pattern-scheduler-r1"
+-DAILY_SPLIT_RELEASE = "v4-a-daily-symbol-isolation-20261207-4a3f65d50"
+-DAILY_SPLIT_RELEASE_SHA256 = "d689d5f4033e8f708c33290ea7eb87ecb7571bf050cf933b5cc4a3053e4aeb95"
+-DAILY_SPLIT_MANIFEST = Path("Library/Application Support/com.lexi.v4.local/candidates") / DAILY_SPLIT_RELEASE / "startup-manifest.json"
+-APPROVED_DISPATCH_RELEASES = {
+-    DAILY_SPLIT_RELEASE: (
+-        DAILY_SPLIT_MANIFEST,
+-        DAILY_SPLIT_RELEASE_SHA256,
+-    ),
+-    "v4-v5-128-morning-data-20261208-43438c39": (
+-        Path("Library/Application Support/com.lexi.v4.local/candidates/v4-v5-128-morning-data-20261208-43438c39/startup-manifest.json"),
+-        "9b745c4a5bcf53854965f81ab8b83e44fc97b47f228445a752f6a9fb480b32dd",
+-    ),
+-    "v4-036-active-solidify-20261208-01e4357e": (
+-        Path("Library/Application Support/com.lexi.v4.local/candidates/v4-036-active-solidify-20261208-01e4357e/startup-manifest.json"),
+-        "94f199cd748b569c8addc410dc4ee9cd3fd1d173d16d8c3a6168cf8cf10fc82d",
+-    ),
+-    "v4-037-main-scheduler-20261208-5dfd1828": (
+-        Path("Library/Application Support/com.lexi.v4.local/candidates/v4-037-main-scheduler-20261208/startup-manifest.json"),
+-        "9ffd6d01e1eba5a8a2be0da97af7962f9113b0a88e83bcb5f95d448a1908f0e5",
+-    ),
+-}
++MAIN_CANDIDATE_ROOT = Path("Library/Application Support/com.lexi.v4.local/candidates")
++MAIN_RELEASE_ID_ENV = "V4_HK_MAIN_RELEASE_ID"
++MAIN_RELEASE_MANIFEST_SHA_ENV = "V4_HK_MAIN_STARTUP_MANIFEST_SHA256"
+ OWNER_STATE = Path("Library/Application Support/com.lexi.v35.local/state")
+ CACHE_STORE = Path("workspace/v3_shared_data/.runtime/data")
+ CACHE_FILES = {"artifact": "artifact.csv", "manifest": "manifest.json", "receipt": "receipt.json"}
+@@ -85,18 +66,15 @@
+ 
+ 
+ def verified_dispatch_release(dispatch, day):
+-    release_id = dispatch.get("release_id")
+-    if release_id == LEGACY_RELEASE:
+-        return True
+-    # The original HK producer remains shared with the A-daily-isolation
+-    # scheduler. Verify the reviewed successor's sealed manifest before
+-    # accepting its dated receipts, without opening an arbitrary receipt path.
+-    approved = APPROVED_DISPATCH_RELEASES.get(release_id)
+-    if approved is None or day < "2026-12-08":
++    """Verify the Main generation enrolled by this HK export/consume addon."""
++    release_id = os.environ.get(MAIN_RELEASE_ID_ENV, "")
++    manifest_sha = os.environ.get(MAIN_RELEASE_MANIFEST_SHA_ENV, "")
++    require(re.fullmatch(r"v4-[a-z0-9][a-z0-9-]{0,115}", release_id)
++            and SHA256.fullmatch(manifest_sha), "HK_ORIGINAL_1720_MAIN_RELEASE_PAIR_UNBOUND")
++    if dispatch.get("release_id") != release_id or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+         return False
+-    manifest_rel, expected_sha256 = approved
+-    raw = _read(Path.home(), manifest_rel)
+-    if sha256(raw).hexdigest() != expected_sha256:
++    raw = _read(Path.home(), MAIN_CANDIDATE_ROOT / release_id / "startup-manifest.json")
++    if sha256(raw).hexdigest() != manifest_sha:
+         return False
+     seal = mapping(json.loads(raw), "HK_ORIGINAL_1720_SHARED_RELEASE_UNBOUND")
+     return seal.get("release_id") == release_id and seal.get("RESEARCH_ONLY") is True and _safe(seal)
