@@ -1,0 +1,184 @@
+diff --git a/infrastructure/manager_input_attestation.py b/infrastructure/manager_input_attestation.py
+--- a/infrastructure/manager_input_attestation.py
++++ b/infrastructure/manager_input_attestation.py
+@@ -24,6 +24,7 @@
+ HK = ZoneInfo('Asia/Hong_Kong')
+ CODE_PATHS = ('ops/collect_hourly_research_input.py', 'domains/research_hourly.py')
+ CODE_KEYS = ('collector_identity_sha256', 'research_hourly_domain_identity_sha256')
++_SPLIT_MORNING_PROTOCOL = 'FETCH_0830_AGGREGATE_0833_V1'
+ SLOTS = frozenset({'0830', *(f'{hour:02}00' for hour in range(7,24))})
+ 
+ class PublicationError(ValueError):
+@@ -335,7 +336,8 @@
+                             scheduler_ledger_root: Path | None = None,
+                             transition_0830_witness: bool = False,
+                             owner_manifest_path: str | None = None,
+-                            owner_manifest_sha256: str | None = None) -> dict:
++                            owner_manifest_sha256: str | None = None,
++                            preopen_0830_protocol: str | None = None) -> dict:
+     """Use original scheduler completion as a conservative local upper bound.
+ 
+     The mutable sidecar alone is never a time witness. The independent original
+@@ -351,7 +353,8 @@
+                                           ledger_root=scheduler_ledger_root, as_of=as_of,
+                                           transition_0830_witness=transition_0830_witness,
+                                           owner_manifest_path=owner_manifest_path,
+-                                          owner_manifest_sha256=owner_manifest_sha256)
++                                          owner_manifest_sha256=owner_manifest_sha256,
++                                          preopen_0830_protocol=preopen_0830_protocol)
+     return {**record, 'completion_witness': witness}
+ 
+ 
+@@ -461,7 +464,8 @@
+                                   ledger_root: Path, as_of: datetime,
+                                   transition_0830_witness: bool = False,
+                                   owner_manifest_path: str | None = None,
+-                                  owner_manifest_sha256: str | None = None) -> dict:
++                                  owner_manifest_sha256: str | None = None,
++                                  preopen_0830_protocol: str | None = None) -> dict:
+     from infrastructure.owned_io import SafeRoot
+     date, slot, mode = record['trade_date'], record['slot'], record['mode']
+     if mode != 'LIVE':
+@@ -479,12 +483,15 @@
+             raise PublicationError('HOURLY_TRANSITION_WITNESS_OWNER_INVALID')
+     workload_id = 'zsxq_0830' if transition_0830_witness else 'hourly_research'
+     manifest = json.loads(_owner_release_manifest_bytes(owner_root, owner_manifest_path, owner_manifest_sha256))
+-    split_morning = (
+-        slot == '0830' and date >= '20261208'
+-        and manifest.get('release_id') == 'v4-v5-128-morning-data-20261208-43438c39'
++    if (preopen_0830_protocol is not None
++        and (preopen_0830_protocol != _SPLIT_MORNING_PROTOCOL or owner_manifest_sha256 is None)):
++        raise PublicationError('HOURLY_SPLIT_MORNING_PROTOCOL_INVALID')
++    historical_split = (
++        manifest.get('release_id') == 'v4-v5-128-morning-data-20261208-43438c39'
+         and manifest.get('source_commit') == '43438c396615632c7083521af6eaf9717cdd36f0'
+-        and owner_manifest_sha256 is not None
+     )
++    split_morning = (slot == '0830' and date >= '20261208' and owner_manifest_sha256 is not None
++                     and (preopen_0830_protocol == _SPLIT_MORNING_PROTOCOL or historical_split))
+     physical_slot = '0833' if split_morning else slot
+     if split_morning:
+         workload_id = 'zsxq_0830'
+@@ -618,9 +625,11 @@
+ 
+ def _release_manifest(app: Path, release_id: str, manifest_sha: str,
+                       required: tuple[str, ...], manifest_path: str | None = None,
+-                      *, historical: bool = False) -> dict:
++                      *, historical: bool = False, inventory_encoding: str | None = None) -> dict:
+     """Read only exact pinned release files, using the existing no-follow I/O."""
+     from infrastructure.owned_io import SafeRoot
++    if inventory_encoding is not None and (not historical or inventory_encoding != 'JSON_ASCII_V1'):
++        raise PublicationError('RESEARCH_RELEASE_INVENTORY_ENCODING_INVALID')
+     if not isinstance(manifest_sha, str) or not re.fullmatch('[0-9a-f]{64}', manifest_sha):
+         raise PublicationError('RESEARCH_RELEASE_MANIFEST_PIN_INVALID')
+     manifest = json.loads(_owner_release_manifest_bytes(app, manifest_path, manifest_sha))
+@@ -645,7 +654,7 @@
+         and 'entry_count' not in inventory and isinstance(entries, list)):
+         count = 1064
+     if (not isinstance(entries, list) or count != len(entries)
+-        or digest(json.dumps(entries, ensure_ascii=False, sort_keys=True,
++        or digest(json.dumps(entries, ensure_ascii=inventory_encoding == 'JSON_ASCII_V1', sort_keys=True,
+                              separators=(',', ':')).encode()) != inventory.get('aggregate_sha256')
+         or any(not isinstance(item, dict) or not isinstance(item.get('path'), str) for item in entries)):
+         raise PublicationError('RESEARCH_RELEASE_INVENTORY_INVALID')
+@@ -662,7 +671,7 @@
+     return manifest
+ 
+ 
+-def trusted_research_owner(stage_app: Path, data_root: Path) -> tuple[Path, Path, tuple[str, ...]]:
++def _trusted_research_owner(stage_app: Path, data_root: Path) -> tuple[Path, Path, tuple[str, ...], dict]:
+     """Resolve Main only through the existing launcher's Stage release pins.
+ 
+     There is no input-derived owner path, artifact-provided code allowlist,
+@@ -680,16 +689,14 @@
+         or config_path != str(stage / 'stage_center_tick_config.json')):
+         raise PublicationError('RESEARCH_STAGE_FIXED_PATH_MISMATCH')
+     stage_pin = os.environ.get('V4_RELEASE_MANIFEST_SHA256', '')
+-    _release_manifest(stage, os.environ.get('V4_RELEASE_ID', ''), stage_pin, _STAGE_RESEARCH_FILES, manifest_path)
+-    config_raw = SafeRoot(stage).read_bytes('stage_center_tick_config.json')
+-    config = json.loads(config_raw)
+-    # Re-read the verified inventory binding for the exact bytes parsed here.
+     stage_manifest = _release_manifest(
+         stage, os.environ.get('V4_RELEASE_ID', ''), stage_pin, _STAGE_RESEARCH_FILES, manifest_path,
+     )
++    config_raw = SafeRoot(stage).read_bytes('stage_center_tick_config.json')
+     config_entries = {item['path']: item for item in stage_manifest['application_inventory']['entries']}
+     if digest(config_raw) != config_entries['stage_center_tick_config.json']['sha256']:
+         raise PublicationError('RESEARCH_STAGE_CONFIG_DRIFT')
++    config = json.loads(config_raw)
+     if config.get('schema_version') != 'stage_center.tick_config.v1':
+         raise PublicationError('RESEARCH_STAGE_CONFIG_SCHEMA_INVALID')
+     configured_data = config.get('v4_research_data_root')
+@@ -698,8 +705,10 @@
+     with SafeRoot(configured_data).directory():
+         pass
+     binding = config.get('research_owner_binding')
+-    if (not isinstance(binding, dict) or set(binding) not in ({'app_root', 'release_id', 'manifest_sha256'},
+-                                 {'app_root', 'release_id', 'manifest_sha256', 'manifest_path'})
++    binding_fields = {'app_root', 'release_id', 'manifest_sha256'}
++    if (not isinstance(binding, dict) or not binding_fields <= binding.keys()
++        or binding.keys() - binding_fields - {'manifest_path', 'preopen_0830_protocol'}
++        or ('preopen_0830_protocol' in binding and binding['preopen_0830_protocol'] != _SPLIT_MORNING_PROTOCOL)
+         or not isinstance(binding.get('release_id'), str) or not binding['release_id']):
+         raise PublicationError('RESEARCH_OWNER_BINDING_MISSING')
+     owner = _absolute_release_app(binding['app_root'])
+@@ -716,7 +725,12 @@
+         f'v4_research_stage_config_sha256={digest(config_raw)}',
+         f"v4_research_owner_release_id={binding['release_id']}",
+         f"v4_research_owner_manifest_sha256={binding['manifest_sha256']}",
+-    )
++    ), config
++
++
++def trusted_research_owner(stage_app: Path, data_root: Path) -> tuple[Path, Path, tuple[str, ...]]:
++    owner, ledger, evidence, _ = _trusted_research_owner(stage_app, data_root)
++    return owner, ledger, evidence
+ 
+ 
+ def read_stage_hourly_attestation(*, stage_app: Path, data_root: Path, date: str,
+@@ -727,11 +741,10 @@
+     path discovery, data writes, signature waiver or different cutoff is used.
+     """
+     from infrastructure.owned_io import SafeRoot
+-    current, ledger, evidence = trusted_research_owner(stage_app, data_root)
++    current, ledger, evidence, config = _trusted_research_owner(stage_app, data_root)
+     if (not re.fullmatch('[0-9]{8}', str(date)) or not re.fullmatch('[0-9]{4}', str(slot))
+         or mode != 'LIVE'):
+         raise PublicationError('HOURLY_PROVENANCE_REQUEST_INVALID')
+-    config = json.loads(SafeRoot(stage_app).read_bytes('stage_center_tick_config.json'))
+     historical = config.get('research_historical_owner_bindings', [])
+     if not isinstance(historical, list) or len(historical) > 26:
+         raise PublicationError('HOURLY_PROVENANCE_ALLOWLIST_INVALID')
+@@ -756,16 +769,21 @@
+     # historical list or weaken any publication/completion time checks.
+     transition = config.get('research_transition_owner_binding')
+     if transition is not None:
+-        if (not isinstance(transition, dict)
+-            or set(transition) != {'app_root', 'release_id', 'manifest_sha256', 'trade_date'}
++        transition_fields = {'app_root', 'release_id', 'manifest_sha256', 'trade_date'}
++        if (not isinstance(transition, dict) or not transition_fields <= transition.keys()
++            or transition.keys() - transition_fields - {'manifest_path', 'inventory_encoding', 'preopen_0830_protocol'}
++            or ('inventory_encoding' in transition and transition['inventory_encoding'] != 'JSON_ASCII_V1')
++            or ('preopen_0830_protocol' in transition and transition['preopen_0830_protocol'] != _SPLIT_MORNING_PROTOCOL)
+             or not isinstance(transition.get('release_id'), str) or not transition['release_id']
+             or not re.fullmatch('[0-9]{8}', str(transition.get('trade_date', '')))):
+             raise PublicationError('HOURLY_PROVENANCE_TRANSITION_INVALID')
+         previous = _absolute_release_app(transition['app_root'])
+         if previous in seen:
+             raise PublicationError('HOURLY_PROVENANCE_TRANSITION_INVALID')
+-        _release_manifest(previous, transition['release_id'], transition['manifest_sha256'], _MAIN_RESEARCH_FILES)
+         if date == transition['trade_date']:
++            _release_manifest(previous, transition['release_id'], transition['manifest_sha256'], _MAIN_RESEARCH_FILES,
++                              manifest_path=transition.get('manifest_path'), historical=True,
++                              inventory_encoding=transition.get('inventory_encoding'))
+             owners.append((previous, (*evidence,
+                 f"v4_research_transition_owner_release_id={transition['release_id']}",
+                 f"v4_research_transition_owner_manifest_sha256={transition['manifest_sha256']}",
+@@ -790,6 +808,7 @@
+             kwargs = {
+                 'owner_manifest_path': binding.get('manifest_path'),
+                 'owner_manifest_sha256': binding['manifest_sha256'],
++                'preopen_0830_protocol': binding.get('preopen_0830_protocol'),
+             }
+             if (transition is not None and selected == Path(transition['app_root'])
+                 and transition['release_id'] == 'f10-daily-20261101-c94609b4e5fff848-main'

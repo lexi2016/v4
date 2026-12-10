@@ -1,0 +1,12 @@
+{
+  "files": {
+    "infrastructure/manager_input_attestation.py": {
+      "bytes": 50649,
+      "prior_bytes": 49045,
+      "prior_sha256": "237f7cb2178094b2cd6c66b1ffe3874e00fbdd46592a267b85f1fb4d333c04f8",
+      "sha256": "90cf17fb69e15b5676acd87b8375f60596032e1ba0015d0f649369786a394955"
+    }
+  },
+  "patch_sha256": "6476c91c90fedd3136ee601cc23a2ebaff16e84eacf4f11790643f1a4a529be6",
+  "schema": "v4.exact_overlay.v1"
+}
