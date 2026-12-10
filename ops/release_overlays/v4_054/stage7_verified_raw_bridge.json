@@ -1,0 +1,16 @@
+{
+  "base_startup_manifest_sha256": "2fba89d76a3225ce4e2e9917c7eccfada30aaca51b7dfb8dc49bb56e16fc7d4b",
+  "files": [
+    {
+      "path": "ops/stage7_shared_store_bridge.py",
+      "pre_sha256": "5902040324d8129fab444afff305e3ffe1582f647e69861d7b1757846cf7ce06",
+      "post_sha256": "7b636f0d080f2914793c599ecf2be25d2783197bf27d094979b03becb315c883"
+    },
+    {
+      "path": "stage_center/_runner_parts/slot_execution.py",
+      "pre_sha256": "66b726642a6129cd8ceede76dd6ce3c184423ba1d1ace9e55bfa55a9913fd6dd",
+      "post_sha256": "e8cf78b93b2013ce8a0a01e477b5f7d37f66257e3af1dcf5ee084602f60fc11a"
+    }
+  ],
+  "patch_sha256": "9c47d19ad63dcdd099dc1e5043f7a46409d1f5f9236e8724ec28e49be0ca57d0"
+}

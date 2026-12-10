@@ -1,5 +1,5 @@
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 
 import pytest
@@ -120,3 +120,42 @@ def test_native_preclaim_waits_for_formal_archive_not_prior_export(tmp_path, mon
     assert publication["run_id"] == result["attempt_id"]
     assert publication["payload"]["article_count"] == 1
     assert publication["input_sha256"] == sha256(value_raw).hexdigest()
+
+
+@pytest.mark.parametrize(("published_at", "expected"), [
+    ("10:01:50", "READY"),
+    ("10:02:00", "WAITING_INPUT"),
+])
+def test_native_preclaim_observes_late_original_handoff_inside_the_unchanged_deadline(
+    tmp_path, monkeypatch, published_at, expected,
+):
+    from types import SimpleNamespace
+    from v4_core.config import V4Config
+    from v4_core.runner.plan import plan_for_date
+    from v4_core.runner import plan_native_owner
+
+    monkeypatch.setenv("V4_R21_FORMAL_HOURLY_ARCHIVE_SCOPE", json.dumps({
+        "owner_manifest_sha256": PIN, "slots": [SLOT], "effective_at": at("09:00:00").isoformat()}))
+    config = V4Config(tmp_path, tmp_path / "data", tmp_path / "data/state.db",
+                      tmp_path / "data/bars", tmp_path / "logs", api_port=18874,
+                      enable_native_workflows=True)
+    path = config.data_dir / "registered_hourly_archives" / DAY / f"{SLOT}.json"
+    path.parent.mkdir(parents=True)
+    capsule = build_handoff(*fixture(finished="10:01:49"), day=DAY, slot=SLOT,
+                            owner_manifest_sha=PIN, now=at("10:01:50"))
+    clock = [at("10:01:49.713718")]
+
+    def sleep_seconds(seconds):
+        clock[0] += timedelta(seconds=seconds)
+        if clock[0] >= at(published_at) and not path.exists():
+            path.write_bytes(raw(capsule))
+
+    monkeypatch.setattr(plan_native_owner, "sleep", sleep_seconds, raising=False)
+    owners = plan_native_owner.NativePlanOwners(config, calendar=SimpleNamespace(), clock=lambda: clock[0],
+                                                require_scope=lambda *_args, **_kwargs: None)
+    event = next(event for event in plan_for_date(DAY) if event.key == f"fixed:{SLOT}:hourly_research")
+    decision = owners.resolve_source({"task": event.task, "execution_date": DAY,
+                                      "scheduled_for": event.scheduled_for.isoformat()}, clock[0], "NATURAL")
+    assert decision.status == expected
+    if expected == "READY":
+        assert at(published_at) <= clock[0] < at("10:02:00")

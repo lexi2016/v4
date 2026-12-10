@@ -1,0 +1,11 @@
+{
+  "base_addon_manifest_sha256": "8c76d2e4da6a420fdacde8e798f3925ad67685a97eec776a777ce53fc7761100",
+  "files": [
+    {
+      "path": "v4_core/runner/plan_native_owner.py",
+      "pre_sha256": "7359bcba904f00cd5d60567652f515f34e357a228cf2ebc25b8e9d57922da8da",
+      "post_sha256": "467fbec44808e6f79a45dce4f92e783a25083ed0e9d3071e46965b3112eec914"
+    }
+  ],
+  "patch_sha256": "25fca6610f9c57c2b140b45744185354b3821f430317c8f4731861dab1be6ab8"
+}

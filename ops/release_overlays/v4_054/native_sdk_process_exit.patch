@@ -1,0 +1,70 @@
+--- a/v4_core/runner/native_capture.py
++++ b/v4_core/runner/native_capture.py
+@@ -655,11 +655,13 @@
+ 
+ 
+ class _SnapshotBudgetExhausted(TimeoutError):
+-    def __init__(self, worker_still_running: bool, *, worker_pid: int | None = None, worker_reaped: bool | None = None):
++    def __init__(self, worker_still_running: bool, *, worker_pid: int | None = None,
++                 worker_reaped: bool | None = None, worker_exit_code: int | None = None):
+         super().__init__("FUTU_STAGE_TOTAL_BUDGET_EXHAUSTED")
+         self.worker_still_running = worker_still_running
+         self.worker_pid = worker_pid
+         self.worker_reaped = worker_reaped
++        self.worker_exit_code = worker_exit_code
+ 
+ 
+ class _SnapshotWorkerFailed(ValueError):
+@@ -703,7 +705,7 @@
+                 except OSError:
+                     pass
+     if timed_out:
+-        raise _SnapshotBudgetExhausted(False, worker_pid=proc.pid, worker_reaped=True)
++        raise _SnapshotBudgetExhausted(False, worker_pid=proc.pid, worker_reaped=True, worker_exit_code=status)
+     return proc.pid, status
+ 
+ 
+@@ -896,7 +898,7 @@
+                     or body.get("pid") != pid or body.get("sdk_close_returned") is not True
+                     or "result" not in body or not safe_record(body)):
+                 raise _SnapshotWorkerFailed("FUTU_STAGE_WORKER_RESULT_UNBOUND", pid=pid, status=status)
+-            return body["result"], {"mode": "SEALED_SUBPROCESS", "pid": pid, "reaped": True,
++            return body["result"], {"mode": "SEALED_SUBPROCESS", "pid": pid, "reaped": True, "process_exit_code": status,
+                                     "request_sha256": request_sha, "sdk_close_returned": True}
+         finally:
+             if not preserve:
+@@ -1088,10 +1090,13 @@
+                     raise
+                 markets, counts, batches = {}, {}, []
+                 if isinstance(exc, _SnapshotWorkerFailed):
+-                    process = {"mode": "SEALED_SUBPROCESS", "pid": exc.pid, "returncode": exc.status, "reaped": True}
++                    process = {"mode": "SEALED_SUBPROCESS", "pid": exc.pid, "returncode": exc.status,
++                               "process_exit_code": exc.status, "reaped": True}
+                 else:
+                     process = {"mode": "SEALED_SUBPROCESS", "pid": exc.worker_pid, "reaped": exc.worker_reaped,
+                                "still_running": exc.worker_still_running}
++                    if exc.worker_exit_code is not None:
++                        process["process_exit_code"] = exc.worker_exit_code
+                 process["reason"] = str(exc)
+             base["collector_invoked"] = True
+             if (not isinstance(markets, dict) or not isinstance(counts, dict) or not isinstance(batches, list)
+@@ -1175,6 +1180,9 @@
+                 "source_sha256": source_sha, "market_counts": counts, "snapshot_requests": len(batches),
+                 "a_source_only_excluded_count": excluded_source_only}
+     except _SnapshotBudgetExhausted as exc:
++        if exc.worker_exit_code is not None:
++            base["sdk_process"] = {"mode": "SEALED_SUBPROCESS", "pid": exc.worker_pid, "reaped": True,
++                                   "process_exit_code": exc.worker_exit_code}
+         return {**base, "status": "CANNOT_CONFIRM", "reason": str(exc),
+                 "collector_invoked": base["collector_invoked"] or exc.worker_pid is not None,
+                 "sdk_worker_still_running": exc.worker_still_running,
+@@ -1182,7 +1190,8 @@
+                 "sdk_worker_pid": exc.worker_pid, "sdk_worker_reaped": exc.worker_reaped}
+     except _SnapshotWorkerFailed as exc:
+         return {**base, "status": "CANNOT_CONFIRM", "reason": str(exc), "collector_invoked": True,
+-                "sdk_process": {"mode": "SEALED_SUBPROCESS", "pid": exc.pid, "returncode": exc.status, "reaped": True}}
++                "sdk_process": {"mode": "SEALED_SUBPROCESS", "pid": exc.pid, "returncode": exc.status,
++                                "process_exit_code": exc.status, "reaped": True}}
+     except (OSError, TypeError, ValueError, KeyError, AttributeError, WriterBusy) as exc:
+         return {**base, "status": "CANNOT_CONFIRM", "reason": bounded_error_reason(exc)}
+ 

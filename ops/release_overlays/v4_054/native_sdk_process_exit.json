@@ -1,0 +1,11 @@
+{
+  "base_addon_manifest_sha256": "8c76d2e4da6a420fdacde8e798f3925ad67685a97eec776a777ce53fc7761100",
+  "files": [
+    {
+      "path": "v4_core/runner/native_capture.py",
+      "pre_sha256": "b9cab75f8a98be5a5e168ff01d68a9a664acc47728c54f3cc988012f8d1b5353",
+      "post_sha256": "24e340c3f5e2a87d81937d9e0089649c6fd8aeb251ced5d088c499148910697a"
+    }
+  ],
+  "patch_sha256": "704c969a18fa70395d30c5990eff9c4a36ffddfc8aa50e40cd7bdc3ec3e423d3"
+}

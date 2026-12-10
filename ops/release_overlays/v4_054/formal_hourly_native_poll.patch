@@ -1,0 +1,43 @@
+--- a/v4_core/runner/plan_native_owner.py
++++ b/v4_core/runner/plan_native_owner.py
+@@ -5,6 +5,7 @@
+ from hashlib import sha256
+ from itertools import islice
+ from math import isfinite
++from time import sleep
+ from typing import Callable
+ 
+ from v4_core.config import V4Config
+@@ -71,6 +72,22 @@
+ 
+ def _product_run(attempt: str, role: str) -> str:
+     return f"{attempt}-{role.replace('/', '-')}"
++
++
++def _read_formal_hourly_during_claim(data_dir, day, start, owner_pin, now, clock):
++    claim_before = start + CLAIM_WINDOW
++    final_poll_seconds = 15
++    for retries in range(final_poll_seconds + 1):
++        try:
++            return read_handoff(data_dir, day, start.strftime("%H%M"), owner_pin, now)
++        except FileNotFoundError:
++            remaining = (claim_before - now).total_seconds()
++            if retries == final_poll_seconds or not 0 < remaining <= final_poll_seconds:
++                raise
++            sleep(min(1, remaining))
++            now = beijing_time(clock())
++            if now >= claim_before:
++                raise
+ 
+ 
+ def _carry_stage7_from_verified_shared_store(owner, day: str, stage_publication_id: str, calendar: SessionCalendar, now: datetime) -> dict:
+@@ -411,7 +428,8 @@
+                     owner_pin = enabled_owner_pin(day, start.strftime("%H%M"))
+                     if owner_pin:
+                         try:
+-                            read_handoff(self.config.data_dir, day, start.strftime("%H%M"), owner_pin, now)
++                            _read_formal_hourly_during_claim(
++                                self.config.data_dir, day, start, owner_pin, now, self.clock)
+                         except FileNotFoundError:
+                             return SourceDecision("WAITING_INPUT", "FORMAL_HOURLY_ARCHIVE_PENDING")
+                         return SourceDecision("READY", "FORMAL_HOURLY_ARCHIVE_OWNER_WITNESS_BOUND")

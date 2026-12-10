@@ -1,0 +1,148 @@
+--- a/ops/stage7_shared_store_bridge.py
++++ b/ops/stage7_shared_store_bridge.py
+@@ -9,6 +9,7 @@
+ 
+ import csv
+ import hashlib
++import io
+ import json
+ import os
+ import re
+@@ -122,6 +123,7 @@
+     cutoff_at: str = "15:00:00",
+     source_status: str = "READY",
+     shared_package_root: Path | str | None = None,
++    upstream_requested_rows: int | None = None,
+ ) -> dict[str, Any]:
+     """Hop 2: Atomically publish verified A_SHARE STAGE_1445_1500 rows to shared_data."""
+     day = _validate_date8(trade_date, "trade_date")
+@@ -130,6 +132,18 @@
+     if source_status not in {"READY", "PARTIAL", "PARTIAL_WITH_ROWS"}:
+         raise ValueError(f"STAGE7_SOURCE_STATUS_REJECTED:{source_status}")
+     validated_rows = _validate_stage7_raw_rows(day, rows)
++    provenance = {
++        "role": STAGE7_ROLE,
++        "upstream_source": "stage_center",
++        "upstream_status": source_status,
++        "upstream_manifest_sha256": upstream_manifest_sha256 or "UNBOUND",
++        "row_count": str(len(validated_rows)),
++    }
++    if upstream_requested_rows is not None:
++        if (type(upstream_requested_rows) is not int or upstream_requested_rows < len(validated_rows)
++                or not _SHA_RE.fullmatch(upstream_manifest_sha256)):
++            raise ValueError("STAGE7_RAW_COVERAGE_UNBOUND")
++        provenance["upstream_requested_rows"] = str(upstream_requested_rows)
+ 
+     import importlib
+     import sys
+@@ -152,19 +166,11 @@
+             if k not in fieldnames:
+                 fieldnames.append(k)
+ 
++    identity = validated_rows if upstream_requested_rows is None else {"rows": validated_rows, "provenance": provenance}
+     canonical_digest = hashlib.sha256(
+-        json.dumps(validated_rows, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
++        json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+     ).hexdigest()
+     source_id = f"stage_center_stage7_{day}_{canonical_digest[:12]}"
+-
+-    # Idempotent reuse if identical run already verified in shared store.
+-    store = store_mod.SafeRootStore(store_root)
+-    try:
+-        existing = store.verify_latest(day, STAGE7_ROLE)
+-        if existing["receipt"].get("source_id") == source_id and existing["receipt"].get("status") == "READY":
+-            return {"status": "READY", "idempotent": True, "run_id": existing["verification"]["run_id"], "row_count": len(validated_rows)}
+-    except Exception:
+-        pass
+ 
+     fd, tmp_csv = tempfile.mkstemp(prefix="stage7_shared_", suffix=".csv", dir=store_root)
+     os.close(fd)
+@@ -185,13 +191,7 @@
+             source_path=csv_path,
+             required_columns=("trade_date", "bar_time", "code", "window_end", "temporal_cutoff_safe"),
+             cannot_confirm=(),
+-            provenance={
+-                "role": STAGE7_ROLE,
+-                "upstream_source": "stage_center",
+-                "upstream_status": str(source_status),
+-                "upstream_manifest_sha256": str(upstream_manifest_sha256 or "UNBOUND"),
+-                "row_count": str(len(validated_rows)),
+-            },
++            provenance=provenance,
+         )
+         allowlist = allowlist_mod.AllowlistRegistry({(day, STAGE7_ROLE): (spec,)})
+         res = store_mod.SafeRootStore(store_root, allowlist=allowlist).replay_file(
+@@ -206,7 +206,7 @@
+         return {
+             "status": res.get("status", "READY"),
+             "role": STAGE7_ROLE,
+-            "idempotent": False,
++            "idempotent": res.get("already_exists") is True,
+             "run_id": run_id,
+             "row_count": len(validated_rows),
+             "artifact_path": str(run_dir / "artifact.csv"),
+@@ -219,6 +219,43 @@
+             csv_path.unlink(missing_ok=True)
+         except OSError:
+             pass
++
++
++def publish_stage7_from_raw_run(
++    shared_store_root: Path | str,
++    raw_root: Path | str,
++    trade_date: str,
++    raw_run: Mapping[str, Any],
++    *,
++    shared_package_root: Path | str | None = None,
++) -> dict[str, Any]:
++    """Use the exact dated artifact committed by the StageCenter raw owner."""
++    from infrastructure.owned_io import SafeRoot
++    from stage_center.raw_store import RawStore
++
++    store = RawStore(raw_root)
++    pinned = store.verify_run(trade_date, "STAGE_1445_1500", "A_SHARE", raw_run["run_id"])
++    identity = ("artifact_sha256", "manifest_sha256", "receipt_sha256")
++    if any(raw_run.get(key) != pinned[key] for key in identity):
++        raise ValueError("STAGE7_RAW_RUN_IDENTITY_MISMATCH")
++    if pinned["status"] not in {"READY", "PARTIAL_WITH_ROWS"}:
++        raise ValueError(f"STAGE7_SOURCE_STATUS_REJECTED:{pinned['status']}")
++    source = {"raw_status": pinned["status"], "raw_requested_rows": pinned["requested_rows"],
++              "raw_artifact_sha256": pinned["artifact_sha256"], "raw_manifest_sha256": pinned["manifest_sha256"]}
++    if pinned["status"] != "READY" or pinned["row_count"] != pinned["requested_rows"]:
++        # This canonical shared slot cannot be occupied by an incomplete run.
++        return {"status": "CANNOT_CONFIRM", "reason": "STAGE7_UPSTREAM_COVERAGE_PARTIAL",
++                "row_count": pinned["row_count"], **source}
++    artifact = SafeRoot(store.root).read_bytes(pinned["artifact_relative"], max_bytes=2 * 1024 * 1024)
++    if _sha256_bytes(artifact) != pinned["artifact_sha256"]:
++        raise ValueError("STAGE7_RAW_ARTIFACT_CHANGED")
++    rows = list(csv.DictReader(io.StringIO(artifact.decode("utf-8-sig"), newline="")))
++    result = publish_stage7_shared_store(
++        shared_store_root, trade_date, rows, cutoff_at=pinned["cutoff_at"],
++        upstream_manifest_sha256=pinned["manifest_sha256"], source_status=pinned["status"],
++        shared_package_root=shared_package_root, upstream_requested_rows=pinned["requested_rows"],
++    )
++    return {**result, **source}
+ 
+ 
+ def _resolve_under(root: Path, relative: str, label: str) -> Path:
+--- a/stage_center/_runner_parts/slot_execution.py
++++ b/stage_center/_runner_parts/slot_execution.py
+@@ -982,14 +982,12 @@
+             and getattr(self.config, "v4_morning_news_root", None) is not None
+         ):
+             try:
+-                from ops.stage7_shared_store_bridge import publish_stage7_shared_store
+-                stage7_rows = projected_rows.get("A_SHARE") or sources["A_SHARE"].rows
+-                shared_export = publish_stage7_shared_store(
++                from ops.stage7_shared_store_bridge import publish_stage7_from_raw_run
++                shared_export = publish_stage7_from_raw_run(
+                     self.config.v4_morning_news_root,
++                    self.config.raw_root,
+                     trade_date,
+-                    stage7_rows,
+-                    upstream_manifest_sha256=str(raw_markets["A_SHARE"].get("manifest_sha256") or ""),
+-                    source_status=sources["A_SHARE"].status,
++                    raw_markets["A_SHARE"],
+                     shared_package_root=self.config.shared_data_root,
+                 )
+                 if isinstance(published.get("A_SHARE"), dict):
