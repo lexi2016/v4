@@ -1,0 +1,9 @@
+{
+  "patch_bytes": 10058,
+  "patch_sha256": "b43efddf514660eab6e52b04b183c635bcd923441405737115259407e68ff84a",
+  "path": "v4_core/runner/preopen_board_gate.py",
+  "post_bytes": 39038,
+  "post_sha256": "8e2362f2129e3cfa6838fca79dd409ff91d75fd6a84528d17c270913274ab9a3",
+  "pre_bytes": 30296,
+  "pre_sha256": "2c6e7f798a8309e97b740101302f0c5d1f975c63a1d13bed7cb1457539ed63f4"
+}

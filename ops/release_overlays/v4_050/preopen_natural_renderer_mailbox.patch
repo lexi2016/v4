@@ -1,0 +1,162 @@
+--- a/v4_core/runner/preopen_board_gate.py
++++ b/v4_core/runner/preopen_board_gate.py
+@@ -13,7 +13,8 @@
+ import re
+ from selectors import DefaultSelector, EVENT_READ, EVENT_WRITE
+ import subprocess
+-from time import monotonic
++import stat
++from time import monotonic, sleep
+ from typing import Callable
+ from urllib.parse import parse_qsl, urlencode, urlsplit
+ from uuid import uuid4
+@@ -141,6 +142,121 @@
+     if event["state"] == "RUNNING" and not datetime.fromisoformat(attempt["started_at"]) <= _now() < lease_end:
+         raise ValueError("PREOPEN_GATE_NATURAL_ATTEMPT_NOT_ACTIVE")
+     return min(lease_end, datetime.fromisoformat(event["spec"]["claim_before"])), attempt
++
++
++_RENDERER_SCHEMA = "v4.preopen_natural_renderer_receipt.v1"
++_RENDERER_ORIGIN = "NATURAL_DELEGATED_OBSERVER"
++_RENDERER_FOLDER = "preopen_natural_renderer"
++
++
++def _worker_bytes(path: Path, *, mailbox: bool = False) -> bytes:
++    if path.resolve() != path:
++        raise ValueError("PREOPEN_NATURAL_RENDERER_PATH_UNBOUND")
++    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
++    with os.fdopen(fd, "rb") as stream:
++        meta = os.fstat(stream.fileno())
++        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
++                or meta.st_mode & (0o077 if mailbox else 0o022) or not 0 < meta.st_size <= _LIMIT):
++            raise ValueError("PREOPEN_NATURAL_RENDERER_FILE_UNBOUND")
++        if mailbox and meta.st_nlink != 1:
++            raise BlockingIOError("PREOPEN_NATURAL_RENDERER_LINK_NOT_FINAL")
++        raw = stream.read(_LIMIT + 1)
++    if len(raw) != meta.st_size:
++        raise ValueError("PREOPEN_NATURAL_RENDERER_SIZE_UNBOUND")
++    return raw
++
++
++def natural_renderer_policy(path: Path, policy_sha: str, *, logs: Path, ledger: Path, release_seal: str) -> dict:
++    raw = _worker_bytes(path)
++    if _SEAL.fullmatch(policy_sha) is None or sha256(raw).hexdigest() != policy_sha:
++        raise ValueError("PREOPEN_NATURAL_RENDERER_POLICY_SHA_MISMATCH")
++    policy = json.loads(raw)
++    if (not isinstance(policy, dict) or policy.get("schema") != "v4.preopen_natural_renderer_policy.v1"
++            or policy.get("origin") != _RENDERER_ORIGIN or policy.get("logs") != str(logs)
++            or policy.get("ledger") != str(ledger) or policy.get("owner_release_sha256") != release_seal
++            or not all(isinstance(policy.get(key), str) and _SEAL.fullmatch(policy[key])
++                       for key in ("helper_sha256", "renderer_sha256"))
++            or policy.get("RESEARCH_ONLY") is not True or any(policy.get(k) is not v for k, v in SAFE.items())):
++        raise ValueError("PREOPEN_NATURAL_RENDERER_POLICY_UNBOUND")
++    return {**policy, "policy_sha256": policy_sha}
++
++
++def validate_natural_renderer_visual_proof(record: dict, day: str) -> None:
++    result = record.get("result")
++    _gate_result(result, day)
++    if result["status"] == "BLOCKED":
++        return
++    history, broker = record.get("history"), record.get("broker")
++    if (not isinstance(history, dict) or not isinstance(broker, dict)
++            or result.get("source_date") != history.get("source_date")
++            or trade_date(history["source_date"]) >= day
++            or result.get("composite_publication_id") != history.get("composite_publication_id")
++            or not all(isinstance(history.get(key), str) and _SEAL.fullmatch(history[key])
++                       for key in ("composite_publication_id", "sha256"))
++            or not all(type(broker.get(key)) is int and broker[key] >= 0 for key in (
++                "forwarded", "refused", "responses", "received", "redirects", "provenance_rejections", "response_bytes"))
++            or not 0 < broker["responses"] <= broker["forwarded"] <= broker["received"] <= _BROKER_REQUESTS
++            or broker["refused"] > broker["received"]
++            or broker["redirects"] or broker["provenance_rejections"]
++            or not 0 < broker["response_bytes"] <= _BROKER_TOTAL):
++        raise ValueError("PREOPEN_NATURAL_RENDERER_BROKER_PROOF_UNBOUND")
++    checks = result["checks"]
++    chart, group, stage = checks["d35c"], checks["perfect_group"], checks["stage7"]
++    painted = chart.get("painted")
++    stage_rows = stage.get("rows", 0)
++    stage_samples = stage.get("sampled_rows", 0)
++    if (not isinstance(chart.get("generation"), str) or not _SEAL.fullmatch(chart["generation"])
++            or chart.get("overlay_status") != "READY" or not isinstance(painted, dict)
++            or not all(type(item) is int and item > 0 for item in (
++                chart.get("bars"), chart.get("marks"), painted.get("white"), painted.get("yellow"), group.get("count")))
++            or group.get("original_links") != 3 or type(stage_rows) is not int or type(stage_samples) is not int
++            or not 0 <= stage_samples <= stage_rows
++            or (stage["status"] == "PASS" and not 0 < stage_samples <= stage_rows)
++            or (stage["status"] == "GAP_ONLY" and (not isinstance(stage.get("reason"), str) or not stage["reason"]))
++            or (stage_rows and (not 0 < stage_samples or not isinstance(stage.get("source_sha256"), str)
++                                or not _SEAL.fullmatch(stage["source_sha256"])))):
++        raise ValueError("PREOPEN_NATURAL_RENDERER_VISUAL_PROOF_UNBOUND")
++
++
++def read_natural_renderer_result(logs: Path, ref: dict, identity: dict, policy: dict) -> dict | None:
++    """Read only the immutable worker packet for the already claimed native attempt."""
++    day = trade_date(identity["observation_date"])
++    attempt_id = identity["attempt_id"]
++    if (identity.get("window") != _DEFAULT_WINDOW or _ATTEMPT_ID.fullmatch(attempt_id) is None
++            or ref.get("event_key") != _PREOPEN_EVENT or ref.get("origin") != "NATURAL_ADMITTED_OWNER"):
++        raise ValueError("PREOPEN_NATURAL_RENDERER_ATTEMPT_UNBOUND")
++    path = logs / _RENDERER_FOLDER / day / f"{attempt_id}.json"
++    if not path.is_relative_to(logs) or path.parent.resolve() != path.parent:
++        raise ValueError("PREOPEN_NATURAL_RENDERER_PATH_UNBOUND")
++    try:
++        for folder in (path.parent.parent, path.parent):
++            info = folder.lstat()
++            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
++                raise ValueError("PREOPEN_NATURAL_RENDERER_MAILBOX_UNBOUND")
++        raw = _worker_bytes(path, mailbox=True)
++    except (FileNotFoundError, BlockingIOError):
++        return None
++    record = json.loads(raw)
++    if (not isinstance(record, dict) or json_bytes(record) != raw
++            or record.get("schema") != _RENDERER_SCHEMA or record.get("origin") != _RENDERER_ORIGIN
++            or record.get("plan_ref") != ref or any(record.get(key) != val for key, val in identity.items())
++            or any(record.get(key) != policy[key] for key in ("policy_sha256", "helper_sha256", "renderer_sha256"))
++            or record.get("RESEARCH_ONLY") is not True or any(record.get(k) is not v for k, v in SAFE.items())):
++        raise ValueError("PREOPEN_NATURAL_RENDERER_RECEIPT_UNBOUND")
++    deadline, attempt = _bound_plan(logs, ref, identity, running=True)
++    started = datetime.fromisoformat(record["started_at"])
++    finished = datetime.fromisoformat(record["finished_at"])
++    if (started.utcoffset() is None or finished.utcoffset() is None
++            or not datetime.fromisoformat(attempt["started_at"]) <= started <= finished <= _now()
++            or not finished < deadline):
++        raise ValueError("PREOPEN_NATURAL_RENDERER_CLOCK_UNBOUND")
++    validate_natural_renderer_visual_proof(record, day)
++    if _now() >= deadline:
++        raise ValueError("PREOPEN_NATURAL_RENDERER_RECEIPT_AFTER_CLAIM")
++    return {**record["result"], "renderer_evidence": {"receipt_ref": str(path.relative_to(logs)),
++            "receipt_sha256": sha256(raw).hexdigest(), "policy_sha256": record["policy_sha256"],
++            "started_at": record["started_at"], "finished_at": record["finished_at"],
++            "history": record.get("history"), "broker": record.get("broker")}}
+ 
+ 
+ def _matches_release(record: dict, release_seal: str | None, commit: str | None) -> bool:
+@@ -573,6 +689,27 @@
+             timeout = (deadline - now).total_seconds()
+             if now < scheduled or timeout <= 0:
+                 raise _GateBlocked("PREOPEN_GATE_WINDOW_ELAPSED")
++            managed_pin = os.environ.get("V4_NATURAL_PREOPEN_WORKER_POLICY_SHA256")
++            managed_path = os.environ.get("V4_NATURAL_PREOPEN_WORKER_POLICY")
++            if managed_pin or managed_path:
++                if not managed_pin or not managed_path:
++                    raise _GateBlocked("PREOPEN_NATURAL_RENDERER_PIN_MISSING")
++                policy = natural_renderer_policy(Path(managed_path), managed_pin, logs=logs,
++                                                ledger=plan.root, release_seal=release_seal)
++                if (not isinstance(policy.get("owner_addon_manifest_sha256"), str)
++                        or policy["owner_addon_manifest_sha256"] != os.environ.get("V4_DYNAMIC_D1_ADDON_MANIFEST_SHA256")):
++                    raise _GateBlocked("PREOPEN_NATURAL_RENDERER_OWNER_ADDON_UNBOUND")
++                while _now() < deadline:
++                    result = read_natural_renderer_result(logs, ref, identity, policy)
++                    if result is not None:
++                        if _now() >= deadline:
++                            raise _GateBlocked("PREOPEN_NATURAL_RENDERER_RECEIPT_AFTER_CLAIM")
++                        return result
++                    remaining = (deadline - _now()).total_seconds()
++                    if remaining <= 0:
++                        break
++                    sleep(min(0.25, remaining))
++                raise _GateBlocked("PREOPEN_NATURAL_RENDERER_RECEIPT_MISSING")
+             if (not isinstance(installed_config, dict)
+                     or not all(isinstance(installed_config.get(key), str) and installed_config[key].strip()
+                                for key in ("node", "playwright"))

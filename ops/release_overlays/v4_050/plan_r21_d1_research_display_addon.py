@@ -99,11 +99,16 @@ def main():
     _read(entry, env["V4_DYNAMIC_D1_ADDON_ENTRY_SHA256"], 256 * 1024)
     addon = entry.parents[1]
     pins = json.loads(_read(addon / "addon_manifest.json", env["V4_DYNAMIC_D1_ADDON_MANIFEST_SHA256"], 64 * 1024))
-    if (pins.get("schema") != "v4.r21_dynamic_d1_research_display_addon.v1"
-            or pins.get("base_release_sha256") != env["V4_RELEASE_MANIFEST_SHA256"]
+    scope = _MODULES
+    schema = pins.get("schema")
+    if schema == "v4.r21_dynamic_d1_research_with_natural_preopen.v1":
+        scope = scope | {"v4_core.runner.preopen_board_gate"}
+    elif schema != "v4.r21_dynamic_d1_research_display_addon.v1":
+        raise ValueError("R21_DYNAMIC_D1_ADDON_SCHEMA_UNBOUND")
+    if (pins.get("base_release_sha256") != env["V4_RELEASE_MANIFEST_SHA256"]
             or pins.get("v49_manifest_sha256") != env["V4_R21_D1_ADDON_MANIFEST_SHA256"]
             or pins.get("v49_entry_sha256") != env["V4_R21_D1_ADDON_ENTRY_SHA256"]
-            or set(pins.get("modules", {})) != _MODULES):
+            or set(pins.get("modules", {})) != scope):
         raise ValueError("R21_DYNAMIC_D1_ADDON_SCOPE_UNBOUND")
     replacements = {}
     for name, hashes in pins["modules"].items():
@@ -116,7 +121,22 @@ def main():
     original = old._extend
 
     def extend(finder, approved):
-        return original(original(finder, replacements), approved)
+        apply = original(finder, replacements)
+        if schema == "v4.r21_dynamic_d1_research_with_natural_preopen.v1":
+            module = "v4_core.runner.preopen_board_gate"
+            relative, _, prior_sha = replacements[module]
+
+            def with_verified_original(base, loader, root, inherited):
+                if module not in inherited:
+                    release = json.loads(_read(root / "release_manifest.json", env["V4_RELEASE_MANIFEST_SHA256"],
+                                               8 * 1024 * 1024))
+                    if release["files"].get(relative) != prior_sha:
+                        raise ValueError("R21_PREOPEN_BROKER_STOCK_PREIMAGE_UNBOUND")
+                    inherited = {**inherited, module: (relative, _read(root / relative, prior_sha, 512 * 1024))}
+                return apply(base, loader, root, inherited)
+
+            return original(with_verified_original, approved)
+        return original(apply, approved)
 
     old._extend = extend
     if sys.argv[1:] == ["--recover-display-revision"]:
