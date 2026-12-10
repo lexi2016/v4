@@ -1,0 +1,12 @@
+{
+  "files": {
+    "v4_core/runner/preopen_board_gate.py": {
+      "bytes": 30296,
+      "prior_bytes": 30267,
+      "prior_sha256": "1766f995ddbdc537a11270031bbc2d3752e5369b3e9159c0d76de817a610022c",
+      "sha256": "2c6e7f798a8309e97b740101302f0c5d1f975c63a1d13bed7cb1457539ed63f4"
+    }
+  },
+  "patch_sha256": "65439bf0a820ef1217f46c0b65da3801fb0f5e91447b7db9f34cad08ca0df690",
+  "schema": "v4.exact_overlay.v1"
+}

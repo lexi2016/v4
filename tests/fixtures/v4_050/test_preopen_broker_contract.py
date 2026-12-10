@@ -53,6 +53,7 @@ def test_short_eof_is_not_delivered_as_success(local_port):
     ("/api/v4/runtime-graph/frontend-build", {}),
     ("/research-panel/workbench-host/bootstrap.mjs", {"v": "workbench-archive-binding-v1"}),
     ("/research-panel/workbench-host/workbench.local.mjs", {}),
+    ("/research-panel/workbench-host/dot/shell/workbench.local.mjs", {"v": "workbench-archive-binding-v1"}),
 ])
 def test_workbench_has_only_required_additional_resources(path, query):
     target = _GateReadBroker("2026-12-10")._target(path, query)
@@ -65,6 +66,8 @@ def test_workbench_has_only_required_additional_resources(path, query):
     ("/research-panel/workbench-host/bootstrap.mjs", {"v": "latest"}),
     ("/research-panel/assets/bootstrap.mjs", {"v": "workbench-archive-binding-v1"}),
     ("/research-panel/workbench-host/a/b.mjs", {"v": "workbench-archive-binding-v1"}),
+    ("/research-panel/workbench-host/dot/../shell/workbench.local.mjs", {"v": "workbench-archive-binding-v1"}),
+    ("/research-panel/workbench-host/dot/shell/workbench.local.mjs", {"v": "unknown"}),
 ])
 def test_additional_resource_does_not_allow_queries_or_other_api(path, query):
     with pytest.raises(ValueError):

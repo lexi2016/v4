@@ -1,0 +1,14 @@
+diff --git a/v4_core/runner/preopen_board_gate.py b/v4_core/runner/preopen_board_gate.py
+--- a/v4_core/runner/preopen_board_gate.py
++++ b/v4_core/runner/preopen_board_gate.py
+@@ -59,7 +59,9 @@
+ )
+ _STATIC = re.compile(r"/(?:assets|research-panel)/(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*/)*"
+                      r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.(?:js|mjs|css|html|json|svg|png|jpg|ico|woff2)")
+-_WORKBENCH_MODULE = re.compile(r"/research-panel/workbench-host/[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.mjs")
++_WORKBENCH_MODULE = re.compile(
++    r"/research-panel/workbench-host/(?:dot/shell/)?[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*\.mjs"
++)
+ _STAGE_IDS = frozenset({"STAGE_0930_0935"})
+ 
+ 
