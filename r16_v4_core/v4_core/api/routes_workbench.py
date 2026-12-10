@@ -18,6 +18,7 @@ from v4_core.api.workbench_formula_groups import FORMULA_LABELS, list_formula_da
 from v4_core.composite_manifest import PublicationUnavailable
 from v4_core.read_models import perfect_pattern, workbench_native
 from v4_core.read_models.a_close_review import a_close_intersections
+from v4_core.read_models.workflows import WorkflowReads
 from v4_core.runner.slots import SIX_SLOT_DEFS
 from v4_core.runner.state import json_bytes
 from v4_core.contracts.publication import trade_date
@@ -1199,7 +1200,14 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
                 raise workbench_revision_unavailable(day)
             read = (lambda business_day, kind, slot: native_store.read_pinned(snapshot, business_day, kind, slot)) if snapshot else None
             try:
-                entry = a_close_intersections(publication_index, day, read=read) if day else None
+                pool_view = None
+                if day and snapshot and f"{day}/pool/d1" in snapshot.references:
+                    workflows = WorkflowReads(publication_index, day, snapshot=snapshot,
+                                              kinds=frozenset({"pool"}), include_bindings=False)
+                    pool_view = workflows.pools(limit=10000, offset=0, page=1)
+                entry = a_close_intersections(publication_index, day, read=read, pool_view=pool_view) if day else None
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
             except PublicationUnavailable as exc:
                 raise workbench_revision_unavailable(day) from exc
             return {"schema_version": "v4.research.a_share_pool_top200.v1", "requested_date": day.replace("-", "") if day else None,

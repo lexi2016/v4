@@ -18,7 +18,7 @@ def _coverage(codes, truth):
             "top200_coverage_pct": hits / len(truth) * 100 if truth else None}
 
 
-def a_close_intersections(index, day, *, read=None):
+def a_close_intersections(index, day, *, read=None, pool_view=None):
     read = read if read is not None else index.native.read
     top_record = read(day, KIND, SLOT)
     if not top_record or top_record["payload"].get("schema") != "v4.native_workbench_day.v1":
@@ -31,16 +31,25 @@ def a_close_intersections(index, day, *, read=None):
     pool_groups = pool["payload"]["pools"] if pool else {}
     pool_stats, pool_memberships = [], defaultdict(list)
     partial_pools, missing_pools = [], []
-    for lane, market in {**POOL_MARKETS, STAGE7_POOL: "A"}.items():
+    pool_lanes = {**POOL_MARKETS, STAGE7_POOL: "A"}
+    shared_pool = pool_view.get("shared_d1_display") if pool_view else None
+    if shared_pool:
+        if pool_view["trade_date"] != day.replace("-", "") or pool_view["input_fingerprint"] != pool["publication_id"]:
+            raise ValueError("A_CLOSE_POOL_SNAPSHOT_CONFLICT")
+        pool_groups = {group["pool_id"]: group for group in pool_view["pools"]}
+        pool_lanes = {lane: group["market"] for lane, group in pool_groups.items()}
+    for lane, market in pool_lanes.items():
         if market != "A":
             continue
         name = _POOL_LABELS.get(lane, lane)
         group = pool_groups.get(lane)
-        if group is None:
+        if group is None or (not group["rows"] and group.get("status", "").startswith("CANNOT_CONFIRM")):
             missing_pools.append(name)
             pool_stats.append({"pool_id": name, "materialized": False})
             continue
         codes = {row["symbol"] for row in group["rows"]}
+        if "pool_size" in group and len(codes) != group["pool_size"]:
+            raise ValueError("A_CLOSE_POOL_ROWS_INCOMPLETE")
         partial = group.get("status", "READY").startswith("PARTIAL")
         if partial:
             partial_pools.append(name)
@@ -62,13 +71,17 @@ def a_close_intersections(index, day, *, read=None):
                               "research_evidence_status": record["execution_mode"], "publication_id": record["publication_id"],
                               "input_sha256": record["input_sha256"]}
     pool_codes, stage_codes = set(pool_memberships), set(stage_memberships)
+    if shared_pool and len(pool_codes) != pool_view["a_all_pool_row_count"]:
+        raise ValueError("A_CLOSE_POOL_UNION_CONFLICT")
     rows = [{"rank": row["rank"], "code": row["symbol"], "name": row["name"], "change_pct": row["change_pct"],
              "pool_hit": row["symbol"] in pool_codes, "pool_memberships": pool_memberships.get(row["symbol"], []),
              "stage_memberships": stage_memberships.get(row["symbol"], [])} for row in top]
     return {"date": day.replace("-", ""), "status": "PARTIAL" if missing_pools or partial_pools or len(stage_stats) != len(_A_STAGES) else "READY",
             "a_pool": {**_coverage(pool_codes, truth), "pool_count": len(pool_stats), "pools": pool_stats,
                        "materialized_pool_count": len(pool_stats) - len(missing_pools), "partial_pool_ids": partial_pools,
-                       "missing_pool_ids": missing_pools, "publication_id": pool["publication_id"] if pool else None},
+                       "missing_pool_ids": missing_pools, "publication_id": pool["publication_id"] if pool else None,
+                       **({"shared_display": shared_pool, "input_fingerprint": pool_view["input_fingerprint"]}
+                          if shared_pool else {})},
             "seven_stage": {**_coverage(stage_codes, truth), "stages": stage_stats},
             "stage_coverage": {"available": len(stage_stats), "total": len(_A_STAGES),
                                "missing_stages": [stage for stage in _A_STAGES if stage not in stage_stats]},
