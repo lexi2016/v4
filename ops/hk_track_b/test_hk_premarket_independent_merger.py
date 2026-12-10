@@ -1,5 +1,5 @@
 import csv
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 import json
 from pathlib import Path
 import tempfile
@@ -8,12 +8,12 @@ from unittest.mock import Mock, patch
 
 from hk054_publish_hk_only import AUDIT_LOCKS, AUDIT_TESTS, publish_verified
 from hk057_live_job import (
-    GoogleDrive, calendar_gate, freeze_evidence, freeze_inputs, stage_upstreams, upstream_names,
+    GoogleDrive, calendar_gate, freeze_evidence, freeze_inputs, freeze_lockup, stage_upstreams, upstream_names,
 )
 
 from hk_premarket_independent_merger import (
-    EvidenceError, HK_FOLDER, HK_TZ, RADAR_HEADER, REPLAY_DATE, TIER1, TIER2,
-    merge, replay_tier1, source_seal,
+    EvidenceError, HK_FOLDER, HK_TZ, IPO_SOURCE_HEADER, LOCKUP_COLUMNS, LOCKUP_SOURCE_FORMAT, MERGED_HEADER,
+    RADAR_HEADER, REPLAY_DATE, RISK_VETO_LOCKUP, TIER1, TIER2, lockup_decision, merge, replay_tier1, source_seal,
 )
 
 
@@ -135,6 +135,133 @@ class MergerTests(unittest.TestCase):
         ])
         with self.assertRaisesRegex(EvidenceError, "post-cutoff"):
             self.run_merge()
+
+
+    def write_lockup_config(self, preferred_rows, fallback_rows=(), identity_names=None):
+        config = {"format": LOCKUP_SOURCE_FORMAT}
+        for role, rows in (("hk058", preferred_rows), ("local_authoritative", fallback_rows)):
+            path = self.root / f"{role}.csv"
+            self.write_csv(path, IPO_SOURCE_HEADER, rows)
+            config[role] = {"path": path.name, "sha256": source_seal(path.read_bytes())["sha256"]}
+        if identity_names is not None:
+            config["identity_names"] = identity_names
+        config_path = self.root / "ipo_config.json"
+        config_path.write_text(json.dumps(config))
+        return config_path
+
+    @staticmethod
+    def listed(code, age, grade="OFFICIAL_VERIFIED", known=DATE):
+        ipo = (REPLAY_DATE - timedelta(days=age)).isoformat()
+        return code, ipo, known, "fixture_listing_admission", grade
+
+    def rows_by_code(self):
+        with (self.out / f"HK_PREMARKET_MERGED_{KEY}.csv").open(encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            self.assertEqual(tuple(reader.fieldnames), MERGED_HEADER + LOCKUP_COLUMNS)
+            return {row["ts_code"]: row for row in reader}
+
+    def test_tier1_catalyst_in_lockup_kept_pinned(self):
+        self.write_csv(self.catalysts,
+                       ("ts_code", "stock_name", "tier", "catalyst_type", "catalyst_summary", "frozen_ts"), [
+            ("00003.HK", "某公司-B", "Tier1", "TIER1_BD_LICENSE_OUT", "许可", FREEZE),
+            ("00009.HK", "临床结果", "Tier1", "TIER1_PHASE3_CLINICAL", "结果", FREEZE),
+        ])
+        config = self.write_lockup_config([
+            self.listed("00003", 335), self.listed("00009", 400),
+        ], [self.listed("00003", 333, "AUTHORITATIVE_LOCAL")])
+        receipt = self.run_merge(lockup_config=config)
+        row = self.rows_by_code()["00003.HK"]
+        self.assertEqual((row["priority_tier"], row["merge_rank"], row["days_since_ipo"]), (TIER1, "1", "335"))
+        self.assertEqual((row["lockup_cliff_flag"], row["lockup_veto_action"]), ("12M_WINDOW", "TAG_ONLY_TIER1_KEEP"))
+        self.assertIn("[LOCKUP_CLIFF_WARNING: 12M_WINDOW]", row["risk_boundary"])
+        self.assertEqual(receipt["futu_codes"][:2], ["00003", "00009"])
+        self.assertEqual(receipt["candidates"]["00003"]["lockup_metadata"]["source_role"], "hk058")
+        self.assertEqual(receipt["lockup_policy"]["lockup_source_provenance"]["dual_source_date_conflicts"][0]["code"],
+                         "00003")
+
+    def test_non_tier1_in_lockup_demoted_out_of_futu(self):
+        config = self.write_lockup_config([], [
+            self.listed("00001", 210, "AUTHORITATIVE_LOCAL"),
+            self.listed("00002", 211, "AUTHORITATIVE_LOCAL"),
+        ])
+        receipt = self.run_merge(lockup_config=config)
+        rows = self.rows_by_code()
+        row = rows["00001.HK"]
+        self.assertEqual((row["priority_tier"], row["lockup_cliff_flag"], row["lockup_veto_action"]),
+                         (RISK_VETO_LOCKUP, "6M_WINDOW", "VETO_DEMOTE_RISK_WATCH"))
+        self.assertEqual(row["merge_rank"], str(len(rows)))
+        self.assertEqual(rows["00002.HK"]["lockup_veto_action"], "PASS")
+        self.assertEqual(receipt["lockup_demoted_codes"], ["00001"])
+        codes = (self.out / f"HK_PREMARKET_MERGED_{KEY}_FUTU.txt").read_text().splitlines()
+        self.assertEqual(receipt["futu_codes"], codes)
+        self.assertNotIn("00001", codes)
+
+    def test_unknown_list_date_tagged_not_silently_dropped(self):
+        config = self.write_lockup_config([], [
+            self.listed("00001", 150, "AUTHORITATIVE_LOCAL", known="2026-12-11"),
+            self.listed("00002", 365, "AUTHORITATIVE_LOCAL"),
+            self.listed("00003", 365, "AUTHORITATIVE_LOCAL"),
+        ], {"00002": ["已退市另一家"], "00003": ["名称3-B"]})
+        receipt = self.run_merge(lockup_config=config)
+        rows = self.rows_by_code()
+        for code in ("00001", "00002", "00007"):
+            row = rows[f"{code}.HK"]
+            self.assertEqual((row["ipo_list_date"], row["days_since_ipo"]), ("", ""))
+            self.assertEqual((row["lockup_cliff_flag"], row["lockup_veto_action"]), ("UNKNOWN", "PASS_WITH_UNKNOWN_TAG"))
+            self.assertIn(code, receipt["futu_codes"])
+        self.assertEqual(receipt["lockup_issuer_mismatch_codes"], ["00002"])
+        self.assertEqual(receipt["lockup_demoted_codes"], ["00003"])
+        self.assertEqual(receipt["lockup_data_gap_count"], 3)
+
+    def test_ashare_isolation_zero_uploads(self):
+        config = self.write_lockup_config([])
+        receipt = self.run_merge(lockup_config=config)
+        self.assertEqual(receipt["destination_folder_id"], HK_FOLDER)
+        self.assertEqual(receipt["ashare_hub_uploads_count"], 0)
+        self.assertEqual(receipt["ashare_cross_join_count"], 0)
+        self.assertEqual(receipt["lockup_metadata_external_http"], 0)
+
+    def test_unconfined_ipo_source_is_rejected_before_file_read(self):
+        config = self.write_lockup_config([])
+        payload = json.loads(config.read_bytes())
+        for value in ("../outside.csv", "/outside.csv", "nested/source.csv"):
+            with self.subTest(path=value):
+                payload["hk058"]["path"] = value
+                config.write_text(json.dumps(payload))
+                with self.assertRaisesRegex(EvidenceError, "colocated CSV basename"):
+                    self.run_merge(lockup_config=config)
+        link = self.root / "linked_metadata.csv"
+        link.symlink_to(self.root / "hk058.csv")
+        payload["hk058"]["path"] = link.name
+        config.write_text(json.dumps(payload))
+        with self.assertRaisesRegex(EvidenceError, "regular local CSV"):
+            self.run_merge(lockup_config=config)
+        self.assertFalse(self.out.exists())
+
+    def test_closed_day_windows_are_exact(self):
+        expected = {149: "CLEAR", 150: "6M_WINDOW", 210: "6M_WINDOW", 211: "CLEAR",
+                    334: "CLEAR", 335: "12M_WINDOW", 395: "12M_WINDOW", 396: "CLEAR"}
+        for age, flag in expected.items():
+            with self.subTest(age=age):
+                raw = dict(zip(IPO_SOURCE_HEADER, self.listed("00001", age), strict=True))
+                decision = lockup_decision(REPLAY_DATE, raw, False)
+                self.assertEqual(decision["lockup_cliff_flag"], flag)
+                self.assertEqual(decision["days_since_ipo"], age)
+
+    def test_live_lockup_projection_is_bound_to_official_commit_and_reusable(self):
+        config = self.write_lockup_config([self.listed("00001", 150), self.listed("09999", 210)])
+        cutoff = datetime.combine(REPLAY_DATE, time(8, 39), HK_TZ)
+        stage = self.root / "live"
+        stage.mkdir()
+        evidence = stage / "evidence"
+        evidence.mkdir()
+        (evidence / "official.json").write_bytes(self.official.read_bytes())
+        first = freeze_lockup(stage, config, evidence, "a" * 64, "b" * 64, REPLAY_DATE, cutoff, False)
+        self.assertEqual(set(first[0][0]), {"00001"})
+        self.assertEqual(freeze_lockup(stage, Path("unused"), evidence, "a" * 64, "b" * 64,
+                                       REPLAY_DATE, cutoff, True), first)
+        with self.assertRaisesRegex(EvidenceError, "does not match"):
+            freeze_lockup(stage, config, evidence, "a" * 64, "c" * 64, REPLAY_DATE, cutoff, True)
 
 
 class ScheduledJobTests(unittest.TestCase):

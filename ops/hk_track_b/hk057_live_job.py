@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 from hk_premarket_independent_merger import (
-    HK_FOLDER, HK_TZ, LOCKS, EvidenceError, iso_date, merge, official_items,
+    HK_FOLDER, HK_TZ, LOCKS, EvidenceError, iso_date, load_lockup_sources, merge, official_items,
     output_bytes, require, sfc_blacklist, source_bytes, source_seal,
 )
 
@@ -257,6 +257,31 @@ def freeze_evidence(root, inputs, input_commit_sha256, target, prior, cutoff, re
     return folder, snapshot_hash
 
 
+def freeze_lockup(root, source_config, evidence, input_hash, evidence_hash, target, cutoff, recovery_only):
+    """Commit only target-candidate IPO rows beside the existing frozen session proofs."""
+    folder = root / "ipo_lockup"
+    header = {
+        "format": "HK059_CANDIDATE_IPO_LOCKUP_V1", "trade_date": target.isoformat(),
+        "cutoff": cutoff.isoformat(), "input_commit_sha256": input_hash, "official_commit_sha256": evidence_hash,
+    }
+    name = "candidate_ipo_dates.json"
+    if not (folder.exists() or folder.is_symlink()):
+        require(not recovery_only, "no premarket IPO metadata snapshot to recover")
+        attempt = Path(tempfile.mkdtemp(prefix=".ipo-lockup-attempt-", dir=root))
+        official, _ = official_items(source_bytes(evidence / "official.json"), target)
+        lookup, provenance = load_lockup_sources(source_config, target, set(official))
+        projection = manifest_bytes({"candidate_listing_dates": lookup, "source_provenance": provenance})
+        output_bytes(attempt / name, projection)
+        output_bytes(attempt / "commit.json", manifest_bytes({**header, "files": {name: source_seal(projection)}}))
+        attempt.rename(folder)
+    files, snapshot_hash = load_commit(folder, header)
+    require(set(files) == {name}, "incomplete IPO metadata commitment")
+    raw = source_bytes(folder / name)
+    require(source_seal(raw) == files[name], "IPO metadata snapshot SHA-256 mismatch")
+    projection = json.loads(raw)
+    return (projection["candidate_listing_dates"], projection["source_provenance"]), snapshot_hash
+
+
 @contextmanager
 def exclusive_date_lock(path):
     with path.open("a+b") as f:
@@ -283,7 +308,10 @@ def execute(config, now, target, dry_run=False):
     decision, prior = calendar_gate(calendar, target)
     report.update(status=decision, calendar_source=calendar["source_ref"],
                   calendar_file=source_seal(calendar_blob), prior_session=prior.isoformat() if prior else None)
+    lockup_config = Path(config["lockup_source_config"])
+    require(lockup_config.is_absolute(), "HK IPO metadata config path must be absolute")
     if dry_run:
+        _, report["lockup_source_health"] = load_lockup_sources(lockup_config, target, set())
         emit(report)
         return 0
 
@@ -295,7 +323,7 @@ def execute(config, now, target, dry_run=False):
     cutoff = datetime.combine(target, time(8, 39), HK_TZ)
     intake = now.date() == target and (now.hour, now.minute) == (8, 39)
     recovery_only = not intake and cutoff < now < datetime.combine(target, time(9), HK_TZ) and all(
-        (root / subdir / "commit.json").is_file() for subdir in ("inputs", "evidence")
+        (root / subdir / "commit.json").is_file() for subdir in ("inputs", "evidence", "ipo_lockup")
     )
     if not (intake or recovery_only):
         report["status"] = "NOOP_MISSED_0839_WINDOW"
@@ -317,10 +345,17 @@ def execute(config, now, target, dry_run=False):
             inputs, report["upstreams"], input_hash = freeze_inputs(root, drive, local, target, cutoff, recovery_only)
             stage = "official_proof"
             evidence, evidence_hash = freeze_evidence(root, inputs, input_hash, target, prior, cutoff, recovery_only)
-            report["frozen_snapshot_sha256"] = {"inputs": input_hash, "official_and_sfc": evidence_hash}
+            stage = "ipo_lockup"
+            lockup_snapshot, lockup_hash = freeze_lockup(
+                root, lockup_config, evidence, input_hash, evidence_hash, target, cutoff, recovery_only,
+            )
+            report["frozen_snapshot_sha256"] = {
+                "inputs": input_hash, "official_and_sfc": evidence_hash, "ipo_lockup": lockup_hash,
+            }
             stage = "merge"
             outputs = root / "outputs"
-            receipt = merge(target, inputs, evidence / "official.json", evidence / "sfc.json", outputs)
+            receipt = merge(target, inputs, evidence / "official.json", evidence / "sfc.json", outputs,
+                            lockup_snapshot=lockup_snapshot)
             require(receipt["ashare_hub_uploads_count"] == 0
                     and receipt["ashare_cross_join_count"] == 0, "A-share isolation mismatch")
             stage = "publish"
@@ -340,7 +375,9 @@ def execute(config, now, target, dry_run=False):
                 return 0
             report["delivery"] = drive.publish(paths)
             report.update(status="COMPLETE", upstream_status=receipt["upstream_status"],
-                          ranked_codes=receipt["ranked_codes"], tier1_codes=receipt["tier1_codes"])
+                          ranked_codes=receipt["ranked_codes"], tier1_codes=receipt["tier1_codes"],
+                          futu_codes=receipt["futu_codes"], lockup_demoted_codes=receipt["lockup_demoted_codes"],
+                          lockup_data_gap_count=receipt["lockup_data_gap_count"])
             emit(report, process_report)
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         report.update(status="FAILED", stage=stage, error=str(exc))

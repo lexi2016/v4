@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import unicodedata
 from zoneinfo import ZoneInfo
 
 
@@ -25,6 +26,11 @@ MERGED_HEADER = (
 )
 TIER1 = "TIER1_HARD_CATALYST_PINNED"
 TIER2 = "TIER2_HK032_PV_RADAR"
+RISK_VETO_LOCKUP = "RISK_VETO_LOCKUP"
+IPO_SOURCE_HEADER = ("code", "ipo_list_date", "known_asof_date", "source_ref", "evidence_grade")
+LOCKUP_COLUMNS = ("ipo_list_date", "days_since_ipo", "lockup_cliff_flag", "lockup_veto_action")
+LOCKUP_WINDOWS = ((150, 210, "6M_WINDOW"), (335, 395, "12M_WINDOW"))
+LOCKUP_SOURCE_FORMAT = "HK059_IPO_LIST_DATES_V1"
 HARD_EVENTS = {
     "TIER1_BD_LICENSE_OUT": "TIER1_BD_LICENSE_OUT",
     "BD_LICENSE_OUT": "TIER1_BD_LICENSE_OUT",
@@ -273,9 +279,100 @@ def replay_tier1(data, trade_date, cutoff):
     return result
 
 
+def load_lockup_sources(source_config, trade_date, candidate_codes=None):
+    """Project the pinned sources to point-in-time IPO dates, preferring verified HK058 rows."""
+    if source_config is None:
+        return {}, {"status": "CONFIG_UNSUPPLIED", "sources": {}, "dual_source_date_conflicts": []}
+
+    source_config = Path(source_config)
+    require(source_config.suffix == ".json" and not source_config.is_symlink() and source_config.is_file(),
+            "HK059 IPO source config must be a regular local JSON file")
+    config_blob = source_bytes(source_config)
+    config = json.loads(config_blob)
+    require(set(config) <= {"format", "hk058", "local_authoritative", "identity_names"}
+            and config.get("format") == LOCKUP_SOURCE_FORMAT and "hk058" in config,
+            "invalid HK059 IPO source configuration")
+    names = {}
+    for raw_code, aliases in config.get("identity_names", {}).items():
+        code = hk_code(raw_code)
+        require(isinstance(aliases, list) and bool(aliases) and code not in names,
+                f"invalid HK059 issuer guard for {code}")
+        normalized = {normalize_issuer_name(alias) for alias in aliases}
+        require(all(normalized), f"empty HK059 issuer guard for {code}")
+        names[code] = sorted(normalized)
+    lookup = {}
+    provenance = {}
+    conflicts = []
+    for role, grades in (("hk058", {"OFFICIAL_VERIFIED"}),
+                         ("local_authoritative", {"OFFICIAL_VERIFIED", "AUTHORITATIVE_LOCAL"})):
+        if role not in config:
+            continue
+        pin = config[role]
+        require(set(pin) == {"path", "sha256"}, f"invalid HK059 {role} source pin")
+        name = pin["path"]
+        require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.csv", name) is not None,
+                f"HK059 {role} source must be a colocated CSV basename")
+        path = source_config.parent / name
+        require(not path.is_symlink() and path.is_file(), f"HK059 {role} source must be a regular local CSV")
+        blob = source_bytes(path)
+        seal = source_seal(blob)
+        require(seal["sha256"] == pin["sha256"], f"HK059 {role} source SHA-256 mismatch")
+        _, records = csv_rows(blob, IPO_SOURCE_HEADER)
+        seen = set()
+        admissible = 0
+        for record in records:
+            code = hk_code(record["code"])
+            require(code not in seen, f"duplicate HK059 {role} metadata code {code}")
+            seen.add(code)
+            require(record["source_ref"] and record["evidence_grade"] in grades,
+                    f"unqualified HK059 {role} metadata provenance for {code}")
+            ipo_date = iso_date(record["ipo_list_date"])
+            known = iso_date(record["known_asof_date"])
+            if max(ipo_date, known) > trade_date:
+                continue
+            admissible += 1
+            if candidate_codes is not None and code not in candidate_codes:
+                continue
+            if code in lookup:
+                if lookup[code]["ipo_list_date"] != record["ipo_list_date"]:
+                    conflicts.append({"code": code, "hk058_date": lookup[code]["ipo_list_date"],
+                                      "fallback_date": record["ipo_list_date"]})
+                continue
+            lookup[code] = {key: record[key] for key in IPO_SOURCE_HEADER if key != "code"}
+            lookup[code]["source_role"] = role
+            if code in names:
+                lookup[code]["normalized_issuer_names"] = names[code]
+        provenance[role] = {"name": path.name, **seal, "rows": len(records), "asof_rows": admissible}
+    return lookup, {"status": "SEALED_SOURCES_OK", "config": source_seal(config_blob),
+                    "sources": provenance, "identity_guarded_codes": len(names),
+                    "dual_source_date_conflicts": sorted(conflicts, key=lambda row: row["code"])}
+
+
+def normalize_issuer_name(value):
+    require(isinstance(value, str), "invalid issuer alias")
+    key = "".join(unicodedata.normalize("NFKC", value).casefold().split())
+    return re.sub(r"(?:(?:-sw|-w|-b|-s|\(新\)))+$", "", key)
+
+
+def lockup_decision(trade_date, listed, tier1):
+    if listed is None:
+        return {"ipo_list_date": "", "days_since_ipo": "", "lockup_cliff_flag": "UNKNOWN",
+                "lockup_veto_action": "PASS_WITH_UNKNOWN_TAG"}
+    ipo_date = iso_date(listed["ipo_list_date"])
+    known = iso_date(listed["known_asof_date"])
+    require(max(ipo_date, known) <= trade_date, "IPO metadata exceeds trade-date cutoff")
+    age = (trade_date - ipo_date).days
+    flag = next((window for lo, hi, window in LOCKUP_WINDOWS if lo <= age <= hi), "CLEAR")
+    action = "PASS"
+    if flag != "CLEAR":
+        action = "TAG_ONLY_TIER1_KEEP" if tier1 else "VETO_DEMOTE_RISK_WATCH"
+    return {"ipo_list_date": ipo_date.isoformat(), "days_since_ipo": age,
+            "lockup_cliff_flag": flag, "lockup_veto_action": action}
+
+
 def render_csv(rows):
     buf = io.StringIO(newline="")
-    writer = csv.DictWriter(buf, MERGED_HEADER, lineterminator="\n")
+    writer = csv.DictWriter(buf, MERGED_HEADER + LOCKUP_COLUMNS, lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)
     return buf.getvalue().encode("utf-8")
@@ -295,8 +392,12 @@ def output_bytes(path, data):
             pending.unlink(missing_ok=True)
 
 
-def merge(trade_date, input_dir, official_proof, sfc_proof, out_dir, replay_baseline=None):
+def merge(trade_date, input_dir, official_proof, sfc_proof, out_dir, replay_baseline=None,
+          lockup_config=None, hk059_replay=False, lockup_snapshot=None):
     """Generate deterministic CSV, FUTU and receipt bytes from one sealed session."""
+    require(lockup_config is None or lockup_snapshot is None, "choose one IPO metadata input")
+    require(not hk059_replay or (replay_baseline is not None and lockup_config is not None),
+            "HK059 replay requires a signed baseline and pinned IPO metadata config")
     if isinstance(trade_date, str):
         trade_date = iso_date(trade_date)
     cutoff = datetime.combine(trade_date, time(8, 39), HK_TZ)
@@ -323,10 +424,11 @@ def merge(trade_date, input_dir, official_proof, sfc_proof, out_dir, replay_base
     sweep = read_sweep(inputs["sweep"], cutoff) if "sweep" in inputs else {}
     if replay_baseline is not None:
         require(trade_date == REPLAY_DATE, "replay mode is restricted to 2026-12-10")
-    fixture_used = replay_baseline is not None and "catalyst" in missing
-    if fixture_used:
         paths["replay_baseline"] = Path(replay_baseline)
         inputs["replay_baseline"] = source_bytes(paths["replay_baseline"])
+        require(source_seal(inputs["replay_baseline"])["sha256"] == REPLAY_HASH, "unsigned replay baseline")
+    fixture_used = replay_baseline is not None and "catalyst" in missing
+    if fixture_used:
         catalysts = replay_tier1(inputs["replay_baseline"], trade_date, cutoff)
 
     codes = sorted(set(radar) | set(catalysts))
@@ -360,7 +462,24 @@ def merge(trade_date, input_dir, official_proof, sfc_proof, out_dir, replay_base
     else:
         tier1_codes = sorted(passed & catalysts.keys(), key=lambda code: (catalysts[code]["frozen_ts"], code))
     radar_order = sorted((passed & radar.keys()) - catalysts.keys(), key=lambda code: (radar[code]["order"], code))
-    codes_ranked = [*tier1_codes, *radar_order]
+    ipo_data, ipo_provenance = (
+        load_lockup_sources(lockup_config, trade_date, set(codes)) if lockup_snapshot is None else lockup_snapshot
+    )
+    decisions = {}
+    identity_mismatches = []
+    for code in sorted(passed):
+        listed = ipo_data.get(code)
+        if listed and listed.get("normalized_issuer_names"):
+            observed_issuers = {normalize_issuer_name(source[code]["stock_name"])
+                                for source in (radar, catalysts) if code in source}
+            if not observed_issuers.issubset(listed["normalized_issuer_names"]):
+                identity_mismatches.append(code)
+                listed = None
+        decisions[code] = lockup_decision(trade_date, listed, code in catalysts)
+    demoted = [code for code in radar_order if decisions[code]["lockup_veto_action"] == "VETO_DEMOTE_RISK_WATCH"]
+    demoted_set = set(demoted)
+    futu_codes = [*tier1_codes, *(code for code in radar_order if code not in demoted_set)]
+    codes_ranked = [*futu_codes, *demoted]
     results = []
     for rank, code in enumerate(codes_ranked, 1):
         tier1 = code in catalysts
@@ -379,20 +498,35 @@ def merge(trade_date, input_dir, official_proof, sfc_proof, out_dir, replay_base
             item["risk_boundary"] = "RESEARCH_ONLY; WATCH_ONLY"
         if per_code[code]["sweep_reason"]:
             item["risk_boundary"] += f" | {per_code[code]['sweep_reason']}"
+        decision = decisions[code]
+        action = decision["lockup_veto_action"]
+        if action in {"TAG_ONLY_TIER1_KEEP", "VETO_DEMOTE_RISK_WATCH"}:
+            item["risk_boundary"] += f" | [LOCKUP_CLIFF_WARNING: {decision['lockup_cliff_flag']}]"
+        elif action == "PASS_WITH_UNKNOWN_TAG":
+            item["risk_boundary"] += " | [LOCKUP_LIST_DATE_UNKNOWN]"
+        priority = TIER1 if tier1 else (RISK_VETO_LOCKUP if code in demoted_set else TIER2)
+        listed = ipo_data.get(code) if code not in identity_mismatches else None
+        metadata_status = ("ISSUER_IDENTITY_MISMATCH" if code in identity_mismatches else
+                           "DATED_SOURCE" if listed else "NO_DATED_SOURCE")
+        per_code[code].update(lockup=decision, lockup_metadata=listed or {}, lockup_metadata_status=metadata_status,
+                             included_in_futu=(code not in demoted_set), priority_tier=priority)
         results.append({
-            **item, "merge_rank": rank, "priority_tier": TIER1 if tier1 else TIER2,
+            **item, **decision, "merge_rank": rank, "priority_tier": priority,
             "ts_code": f"{code}.HK", "connect_buy_status": "VERIFIED_BUY_AND_TRADABLE",
             "sweep_status": per_code[code]["sweep_status"],
         })
 
-    stem = f"HK_PREMARKET_MERGED_{key}"
+    stem = f"HK059_TRACK_B_LOCKUP_REPLAY_{key}" if hk059_replay else f"HK_PREMARKET_MERGED_{key}"
+    receipt_name = f"HK059_TRACK_B_RECEIPT_{key}.json" if hk059_replay else f"{stem}_SHA256_RECEIPT.json"
     outputs = {
         f"{stem}.csv": render_csv(results),
-        f"{stem}_FUTU.txt": ("\n".join(codes_ranked) + ("\n" if codes_ranked else "")).encode("ascii"),
+        f"{stem}_FUTU.txt": ("\n".join(futu_codes) + ("\n" if futu_codes else "")).encode("ascii"),
     }
     degraded = bool(missing)
     receipt = {
-        **LOCKS, "task_id": "HK-057 v1", "trade_date": trade_date.isoformat(),
+        **LOCKS, "task_id": "HK-059 v2" if hk059_replay else "HK-057 v1",
+        "lockup_policy_version": "HK-059 v2", "trade_date": trade_date.isoformat(),
+        "STRICT_PIT": True, "lockup_metadata_external_http": 0,
         "frozen_ts": cutoff.isoformat(), "destination_folder_id": HK_FOLDER,
         "mode": "REPLAY" if replay_baseline is not None else "SCHEDULED_INPUT",
         "upstream_status": "MISSING_V5_HK_CATALYST_OR_SWEEP_DEGRADED" if degraded else "ALL_UPSTREAM_PRESENT",
@@ -401,14 +535,27 @@ def merge(trade_date, input_dir, official_proof, sfc_proof, out_dir, replay_base
         "source_proofs": {"official": official_provenance, "sfc": sfc_provenance},
         "source_files": {name: {"name": paths[name].name, **source_seal(blob)} for name, blob in inputs.items()},
         "candidates": per_code, "excluded_items": {c: per_code[c]["exclusion_reasons"] for c in codes if c not in passed},
-        "ranked_codes": codes_ranked, "tier1_codes": tier1_codes,
+        "ranked_codes": codes_ranked, "tier1_codes": tier1_codes, "futu_codes": futu_codes,
+        "lockup_demoted_codes": demoted, "lockup_issuer_mismatch_codes": identity_mismatches,
+        "lockup_data_gap_count": sum(item["lockup_cliff_flag"] == "UNKNOWN" for item in decisions.values()),
+        "lockup_policy": {
+            "calendar_day_formula": "days_since_ipo = (trade_date - ipo_list_date).days",
+            "closed_windows": {label: [lo, hi] for lo, hi, label in LOCKUP_WINDOWS},
+            "tier1_order_preserved": True,
+            "lockup_source_provenance": ipo_provenance,
+        },
         "files": {name: source_seal(blob) for name, blob in outputs.items()},
     }
+    if hk059_replay:
+        receipt["external_http"] = 0
     require(len(codes_ranked) == len(set(codes_ranked)) == len(passed), "merged population mismatch")
-    require(codes_ranked[:len(tier1_codes)] == tier1_codes, "Tier1 prefix mismatch")
+    require(codes_ranked[:len(tier1_codes)] == tier1_codes and futu_codes[:len(tier1_codes)] == tier1_codes,
+            "Tier1 prefix mismatch")
+    require(codes_ranked == futu_codes + demoted and not set(futu_codes).intersection(demoted_set),
+            "lockup demotion or FUTU order mismatch")
     require(receipt["ashare_hub_uploads_count"] == receipt["ashare_cross_join_count"] == 0,
             "A-share isolation violation")
-    outputs[f"{stem}_SHA256_RECEIPT.json"] = (
+    outputs[receipt_name] = (
         json.dumps(receipt, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     ).encode("utf-8")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -423,6 +570,8 @@ def main():
     for name in ("input-dir", "official-proof", "sfc-proof", "out-dir"):
         parser.add_argument(f"--{name}", required=True, type=Path)
     parser.add_argument("--replay-baseline", type=Path)
+    parser.add_argument("--lockup-config", type=Path)
+    parser.add_argument("--hk059-replay", action="store_true")
     args = parser.parse_args()
     try:
         receipt = merge(**vars(args))
