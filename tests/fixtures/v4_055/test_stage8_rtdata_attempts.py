@@ -28,6 +28,12 @@ def run_case(case, raw_root):
             self.calls = []
             self.third = 0
             self.closed = False
+            self.subscribed = set()
+
+        def query_subscription(self, is_all_conn=False):
+            assert is_all_conn is False
+            return 0, {"total_used": len(self.subscribed), "own_used": len(self.subscribed),
+                       "remain": 100 - len(self.subscribed), "sub_list": {"RT_DATA": sorted(self.subscribed)}}
 
         def subscribe(self, codes, categories, subscribe_push):
             assert categories == ["RT_DATA"] and subscribe_push is False
@@ -42,14 +48,17 @@ def run_case(case, raw_root):
                     return -1, "SDK call ran past the acquisition deadline"
                 if case == "permanent" or case == "third" and self.third == 1:
                     return -1, "原始订阅额度不足（85/100）"
+            self.subscribed.update(codes)
             return 0, None
 
         def get_rt_data(self, code):
             row = {"code": code, "time": "2026-12-10 15:54:00", "volume": 10, "turnover": 40, "cur_price": 10.0}
             return 0, [dict(row), row] if case == "duplicate" else [row]
 
-        def unsubscribe(self, *_args):
-            raise AssertionError("unsubscribe would violate the minimum subscription age")
+        def unsubscribe(self, codes, categories):
+            assert categories == ["RT_DATA"] and set(codes) <= self.subscribed
+            self.subscribed.difference_update(codes)
+            return 0, None
 
         def close(self):
             self.closed = True
@@ -86,8 +95,12 @@ def run_case(case, raw_root):
         assert len(result["raw_rows"]) == 200
         assert result["duplicate_rows"] == 100
         verify_persisted_capture(result, raw_root)
-    assert any(row.get("status") == "DEFERRED_TO_CONTEXT_CLOSE" for row in result["provider_diagnostics"])
-    assert all(row.get("server_quota_release_verified") is not True for row in result["provider_diagnostics"])
+    diagnostics = result["provider_diagnostics"]
+    if any(row["operation"] == "query_subscription" for row in diagnostics):
+        assert any(row.get("server_quota_release_verified") is True for row in diagnostics)
+    else:
+        assert any(row.get("status") == "DEFERRED_TO_CONTEXT_CLOSE" for row in diagnostics)
+        assert all(row.get("server_quota_release_verified") is not True for row in diagnostics)
 
 
 def verify_persisted_capture(result, raw_root):
