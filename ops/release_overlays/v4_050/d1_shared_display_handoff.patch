@@ -1,0 +1,228 @@
+diff --git a/ops/refresh_research_preselection.py b/ops/refresh_research_preselection.py
+--- a/ops/refresh_research_preselection.py
++++ b/ops/refresh_research_preselection.py
+@@ -3,6 +3,7 @@
+ 
+ import argparse
+ import json
++import os
+ from pathlib import Path
+ from typing import Sequence
+ 
+@@ -34,9 +35,19 @@
+         publication = store.recover_expected_missing(
+             artifact, expected_old_sha256=str(snapshot["artifact_sha256"]),
+         )
++    handoff = None
++    if home := os.environ.get("V4_R21_D1_RESEARCH_DISPLAY_HOME"):
++        from ops.r21_research_display_delivery import deliver_research_display
++
++        try:
++            handoff = deliver_research_display(store, trade_date, publication["sha256"], Path(home))
++        except (KeyError, OSError, TypeError, ValueError) as exc:
++            handoff = {"status": "CANNOT_CONFIRM", "reason": str(exc)}
++    handoff_failed = handoff is not None and handoff.get("status") == "CANNOT_CONFIRM"
+     return {
+         "schema_version": "v3_5.research_preselection_refresh.v1",
+-        "status": "SUCCEEDED",
++        "status": "PARTIAL" if handoff_failed else "SUCCEEDED",
++        **({"source_owner_status": "SUCCEEDED", "r21_research_display": handoff} if handoff is not None else {}),
+         "trade_date": trade_date,
+         "row_count": len(artifact["rows"]),
+         "source_role": artifact["source_role"],
+@@ -71,7 +82,7 @@
+         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+         return 2
+     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+-    return 0
++    return 2 if result["status"] == "PARTIAL" else 0
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/ops/r21_research_display_delivery.py b/ops/r21_research_display_delivery.py
+new file mode 100644
+--- /dev/null
++++ b/ops/r21_research_display_delivery.py
+@@ -0,0 +1,182 @@
++"""Hand off the existing hourly owner result as a date-scoped display projection."""
++from datetime import datetime
++from hashlib import sha256
++import json
++import os
++from pathlib import Path
++import re
++from zoneinfo import ZoneInfo
++
++from infrastructure.interprocess_lock import owned_interprocess_lock
++from infrastructure.owned_io import SafeRoot
++
++
++POOL = "a_share_research_recommendation_pool"
++OWNER = "v3_5_hourly_research_window_v1"
++ROLE = "VERIFIED_HOURLY_RESEARCH"
++SAFE = {"production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
++ZONE = ZoneInfo("Asia/Shanghai")
++SHA = re.compile(r"[0-9a-f]{64}\Z")
++SOURCE = re.compile(r"research/hourly/live/\d{8}/\d{4}\.json\Z")
++CODE = re.compile(r"A\.(\d{6})\Z")
++
++
++def _official_symbol(code: str) -> str:
++    # These are the market prefixes admitted by the hourly A-share materializer.
++    exchanges = (
++        ("SH", ("51", "52", "56", "58", "60", "68")),
++        ("SZ", ("00", "15", "16", "18", "30")),
++        ("BJ", ("43", "83", "87", "88", "92")),
++    )
++    for exchange, prefixes in exchanges:
++        if code.startswith(prefixes):
++            return f"{code}.{exchange}"
++    raise ValueError("R21_RESEARCH_DISPLAY_OWNER_EXCHANGE_UNBOUND")
++
++
++def _json_bytes(value):
++    return (json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode()
++
++
++def _source_paths(payload):
++    paths = str(payload.get("source_path") or "").split("|")
++    if not 0 < len(paths) <= 256 or len(set(paths)) != len(paths) or not all(map(SOURCE.fullmatch, paths)):
++        raise ValueError("R21_RESEARCH_DISPLAY_SOURCE_PATHS_INVALID")
++    return sorted(paths)
++
++
++def _scope(payload, day):
++    return (payload.get("trade_date") == day and payload.get("pool_id") == POOL and payload.get("market") == "A"
++            and payload.get("producer_id") == OWNER and payload.get("source_role") == ROLE
++            and all(payload.get(flag) is False for flag in SAFE))
++
++
++def _ancestors(store, day, source_paths, current):
++    relative = f"preselection_revisions/{day}/{POOL}"
++    try:
++        with store._io.directory(relative) as directory:
++            names = sorted(name for name in os.listdir(directory)
++                           if name.endswith(".json") and SHA.fullmatch(name[:-5]))
++    except FileNotFoundError:
++        return []
++    if len(names) > 32:
++        raise ValueError("R21_RESEARCH_DISPLAY_HISTORY_BOUND_EXCEEDED")
++    result = []
++    for name in names:
++        digest = name[:-5]
++        if digest == current:
++            continue
++        raw = store._io.read_bytes(f"{relative}/{name}", max_bytes=1024 * 1024)
++        receipt = json.loads(store._io.read_bytes(f"{relative}/{digest}.receipt.json", max_bytes=4096))
++        prior = json.loads(raw)
++        if (sha256(raw).hexdigest() != digest or not _scope(prior, day)
++                or receipt.get("artifact_sha256") != digest or receipt.get("trade_date") != day
++                or receipt.get("pool_id") != POOL or receipt.get("source_sha256") != prior.get("source_sha256")
++                or any(receipt.get(key) is not False for key in SAFE)):
++            raise ValueError("R21_RESEARCH_DISPLAY_HISTORY_UNBOUND")
++        if set(_source_paths(prior)) < set(source_paths):
++            result.append(digest)
++    return result
++
++
++def build_transfer(store, day, expected_sha):
++    """Use the original owner lock/verified trio and extract only required display fields."""
++    if not re.fullmatch(r"\d{8}", day) or not SHA.fullmatch(expected_sha):
++        raise ValueError("R21_RESEARCH_DISPLAY_REQUEST_INVALID")
++    with owned_interprocess_lock(store.root / ".import.lock", timeout_seconds=10, timeout_message="research display proof"):
++        if (store.root / store._pending_relative(trade_date=day, pool_id=POOL)).exists():
++            raise ValueError("R21_RESEARCH_DISPLAY_OWNER_COMMIT_PENDING")
++        snapshot = store._read_pool_snapshot_unlocked(day, POOL)
++        payload = snapshot["artifact"]
++        digest = snapshot["artifact_raw_sha256"]
++        if (digest != expected_sha or not _scope(payload, day)
++                or payload.get("status") != "RESEARCH_RECOMMENDATION_POOL_READY"):
++            raise ValueError("R21_RESEARCH_DISPLAY_OWNER_RESULT_UNBOUND")
++        source_paths = _source_paths(payload)
++        ancestors = _ancestors(store, day, source_paths, digest)
++        target = datetime.strptime(day, "%Y%m%d").date().isoformat()
++        ready = max((store.root / snapshot[key]).stat().st_mtime_ns for key in (
++            "artifact_relative", "manifest_relative", "receipt_relative"))
++        source_at = datetime.fromtimestamp(ready / 1e9, ZONE)
++        source_rows = payload.get("rows")
++        if source_at.date().isoformat() != target or not isinstance(source_rows, list) or not 0 < len(source_rows) <= 1500:
++            raise ValueError("R21_RESEARCH_DISPLAY_OWNER_TIME_OR_ROWS_INVALID")
++        signal_codes = {row.get("signal_date") for row in source_rows}
++        if len(signal_codes) != 1:
++            raise ValueError("R21_RESEARCH_DISPLAY_SIGNAL_AMBIGUOUS")
++        signal = datetime.strptime(next(iter(signal_codes)), "%Y%m%d").date().isoformat()
++        rows = []
++        for rank, record in enumerate(source_rows, 1):
++            match = CODE.fullmatch(str(record.get("symbol")))
++            if (not match or record.get("market") != "A" or record.get("target_date") != day
++                    or record.get("pool_rank") != rank or any(record.get(key) is not False for key in SAFE)):
++                raise ValueError("R21_RESEARCH_DISPLAY_OWNER_ROW_UNBOUND")
++            code = match[1]
++            symbol = _official_symbol(code)
++            rows.append({"market": "A", "symbol": symbol, "name": record.get("stock_name") or symbol,
++                         "rank": rank, "pool_rank": rank, "pool_score": record["pool_score"],
++                         "article_count": record["article_count"], "trade_date": target, "target_date": target,
++                         "signal_date": signal, "recommendation_status": "WATCH_ONLY", "source_merge_role": "SOURCE_ONLY",
++                         "stage_selection_eligible": False, **SAFE})
++        now = datetime.now(ZONE)
++        if now.date().isoformat() != target or source_at > now or signal >= target:
++            raise ValueError("R21_RESEARCH_DISPLAY_NONCURRENT_HANDOFF")
++    reasons = payload.get("cannot_confirm") or []
++    return {"schema": "v4.d1.research_display_transfer.v1", "target_date": target, "signal_date": signal,
++            "pool_id": POOL, "market": "A", "producer_id": OWNER, "observed_at": now.isoformat(),
++            "source_available_at": source_at.isoformat(), "source_paths": source_paths, "ancestor_artifact_sha256": ancestors,
++            "group": {"market": "A", "status": "READY", "data_origin": ROLE, "rows": rows, "cannot_confirm": reasons[:8],
++                      "upstream_reason_count": len(reasons),
++                      "source_binding": {"artifact_sha256": digest, "manifest_sha256": snapshot["manifest_raw_sha256"],
++                          "receipt_sha256": snapshot["receipt_raw_sha256"], "source_sha256": payload["source_sha256"],
++                          "role": ROLE, "target_date": target, "signal_date": signal, "stage_selection_eligible": False}}, **SAFE}
++
++
++def deliver_research_display(store, day, expected_sha, home):
++    """Publish one content-addressed projection, then atomically advance its exact date index."""
++    if not home.is_absolute() or home.resolve() != home:
++        raise ValueError("R21_RESEARCH_DISPLAY_HANDOFF_ROOT_UNBOUND")
++    io = SafeRoot(home)
++    marker = json.loads(io.read_bytes(".v4-native-capture-scope.json", max_bytes=4096))
++    if marker != {"schema": "v4.native_capture_scope.v1", "home": str(home), "workspace": str(home.parent),
++                  "purpose": "ISOLATED_NATIVE_CAPTURE", "production_allowed": False}:
++        raise ValueError("R21_RESEARCH_DISPLAY_HANDOFF_ROOT_UNBOUND")
++    capsule = build_transfer(store, day, expected_sha)
++    target = capsule["target_date"]
++    relative = f"data/native_inputs/{target}/research_display"
++    io.ensure_directory(relative)
++    with owned_interprocess_lock(home / relative / ".shared-display.lock", timeout_seconds=3, timeout_message="research display handoff"):
++        current = {"schema": "v4.d1.research_display_intake.v1", "target_date": target, "entries": [], **SAFE}
++        try:
++            current = json.loads(io.read_bytes(f"{relative}/current.json", max_bytes=64 * 1024))
++        except FileNotFoundError:
++            pass
++        entries = current.get("entries")
++        if (current.get("schema") != "v4.d1.research_display_intake.v1" or current.get("target_date") != target
++                or not isinstance(entries, list) or len(entries) >= 32 or any(current.get(key) is not False for key in SAFE)):
++            raise ValueError("R21_RESEARCH_DISPLAY_HANDOFF_INDEX_INVALID")
++        if entries:
++            previous = entries[-1]
++            old_digest = previous["sha256"]
++            if not SHA.fullmatch(old_digest):
++                raise ValueError("R21_RESEARCH_DISPLAY_HANDOFF_DIGEST_INVALID")
++            old_raw = io.read_bytes(f"{relative}/{old_digest}.json", max_bytes=1024 * 1024)
++            if sha256(old_raw).hexdigest() != old_digest:
++                raise ValueError("R21_RESEARCH_DISPLAY_HANDOFF_DIGEST_INVALID")
++            old = json.loads(old_raw)
++            old_artifact = old["group"]["source_binding"]["artifact_sha256"]
++            if old_artifact == expected_sha:
++                return {"status": "ALREADY_STAGED", "sha256": old_digest, "trade_date": target}
++            if (old_artifact not in capsule["ancestor_artifact_sha256"]
++                    or not set(old["source_paths"]) < set(capsule["source_paths"])
++                    or old["source_available_at"] >= capsule["source_available_at"]
++                    or previous["observed_at"] >= capsule["observed_at"]):
++                raise ValueError("R21_RESEARCH_DISPLAY_HANDOFF_STALE")
++        raw = _json_bytes(capsule)
++        if len(raw) > 1024 * 1024:
++            raise ValueError("R21_RESEARCH_DISPLAY_HANDOFF_TOO_LARGE")
++        digest = sha256(raw).hexdigest()
++        io.write_bytes(f"{relative}/{digest}.json", raw)
++        current["entries"].append({"observed_at": capsule["observed_at"], "sha256": digest})
++        io.write_bytes(f"{relative}/current.json", _json_bytes(current))
++    return {"status": "STAGED", "sha256": digest, "trade_date": target, "row_count": len(capsule["group"]["rows"])}

@@ -1,0 +1,18 @@
+{
+  "files": {
+    "ops/r21_research_display_delivery.py": {
+      "bytes": 10452,
+      "prior_bytes": 0,
+      "prior_sha256": null,
+      "sha256": "8780a8e38d15fb43167437bdbdd93367060a106ebb9dd2f6b3fa7e10de97a054"
+    },
+    "ops/refresh_research_preselection.py": {
+      "bytes": 3417,
+      "prior_bytes": 2717,
+      "prior_sha256": "91ad5a032579ca61da1ea87ed1fde87cbd2590068e3e3c6e404e99aca0b24643",
+      "sha256": "4885912c0dd41eaffc7cd189fc0df84fb0cf00de7ea21adb4dd1e2e2dbca17e0"
+    }
+  },
+  "patch_sha256": "1f5988e9c348ede6ddab7ab313fc38081ca7b9626f63f371a13ee13654b93fa4",
+  "schema": "v4.exact_overlay.v1"
+}

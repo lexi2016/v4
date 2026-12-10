@@ -1,0 +1,12 @@
+{
+  "files": {
+    "v4_core/read_models/workflows.py": {
+      "bytes": 46583,
+      "prior_bytes": 45235,
+      "prior_sha256": "7bbec114d386f2e4097e817b959dfe300269fe556e018b95b462c68043221340",
+      "sha256": "4d9a50192fa7ef926e0c44b81e116510e5614c6e5c7566949a0174360db4e464"
+    }
+  },
+  "patch_sha256": "822cf21087ad67d3cfc7344fe3346828caf5ebbf0e4856e4ccbdce67123552df",
+  "schema": "v4.exact_overlay.v1"
+}

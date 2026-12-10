@@ -1,0 +1,12 @@
+{
+  "files": {
+    "tests/test_v4_act032p_d1_chain.py": {
+      "bytes": 28477,
+      "prior_bytes": 27575,
+      "prior_sha256": "10a15f7afe99265a7f217bb1af065e6623a1c840bf4b2969e9d8dc5c15719021",
+      "sha256": "eb93765dfc6b0cb3ca60e27a9b9591a65ef3c96ea992ad99efd6ab875159b396"
+    }
+  },
+  "patch_sha256": "2ef57d0654087f193c03cd1974a411893349c31a42989b7634ea6595c0fbe3fd",
+  "schema": "v4.exact_overlay.v1"
+}

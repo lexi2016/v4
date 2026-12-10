@@ -1,0 +1,114 @@
+--- a/v4_core/runner/__init__.py
++++ b/v4_core/runner/__init__.py
+@@ -1,3 +1,13 @@
+-from .cli import main, generate_single_plist
++"""Keep package imports lightweight until a caller explicitly requests the CLI."""
+ 
+ __all__ = ["main", "generate_single_plist"]
++
++
++def __getattr__(name):
++    if name not in __all__:
++        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
++    from . import cli
++
++    value = getattr(cli, name)
++    globals()[name] = value
++    return value
+--- a/v4_core/contracts/workbench.py
++++ b/v4_core/contracts/workbench.py
+@@ -1,4 +1,6 @@
+ """Shared dated A-share workbench identities and formula source pins."""
++
++import math
+ 
+ from v4_core.contracts.workflows import SAFE
+ 
+@@ -7,6 +9,7 @@
+ CONTEXT_SLOT = "market-context"
+ HK_DAILY_SLOT = "hk-daily"
+ HK_DAILY_ROLE = f"{KIND}/{HK_DAILY_SLOT}"
++HK_INPUT_SCHEMA_V2 = "v4.native_workbench_hk_history_input.v2"
+ HK_HISTORY_BASIS = "YAHOO_ADJCLOSE_RATIO_ASOF"
+ HK_TENCENT_HISTORY_BASIS = "TENCENT_QFQ_ASOF"
+ HK_TENCENT_NO_ADJUSTMENT_BASIS = "TENCENT_RAW_ASOF_NO_ADJUSTMENT_EVENTS"
+@@ -18,3 +21,9 @@
+     "b23_entry": "7834657819023edfbe5c77628e478c0fca996e728689b7dcc609f3a8c3254581",
+     "pb2_confirm": "f7b5f5a543325c2e681671ca23c4039cb9cf6749931eb7c262b36e77d38a2307",
+ }
++
++
++def finite_price_number(value, *, positive=False):
++    if type(value) not in (int, float) or not math.isfinite(value) or (value <= 0 if positive else value < 0):
++        raise ValueError("WORKBENCH_NUMERIC_EVIDENCE_INVALID")
++    return value
+--- a/v4_core/runner/native_source_capture.py
++++ b/v4_core/runner/native_source_capture.py
+@@ -27,14 +27,16 @@
+ 
+ from v4_core.contracts.publication import trade_date
+ from v4_core.contracts.session_calendar import CalendarCoverageError, SessionCalendar, US_CALENDAR_URL, US_ZONE
+-from v4_core.contracts.workbench import CONTEXT_ROLE, HK_DAILY_ROLE, HK_DAILY_SLOT, KIND as WORKBENCH_KIND, SLOT
++from v4_core.contracts.workbench import (
++    CONTEXT_ROLE, HK_DAILY_ROLE, HK_DAILY_SLOT, HK_INPUT_SCHEMA_V2, HK_TENCENT_HISTORY_BASIS,
++    KIND as WORKBENCH_KIND, SLOT,
++)
+ from v4_core.contracts.workflows import SAFE, SHA256, ZONE, aware_timestamp, safe_record, timestamp
+ from v4_core.publications import NativePublications
+ from v4_core.runner.hkex_capture import DIRECTORY_HOST, DOCUMENT_HOST, capture_hkex
+ from v4_core.runner.native_capture import REAL_CAPTURE, STAGING_SCHEMA, _read_local, _staged, validate_capture_member
+ from v4_core.runner.native_capture_scope import require_capture_home
+ from v4_core.runner.native_market_context import _asia_quote, _us_benchmarks
+-from v4_core.runner.native_workbench import HK_INPUT_SCHEMA_V2, HK_TENCENT_HISTORY_BASIS
+ from v4_core.runner.plan import CLAIM_WINDOW
+ from v4_core.runner.plan_dynamic_events import US_CLOSE_BUFFER
+ from v4_core.runner.state import publish_bytes, writer_lease
+--- a/v4_core/runner/native_market_context.py
++++ b/v4_core/runner/native_market_context.py
+@@ -11,12 +11,13 @@
+ 
+ from v4_core.contracts.publication import trade_date
+ from v4_core.contracts.session_calendar import SessionCalendar, US_CALENDAR_URL, US_ZONE
+-from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, KIND, ROLE, SAFETY_FLAGS, SLOT
++from v4_core.contracts.workbench import (
++    CONTEXT_ROLE, CONTEXT_SLOT, KIND, ROLE, SAFETY_FLAGS, SLOT, finite_price_number as _number,
++)
+ from v4_core.contracts.workflows import SHA256, ZONE, aware_timestamp, safe_record, timestamp
+ from v4_core.publications import NativePublications
+ from v4_core.runner.native_capture import _object, _read_local
+ from v4_core.runner.native_capture_scope import require_capture_config
+-from v4_core.runner.native_workbench import _number
+ 
+ _ASIA_ZONES = {"^N225": "Asia/Tokyo", "^KS11": "Asia/Seoul", "^KQ11": "Asia/Seoul"}
+ _US_SYMBOLS = (".DJI", ".SPX", ".IXIC")
+--- a/v4_core/runner/native_workbench.py
++++ b/v4_core/runner/native_workbench.py
+@@ -15,7 +15,8 @@
+ from v4_core.contracts.session_calendar import SessionCalendar
+ from v4_core.contracts.workbench import (
+     APPROVED_FORMULA_SHA256, FORMULA_LABELS, HK_DAILY_ROLE, HK_DAILY_SLOT,
+-    HK_HISTORY_BASIS, HK_TENCENT_HISTORY_BASIS, HK_TENCENT_NO_ADJUSTMENT_BASIS, KIND, ROLE, SAFETY_FLAGS, SLOT,
++    HK_HISTORY_BASIS, HK_INPUT_SCHEMA_V2, HK_TENCENT_HISTORY_BASIS, HK_TENCENT_NO_ADJUSTMENT_BASIS,
++    KIND, ROLE, SAFETY_FLAGS, SLOT, finite_price_number as _number,
+ )
+ from v4_core.contracts.workflows import SHA256, ZONE, aware_timestamp, safe_record, timestamp
+ from v4_core.publications import NativePublications, read_json_file
+@@ -44,18 +45,11 @@
+ 
+ INPUT_SCHEMA = "v4.native_workbench_session_input.v1"
+ HK_INPUT_SCHEMA = "v4.native_workbench_hk_history_input.v1"
+-HK_INPUT_SCHEMA_V2 = "v4.native_workbench_hk_history_input.v2"
+ _SYMBOL = re.compile(r"\d{6}\.(SH|SZ|BJ)")
+ _HK_SYMBOL = re.compile(r"\d{5}\.HK")
+ _CJK = re.compile(r"[\u3400-\u9fff]")
+ _GROUP_STATES = frozenset({"TRUE", "FALSE", "UNKNOWN"})
+ _REQUIRED_SOURCES = frozenset({"selector_close", "security_master"})
+-
+-
+-def _number(value, *, positive=False):
+-    if type(value) not in (int, float) or not math.isfinite(value) or (value <= 0 if positive else value < 0):
+-        raise ValueError("WORKBENCH_NUMERIC_EVIDENCE_INVALID")
+-    return value
+ 
+ 
+ def _code(value):

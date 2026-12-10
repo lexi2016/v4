@@ -1,0 +1,225 @@
+diff --git a/v4_core/runner/native_capture.py b/v4_core/runner/native_capture.py
+--- a/v4_core/runner/native_capture.py
++++ b/v4_core/runner/native_capture.py
+@@ -307,6 +307,100 @@
+     else:
+         payload["shared_display"] = display
+     return payload
++
++
++RESEARCH_DISPLAY_POOL = "a_share_research_recommendation_pool"
++RESEARCH_DISPLAY_SLOT = "d1_research_display"
++_RESEARCH_INTENT = "VERIFIED_HOURLY_RESEARCH"
++_RESEARCH_DISPLAY_SCHEMA = "v4.d1.research_display_transfer.v1"
++_RESEARCH_DISPLAY_INDEX = "v4.d1.research_display_intake.v1"
++_RESEARCH_SOURCE_PATH = re.compile(r"research/hourly/live/(\d{8})/\d{4}\.json\Z")
++_RESEARCH_DISPLAY_ROW = re.compile(r"\d{6}\.(?:SH|SZ|BJ)\Z")
++
++
++def research_display_advance(candidate: dict, *, prior_base_sha: str | None, previous: dict | None) -> bool:
++    digest = candidate["group"]["source_binding"]["artifact_sha256"]
++    ancestors = candidate["ancestor_artifact_sha256"]
++    if previous is None:
++        return prior_base_sha != digest and (prior_base_sha is None or prior_base_sha in ancestors)
++    current = previous["group"]["source_binding"]["artifact_sha256"]
++    return (digest != current and current in ancestors
++            and set(previous["source_paths"]) < set(candidate["source_paths"])
++            and aware_timestamp(previous["source_available_at"]) < aware_timestamp(candidate["source_available_at"]))
++
++
++def read_registered_research_display(inputs: Path, day: str, cutoff: datetime) -> tuple[dict, str] | None:
++    """Read one vetted same-day research supplement as it existed at the cutoff."""
++    from v4_core.composite_manifest import read_json_file
++
++    day, cutoff = trade_date(day), aware_timestamp(cutoff.isoformat())
++    folder = inputs / day / "research_display"
++    index_path = folder / "current.json"
++    if not index_path.exists():
++        if index_path.is_symlink():
++            raise ValueError("D1_RESEARCH_DISPLAY_INDEX_PATH_UNBOUND")
++        return None
++    if index_path.stat().st_size > 64 * 1024:
++        raise ValueError("D1_RESEARCH_DISPLAY_INDEX_OVERSIZE")
++    index, _ = read_json_file(folder, Path("current.json"))
++    entries = index.get("entries")
++    if (index.get("schema") != _RESEARCH_DISPLAY_INDEX or index.get("target_date") != day
++            or any(index.get(key) is not False for key in SAFE)
++            or not isinstance(entries, list) or not 0 < len(entries) <= 32):
++        raise ValueError("D1_RESEARCH_DISPLAY_INDEX_UNBOUND")
++    current = previous = None
++    for entry in entries:
++        if not isinstance(entry, dict):
++            raise ValueError("D1_RESEARCH_DISPLAY_INDEX_GENERATION_INVALID")
++        digest = entry.get("sha256")
++        clock = timestamp(entry.get("observed_at"), day)
++        if (set(entry) != {"observed_at", "sha256"} or not SHA256.fullmatch(str(digest))
++                or previous is not None and previous >= clock):
++            raise ValueError("D1_RESEARCH_DISPLAY_INDEX_GENERATION_INVALID")
++        if clock <= cutoff:
++            current = digest, clock
++        previous = clock
++    if current is None:
++        return None
++    digest, observed = current
++    raw = _read_local(folder, f"{digest}.json", digest)
++    if len(raw) > 1024 * 1024:
++        raise ValueError("D1_RESEARCH_DISPLAY_MEMBER_OVERSIZE")
++    candidate = _object(raw)
++    group, ancestors, sources = (candidate.get(field) for field in ("group", "ancestor_artifact_sha256", "source_paths"))
++    signal = trade_date(candidate.get("signal_date"))
++    source_at = timestamp(candidate.get("source_available_at"), day)
++    if (candidate.get("schema") != _RESEARCH_DISPLAY_SCHEMA or candidate.get("target_date") != day
++            or candidate.get("pool_id") != RESEARCH_DISPLAY_POOL or candidate.get("market") != "A"
++            or candidate.get("producer_id") != "v3_5_hourly_research_window_v1" or not signal < day
++            or any(candidate.get(key) is not False for key in SAFE)
++            or timestamp(candidate.get("observed_at"), day) != observed or not source_at <= observed <= cutoff
++            or not isinstance(sources, list) or not 0 < len(sources) <= 256
++            or any(not isinstance(path, str) or not _RESEARCH_SOURCE_PATH.fullmatch(path)
++                   or not signal.replace("-", "") <= _RESEARCH_SOURCE_PATH.fullmatch(path)[1] <= day.replace("-", "")
++                   for path in sources) or len(set(sources)) != len(sources)
++            or not isinstance(ancestors, list) or len(ancestors) > 32
++            or any(not SHA256.fullmatch(str(value)) for value in ancestors) or not isinstance(group, dict)):
++        raise ValueError("D1_RESEARCH_DISPLAY_MEMBER_UNBOUND")
++    binding, rows = group.get("source_binding"), group.get("rows")
++    if (group.get("market") != "A" or group.get("status") not in {"READY", "PARTIAL_WITH_ROWS"}
++            or not isinstance(binding, dict) or binding.get("target_date") != day or binding.get("signal_date") != signal
++            or binding.get("role") != _RESEARCH_INTENT or binding.get("stage_selection_eligible") is not False
++            or any(not SHA256.fullmatch(str(binding.get(key))) for key in (
++                "source_sha256", "artifact_sha256", "manifest_sha256", "receipt_sha256"))
++            or binding["artifact_sha256"] in ancestors or not isinstance(rows, list) or not 0 < len(rows) <= 1500):
++        raise ValueError("D1_RESEARCH_DISPLAY_SOURCE_BINDING_INVALID")
++    symbols = set()
++    for rank, row in enumerate(rows, 1):
++        if (not isinstance(row, dict) or row.get("market") != "A"
++                or row.get("trade_date") != day or row.get("target_date") != day
++                or row.get("signal_date") != signal or row.get("source_merge_role") != "SOURCE_ONLY"
++                or row.get("stage_selection_eligible") is not False or row.get("rank") != rank
++                or not _RESEARCH_DISPLAY_ROW.fullmatch(str(row.get("symbol"))) or row["symbol"] in symbols
++                or any(row.get(key) is not False for key in SAFE)):
++            raise ValueError("D1_RESEARCH_DISPLAY_ROW_BINDING_INVALID")
++        symbols.add(row["symbol"])
++    return candidate, digest
+ 
+ 
+ def _member(raw: bytes, day: str, role: str, observed_before: datetime) -> dict:
+diff --git a/v4_core/runner/workflow_owner.py b/v4_core/runner/workflow_owner.py
+--- a/v4_core/runner/workflow_owner.py
++++ b/v4_core/runner/workflow_owner.py
+@@ -1291,6 +1291,53 @@
+             match = (pin, evidence[role]["sha256"])
+         return match
+ 
++    def publish_d1_research_display(self, day, *, cutoff, asof, calendar, run_id, mode="RECOVERY", refreshed_d1=None):
++        """Append a research-only display revision through the existing composite owner."""
++        from v4_core.runner.native_capture import (
++            RESEARCH_DISPLAY_POOL, RESEARCH_DISPLAY_SLOT, read_registered_research_display, research_display_advance,
++        )
++
++        day = trade_date(day)
++        upper = timestamp(cutoff.isoformat(), day)
++        moment = timestamp(asof.isoformat(), day)
++        if upper > moment or mode not in {"NATURAL", "RECOVERY"}:
++            raise ValueError("D1_RESEARCH_DISPLAY_PUBLICATION_CLOCK_UNBOUND")
++        require_capture_config(self.config, day, roles=frozenset({"pool/d1"}))
++        if calendar.session("A", day) is None:
++            return None
++        staged = read_registered_research_display(self.inputs, day, upper)
++        if staged is None:
++            return None
++        payload, digest = staged
++        signal = calendar.previous_session("A", day).date
++        if payload["signal_date"] != signal:
++            raise ValueError("D1_RESEARCH_DISPLAY_CALENDAR_SIGNAL_UNBOUND")
++        with self.publications.transaction() as commit:
++            original = (self._checkpoint_d1(day, upper, moment, calendar, refreshed_d1) if refreshed_d1
++                        else self.publications.read(day, "pool", "d1"))
++            if (original is None or original["payload"].get("target_date") != day
++                    or original["payload"].get("calendar_sha256") != calendar.sha256):
++                return None
++            if not refreshed_d1 and aware_timestamp(original["observed_at"]) > upper:
++                return None
++            shared = original["payload"].get("shared_display") or {}
++            imported = (shared.get("groups") or {}).get(RESEARCH_DISPLAY_POOL) or {}
++            base_sha = (imported.get("source_binding") or {}).get("artifact_sha256")
++            existing = self.publications.read(day, "pool", RESEARCH_DISPLAY_SLOT)
++            last = existing["payload"] if existing is not None else None
++            if last is not None and existing["input_sha256"] == digest and (
++                    last["base_d1_publication_id"] != original["publication_id"]):
++                last = None
++            if not research_display_advance(payload, prior_base_sha=base_sha, previous=last):
++                return existing if existing is not None and existing["input_sha256"] == digest else None
++            result = self.publications.publish(day, "pool", RESEARCH_DISPLAY_SLOT, {
++                **payload, "base_d1_publication_id": original["publication_id"],
++                "calendar_sha256": calendar.sha256, "read_cutoff_at": upper.isoformat(),
++            }, input_sha256=digest, observed_at=moment.isoformat(), mode=mode, run_id=run_id)
++        if result["input_sha256"] != digest:
++            return None
++        return {**result, "composite_publication_id": commit.publication_id}
++
+     def prepare_d1(self, day: str, *, asof: datetime, calendar: SessionCalendar | None = None,
+                    expected_source_sha256: str | None = None) -> dict:
+         """Publish only prior-session D-1 evidence ahead of an authorized target."""
+@@ -1689,8 +1736,15 @@
+                 refs["formal_delivery"] = delivered["publication_id"]
+                 gaps.extend(f"0810:{gap}" for gap in body["cannot_confirm"])
+ 
+-            base = (self.publications.read(day, "pool", "d1", publication_id=base_id) if base_id
+-                    else self._checkpoint_d1(day, scheduled, moment, calendar, refreshed_d1))
++            if base_id is not None and refreshed_d1 is not None:
++                base = self._checkpoint_d1(day, scheduled, moment, calendar, refreshed_d1)
++                if not self._d1_is_predecessor(base, base_id):
++                    raise ValueError("NATIVE_PREOPEN_0850_D1_PREDECESSOR_UNBOUND")
++                refs["formal_delivery_d1"] = base_id
++            elif base_id is not None:
++                base = self.publications.read(day, "pool", "d1", publication_id=base_id)
++            else:
++                base = self._checkpoint_d1(day, scheduled, moment, calendar, refreshed_d1)
+             if (not base or base["execution_mode"] != PREPARED_MODE
+                     or base["payload"].get("calendar_sha256") != calendar.sha256
+                     or base["payload"].get("target_date") != day):
+diff --git a/v4_core/runner/plan_native_owner.py b/v4_core/runner/plan_native_owner.py
+--- a/v4_core/runner/plan_native_owner.py
++++ b/v4_core/runner/plan_native_owner.py
+@@ -876,6 +876,9 @@
+                     markets.add("HK" if scope.market == "HK_CONNECT" else scope.market)
+             if markets:
+                 stage_options = {"futu_stage_clock": self.clock, "futu_stage_markets": frozenset(markets)}
++        owner = self.owner_factory(self.config)
++        if context.execution_mode == "NATURAL" and context.task in {"hourly_research", "main_preopen"}:
++            self._publish_d1_research_display(owner, context, asof)
+         intake = self.admit(self.config, context.scheduled_for, asof, requested_roles=roles, **stage_options)
+         receipt = intake.get("sources", {}).get(role) if intake.get("new_capture_verified") is True else None
+         if not receipt:
+@@ -898,7 +901,6 @@
+             except (KeyError, TypeError, ValueError):
+                 return TaskResult("FAILED", reason="NATIVE_PLAN_CAPTURE_OUTSIDE_WINDOW")
+             capture = CaptureEvidence(source_sha, observed)
+-        owner = self.owner_factory(self.config)
+         outcome = owner.run_date(context.execution_date, asof=asof, mode=context.execution_mode,
+                                  run_id=context.attempt_id, scheduled_for=context.scheduled_for,
+                                  roles=roles, derive_missing=False, defer_stage7_carry=context.task == "main_stage7",
+@@ -1405,13 +1407,23 @@
+         except (IndexError, KeyError, OSError, PlanConflict, ValueError):
+             return None
+ 
++    def _publish_d1_research_display(self, owner, context, cutoff, *, refreshed_d1=None):
++        try:
++            owner.publish_d1_research_display(context.execution_date, cutoff=cutoff, asof=self.clock(),
++                calendar=self.calendar, run_id=context.attempt_id, mode="NATURAL", refreshed_d1=refreshed_d1)
++        except (OSError, ValueError, TypeError, KeyError) as exc:
++            import logging
++
++            logging.getLogger(__name__).warning("D1 research display handoff rejected: %s", bounded_error_reason(exc))
++
+     def preopen_checkpoint(self, context: TaskContext) -> TaskResult:
+         slot = {"formal_preopen_publish": "0810", "preopen_pool_freeze": "0850"}.get(context.task)
+         if context.execution_mode != "NATURAL" or slot is None:
+             return TaskResult("FAILED", reason="NATIVE_PREOPEN_CHECKPOINT_PROVENANCE_INVALID")
+         owner = self.owner_factory(self.config)
+         try:
+-            refreshed, staged = self._refresh_preopen_d1(owner, context) if slot == "0810" else (None, ())
++            refreshed, staged = self._refresh_preopen_d1(owner, context)
++            self._publish_d1_research_display(owner, context, context.scheduled_for, refreshed_d1=refreshed)
+             asia = self._preopen_asia_ref(context.execution_date, context.scheduled_for, owner.publications)
+             outcome = owner.publish_preopen_checkpoint(context.execution_date, slot, asof=self.clock(),
+                 scheduled_for=context.scheduled_for, run_id=context.attempt_id, calendar=self.calendar,

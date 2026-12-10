@@ -1,0 +1,45 @@
+diff --git a/v4_core/read_models/workflows.py b/v4_core/read_models/workflows.py
+--- a/v4_core/read_models/workflows.py
++++ b/v4_core/read_models/workflows.py
+@@ -145,12 +145,31 @@
+             gaps.extend(f"{STAGE7_POOL}:{gap}" for gap in attached["cannot_confirm"])
+         shared = payload.get("shared_display")
+         shared_groups = shared["groups"] if shared and shared["target_date"] == self.day else {}
++        research_display = owned_pools.get("d1_research_display")
++        research_lane = "a_share_research_recommendation_pool"
++        if research_display:
++            transfer = research_display["payload"]
++            source = (transfer.get("group") or {}).get("source_binding") or {}
++            if (transfer.get("schema") == "v4.d1.research_display_transfer.v1"
++                    and transfer.get("target_date") == self.day and transfer.get("pool_id") == research_lane
++                    and source.get("stage_selection_eligible") is False
++                    and transfer.get("calendar_sha256") == payload.get("calendar_sha256")
++                    and transfer.get("signal_date") == (
++                        (groups.get("a_share_main_pool") or {}).get("source_binding") or {}).get("signal_date")):
++                shared_groups = {**shared_groups, research_lane: transfer["group"]}
++                if not shared:
++                    shared = {"target_date": self.day, "signal_date": transfer["signal_date"],
++                              "manifest_sha256": source["manifest_sha256"]}
++            else:
++                research_display = None
+         display_name_binding = self._workbench_names(shared["signal_date"]) if shared_groups else None
+         native_stage7_verified = bool(attached or STAGE7_POOL in groups)
+         if shared_groups:
+             # This projection is separate from the owner pools consumed by the stage runner.
+             # A verified native group retains its own rows and rank, including a true Stage7 carry.
+             groups = {**shared_groups, **groups}
++            if research_display:
++                groups[research_lane] = shared_groups[research_lane]
+         start = offset if offset > 0 else max(0, (page - 1) * limit)
+         effective_rows, memberships, pools, pool_pages = {}, [], [], {}
+         official_a_names = set()
+@@ -169,7 +188,8 @@
+             except EvidenceError as exc:
+                 rejected.setdefault(lane, str(exc))
+                 continue
+-            lineage = supplement if attached and lane == STAGE7_POOL else record
++            lineage = (research_display if research_display and lane == research_lane
++                       else supplement if attached and lane == STAGE7_POOL else record)
+             items = []
+             for selected, code in zip(data["rows"], codes, strict=True):
+                 row = {**selected, "symbol": code, "market": market, "canonical_symbol": code,

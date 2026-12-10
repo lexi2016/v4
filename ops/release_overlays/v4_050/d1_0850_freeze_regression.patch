@@ -1,0 +1,72 @@
+diff --git a/tests/test_v4_act032p_d1_chain.py b/tests/test_v4_act032p_d1_chain.py
+--- a/tests/test_v4_act032p_d1_chain.py
++++ b/tests/test_v4_act032p_d1_chain.py
+@@ -202,7 +202,7 @@
+     assert delivery["payload"]["refs"]["overnight_0630"] == qualified["publication_id"]
+ 
+ 
+-def test_next_morning_source_is_admitted_at_real_clock_and_freeze_keeps_exact_delivery(capture_home, pinned_calendar):
++def test_next_morning_source_is_admitted_at_real_clock_and_freeze_binds_new_exact_owner_generation(capture_home, pinned_calendar):
+     cfg = config(capture_home)
+     owner = WorkflowOwner(cfg)
+     ledger = PlanLedger(cfg.logs_dir / "d1-next-morning")
+@@ -256,9 +256,13 @@
+     worker.tick()
+     frozen = owner.publications.read(TARGET, "preopen", "0850")["payload"]["refs"]
+     assert frozen["formal_delivery"] == delivery["publication_id"]
+-    assert frozen["d1"] == refreshed["publication_id"]
+-    assert owner.publications.read(TARGET, "pool", "d1") == refreshed
+-    assert len(owner._manifest_data(TARGET)["d1_source_versions"]) == 2
++    latest = owner.publications.read(TARGET, "pool", "d1")
++    assert latest["publication_id"] != refreshed["publication_id"]
++    assert frozen["d1"] == latest["publication_id"]
++    assert frozen["formal_delivery_d1"] == refreshed["publication_id"]
++    assert latest["payload"]["prior_d1_publication_id"] == refreshed["publication_id"]
++    assert latest["payload"]["owner_source_observed_at"] == at(TARGET, "08:11").isoformat()
++    assert len(owner._manifest_data(TARGET)["d1_source_versions"]) == 3
+ 
+ 
+ def test_conflicting_staged_d1_generations_leave_the_previous_owner_product_intact(capture_home, pinned_calendar):
+@@ -288,20 +292,33 @@
+ def test_holiday_split_and_unbound_pool_is_not_manufactured(capture_home, pinned_calendar):
+     cfg = config(capture_home)
+     day = "2026-12-24"
+-    now = at(day, "19:00")
++    clock = [at(day, "19:00")]
+     ledger = PlanLedger(cfg.data_dir / "plan-fixture")
+-    bindings = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: now, ledger=ledger)
+-    dispatch = PlanDispatcher(ledger, clock=lambda: now, release_sha256=RELEASE,
++    bindings = NativePlanOwners(cfg, calendar=pinned_calendar, clock=lambda: clock[0], ledger=ledger)
++    dispatch = PlanDispatcher(ledger, clock=lambda: clock[0], release_sha256=RELEASE,
+                               resolve_source=bindings.resolve_source, owners=bindings.tasks)
+     key = "fixed:1900:evening"
+     run = dispatch.tick()["events"][f"{day}/{key}"]
+-    assert run["status"] == "FAILED"
+-    scopes = ledger.read(day)["events"][key]["attempts"][0]["session_scopes"]
+-    assert scopes == [
+-        {"market": "A", "source_session": day, "observation_date": "2026-12-25"},
+-        {"market": "HK_CONNECT", "source_session": day, "observation_date": "2026-12-28"},
++    waiting = ledger.read(day)["events"][key]
++    assert run["status"] == "WAITING_INPUT"
++    assert waiting["attempts"] == []
++    decision = bindings.resolve_source(waiting["spec"], clock[0], "NATURAL")
++    assert decision.status == "WAITING_INPUT"
++    assert [(item.market, item.source_session, item.observation_date) for item in decision.session_scopes] == [
++        ("A", day, "2026-12-25"),
++        ("HK_CONNECT", day, "2026-12-28"),
+     ]
+-    assert not WorkflowOwner(cfg).publications.dates_for("pool", "d1")
++    assert decision.reason.split("|") == [
++        f"d1/{target}:NATIVE_D1_EXACT_STAGED_SOURCE_UNAVAILABLE"
++        for target in ("2026-12-25", "2026-12-28")
++    ]
++    owner = WorkflowOwner(cfg)
++    assert not owner.publications.dates_for("pool", "d1")
++    clock[0] = datetime.fromisoformat(waiting["spec"]["claim_before"])
++    dispatch.tick()
++    missed = ledger.read(day)["events"][key]
++    assert missed["state"] == "MISSED" and missed["attempts"] == []
++    assert not owner.publications.dates_for("pool", "d1")
+ 
+ 
+ @pytest.mark.parametrize(("case", "recover"), [("complete", False), ("complete", True), ("snapshot", False), ("late_raw", False)])

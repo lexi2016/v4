@@ -1,0 +1,29 @@
+{
+  "candidate_commit": "72908f033257b86114c6119a6b6d4946d6eb7d2c",
+  "entry_sha256": "c3cdf957b27265ef9ce5e7cfd2b49a821b752d2c36bd9c77a2ad4d5f8c916d68",
+  "files": {
+    "v4_core/contracts/workbench.py": {
+      "original_sha256": "b6cbe2a3fe2fe6114897ecb68e3977a53cf815f75792293783fba7e2c350cbcd",
+      "sha256": "5ebff9146c4eaa14598cafd73ad5bbc79b3dc35d6186ce52233f37b15a1eb408"
+    },
+    "v4_core/runner/__init__.py": {
+      "original_sha256": "5322cf039aecae0732fec2cfc2aff0587ee842f08e38ceb709e3bfc26b7ac594",
+      "sha256": "2bdeb3a645ed2d1cebcc428f59a56f2cdb5cb366892b4b5a0b84f79bbdbaa851"
+    },
+    "v4_core/runner/native_market_context.py": {
+      "original_sha256": "0ddf37c620626e24f0ebf466dfa0967681ed4827ea943217950f92a224f60b31",
+      "sha256": "6b6b14e1223d055b46b6aac32ccc3a712889315812ef4be4a721fb911d437d14"
+    },
+    "v4_core/runner/native_source_capture.py": {
+      "original_sha256": "30459dcf3e383f7dc5c65988ea8bf7bc8dadd047e9fef7a85cccf4590a887429",
+      "sha256": "0ae681d4d87f15482a5d06471139a52fa8ae0db17fe887bc7903db1466f008e5"
+    },
+    "v4_core/runner/native_workbench.py": {
+      "original_sha256": "2a6707df59843fe305015aab88aa9d132f0fa79c24f8088bae19ab38ba795599",
+      "sha256": "a9e3dd5728bae37fe1d223e59d4caa8d346018a0085a373b475e4cb3c624e43c"
+    }
+  },
+  "manifest_sha256": "803d116a72ed75887d4f4414585a2f1aa1e4d883855b8e5bd062f67f6c4b8124",
+  "release_sha256": "5ac3828fed372ff3b6203f42614e2fbadd8f3ce1e0e34aca205f6caa069c6aab",
+  "source_patch_sha256": "dd8d269836801d4526cbe20c186765154efcf9c6bd82b1fbb7a78f0151b6ef7c"
+}
