@@ -1,0 +1,248 @@
+diff --git a/infrastructure/workbench_native_read_bridge.py b/infrastructure/workbench_native_read_bridge.py
+--- a/infrastructure/workbench_native_read_bridge.py
++++ b/infrastructure/workbench_native_read_bridge.py
+@@ -9,7 +9,7 @@
+ import sys
+ from collections.abc import Callable
+ from datetime import date
+-from functools import wraps
++from functools import lru_cache, wraps
+ from hashlib import sha256
+ from pathlib import Path
+ from types import SimpleNamespace
+@@ -40,6 +40,7 @@
+     _WORKBENCH_DAY + "/company/{symbol}",
+     _WORKBENCH_DAY + "/context",
+     _WORKBENCH_DAY + "/observations",
++    _WORKBENCH_DAY + "/top200",
+     _WORKBENCH_DAY + "/perfect-pattern",
+     _WORKBENCH_DAY + "/perfect-pattern/original/{kind}",
+ })
+@@ -93,6 +94,41 @@
+     reader = importlib.import_module(package)
+     if Path(reader.__file__).resolve() != root / package / "__init__.py":
+         raise ValueError("WORKBENCH_NATIVE_READER_RELEASE_CONFLICT")
++
++
++@lru_cache(maxsize=1)
++def _publication_index(root: Path):
++    from v4_core.publication_index import PublicationIndex
++
++    index = PublicationIndex(root, root.parent / "logs")
++    index.native.enable_read_only_cache()
++    return index
++
++
++def read_native_close_review(day: str):
++    """Exact-date saved ranks and stage facts from the mounted native owner."""
++    path = os.environ.get("V4_8873_REPAIR_NATIVE_RELEASE")
++    digest = os.environ.get("V4_8873_REPAIR_NATIVE_RELEASE_SHA256")
++    if not path or not digest or not _prospective_day(day):
++        return None
++    release_path = Path(path)
++    release = _read_release(release_path, digest)
++    _load_native_package(release_path.parent)
++    from v4_core.read_models.a_close_review import a_close_intersections
++
++    index = _publication_index(Path(release["inputs"]["publication_root"]))
++    snapshot = index.native.manifests.active()
++    if not snapshot:
++        return None
++    available = [
++        key.split("/", 1)[0].replace("-", "")
++        for key in snapshot.references
++        if key.endswith("/workbench/daily")
++    ]
++    entry = None
++    if f"{day}/workbench/daily" in snapshot.references:
++        entry = a_close_intersections(index, day, read=lambda d, k, s: index.native.read_pinned(snapshot, d, k, s))
++    return entry, snapshot.publication_id, available
+ 
+ 
+ def _verify_close_projection_reader(root: Path, source_files: dict) -> None:
+@@ -118,24 +154,23 @@
+         _verify_close_projection_reader(release_path.parent, release["source_files"])
+     _load_native_package(release_path.parent)
+     from v4_core.api.routes_sse import CompositeEventFeed, EventBus
++    from v4_core.api.routes_top200 import build_top200_router
+     from v4_core.api.routes_workbench import build_workbench_router
+     from v4_core.api.workflows import stock_symbol
+     from v4_core.composite_manifest import PublicationUnavailable
+     from v4_core.contracts.session_calendar import SessionCalendar
+     from v4_core.contracts.workbench import SAFETY_FLAGS
+-    from v4_core.publication_index import PublicationIndex
+     from v4_core.read_models.workbench_native import KIND, SLOT, bind_workbench, day_identity
+     from v4_core.read_models.workbench_owner_evidence import WorkbenchOwnerEvidence
+ 
+     root = Path(inputs["publication_root"])
+-    index = PublicationIndex(root, root.parent / "logs")
++    index = _publication_index(root)
+     calendar = None
+     if calendar_path is not None or calendar_sha256 is not None:
+         if (calendar_path is None or calendar_sha256 is None or not calendar_path.is_absolute()
+                 or calendar_path.resolve(strict=True) != calendar_path):
+             raise ValueError("WORKBENCH_NATIVE_A_CALENDAR_PIN_INVALID")
+         calendar = SessionCalendar.load(calendar_path, calendar_sha256, require_v2=True)
+-        index.native.enable_read_only_cache()
+     owner_evidence = inputs["workbench_owner_evidence"]
+     owner = WorkbenchOwnerEvidence(owner_evidence,
+                                    release_path.parent / release["private_state_root"])
+@@ -162,13 +197,17 @@
+         except (ValueError, OSError) as error:
+             raise HTTPException(409, "WORKBENCH_NATIVE_EXACT_BINDING_UNAVAILABLE") from error
+ 
+-    def prospective_binding(source_date, revision=None, *, head=None):
++    def prospective_binding(source_date, revision=None, *, head=None, allow_unpublished=False):
+         # Resolve only composite pins. Native bind_workbench also accepts
+         # owner-only legacy pins and D-1 pools, which cannot authorize this route.
+         try:
+             snapshot = head if head is not None else index.native.manifests.active()
+             if revision is not None:
+                 snapshot = index.native.manifests.resolve(revision, head=snapshot)
++            if (allow_unpublished and revision is None and snapshot is not None
++                    and source_date + daily_suffix not in snapshot.references
++                    and calendar is not None and calendar.session("A", source_date) is not None):
++                return None, None
+             if snapshot is None or source_date + daily_suffix not in snapshot.references:
+                 raise PublicationUnavailable("WORKBENCH_DAILY_REFERENCE_UNBOUND")
+             binding = bind_workbench(index.native, source_date, head=snapshot)
+@@ -234,7 +273,8 @@
+                 raise HTTPException(409, "WORKBENCH_NATIVE_EXACT_BINDING_UNAVAILABLE") from error
+         return read
+ 
+-    for route in native.routes:
++    top200 = build_top200_router(no_sqlite, index)
++    for route in [*native.routes, *top200.routes]:
+         path = route.path.removeprefix(_ROUTE_PREFIX)
+         if path in _NATIVE_DAY_ROUTES:
+             endpoint = pin(route.endpoint, path)
+@@ -319,12 +359,16 @@
+             if source_date == SOURCE_DATE:
+                 binding = exact_identity()
+             else:
+-                binding, _ = prospective_binding(source_date, revision)
+-            event = feed.exact(binding.revision, source_date)
++                binding, _ = prospective_binding(source_date, revision, allow_unpublished=True)
++            event = feed.exact(binding.revision, source_date) if binding is not None else None
+         except PublicationUnavailable as error:
+             raise HTTPException(409, "WORKBENCH_NATIVE_EVENT_UNAVAILABLE") from error
+ 
+         async def stream():
++            if event is None:
++                # Reconnect against the next publication without emitting a false completion.
++                yield "retry: 15000\n: source not yet published\n\n"
++                return
+             if once or cursor != event["id"]:
+                 yield EventBus._format_sse(event)
+             while not once and not await request.is_disconnected():
+diff --git a/apps/api/v4_api/preselection_router.py b/apps/api/v4_api/preselection_router.py
+--- a/apps/api/v4_api/preselection_router.py
++++ b/apps/api/v4_api/preselection_router.py
+@@ -53,7 +53,46 @@
+         root=Path(configured)
+         if (root/'daily_products/a_share/index.json').is_file():root=root/'daily_products/a_share'
+         legacy=Path(__file__).resolve().parents[3]/'apps/web/dist/top200-hit.json'
+-        try:return read_daily_projection(selected,service.read,root,Path(stages),legacy)
+-        except (OSError,ValueError,KeyError,TypeError)as error:raise HTTPException(409,'TOP200_EXACT_SOURCE_UNCONFIRMED:'+str(error))from error
++        from datetime import datetime
++        from infrastructure.workbench_native_read_bridge import read_native_close_review
++        from ops.build_a_share_pool_top200 import _complete_pages, _pool_projection, canonical_symbol
++
++        try:
++            projection = read_daily_projection(selected, service.read, root, Path(stages), legacy)
++            if projection["selected_source_status"] != "NOT_MATERIALIZED":
++                return projection
++            native = read_native_close_review(datetime.strptime(selected, "%Y%m%d").date().isoformat())
++            if native is None:
++                return projection
++            entry, revision, available = native
++            if available:
++                projection["latest_available_date"] = max(
++                    *available, projection.get("latest_available_date") or ""
++                )
++            if entry is None:
++                return projection
++            pages, members, union = _complete_pages(selected, service.read)
++            if set().union(*members.values()) != union:
++                raise ValueError("A_CLOSE_POOL_UNION_CONFLICT")
++            truth = {canonical_symbol(row["code"]) for row in entry["stocks"]}
++            entry["a_pool"] = _pool_projection(pages, members, union, truth)
++            for row in entry["stocks"]:
++                code = canonical_symbol(row["code"])
++                row["pool_memberships"] = [name for name, symbols in members.items() if code in symbols]
++                row["pool_hit"] = bool(row["pool_memberships"])
++            both = [row["code"] for row in entry["stocks"] if row["pool_hit"] and row["stage_memberships"]]
++            entry["pool_stage_top200_intersection"] = {"count": len(both), "symbols": sorted(both)}
++            entry["status"] = ("READY" if entry["a_pool"]["status"] == "READY" and
++                               entry["stage_coverage"]["available"] == entry["stage_coverage"]["total"] else "PARTIAL")
++            projection.update(
++                dates=sorted([*projection["dates"], entry], key=lambda row: row["date"]),
++                latest_available_date=max(selected, projection.get("latest_available_date") or selected),
++                selected_source_status="SAME_SNAPSHOT_RECONCILED",
++                detail_projection={"publication_id": revision, "top200_publication_id": entry["top200"]["publication_id"],
++                                   "pool_fingerprint": pages[0]["input_fingerprint"]},
++            )
++            return projection
++        except (OSError, ValueError, KeyError, TypeError) as error:
++            raise HTTPException(409, "TOP200_EXACT_SOURCE_UNCONFIRMED:" + str(error)) from error
+ 
+     return router
+diff --git a/rollup-workbench-ui/research-panel/workbench-host/dot/shell/workbench.local.mjs b/rollup-workbench-ui/research-panel/workbench-host/dot/shell/workbench.local.mjs
+--- a/rollup-workbench-ui/research-panel/workbench-host/dot/shell/workbench.local.mjs
++++ b/rollup-workbench-ui/research-panel/workbench-host/dot/shell/workbench.local.mjs
+@@ -218,6 +218,7 @@
+  document.title=formula?'跨市场观察工作台 · 用户公式选股':skill?'跨市场观察工作台 · Z哥技能R2':originalTitle;
+  originalTexts.forEach(([selector,old],i)=>{const element=document.querySelector(selector);if(element)element.textContent=formula?formulaTexts[i]:skill?texts[i]:old})}
+ let day=null,chartSet=null,charts=new Map,names={},selected=null,group='all',page=0,loadToken=0,stockToken=0,filtered=[];const pageSize=40;
++let useTop200WhenReady=false;
+ let top200Rows=[],top200State='NOT_LOADED',top200Reason='本日 Top200 待读取';
+ function top200FilterLabel(){if(top200State==='READY')return `Top200 ${top200Rows.length}`;if(top200State==='PARTIAL')return `Top200 ${top200Rows.length}/200 · 部分`;if(top200State==='EMPTY')return 'Top200 尚未物化';if(top200State==='CANNOT_CONFIRM')return 'Top200 待核';return 'Top200 读取中';}
+ export function requestedSelectionFromSearch(search){const values=new URLSearchParams(search).getAll('symbol');if(!values.length)return {status:'ABSENT',symbol:null};if(values.length!==1||!/^[0-9]{6}\.(SH|SZ|BJ)$/.test(values[0]))return {status:'INVALID',symbol:values[0]??null};return {status:'REQUESTED',symbol:values[0]};}
+@@ -378,7 +379,7 @@
+   if(b.textContent!==label)b.textContent=label;
+   b.disabled=key==='perfect-pattern'?!perfectPattern:key!=='top200'&&day.formula_groups?.status==='CANNOT_CONFIRM_NOT_MATERIALIZED';
+   b.classList.toggle('active',key===group);b.setAttribute('aria-pressed',String(key===group));
+-  if(!reuseButtons){b.type='button';b.dataset.group=key;b.onclick=()=>{group=group===key?'all':key;page=0;renderFilters();renderList(true)};host.append(b);}
++  if(!reuseButtons){b.type='button';b.dataset.group=key;b.onclick=()=>{useTop200WhenReady=false;group=group===key?'all':key;page=0;renderFilters();renderList(true)};host.append(b);}
+  }
+  $('classificationQuery').disabled=['top200','perfect-pattern'].includes(group);for(const checkbox of document.querySelectorAll('[data-classification-label]'))checkbox.disabled=['top200','perfect-pattern'].includes(group);
+  let modelNote=$('v192GroupStatus');if(!modelNote){modelNote=node('p','');modelNote.id='v192GroupStatus';modelNote.className='field-note';$('groupFilters').after(modelNote)}modelNote.hidden=group!=='v192';modelNote.textContent=v192Summary(day.v192_group)}
+@@ -405,8 +406,10 @@
+   b.title=JSON.stringify({rank:r.rank,symbol:r.symbol,source_date:r.source_date,close:r.close,change_pct:r.change_pct,amount_cny:r.amount_cny,daily_gain_rank_eligibility:r.daily_gain_rank_eligibility,historical_pit_eligibility:r.historical_pit_eligibility,history_basis:r.history_basis,visual_review_status:r.visual_review_status});
+   b.onclick=()=>selectTop200Stock(r);list.append(b);
+  }
+- const overlap=filtered.filter(r=>day.rows.some(item=>item.eligible_candidate&&item.symbol===r.symbol)).length;
+- $('listCount').textContent=`Top200 ${top200State==='PARTIAL'?`${top200Rows.length}/200 · 部分`:`${top200Rows.length}只`} · 本日192/PB2交付行重合 ${overlap}/${filtered.length} · 收盘描述性排名，历史PIT未认证\n筛选后 ${filtered.length}只 · 本页 ${pageRows.length}只（${page*pageSize+1}–${page*pageSize+pageRows.length}）`;
++ const overlap=day.formula_groups?.status==='CANNOT_CONFIRM_NOT_MATERIALIZED'
++  ?'待核（192/PB2 尚未物化）'
++  :filtered.filter(r=>day.rows.some(item=>item.eligible_candidate&&item.symbol===r.symbol)).length+'/'+filtered.length;
++ $('listCount').textContent=`Top200 ${top200State==='PARTIAL'?`${top200Rows.length}/200 · 部分`:`${top200Rows.length}只`} · 本日192/PB2交付行重合 ${overlap} · 收盘描述性排名，历史PIT未认证\n筛选后 ${filtered.length}只 · 本页 ${pageRows.length}只（${page*pageSize+1}–${page*pageSize+pageRows.length}）`;
+  $('listPage').textContent=`第 ${page+1} 页 / 共 ${Math.ceil(filtered.length/pageSize)} 页 · 每页 ${pageSize}只`;
+  $('prevList').disabled=page===0;$('nextList').disabled=(page+1)*pageSize>=filtered.length;updateSortHeaders();
+  if(selectFirst||!selected||!filtered.some(r=>r.symbol===selected.symbol))selectTop200Stock(pageRows[0]);
+@@ -537,7 +540,9 @@
+ async function loadCompany(r,token){const request=beginCompanyRequest({symbol:r.symbol,source_date:day.source_date,observation_date:day.observation_date,generation:day.generation,input_sha256:day.input_sha256});renderCompanyStatus(document,'LOADING',r.symbol);try{const x=await loadJson(endpoint('company/'+r.symbol));if(!isCurrentCompanyRequest(request))return;if(!x){renderCompanyStatus(document,'MISSING',r.symbol);return}validateCompany(x,r.symbol);if(x.status==='NOT_MATERIALIZED'){renderCompanyStatus(document,'MISSING',r.symbol);return}if(day.formula_groups)f10Cards.showResearch(day,r.symbol,x);renderCompanyStatus(document,'READY',r.symbol);$('companyMetrics').replaceChildren();$('companySummary').replaceChildren(node('p',x.business?.summary?.value??'主营资料待核'));const controller=x.actual_controller;const line=node('p',`实际控制人：${controller?.value??'待核（保留原件空值或隔离）'}`);$('companySummary').append(line,node('p','公司材料仅作解释；全部历史PIT未认证，不参与选股评分。'));if(x.received_actual_controller){const warning=node('div','');warning.className='notice';warning.append(node('strong','控制人资料有缺漏，已隔离'),node('p',`原回包：${x.received_actual_controller.value}；年报抽查：${x.independent_field_audit?.primary_report_value??'待核'}。展示字段保留待核，不静默覆盖原件。`));$('companySummary').append(warning)}const finance=x.latest_financial;$('companyMetrics').append(node('p',`${finance?.report_period??'期间待核'} · ${finance?.period_kind??''}（不与不同期间混比）`));for(const [label,f] of explanationFacts(x).filter(([label])=>!['主营业务','实际控制人（派生展示字段）'].includes(label))){const p=node('div','');p.className='stat-row';p.append(node('span',label),node('strong',amount(f)));$('companyMetrics').append(p)}$('companyMetrics').append(node('p',`研报公开索引 ${x.reports?.metadata_only_count??0} 条；不是全文逐一核验。订单/业务候选 ${x.order_business_candidate_count??'待核'}，不等同销售订单。`));for(const [label,f]of explanationFacts(x))$('companyEvidence').append(factBox(label,f));window.StockPanelHost.paintCompanyReports(x);if(x.independent_field_audit)$('companyEvidence').append(node('pre',JSON.stringify({received_actual_controller:x.received_actual_controller,independent_field_audit:x.independent_field_audit},null,2)))}catch{if(isCurrentCompanyRequest(request))renderCompanyStatus(document,'ERROR',r.symbol)}}
+ function renderSecondary(){for(const id of ['workflow','materials'])$(id).replaceChildren();for(const item of day.workflow){const li=node('li','');li.append(node('strong',item.label),node('p',item.status));$('workflow').append(li)}for(const item of [...day.materials,...day.reference_links]){const li=node('li','');li.append(safeLink(item.label,item.url));$('materials').append(li)}$('sourceDetails').textContent=JSON.stringify({source_refs:day.source_refs,v192_source:day.v192_group?{status:day.v192_group.status,reason:day.v192_group.reason,source_count:day.v192_group.source_count,valid_count:day.v192_group.valid_count,pending_count:day.v192_group.pending_count,excluded_rows:day.v192_group.excluded_rows,run_id:day.v192_group.source_run_id,artifact_sha256:day.v192_group.source_artifact_sha256,manifest_sha256:day.v192_group.source_manifest_sha256,receipt_sha256:day.v192_group.source_receipt_sha256,selector_sha256:day.v192_group.selector_sha256,reader:day.v192_group.reader_source,quote_reference:day.v192_group.source_close_reference?{status:day.v192_group.source_close_reference.status,source_date:day.v192_group.source_close_reference.source_date,selector:day.v192_group.source_close_reference.selector,scope_count:day.v192_group.source_close_reference.scope_count,available_count:day.v192_group.source_close_reference.available_count,price_basis:day.v192_group.source_close_reference.price_basis,amount_basis:day.v192_group.source_close_reference.amount_basis}:null}:null,generation:day.generation,input_sha256:day.input_sha256,formula_review:day.formula_review,chart_review:day.chart_review,original_observation_date:day.original_observation_date,observation_status:day.observation_status},null,2)}
+ function resetDateDependentView(){exactObservationOptions.replaceChildren();exactObservationOptions.hidden=true;perfectPattern=null;perfectFailed=false;perfectLinks.hidden=true;group='all';page=0;filtered=[];selected=null;top200Rows=[];top200State='NOT_LOADED';top200Reason='本日 Top200 待读取';$('listCount').textContent='所选日期候选数量待绑定';$('listPage').textContent='所选日期资料待绑定';$('prevList').disabled=true;$('nextList').disabled=true;configureDayGroups(null);const filters=$('groupFilters');if(filters){filters.replaceChildren();for(const [id,label] of Object.entries(formulaGroupLabels)){const empty=node('button',label+' 待物化');empty.type='button';empty.dataset.group=id;empty.disabled=true;filters.append(empty)}}const scope=$('scope');if(scope?.options?.length>=2){scope.options[0].textContent='数值候选 · 待绑定';scope.options[1].textContent='已接入台账 · 待绑定';}if(scope)scope.value='candidates';const query=$('query');if(query)query.value='';const classificationQuery=$('classificationQuery');if(classificationQuery)classificationQuery.value='';}
+-async function loadDay(onListBound){const routeSelection=requestedSelectionFromSearch(location.search);window.StockPanelHost.unbindDay();observationLoading=false;$('refreshObservations').disabled=false;const token=++loadToken;++stockToken;clearInteractive();++observationToken;observationSnapshot=null;visibleObservationSnapshot=null;observationCoverage=null;missingObservationSymbols=new Set;marketContextSnapshot=null;observationRows=new Map;projections=new Map;day=null;selected=null;chartSet=null;charts=new Map;names={};timeContract=null;renderContext(null,null);resetDateDependentView();$('macLegacyStockPage').href='legacy-daily.html?'+new URLSearchParams({date:selection().date});$('observationSummary').textContent='正在读取所选日期快照，不沿用旧日数据。';$('content').hidden=true;$('stockList').replaceChildren();$('loadingState').textContent='正在读取该日资料…';if(!entryBinding?.entry){$('loadingState').textContent=`${entryBinding?.status??'NOT_MATERIALIZED'} · CANNOT_CONFIRM；未采用其他日期。`;return;}try{const data=await loadJson(endpoint('day'));if(token!==loadToken)return;if(!data){$('loadingState').textContent=`${selection().date} 未物化 · CANNOT_CONFIRM；没有沿用其他日期。`;return}day=validateWorkbenchDay(data);await refreshV192Group(false);if(token!==loadToken)return;configureDayGroups(day);if(day.source_date!==selection().date)throw Error('DATE');if(!day.formula_groups)try{const c=await loadJson(endpoint('charts'));if(token!==loadToken)return;if(c){chartSet=c;charts=new Map((c.rows??[]).map(r=>[r.symbol,r]));names=Object.fromEntries((c.name_overlay?.rows??[]).map(r=>[r.symbol,r.name]));}}catch{/* Chart failure cannot silently substitute other date. */}if(token!==loadToken)return;if(!day.formula_groups)try{const p=await loadJson(endpoint('projections'));if(token!==loadToken)return;projections=new Map((p?.rows??[]).map(r=>[r.symbol,r]));}catch{}if(token!==loadToken)return;try{timeContract=await loadJson(integrationBase+'/workflow-contract?source_date='+day.source_date)}catch{timeContract=null}if(token!==loadToken)return;renderContext(timeContract,null);group='all';page=0;$('scope').value='candidates';window.StockPanelHost.bindDay(day);renderFilters();renderSecondary();const initial=renderList(true,routeSelection);if(day.formula_groups&&!preview)void refreshPerfectGroup(day,token);if(day.formula_groups?.status==='CANNOT_CONFIRM_NOT_MATERIALIZED')$('loadingState').textContent='所选日期的两组选股待物化。';else if(initial&&['INVALID','NOT_FOUND'].includes(initial.status))$('loadingState').textContent=initial.status==='INVALID'?`链接指定股票代码无效 · CANNOT_CONFIRM；当前显示 ${selected?.symbol??'无候选'}。`:`链接指定股票 ${initial.symbol} 不在 ${day.source_date} 当前候选中 · CANNOT_CONFIRM；当前显示 ${selected?.symbol??'无候选'}。`;onListBound?.();await refreshObservationData();window.StockPanelHost.paintWorkflow(timeContract)}catch{if(token===loadToken){resetDateDependentView();$('content').hidden=true;$('loadingState').textContent='该日期读取失败，未用旧池替代。'}}}
++async function loadDay(onListBound){useTop200WhenReady=false;const routeSelection=requestedSelectionFromSearch(location.search);window.StockPanelHost.unbindDay();observationLoading=false;$('refreshObservations').disabled=false;const token=++loadToken;++stockToken;clearInteractive();++observationToken;observationSnapshot=null;visibleObservationSnapshot=null;observationCoverage=null;missingObservationSymbols=new Set;marketContextSnapshot=null;observationRows=new Map;projections=new Map;day=null;selected=null;chartSet=null;charts=new Map;names={};timeContract=null;renderContext(null,null);resetDateDependentView();$('macLegacyStockPage').href='legacy-daily.html?'+new URLSearchParams({date:selection().date});$('observationSummary').textContent='正在读取所选日期快照，不沿用旧日数据。';$('content').hidden=true;$('stockList').replaceChildren();$('loadingState').textContent='正在读取该日资料…';if(!entryBinding?.entry){$('loadingState').textContent=`${entryBinding?.status??'NOT_MATERIALIZED'} · CANNOT_CONFIRM；未采用其他日期。`;return;}try{const data=await loadJson(endpoint('day'));if(token!==loadToken)return;if(!data){$('loadingState').textContent=`${selection().date} 未物化 · CANNOT_CONFIRM；没有沿用其他日期。`;return}day=validateWorkbenchDay(data);await refreshV192Group(false);if(token!==loadToken)return;configureDayGroups(day);if(day.source_date!==selection().date)throw Error('DATE');if(!day.formula_groups)try{const c=await loadJson(endpoint('charts'));if(token!==loadToken)return;if(c){chartSet=c;charts=new Map((c.rows??[]).map(r=>[r.symbol,r]));names=Object.fromEntries((c.name_overlay?.rows??[]).map(r=>[r.symbol,r.name]));}}catch{/* Chart failure cannot silently substitute other date. */}if(token!==loadToken)return;if(!day.formula_groups)try{const p=await loadJson(endpoint('projections'));if(token!==loadToken)return;projections=new Map((p?.rows??[]).map(r=>[r.symbol,r]));}catch{}if(token!==loadToken)return;try{timeContract=await loadJson(integrationBase+'/workflow-contract?source_date='+day.source_date)}catch{timeContract=null}if(token!==loadToken)return;renderContext(timeContract,null);group='all';page=0;$('scope').value='candidates';useTop200WhenReady=!preview&&routeSelection.status==='ABSENT'&&group==='all'&&
++  day.formula_groups?.status==='CANNOT_CONFIRM_NOT_MATERIALIZED'&&day.rows.length===0;
++  window.StockPanelHost.bindDay(day);renderFilters();renderSecondary();const initial=renderList(true,routeSelection);if(day.formula_groups&&!preview)void refreshPerfectGroup(day,token);if(day.formula_groups?.status==='CANNOT_CONFIRM_NOT_MATERIALIZED')$('loadingState').textContent='所选日期的两组选股待物化。';else if(initial&&['INVALID','NOT_FOUND'].includes(initial.status))$('loadingState').textContent=initial.status==='INVALID'?`链接指定股票代码无效 · CANNOT_CONFIRM；当前显示 ${selected?.symbol??'无候选'}。`:`链接指定股票 ${initial.symbol} 不在 ${day.source_date} 当前候选中 · CANNOT_CONFIRM；当前显示 ${selected?.symbol??'无候选'}。`;onListBound?.();await refreshObservationData();window.StockPanelHost.paintWorkflow(timeContract)}catch{if(token===loadToken){resetDateDependentView();$('content').hidden=true;$('loadingState').textContent='该日期读取失败，未用旧池替代。'}}}
+ async function init(onListBound){
+  try{
+   if(!apiBound){renderContext(null,null);$('loadingState').textContent='公共协作视觉壳：尚未绑定可信同源服务；不加载真实研究数据。';return}
+@@ -553,7 +558,13 @@
+ 
+ function railTab(which){$('schedulePanel').hidden=which!=='schedule';$('evidencePanel').hidden=which!=='evidence';for(const [id,value]of [['showSchedule','schedule'],['showEvidence','evidence']]){$(id).classList.toggle('active',which===value);$(id).setAttribute?.('aria-pressed',String(which===value));}}$('showSchedule').onclick=()=>railTab('schedule');$('showEvidence').onclick=()=>railTab('evidence');$('openWorkflow').onclick=()=>{railTab('schedule');document.querySelector('.timetable-group.current')?.scrollIntoView({block:'nearest'});};$('closeWorkflow').onclick=()=>railTab('schedule');for(const button of document.querySelectorAll('[data-stage]'))button.onclick=()=>{railTab('schedule');document.getElementById('schedule-stage-'+button.dataset.stage)?.scrollIntoView({block:'nearest'});};$('refreshObservations').onclick=refreshObservationData;$('stockSort').onchange=()=>applyStockSort($('stockSort').value);for(const b of document.querySelectorAll('[data-stock-sort]'))b.onclick=()=>{const k=b.dataset.stockSort,current=$('stockSort').value;applyStockSort(current===k+'_asc'?k+'_desc':current===k+'_desc'?k+'_asc':k+(k==='name'?'_asc':'_desc'));};
+ $('date').onchange=()=>{followLatestResearchDay=false;const entry=researchCalendarDays.find(item=>catalogKey(item)===$('date').value);entryIntent={mode:'source',source_date:entry?.source_date??selection().date,observation_date:entry?.observation_date??null};setResolvedEntry(resolveCatalogRequest(entryIntent,researchCalendarDays));return loadDay();};for(const id of ['query','scope'])$(id).addEventListener('input',()=>{page=0;renderFilters();renderList(true)});$('prevList').onclick=()=>{page--;renderList()};$('nextList').onclick=()=>{page++;renderList()};function move(n){const i=filtered.findIndex(r=>r.symbol===selected?.symbol),r=filtered[i+n];if(r){page=Math.floor((i+n)/pageSize);selectCurrentStock(r)}}$('prevStock').onclick=()=>move(-1);$('nextStock').onclick=()=>move(1);$('focusChart').onclick=()=>{$('chartShell').classList.remove('original');$('chartShell').classList.add('focus')};$('fitChart').onclick=()=>{$('chartShell').classList.remove('original','focus')};$('nativeChart').onclick=()=>{$('chartShell').classList.remove('focus');$('chartShell').classList.add('original')};
+-window.addEventListener('v4-workbench-top200-loaded',event=>{const result=event.detail;if(!day||!isTop200ForSelection(result,day.source_date)||!isTop200ForSelection(result,selection().date))return;top200State=result.status;top200Rows=Array.isArray(result.rows)?result.rows:[];top200Reason=result.reason??'';renderFilters();if(group==='top200'){const refreshed=top200Rows.find(row=>row.symbol===selected?.symbol);if(!refreshed)renderList(false);else if(selected?.top200_only)selectTop200Stock(refreshed);else{selected={...selected,top200_rank:refreshed.rank};$('selectedGroup').textContent=`Top200 第 ${refreshed.rank} 名 · ${groupLabels(selected).join(' / ')||'当前公式交付行'}`;const chip=$('groupChips').querySelector('[data-top200-rank="true"]');if(chip)chip.textContent=`Top200 第 ${refreshed.rank} 名`;renderList(false);}}});
++window.addEventListener('v4-workbench-top200-loaded',event=>{const result=event.detail;if(!day||!isTop200ForSelection(result,day.source_date)||!isTop200ForSelection(result,selection().date))return;top200State=result.status;top200Rows=Array.isArray(result.rows)?result.rows:[];top200Reason=result.reason??'';
++ if(useTop200WhenReady&&group==='all'&&top200Rows.length){
++  useTop200WhenReady=false;
++  group='top200';
++  page=0;
++ }
++ renderFilters();if(group==='top200'){const refreshed=top200Rows.find(row=>row.symbol===selected?.symbol);if(!refreshed)renderList(false);else if(selected?.top200_only)selectTop200Stock(refreshed);else{selected={...selected,top200_rank:refreshed.rank};$('selectedGroup').textContent=`Top200 第 ${refreshed.rank} 名 · ${groupLabels(selected).join(' / ')||'当前公式交付行'}`;const chip=$('groupChips').querySelector('[data-top200-rank="true"]');if(chip)chip.textContent=`Top200 第 ${refreshed.rank} 名`;renderList(false);}}});
+ const initialListReady=new Promise(resolve=>{void init(resolve);});
+ 
+ function renderClassification(r){window.StockPanelHost.paintClassification(r,day);}
