@@ -1,0 +1,28 @@
+--- a/ops/run_stage_center_nodes.py
++++ b/ops/run_stage_center_nodes.py
+@@ -380,7 +380,24 @@
+ ) -> dict[str, Any]:
+     """Run prep and/or serial due nodes, returning a bounded typed receipt."""
+     from ops._run_stage_center_nodes_parts.node_entry import _run_nodes_body as _v4_impl
+-    return _v4_impl(globals(), config, trade_date=trade_date, evaluated_at=evaluated_at, explicit_node=explicit_node, materializer=materializer, runner=runner, sleep=sleep, clock=clock)
++    result = _v4_impl(globals(), config, trade_date=trade_date, evaluated_at=evaluated_at, explicit_node=explicit_node, materializer=materializer, runner=runner, sleep=sleep, clock=clock)
++    if (explicit_node is None and materializer is None and runner is None and clock is not None
++            and os.environ.get("V4_R21_STAGE_A_HOME")):
++        from ops.r21_stage_a_delivery import deliver_stage_a
++
++        handoffs = []
++        for row in result.get("nodes", ()):
++            stage = row.get("node_id")
++            if stage not in STAGE_NODE_IDS or row.get("status") not in {"READY", "PARTIAL_WITH_ROWS"}:
++                continue
++            try:
++                if handoff := deliver_stage_a(config, trade_date, stage):
++                    handoffs.append(handoff)
++            except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
++                handoffs.append({"status": "CANNOT_CONFIRM", "stage_id": stage, "reason": str(exc)[:160]})
++        if handoffs:
++            result["r21_stage_a_delivery"] = handoffs
++    return result
+ 
+ 
+ def _compact(value: Any, *, key: str | None = None) -> Any:

@@ -1,0 +1,20 @@
+{
+  "files": [
+    {
+      "path": "ops/run_stage_center_nodes.py",
+      "post_sha256": "d1e3bc98beab93ad2b9a225531491213cf7a246813b6cbbe3d926bc82406e956",
+      "pre_sha256": "83c6abe221e131562842b885cbdb3a3ae231721e3d21fa4e8a3aae5bc5228f4f"
+    },
+    {
+      "path": "ops/r21_stage_a_delivery.py",
+      "portable_source": "ops/release_overlays/v4_051/r21_stage_a_delivery.py",
+      "post_sha256": "4ee0b8deaad892a7adaae9d10ec4873b9f6c29d87f8f08efa7a1d9f85c2f924e"
+    },
+    {
+      "path": "ops/stage_a_shared_handoff.py",
+      "portable_source": "ops/release_overlays/v4_051/stage_a_shared_handoff.py",
+      "post_sha256": "abd4cc251a4c6778762ea97e210087e2f02d5960eec4983c976bc97c159caec8"
+    }
+  ],
+  "patch_sha256": "34d1a67707ddc63403218ac47cb9f7e7a7cd96605f1075d2a803ccfb65132c00"
+}

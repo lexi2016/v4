@@ -1,6 +1,6 @@
 --- a/v4_core/runner/plan.py
 +++ b/v4_core/runner/plan.py
-@@ -130,7 +130,7 @@
+@@ -131,7 +131,7 @@
      return {"capture_from": datetime.combine(scheduled.date(), start, ZONE), "capture_through": scheduled}
  
  
@@ -9,10 +9,10 @@
      """Create fixed events and the user-deferred chart item for a Beijing day."""
      day = trade_date(execution_date)
      events = []
-@@ -148,6 +148,8 @@
-             elif phase == "native_workflow":
-                 tasks = []
+@@ -151,6 +151,8 @@
              tasks.append("hourly_research")
+         if point == (15, 55):
+             tasks.append("a_daily_early")
 +        if point == (9, 40) and include_manager_open_observation:
 +            tasks.append("manager_open_observation")
          if point == (16, 10):

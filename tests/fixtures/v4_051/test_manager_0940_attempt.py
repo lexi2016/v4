@@ -132,3 +132,9 @@ def test_a_only_session_has_no_hk_manager_observation(scope):
     decision = owners.resolve_source(spec, at("09:40:02"), "NATURAL")
     assert decision.status == "READY" and decision.session_scopes == ()
     assert decision.reason == "NATIVE_MANAGER_0940_HK_CONNECT_CLOSED"
+
+
+def test_effective_early_a_1555_five_minute_window_is_preserved():
+    for enabled in (False, True):
+        events = {event.key: event for event in plan_for_date(DAY, include_manager_open_observation=enabled)}
+        assert events["fixed:1555:a_daily_early"].claim_before == at("16:00:00")
