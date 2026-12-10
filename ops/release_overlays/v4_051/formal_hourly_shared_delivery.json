@@ -1,0 +1,31 @@
+{
+  "files": [
+    {
+      "path": "infrastructure/manager_input_attestation.py",
+      "post_bytes": 37801,
+      "post_sha256": "8655261178f3efa88d5aa28361236b33ac94c1cc95432ae22ec2f103b3ab8f8b",
+      "pre_bytes": 36704,
+      "pre_sha256": "1d8687c869e990ef5b1e01a0010de4c0993d975437ed71d7e0e13f570669d6d2"
+    },
+    {
+      "path": "infrastructure/scheduling/dispatcher.py",
+      "post_bytes": 23361,
+      "post_sha256": "50870014073afa8f0a2075eda76e137e0bea936484aab51342bfb17b0e910d9b",
+      "pre_bytes": 22535,
+      "pre_sha256": "bc043dd74825556394443f6abcc41e4fb819e224db0b527fbe2fb76d732eaba6"
+    },
+    {
+      "path": "ops/formal_hourly_archive.py",
+      "portable_source": "ops/release_overlays/v4_051/formal_hourly_archive.py",
+      "post_bytes": 9800,
+      "post_sha256": "318a4a5bdd65f9434d5520942047d3d4518e2e069bf77cae72efbb4898071fa6"
+    },
+    {
+      "path": "ops/r21_formal_hourly_delivery.py",
+      "portable_source": "ops/release_overlays/v4_051/r21_formal_hourly_delivery.py",
+      "post_bytes": 3232,
+      "post_sha256": "6d3bc2db0eb4b80a7c1f000857d26899dc878cc2f3b26c112c8be93fb0d3c34a"
+    }
+  ],
+  "patch_sha256": "bbc993c1878d85525dfed30ed88a3ee00229d04add65c49acdf4ca205aaa2ac5"
+}

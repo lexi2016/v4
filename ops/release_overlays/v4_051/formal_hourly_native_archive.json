@@ -1,0 +1,25 @@
+{
+  "files": [
+    {
+      "path": "v4_core/runner/plan_native_owner.py",
+      "post_sha256": "8104936705dbda361bcd7d4e5ba3a1b68c25b8a88f75c8547e9f054f5294dc19",
+      "pre_sha256": "1a6d91bb53e15793a2eec823e24a7687bd546578c09faaed221bfdace5cd2d8f"
+    },
+    {
+      "path": "v4_core/runner/workflow_owner.py",
+      "post_sha256": "4634c8aa88434ac13401fadfccf1a0e956f67a36eb72d38c7b312b8fe60e149d",
+      "pre_sha256": "be39b2fb0f5591eea9f765c7b14c5236d43c42f535be0565869abb1531aab674"
+    },
+    {
+      "path": "v4_core/runner/formal_hourly_archive.py",
+      "portable_source": "ops/release_overlays/v4_051/formal_hourly_archive.py",
+      "post_sha256": "318a4a5bdd65f9434d5520942047d3d4518e2e069bf77cae72efbb4898071fa6"
+    },
+    {
+      "path": "launch/plan_r21_d1_research_display_addon.py",
+      "portable_source": "ops/release_overlays/v4_051/plan_r21_d1_research_display_addon.py",
+      "post_sha256": "6f21115bb401f0b5d8836b2688bbd647e6c91173af3409805c3eb29381a8ef48"
+    }
+  ],
+  "patch_sha256": "8dbe05c5a827d95c033fc3361d4711f3c5bba29889febc1a630cd070ee8ebe54"
+}

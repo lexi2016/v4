@@ -1,0 +1,74 @@
+--- a/v4_core/runner/plan_native_owner.py
++++ b/v4_core/runner/plan_native_owner.py
+@@ -11,6 +11,7 @@
+ from v4_core.contracts.session_calendar import SessionCalendar
+ from v4_core.contracts.workbench import CONTEXT_ROLE, CONTEXT_SLOT, HK_DAILY_ROLE, KIND, ROLE as WORKBENCH_ROLE
+ from v4_core.contracts.workflows import HK_CLOSE_ROLES, HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, timestamp
++from v4_core.runner.formal_hourly_archive import enabled_owner_pin, read_handoff
+ from v4_core.runner.native_capture import (
+     bounded_error_reason, collect_native_inputs, collect_window_inputs, d1_preparation_cutoff,
+     futu_stage_role, futu_stage_worker_runtime_ready, post_close_review_staged, replay_asof, role_cutoff,
+@@ -406,6 +407,13 @@
+                 if not start <= now < start + CLAIM_WINDOW:
+                     return SourceDecision("BLOCKED", "NATIVE_HOURLY_RESEARCH_OUTSIDE_CLAIM")
+                 try:
++                    owner_pin = enabled_owner_pin(day, start.strftime("%H%M"))
++                    if owner_pin:
++                        try:
++                            read_handoff(self.config.data_dir, day, start.strftime("%H%M"), owner_pin, now)
++                        except FileNotFoundError:
++                            return SourceDecision("WAITING_INPUT", "FORMAL_HOURLY_ARCHIVE_PENDING")
++                        return SourceDecision("READY", "FORMAL_HOURLY_ARCHIVE_OWNER_WITNESS_BOUND")
+                     pin = self.find_staged(self.config, start, roles=frozenset({role}))
+                     if not pin:
+                         return SourceDecision("WAITING_INPUT", "NATIVE_EXACT_RESEARCH_OWNER_DROP_UNAVAILABLE")
+@@ -927,6 +935,22 @@
+         status = ("PARTIAL" if gaps else "DONE") if refs else "FAILED"
+         return TaskResult(status, tuple(dict.fromkeys(refs)), "|".join(gaps)[:500])
+ 
++    def _execute_scoped_hourly_archive(self, context, owner_pin):
++        day, start = context.execution_date, context.scheduled_for
++        now = beijing_time(self.clock())
++        slot = start.strftime("%H%M")
++        try:
++            payload, digest = read_handoff(self.config.data_dir, day, slot, owner_pin, now)
++            owner = self.owner_factory(self.config)
++            self._publish_d1_research_display(owner, context, now)
++            record, composite = owner.publish_formal_hourly_archive(
++                day, slot, payload, digest, asof=now, run_id=context.attempt_id)
++            refs = self._refs({**record, "composite_publication_id": composite}, f"research/{slot}", mode="NATURAL")
++        except (KeyError, OSError, TypeError, ValueError) as exc:
++            return TaskResult("FAILED", reason=bounded_error_reason(exc))
++        complete = owner.product_status(record) in {"READY", "READY_EMPTY"}
++        return TaskResult("DONE" if complete else "PARTIAL", refs, "" if complete else "FORMAL_HOURLY_SOURCE_PARTIAL")
++
+     def execute(self, context: TaskContext) -> TaskResult:
+         role = self.role(context.task, context.scheduled_for)
+         if role is None or context.task == "opening_visibility" or context.execution_mode not in {"NATURAL", "RECOVERY"}:
+@@ -941,6 +965,9 @@
+         self.require_scope(self.config, context.execution_date, roles=roles)
+         executed = beijing_time(self.clock())
+         recovery = context.recovery_input or {}
++        if (role.startswith("research/") and context.execution_mode == "NATURAL"
++                and (owner_pin := enabled_owner_pin(context.execution_date, role.split("/")[1]))):
++            return self._execute_scoped_hourly_archive(context, owner_pin)
+         if role.startswith("research/") and context.execution_mode == "RECOVERY" and recovery.get("staging_pin"):
+             try:
+                 owner = self.owner_factory(self.config)
+--- a/v4_core/runner/workflow_owner.py
++++ b/v4_core/runner/workflow_owner.py
+@@ -861,6 +861,14 @@
+                 "cannot_confirm": snapshot["cannot_confirm"] if owner_files else source["cannot_confirm"],
+                 "market_articles": _array(source.get("morning_news", []), "NATIVE_MORNING_NEWS_INVALID"),
+                 "machine_cards": _array(source.get("machine_cards", []), "NATIVE_MACHINE_CARDS_INVALID")}
++
++    def publish_formal_hourly_archive(self, day, slot, payload, digest, *, asof, run_id):
++        with self.publications.transaction() as commit:
++            record = self.publications.publish(day, "research", slot, payload, input_sha256=digest,
++                observed_at=asof.isoformat(), mode="NATURAL", run_id=run_id)
++            if record["run_id"] != run_id:
++                raise ValueError("FORMAL_HOURLY_PUBLICATION_ATTEMPT_UNBOUND")
++        return record, commit.publication_id
+ 
+     def _hourly_recovery_payload(self, day, slot, pin, asof, start):
+         role = f"research/{slot}"

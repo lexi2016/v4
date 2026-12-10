@@ -1,0 +1,258 @@
+--- a/v4_core/runner/plan.py
++++ b/v4_core/runner/plan.py
+@@ -130,7 +130,7 @@
+     return {"capture_from": datetime.combine(scheduled.date(), start, ZONE), "capture_through": scheduled}
+ 
+ 
+-def plan_for_date(execution_date: str) -> tuple[PlanEvent, ...]:
++def plan_for_date(execution_date: str, *, include_manager_open_observation: bool = False) -> tuple[PlanEvent, ...]:
+     """Create fixed events and the user-deferred chart item for a Beijing day."""
+     day = trade_date(execution_date)
+     events = []
+@@ -148,6 +148,8 @@
+             elif phase == "native_workflow":
+                 tasks = []
+             tasks.append("hourly_research")
++        if point == (9, 40) and include_manager_open_observation:
++            tasks.append("manager_open_observation")
+         if point == (16, 10):
+             tasks.append("manager_workbench")
+         if point in {(22, 0), (23, 0)}:
+--- a/v4_core/runner/plan_ledger.py
++++ b/v4_core/runner/plan_ledger.py
+@@ -18,7 +18,8 @@
+ 
+ 
+ SCHEMA = "v4.execution_plan.v1"
+-_TERMINAL = frozenset({"DONE", "PARTIAL", "FAILED"})
++_ATTEMPT_EXIT_CODES = {"DONE": 0, "PARTIAL": 3, "FAILED": 2}
++_TERMINAL = frozenset(_ATTEMPT_EXIT_CODES)
+ _RECOVERABLE = frozenset({"MISSED", "PARTIAL", "FAILED"})
+ _UNCLAIMED = frozenset({"NOT_DUE", "WAITING_INPUT"})
+ _AUXILIARY_TTL = timedelta(minutes=10)
+@@ -101,6 +102,11 @@
+ def _change(event: dict, state: str, at: datetime, reason: str) -> None:
+     event["state"] = state
+     event["history"].append({"state": state, "at": at.isoformat(), "reason": reason})
++
++
++def _settlement(status: str, reason: str) -> dict:
++    return {"exit_code": _ATTEMPT_EXIT_CODES[status], "exit_code_kind": "NATIVE_LOGICAL_SLOT",
++            "business_outcome": "NOOP" if status == "DONE" and reason.startswith("NOOP:") else status}
+ 
+ 
+ def _active(event: dict, attempt_id: str, at: datetime) -> dict:
+@@ -300,7 +306,8 @@
+                 status, refs, reason = "FAILED", (), capture_error
+             elif proof is not None:
+                 attempt["capture"] = proof
+-            attempt.update(status=status, completed_at=now.isoformat(), refs=list(refs), reason=reason)
++            attempt.update(status=status, completed_at=now.isoformat(), refs=list(refs), reason=reason,
++                           **_settlement(status, reason))
+             if auxiliary_pending and status != "FAILED":
+                 attempt["auxiliary"] = {"status": "PENDING",
+                                         "lease_expires_at": (now + _AUXILIARY_TTL).isoformat()}
+@@ -361,7 +368,8 @@
+                     attempt = event["attempts"][-1]
+                     if overdue(event):
+                         changes[key] = "FAILED"
+-                        attempt.update(status="FAILED", completed_at=now.isoformat(), reason="ATTEMPT_LEASE_EXPIRED")
++                        attempt.update(status="FAILED", completed_at=now.isoformat(), reason="ATTEMPT_LEASE_EXPIRED",
++                                       **_settlement("FAILED", "ATTEMPT_LEASE_EXPIRED"))
+                         _change(event, "FAILED", now, "ATTEMPT_LEASE_EXPIRED")
+                 for attempt in event["attempts"]:
+                     if orphaned(attempt):
+@@ -422,7 +430,10 @@
+                 raise PlanConflict("PLAN_RECONCILIATION_EPHEMERAL_CAPTURE_INVALID")
+             original["reconciliation"] = {"reconciled_at": now.isoformat(), "prior_status": original["status"],
+                                           "prior_reason": original["reason"], "prior_completed_at": original["completed_at"]}
+-            original.update(status=status, refs=list(refs), reason="VERIFIED_COMMITTED_PRIMARY_RESTORED")
++            if "exit_code" in original:
++                original["reconciliation"]["prior_exit_code"] = original["exit_code"]
++            reason = "VERIFIED_COMMITTED_PRIMARY_RESTORED"
++            original.update(status=status, refs=list(refs), reason=reason, **_settlement(status, reason))
+             if capture is not None:
+                 original["capture"] = capture.record()
+             _change(event, status, now, original["reason"])
+--- a/v4_core/runner/plan_dispatch.py
++++ b/v4_core/runner/plan_dispatch.py
+@@ -113,6 +113,13 @@
+                     continue
+                 starts.append(max(registered, datetime.combine(date.fromisoformat(day), time.min, now.tzinfo)))
+         return min(starts, default=None)
++
++    def _scheduled_plan(self, day: str, now: datetime) -> tuple[PlanEvent, ...]:
++        # Declare the new observation before its first eligible slot only.
++        # Historic plans and a same-day rollout after 09:40 keep old keys.
++        include_manager = ("manager_open_observation" in self.owners and day == now.date().isoformat()
++                           and now.time() < time(9, 40))
++        return plan_for_date(day, include_manager_open_observation=include_manager)
+ 
+     def _ensure_elapsed_dates(self, now: datetime) -> tuple[str, ...]:
+         today = now.date()
+@@ -133,7 +140,7 @@
+             declaration_start = self._calendar_declaration_start(recorded, now, calendar)
+         for day in days:
+             if day not in known:
+-                declared = plan_for_date(day)
++                declared = self._scheduled_plan(day, now)
+                 if (calendar is not None and declaration_start is not None and day != today_key
+                         and declaration_start < datetime.combine(date.fromisoformat(day), time.min, now.tzinfo)):
+                     declared += tuple(event for event in calendar(day, now).events if event.claim_before <= now)
+@@ -143,7 +150,7 @@
+     def _add_current_declarations(self, day: str, now: datetime, existing: dict) -> tuple[tuple[str, ...], set[str]]:
+         # A release may add an independent current-day event without replacing
+         # any existing business identity or replaying completed attempts.
+-        declared = {event.key: event for event in plan_for_date(day) if event.key not in existing}
++        declared = {event.key: event for event in self._scheduled_plan(day, now) if event.key not in existing}
+         gaps, blocked = [], set()
+         if self.event_source is not None:
+             try:
+@@ -252,7 +259,9 @@
+             auxiliary_status = follow_up.status
+         return {"status": saved["status"], "attempt_id": attempt_id,
+                 "execution_mode": context.execution_mode, "refs": saved["refs"],
+-                "reason": saved["reason"], "auxiliary_status": auxiliary_status}
++                "reason": saved["reason"], "auxiliary_status": auxiliary_status,
++                "exit_code": saved["exit_code"], "exit_code_kind": saved["exit_code_kind"],
++                "business_outcome": saved["business_outcome"]}
+ 
+     def _admit_recoveries(self, day, events, now) -> dict[str, str]:
+         changes = {}
+--- a/v4_core/runner/plan_native_owner.py
++++ b/v4_core/runner/plan_native_owner.py
+@@ -41,6 +41,10 @@
+ _PRIMARY_KEY = "fixed:1540:a_daily_primary"
+ _EARLY_KEY = "fixed:1555:a_daily_early"
+ _MANAGER_WORKBENCH = "manager/workbench-research"
++_MANAGER_OPEN_TASK = "manager_open_observation"
++_MANAGER_OPEN_SLOT = "STAGE_0935_0940"
++_MANAGER_OPEN_STAGE_KEY = "fixed:0940:main_stage"
++_MANAGER_OPEN_KEY = f"fixed:0940:{_MANAGER_OPEN_TASK}"
+ _WORKBENCH_RECOVERY_ROLES = {"a_daily_retry": WORKBENCH_ROLE, "manager_workbench": _MANAGER_WORKBENCH}
+ _OVERNIGHT_SLOTS = {"overnight_materials": "0100", "overnight_industry_mapping": "0200", "preopen_cross_check": "0630"}
+ _MEMBERSHIP = "announcements/connect-membership"
+@@ -280,6 +284,7 @@
+             "a_daily_early": self.execute_domains,
+             "a_daily_retry": self.execute_domains,
+             "manager_workbench": self.execute_domains,
++            _MANAGER_OPEN_TASK: self.manager_open_observation,
+             "stage7_carry": self.carry_stage7,
+             **dict.fromkeys(HK_CLOSE_ROLES, self.hk_close.execute),
+             "hk_cache_read": self.execute_close_dashboard,
+@@ -321,6 +326,8 @@
+             return SourceDecision("READY", "POST_CLOSE_DEPENDENCY_PRODUCT_ALREADY_CURRENT")
+         if task in HK_CLOSE_ROLES:
+             return self.hk_close.resolve_source(task, day, start, now, mode)
++        if task == _MANAGER_OPEN_TASK:
++            return self._resolve_manager_open(spec.get("key"), day, start, now, mode)
+         if task == "us_close_verification":
+             try:
+                 scopes = tuple(SessionScope(**scope) for scope in spec["session_scopes"])
+@@ -582,6 +589,76 @@
+             return TaskResult("PARTIAL", (calendar_ref,), bounded_error_reason(exc))
+         return TaskResult("DONE", (calendar_ref, f"input:{WORKBENCH_ROLE}:{digest}"),
+                           "A_DAILY_PREFLIGHT_RUNTIME_INPUT_VERIFIED")
++
++    def _manager_open_dependency(self, owner, day, start, now, release=None):
++        """Verify the exact stage attempt, not the most recent stage by display date."""
++        event = self.ledger.read(day)["events"].get(_MANAGER_OPEN_STAGE_KEY, {})
++        if event.get("state") not in {"DONE", "PARTIAL"} or not event.get("attempts"):
++            raise LookupError("NATIVE_MANAGER_0940_STAGE_NOT_SETTLED")
++        attempt = event["attempts"][-1]
++        spec = event["spec"]
++        source = attempt.get("capture") or {}
++        refs = attempt["refs"]
++        stage_prefix = f"native:stage/{_MANAGER_OPEN_SLOT}:"
++        composite_prefix = "native:composite:"
++        stages = [ref.removeprefix(stage_prefix) for ref in refs if ref.startswith(stage_prefix)]
++        composites = [ref.removeprefix(composite_prefix) for ref in refs if ref.startswith(composite_prefix)]
++        if (attempt["status"] != event["state"] or attempt["execution_mode"] != "NATURAL"
++                or spec.get("scheduled_for") != start.isoformat()
++                or release is not None and attempt["release_sha256"] != release
++                or len(stages) != 1 or len(composites) != 1
++                or not all(SHA256.fullmatch(value) for value in (*stages, *composites))
++                or not (aware_timestamp(spec["capture_from"]) <= aware_timestamp(source["observed_at"])
++                        <= aware_timestamp(spec["capture_through"]) == start
++                        <= aware_timestamp(attempt["completed_at"]) <= now)):
++            raise ValueError("NATIVE_MANAGER_0940_STAGE_ATTEMPT_INVALID")
++        snapshot = owner.publications.manifests.resolve(composites[0])
++        stage = owner.publications.read_pinned(snapshot, day, "stage", _MANAGER_OPEN_SLOT)
++        if (not stage or stage["publication_id"] != stages[0] or stage["run_id"] != attempt["attempt_id"]
++                or stage["input_sha256"] != source["source_sha256"] or stage["execution_mode"] != "NATURAL"
++                or not start <= aware_timestamp(stage["observed_at"]) <= aware_timestamp(attempt["completed_at"])
++                or stage["payload"]["markets"].get("HK", {}).get("data_origin") != "NATIVE_RAW_RANKED"):
++            raise ValueError("NATIVE_MANAGER_0940_STAGE_PRODUCT_UNBOUND")
++        return stage, composites[0]
++
++    def _resolve_manager_open(self, key, day, start, now, mode):
++        if (key != _MANAGER_OPEN_KEY or self.ledger is None or mode != "NATURAL"
++                or start.date().isoformat() != day or start.strftime("%H:%M:%S") != "09:40:00"
++                or not start <= now < start + CLAIM_WINDOW):
++            return SourceDecision("BLOCKED", "NATIVE_MANAGER_0940_SCOPE_INVALID")
++        if not self.calendar.session("HK_CONNECT", day):
++            return SourceDecision("READY", "NATIVE_MANAGER_0940_HK_CONNECT_CLOSED")
++        scopes = (SessionScope("HK_CONNECT", day, day),)
++        try:
++            self._manager_open_dependency(self.owner_factory(self.config), day, start, now)
++        except (LookupError, OSError, TypeError, ValueError) as exc:
++            return SourceDecision("WAITING_INPUT", bounded_error_reason(exc), scopes)
++        return SourceDecision("READY", "NATIVE_MANAGER_0940_STAGE_ATTEMPT_VERIFIED", scopes)
++
++    def manager_open_observation(self, context):
++        day, start = context.execution_date, context.scheduled_for
++        now = beijing_time(self.clock())
++        decision = self._resolve_manager_open(context.event_key, day, start, now, context.execution_mode)
++        if decision.status != "READY" or decision.session_scopes != context.session_scopes:
++            return TaskResult("FAILED", reason=decision.reason)
++        if not decision.session_scopes:
++            return TaskResult("DONE", (f"calendar:manager-0940:{day}:{self.calendar.sha256}",),
++                              "NOOP:NATIVE_MANAGER_0940_HK_CONNECT_CLOSED")
++        try:
++            self.require_scope(self.config, day, roles=frozenset({"manager/0940"}))
++            owner = self.owner_factory(self.config)
++            stage, composite = self._manager_open_dependency(owner, day, start, now, context.release_sha256)
++            if stage["run_id"] == context.attempt_id:
++                raise ValueError("NATIVE_MANAGER_0940_ATTEMPT_NOT_INDEPENDENT")
++            product, result_composite = owner.publish_manager_open_observation(
++                day, stage, composite=composite, asof=now, run_id=context.attempt_id)
++            refs = self._refs({**product, "composite_publication_id": result_composite},
++                              "manager/0940", mode="NATURAL")
++        except (LookupError, OSError, TypeError, ValueError) as exc:
++            return TaskResult("FAILED", reason=bounded_error_reason(exc))
++        complete = owner.product_status(product) in {"READY", "READY_EMPTY"}
++        return TaskResult("DONE" if complete else "PARTIAL", refs,
++                          "" if complete else "NATIVE_MANAGER_0940_OBSERVATION_PARTIAL")
+ 
+     def _domain_scope(self, task, start):
+         day = start.date().isoformat()
+--- a/v4_core/runner/workflow_owner.py
++++ b/v4_core/runner/workflow_owner.py
+@@ -1052,6 +1052,27 @@
+             if record and timestamp(record["observed_at"], day) <= asof:
+                 return record
+         return None
++
++    def publish_manager_open_observation(self, day, stage, *, composite, asof, run_id):
++        """Publish the exact independently bound 09:40 manager observation."""
++        markets = {market: values for market, values in stage["payload"]["markets"].items()
++                   if values.get("data_origin") == "NATIVE_RAW_RANKED"}
++        if (stage["trade_date"] != day or stage["slot"] != "STAGE_0935_0940"
++                or stage["execution_mode"] != "NATURAL" or run_id == stage["run_id"] or "HK" not in markets):
++            raise ValueError("NATIVE_MANAGER_0940_STAGE_PRODUCT_UNBOUND")
++        payload = _manager(day, "0940", {}, {**stage, "payload": {"markets": markets}}, asof)
++        binding = {"kind": "stage", "slot": stage["slot"], "publication_id": stage["publication_id"],
++                   "composite_publication_id": composite, "stage_attempt_id": stage["run_id"],
++                   "input_sha256": stage["input_sha256"], "execution_mode": "NATURAL"}
++        observation = {**payload, "source_binding": binding, "market_evidence": markets,
++                       "data_origin": "NATIVE_STAGE_PUBLICATION", "role": "manager/0940", **SAFE}
++        with self.publications.transaction() as commit:
++            product = self.publications.publish(day, "manager", "0940", observation,
++                input_sha256=sha256(json_bytes(binding)).hexdigest(), observed_at=asof.isoformat(),
++                mode="NATURAL", run_id=run_id)
++            if product["run_id"] != run_id:
++                raise ValueError("NATIVE_MANAGER_0940_PUBLICATION_ATTEMPT_UNBOUND")
++        return product, commit.publication_id
+ 
+     def _manager_hk_pool(self, day: str, asof: datetime):
+         record = self.publications.read(day, "pool", "d1")

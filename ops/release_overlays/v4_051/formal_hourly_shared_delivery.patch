@@ -1,0 +1,95 @@
+--- a/infrastructure/manager_input_attestation.py
++++ b/infrastructure/manager_input_attestation.py
+@@ -332,7 +332,9 @@
+ 
+ def read_hourly_attestation(*, data_root: Path, owner_root: Path,
+                             date: str, slot: str, mode: str, as_of: datetime,
+-                            scheduler_ledger_root: Path | None = None) -> dict:
++                            scheduler_ledger_root: Path | None = None,
++                            owner_manifest_path: str | None = None,
++                            owner_manifest_sha256: str | None = None) -> dict:
+     """Use original scheduler completion as a conservative local upper bound.
+ 
+     The mutable sidecar alone is never a time witness. The independent original
+@@ -345,12 +347,14 @@
+     if scheduler_ledger_root is None:
+         raise PublicationError('HOURLY_PUBLICATION_TIME_WITNESS_UNAVAILABLE')
+     witness = _scheduler_completion_witness(record, data_root=data_root, owner_root=owner_root,
+-                                          ledger_root=scheduler_ledger_root, as_of=as_of)
++                                          ledger_root=scheduler_ledger_root, as_of=as_of, owner_manifest_path=owner_manifest_path,
++                                          owner_manifest_sha256=owner_manifest_sha256)
+     return {**record, 'completion_witness': witness}
+ 
+ 
+ def _scheduler_completion_witness(record: dict, *, data_root: Path, owner_root: Path,
+-                                  ledger_root: Path, as_of: datetime) -> dict:
++                                  ledger_root: Path, as_of: datetime, owner_manifest_path: str | None = None,
++                                  owner_manifest_sha256: str | None = None) -> dict:
+     from infrastructure.owned_io import SafeRoot
+     date, slot, mode = record['trade_date'], record['slot'], record['mode']
+     if mode != 'LIVE':
+@@ -391,7 +395,11 @@
+         current = successors[current]
+     if len(seen) != len(by_sha):
+         raise PublicationError('HOURLY_COMPLETION_LEDGER_CHAIN_INVALID')
+-    manifest = json.loads(SafeRoot(owner_root.parent).read_bytes('release-manifest.json'))
++    manifest_name = _release_manifest_leaf(owner_root, owner_manifest_path)
++    manifest_raw = SafeRoot(owner_root.parent).read_bytes(manifest_name, max_bytes=16 * 1024 * 1024)
++    if owner_manifest_path is not None and digest(manifest_raw) != owner_manifest_sha256:
++        raise PublicationError('RESEARCH_RELEASE_MANIFEST_SHA_MISMATCH')
++    manifest = json.loads(manifest_raw)
+     payload = json.loads(SafeRoot(data_root).read_bytes(record['artifact_ref']))
+     payload_sha = digest(encoded(payload)[:-1])
+     late = False
+@@ -466,13 +474,21 @@
+     return Path(value)
+ 
+ 
++def _release_manifest_leaf(app: Path, manifest_path: str | None) -> str:
++    if manifest_path is None:
++        return 'release-manifest.json'
++    if manifest_path not in {str(app.parent / name) for name in ('startup-manifest.json', 'release-manifest.json')}:
++        raise PublicationError('RESEARCH_RELEASE_MANIFEST_PATH_INVALID')
++    return Path(manifest_path).name
++
++
+ def _release_manifest(app: Path, release_id: str, manifest_sha: str,
+-                      required: tuple[str, ...]) -> dict:
++                      required: tuple[str, ...], *, manifest_path: str | None = None) -> dict:
+     """Read only exact pinned release files, using the existing no-follow I/O."""
+     from infrastructure.owned_io import SafeRoot
+     if not isinstance(manifest_sha, str) or not re.fullmatch('[0-9a-f]{64}', manifest_sha):
+         raise PublicationError('RESEARCH_RELEASE_MANIFEST_PIN_INVALID')
+-    raw = SafeRoot(app.parent).read_bytes('release-manifest.json', max_bytes=16 * 1024 * 1024)
++    raw = SafeRoot(app.parent).read_bytes(_release_manifest_leaf(app, manifest_path), max_bytes=16 * 1024 * 1024)
+     if digest(raw) != manifest_sha:
+         raise PublicationError('RESEARCH_RELEASE_MANIFEST_SHA_MISMATCH')
+     manifest = json.loads(raw)
+--- a/infrastructure/scheduling/dispatcher.py
++++ b/infrastructure/scheduling/dispatcher.py
+@@ -7,6 +7,7 @@
+ import os
+ import hashlib
+ import json
++import logging
+ from pathlib import Path
+ from typing import Any, Callable
+ from uuid import uuid4
+@@ -520,6 +521,17 @@
+         payload['completion_only'] = bool(completion_workload_ids)
+         payload["finished_at"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+         ledger.write_receipt(receipt_path, payload)
++        if (not dry_run and request.mode == DispatchMode.LIVE and "hourly_research" in started
++                and os.environ.get("V4_R21_FORMAL_HOURLY_ARCHIVE_HOME")):
++            try:
++                from ops.r21_formal_hourly_delivery import deliver_for_completion
++
++                delivery = deliver_for_completion(request, ledger.root, executor.data_root, run_id)
++                if delivery is not None:
++                    logging.getLogger(__name__).info("FORMAL_HOURLY_HANDOFF %s", json.dumps(delivery, sort_keys=True))
++            except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
++                logging.getLogger(__name__).warning("FORMAL_HOURLY_HANDOFF_FAILED day=%s slot=%s run=%s error=%s",
++                    request.business_date, request.slot, run_id, str(exc)[:200])
+         for _nid in invoked:
+             _graph_notify("MAIN", _nid, request.business_date, "COMMITTED", run_id=run_id, source_path=ledger.root / receipt_path)
+         if status == "FAILED":
