@@ -58,16 +58,19 @@ def test_actual_scheduler_cli_requires_exact_recovery_ref_and_keeps_natural_path
         pointer = v35 / f"{role}.txt"
         pointer.write_text(str(target) + "\n")
         pointers[role] = ref(pointer)
+    input_sha = "f" * 64
     staged = {"generation_id": generation, "status": "CANDIDATE_READY", "target_date": int(date),
-        "candidates": outputs, "counts": {role: {"target_date_symbols": 2} for role in role_data},
+        "input_sha256": input_sha, "candidates": outputs, "counts": {role: {"target_date_symbols": 2} for role in role_data},
         "daily_symbol_coverage": {"raw_accepted_count": 3, "raw_quarantined_target_codes": ["x"],
                                   "factor_excluded_target_codes": ["w"], "accepted_target_codes": ["a", "b"]}}
     run = root / ("qfq_" + generation[:20])
     artifacts = {key: write(run / name, staged)
                  for key, name in (("stage", "stage_status.json"), ("candidate", "candidate_receipt.json"))}
-    pair_id = "c" * 64
-    pair = write(pair_root / "generations" / (pair_id + ".json"),
-                 {"identity": {"generation_id": generation, "asof_date": int(date)}, "roles": role_data}) | {"id": pair_id}
+    pair_body = {"schema": "v4.immutable_pair.v1",
+                 "identity": {"generation_id": generation, "asof_date": int(date), "input_sha256": input_sha},
+                 "roles": role_data}
+    pair_id = dig(json.dumps(pair_body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+    pair = write(pair_root / "generations" / (pair_id + ".json"), {**pair_body, "id": pair_id}) | {"id": pair_id}
     write(pair_root / "current.json", {"current": pair})
     prepared = write(recovery_dir / "prepared.json", {"schema": "v4.a_qfq_recovery_transaction.v1",
         "generation_id": generation, "intent_sha256": "e" * 64, "artifacts": artifacts})
@@ -123,6 +126,17 @@ runpy.run_path(entry, run_name='__main__')"""
     common = ("--a-recovery-receipt", str(receipt_path), "--a-recovery-sha256")
     stale = call(*common, "c" * 64, *predecessor)
     assert stale.returncode == 2 and "A_RECOVERY_INPUT_SHA_MISMATCH" in stale.stdout
+    pair_path, current_path = Path(pair["path"]), pair_root / "current.json"
+    original = {path: path.read_bytes() for path in (pair_path, current_path, receipt_path)}
+    wrong = {**pair_body, "id": pair_id,
+             "identity": {**pair_body["identity"], "input_sha256": "1" * 64}}
+    bad_pair = write(pair_path, wrong) | {"id": pair_id}
+    write(current_path, {"current": bad_pair})
+    bad_receipt = write(receipt_path, {**json.loads(original[receipt_path]), "pair": bad_pair})
+    rejected = call(*common, bad_receipt["sha256"], *predecessor)
+    assert rejected.returncode == 2 and "A_DAILY_PAIR_CURRENT_BINDING_CONFLICT" in rejected.stdout
+    for path, raw in original.items():
+        path.write_bytes(raw)
     good = call(*common, receipt["sha256"], *predecessor)
     assert good.returncode == 0, (good.stdout, good.stderr)
     node = json.loads(good.stdout)["lanes"]["A"]

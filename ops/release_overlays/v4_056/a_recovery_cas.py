@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 def publish(audit, *, date, source: Path, source_sha, root, producer_root, selector, backtest, supersedes):
     from ops.a_qfq_recovery import HEX, RECOVERY_ID, SAFE, _json, _read, _require
     from ops.a_qfq_recovery_publish import PREPARE_SCHEMA, RECEIPT_SCHEMA
+    from ops.research_a_daily_physical import pair_reference
     from ops.research_storage_pair import settings
     from ops.research_panel_qfq import panel_contract, sha
 
@@ -65,7 +66,7 @@ def publish(audit, *, date, source: Path, source_sha, root, producer_root, selec
              and len(census["raw_quarantined_target_codes"]) == quarantine
              and len(census["factor_excluded_target_codes"]) == excludes
              and len(census["accepted_target_codes"]) == rows, "A_RECOVERY_CAS_COVERAGE_UNBOUND")
-    pair_root, _ = settings()
+    pair_root, pair_data = settings()
     pair = receipt["pair"]
     pair_path = pair_root / "generations" / (pair["id"] + ".json")
     _require(HEX.fullmatch(pair["id"]) and Path(pair["path"]) == pair_path
@@ -73,6 +74,10 @@ def publish(audit, *, date, source: Path, source_sha, root, producer_root, selec
     pair_body = _json(pair_path, pair["sha256"])
     _require(pair_body["identity"]["generation_id"] == generation
              and pair_body["identity"]["asof_date"] == int(date), "A_RECOVERY_CAS_MANAGED_PAIR_UNBOUND")
+    authority = {"generation_id": generation, "source_sha256": item["input_sha256"]}
+    bound_paths = {role: Path(item["candidates"][role]) for role in ("selector", "backtest")}
+    _require(pair_reference(pair_data, int(date), authority, bound_paths, expected_id=pair["id"]) == pair,
+             "A_RECOVERY_CAS_MANAGED_PAIR_VALIDATION_FAILED")
     result = audit._base("ashare_research_panel", date, source, source_sha, status="PARTIAL",
                          reason="A_OFFLINE_RECOVERY_REBUILD_REQUIRED")
     for role, pointer in (("selector", selector), ("backtest", backtest)):
