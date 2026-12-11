@@ -1,0 +1,26 @@
+{
+  "status": "PARTIAL",
+  "release_id_main": "v4-056-main-append-only-recovery-20261210-r3",
+  "web_source_commit": "ed7744cbc3f01ea0db96ba2fbdc03ac8f5dfaf6f",
+  "branch": "codex/v4-058-1211-pool-display",
+  "baseline_remote_commit": "5c997d2abb63af70d629619eea58a091496f8859",
+  "web_live": {
+    "peak_mib": 149.391,
+    "pools": 7,
+    "rows": 734,
+    "http_200": 240
+  },
+  "stage_1555": {
+    "status": "BLOCKED",
+    "observed": 95,
+    "requested": 100,
+    "source_applied": false
+  },
+  "RESEARCH_ONLY": true,
+  "FIT": 0,
+  "NO_PARAMETER_TUNING": true,
+  "NO_GO": true,
+  "orders_sent": false,
+  "production_allowed": false,
+  "buy_gate_updated": false
+}
