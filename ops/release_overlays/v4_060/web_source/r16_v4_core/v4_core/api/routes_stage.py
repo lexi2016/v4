@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import StringConstraints
 
-from v4_core.api.default_ui import default_ui_pool_payload
+from v4_core.api.default_ui import IncrementalJSONResponse, default_ui_pool_payload
 from v4_core.api.workflows import publication_day, stock_symbol, workflow_reads
 from v4_core.contracts.http_v1 import InvalidStageEnvelope, stage_timeline_summary_v1
 from v4_core.contracts.workflows import SAFE, STAGE_CLOCKS, shanghai_request_date
@@ -294,7 +294,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False, 
             body = pool_pages.get(key)
             if body is None:
                 result = reads.pools(limit=limit, offset=offset, page=page, owner_display=owner_display)
-                body = JSONResponse(compat_pool_payload(result)).body
+                body = IncrementalJSONResponse(compat_pool_payload(result)).body
                 if len(body) <= 3 * 1024**2:
                     pool_pages[key] = body
                     if len(pool_pages) > 8:

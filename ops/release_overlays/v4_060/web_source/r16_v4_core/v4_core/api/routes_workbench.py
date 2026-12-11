@@ -271,7 +271,7 @@ def _native_workbench_day(record: dict, executions: list[dict]) -> dict[str, Any
 
 
 def build_workbench_router(store: V4Store, publication_index=None, *, native=False, default_ui_compat=False,
-                           workbench_owner_evidence=None, workbench_release_projections=None) -> APIRouter:
+                           workbench_owner_evidence=None, workbench_release_projections=None, read_only_replay=False) -> APIRouter:
     router = APIRouter(prefix="/api/v4/research", tags=["research-workbench"])
     formula_root = store.db_path.parent / "workbench_formula_groups"
     shared_pattern_root = perfect_pattern.root_path(os.environ.get(perfect_pattern.ROOT_ENV)) if default_ui_compat else None
@@ -1197,11 +1197,15 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
             except ValueError as exc:
                 raise HTTPException(422, "A_CLOSE_REVIEW_DATE_INVALID") from exc
             if publication_id is not None and day not in available:
-                raise workbench_revision_unavailable(day)
+                # A verified archive snapshot can contain this session before the
+                # close owner has published. Keep unknown dates and pins fail-closed.
+                if not (read_only_replay and snapshot and day and
+                        any(key.startswith(f"{day}/") for key in snapshot.references)):
+                    raise workbench_revision_unavailable(day)
             read = (lambda business_day, kind, slot: native_store.read_pinned(snapshot, business_day, kind, slot)) if snapshot else None
             try:
                 pool_view = None
-                if day and snapshot and f"{day}/pool/d1" in snapshot.references:
+                if day in available and snapshot and f"{day}/pool/d1" in snapshot.references:
                     workflows = WorkflowReads(publication_index, day, snapshot=snapshot,
                                               kinds=frozenset({"pool"}), include_bindings=False)
                     pool_view = workflows.pools(limit=10000, offset=0, page=1)
