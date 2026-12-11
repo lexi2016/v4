@@ -1,0 +1,20 @@
+{
+  "status": "PARTIAL",
+  "source_reviews": {
+    "02": "PASS",
+    "03": "PASS"
+  },
+  "formal_slots_accepted_in_true_seatbelt": [
+    "2000",
+    "2100",
+    "2200",
+    "2300"
+  ],
+  "producer_hk_rows_exact": 100,
+  "NO_GO": true,
+  "RESEARCH_ONLY": true,
+  "FIT": 0,
+  "production_allowed": false,
+  "orders_sent": false,
+  "buy_gate_updated": false
+}
