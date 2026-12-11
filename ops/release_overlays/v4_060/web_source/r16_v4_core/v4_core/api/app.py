@@ -39,6 +39,7 @@ class _ArchiveReadBudget:
     _heavy_reads = {
         "/api/v4/preselection-pools",
         "/api/v4/workbench/stage",
+        "/api/v4/tasks/status",
         "/api/v4/workbench/stage-batch",
         "/api/v4/research/a-share/top200-hit",
         "/api/v4/research/workbench/perfect-pattern",
@@ -203,7 +204,7 @@ def create_app(
 
     if read_only_replay:
         if isinstance(index.native, NativePublications):
-            index.native.enable_read_only_cache()
+            index.native.enable_read_only_cache(record_budget_bytes=0)
         app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=4)
 
         @app.middleware("http")
