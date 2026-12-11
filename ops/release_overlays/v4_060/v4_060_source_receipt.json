@@ -1,0 +1,95 @@
+{
+  "RESEARCH_ONLY": true,
+  "active_web_commit": "59930fbb9a2ee80e1934968d5420daa771a1395f",
+  "main_stage_native_files": {
+    "v4-034-a-auction-two-hosts-20261208/app/infrastructure/stage_quote_provider.py": {
+      "after": "274b7b2292943e51d10fd882bfc56ed5ad56ce429d77a8c0d55ac2bda70c0210",
+      "before": "616bb62646496e6d947954d15bf6a74acd3d9b291c63b7f3789c25e044298877"
+    },
+    "v4-056-main-append-only-recovery-20261210-r3/app/infrastructure/scheduling/executor_registry.py": {
+      "after": "6a2bfc801e2b054a1390d948bc68ad5c9382f1b477f941e23ea1a01d81e80a3e",
+      "before": "e69efabe14cfaaa05cc243493e2d3aa7c6b9db273907f07005dce2b9a8c29d45"
+    },
+    "v4-056-main-append-only-recovery-20261210-r3/app/infrastructure/scheduling/executor_registry_preselection.py": {
+      "after": "53710a919b2cfd280ff0cec07d8028239c0518c7eabaa89f0146749548ec3038",
+      "before": "12fa357c872a31a2e7e83acba8d7afda3dd4270fb1fd2db0e1f48f7875127384"
+    },
+    "v4-056-main-append-only-recovery-20261210-r3/app/infrastructure/scheduling/executor_registry_research.py": {
+      "after": "eb19a41e652b0070223d32fc1636568b9f1809a5b7aa73bb738a3c30ebf00776",
+      "before": "a4683a4db927668d37abd09f091fec6d36389602389d941a9de64c7f0a04acf3"
+    },
+    "v4-056-main-append-only-recovery-20261210-r3/app/infrastructure/scheduling/executor_registry_review.py": {
+      "after": "0fa5602a58fa48daa91f0a69a21620ee901303ca8f8dc92d6b884fbc4c2a160d",
+      "before": "3d1789987e9d0f997b5097dd5cfca9bf3a6f7ed4a0e91dfbcde8aabd8c47d33f"
+    },
+    "v4-056-main-append-only-recovery-20261210-r3/app/ops/r21_formal_hourly_delivery.py": {
+      "after": "2a5537ce2901d1553216a1bf0e18dc3ccbb4d551b6d3741282e0f4cbf5f203fd",
+      "before": "6d3bc2db0eb4b80a7c1f000857d26899dc878cc2f3b26c112c8be93fb0d3c34a"
+    },
+    "v4-056-main-append-only-recovery-20261210-r3/app/ops/run_v4_macos_scheduler.py": {
+      "after": "da3ef1f018f8716aebb82531905aff8da629fd1b3f52ff70ab2e432b3d1b78d4",
+      "before": "5486d83bc4581e188fc3ce19c1ff07c0a7a92022bd2e6b764399804edeb595ed"
+    },
+    "v4-056-main-append-only-recovery-20261210-r3/app/ops/run_v4_macos_scheduler_daemon.py": {
+      "after": "89b779ebc1efe570d758d2a7486a1deae321429b7fbea7aca63ab8b9120ffc3e",
+      "before": "0693f36b07da5d750cfa7216478a94595d18dedd69972268285cc08446f84b3a"
+    },
+    "v4-056-native-hk-stage-paired-20261210-r3/hk_1735_slot.py": {
+      "after": "222de16933649a3556e4df618dfb3aa13790516958afd58e1842e73edd27751f",
+      "before": "54363b76029c4d69abaf342468f1286eb14b07e94c2a707025a1f18f46380b02"
+    },
+    "v4-056-native-hk-stage-paired-20261210-r3/native-addon/launch/plan_r21_d1_research_display_addon.py": {
+      "after": "8cca7829b5f95c1a421cfb28044233233b31cf6f2d7b2f1709153c5eb0aeebe3",
+      "before": "39f7a1ead5a8a199f8eda3abe2b942d4ec85504300a658aed20a4291b0dccde6"
+    },
+    "v4-056-native-hk-stage-paired-20261210-r3/native-addon/v4_core/runner/formal_hourly_archive.py": {
+      "after": "a00ce459a6e3dba7f70f2a312311fa3070220e9735750f2f7a2b972b53582f92",
+      "before": "318a4a5bdd65f9434d5520942047d3d4518e2e069bf77cae72efbb4898071fa6"
+    },
+    "v4-056-native-hk-stage-paired-20261210-r3/native-addon/v4_core/runner/stage_a_shared_handoff.py": {
+      "after": "7cdf6ae8cd10d77c33224cacc4bfa74b595a202e817d477e806daf6a2c60dd6a",
+      "before": "abd4cc251a4c6778762ea97e210087e2f02d5960eec4983c976bc97c159caec8"
+    },
+    "v4-056-native-hk-stage-paired-20261210-r3/r03-addon/launch/plan_hk_r03_addon.py": {
+      "after": "21445f68a4e27818f2cf86e990b10c4ebeda5da05e14d5e7f21813858b755d87",
+      "before": "375b334585f9f8ee6e3347b3da2ff27cd420986f2d82f1f2b1b3d88d910644fe"
+    },
+    "v4-056-native-hk-stage-paired-20261210-r3/r03-addon/v4_core/runner/hk_original_owner.py": {
+      "after": "aab8dcb59585bf0544d5ca67e5a766a1856441173620230145e8fcf57d9bfea8",
+      "before": "47607c16d9c04169277ab0dd9bb0ac0aefd96525f65bfbe6cca4ec2266254584"
+    },
+    "v4-056-native-hk-stage-paired-20261210-r3/r21-addon/launch/plan_r21_d1_display_addon.py": {
+      "after": "33fc1caa18d95243601ff1ad4b7c3d80aa57283a473363e97b4aef6b90322e23",
+      "before": "a7b2b6eeb47a4e7cc10eeef6852f3f3548f5ffa2d072cb63d70d1a0da4c52447"
+    },
+    "v4-056-native-hk-stage-paired-20261210-r3/stage7_slot_supervisor.py": {
+      "after": "88e4232d2c885cf751667da6d9c791691ef3bf53725e4995c99edc626e9083d3",
+      "before": "32eee6770500c7336a9194ad84fa20723da2b4d2e16307e15d42047747939a2d"
+    },
+    "v4-056-stage8-verified-batch-quota-20261210-r3/app/infrastructure/manager_input_attestation.py": {
+      "after": "2687b0b6e3a8e84334f0557944a1bb44fd3982ca3c98dba88ad4dee6b3e37e5b",
+      "before": "90cf17fb69e15b5676acd87b8375f60596032e1ba0015d0f649369786a394955"
+    },
+    "v4-056-stage8-verified-batch-quota-20261210-r3/app/ops/_run_stage_center_nodes_parts/node_entry.py": {
+      "after": "1e48f1197005afa21cdcc2a791dc1022ecbf47fd16bb809c97e07ee03447143b",
+      "before": "ce1b62557a31c687889416f8d7f0642c773bd489a099bcc2155247f34ad92f21"
+    },
+    "v4-056-stage8-verified-batch-quota-20261210-r3/app/ops/r21_stage_a_delivery.py": {
+      "after": "68e256c02b1b34cbd1ff6a20c7e0455e4f5590b8cd664251ef8a47cbaa0c6fa5",
+      "before": "93be65eff392a6c3c3f7c67a6e7a59291e44b50dce3d4f7b94f3497aa4f66763"
+    }
+  },
+  "main_stage_native_patch_sha256": "316dbcd7ed0c27de196fc5e183d501641045a61803dc3fa6e8d610ec81fdbc58",
+  "orders_sent": false,
+  "owner_base": "b9c6109948376e05f52ea3f21639360aa3798510",
+  "owner_branch": "codex/v4-058-1211-pool-display",
+  "production_allowed": false,
+  "web_sources": {
+    "ops/release_overlays/v4_060/18874_exact_five_file_reconciliation.patch": "3ac478d7a0cbd2955039bc163c50d2bdca825a5da424374f4d63e68302e048bc",
+    "ops/release_overlays/v4_060/web_source/r16_v4_core/launch/serve_act032_read_only.py": "00b9b95ec3aabf363fd8a41fc8dc71397eb2db80839d8aa181d63de77f49db6b",
+    "ops/release_overlays/v4_060/web_source/r16_v4_core/v4_core/api/routes_stage.py": "138797aa52868a7b155e7c9765e9b5d95d952817f172daf77c0a925c5c8ab079",
+    "ops/release_overlays/v4_060/web_source/r16_v4_core/v4_core/api/routes_workbench.py": "452c91e2cd3486c1e762a7d86b350c15e285c08aa4fddd8a1b92eb9ccc6ba492",
+    "ops/release_overlays/v4_060/web_source/r16_v4_core/v4_core/read_models/a_close_review.py": "24860fad1182d8c51d1045c58e0160a23d02651f0789419d3a7bd76781358680",
+    "ops/release_overlays/v4_060/web_source/r16_v4_core/v4_core/read_models/workflows.py": "d36c082925bdd825acfed83c9c4c964f7c76c52b5c59b6923af91c2220d81a8a"
+  }
+}

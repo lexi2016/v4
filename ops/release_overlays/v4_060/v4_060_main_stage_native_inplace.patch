@@ -1,0 +1,1965 @@
+--- a/v4-034-a-auction-two-hosts-20261208/app/infrastructure/stage_quote_provider.py
++++ b/v4-034-a-auction-two-hosts-20261208/app/infrastructure/stage_quote_provider.py
+@@ -81,7 +81,7 @@
+                 remaining = min(remaining, (edge - _opening_clock(self.now())).total_seconds())
+             if remaining <= 0:
+                 break
+-            api = TdxHq_API(heartbeat=False)
++            api = TdxHq_API(heartbeat=False, raise_exception=True)
+             retained = False
+             try:
+                 if not api.connect(host, port, time_out=min(0.5, remaining)):
+@@ -119,29 +119,38 @@
+         self._connections.clear()
+         self._prepared_day = ""
+ 
+-    def _get_prepared_quotes(self, codes, *, edge, cutoff, errors):
+-        while self._connections:
++    def _get_prepared_quotes(self, codes, *, edge, cutoff, errors, attempted):
++        empty_connections = []
++        for host, api in tuple(self._connections):
+             query_started = _opening_clock(self.now())
+             if not edge <= query_started < cutoff:
+                 return None
+-            host, api = self._connections[0]
+             try:
+                 api.client.settimeout(min(0.5, (cutoff - query_started).total_seconds()))
+-                batch = api.get_security_quotes(codes) or []
++                attempted.update(codes)
++                batch = api.get_security_quotes(codes)
+                 captured = _opening_clock(self.now())
+                 if captured > cutoff:
+                     errors.append(f"LATE_QUOTE_RPC:{host}")
+                     return None
+                 if batch:
++                    for connection in empty_connections:
++                        self._connections.remove(connection)
++                        self._disconnect(connection[1])
+                     return host, batch, query_started, captured
+-                errors.append(f"EMPTY_QUOTE_RPC:{host}")
++                if batch is not None:
++                    errors.append(f"EMPTY_QUOTE_RPC:{host}")
++                    empty_connections.append((host, api))
++                    continue
++                errors.append(f"MISSING_QUOTE_RESPONSE:{host}")
+             except Exception as error:
+-                errors.append(f"QUOTE_RPC_FAILED:{host}:{type(error).__name__}:{error}")
+-            self._connections.pop(0)
++                cause = getattr(error, "original_exception", error)
++                errors.append(f"QUOTE_RPC_FAILED:{host}:{type(cause).__name__}")
++            self._connections.remove((host, api))
+             self._disconnect(api)
+         return None
+ 
+-    def snapshot(self, symbols, *, trade_date, stage_id, cutoff_at):
++    def snapshot(self, symbols, *, trade_date, stage_id, cutoff_at, continue_after_empty=True):
+         from infrastructure.tdx_minute_replay_provider import _market_and_code
+         cutoff = _opening_clock(cutoff_at)
+         edge = cutoff.replace(second=0, microsecond=0)
+@@ -153,14 +162,20 @@
+         if not self._connections or self._prepared_day != trade_date:
+             raise ValueError("TDX_NATIVE_CONNECTION_NOT_PREPARED")
+         rows, raw, errors = [], [], []
++        codes = list(dict.fromkeys(_market_and_code(symbol) for symbol in symbols))
++        attempted = set()
+         try:
+-            for offset in range(0, len(symbols), 80):
++            for offset in range(0, len(codes), 80):
++                if not self._connections or _opening_clock(self.now()) >= cutoff:
++                    break
+                 found = self._get_prepared_quotes(
+-                    [_market_and_code(s) for s in symbols[offset:offset+80]],
+-                    edge=edge, cutoff=cutoff, errors=errors,
++                    codes[offset:offset + 80], edge=edge, cutoff=cutoff, errors=errors, attempted=attempted,
+                 )
+                 if found is None:
+-                    break
++                    # Keep the original stop rule once there is timely evidence.
++                    if rows or not continue_after_empty or (cutoff - _opening_clock(self.now())).total_seconds() < 0.5:
++                        break
++                    continue
+                 host, batch, query_started, captured = found
+                 raw.extend(batch)
+                 for row in batch:
+@@ -177,10 +192,12 @@
+                         "bid_vol1": row.get("bid_vol1"), "ask_vol1": row.get("ask_vol1"), "source_host": host,
+                         "captured_at": captured.isoformat(), "capture_started_at": query_started.isoformat(),
+                         "query_started_at": query_started.isoformat(), "returned_at": captured.isoformat()})
++            coverage = {"attempted_symbol_count": len(attempted), "unattempted_symbol_count": len(codes) - len(attempted)}
+             if not rows:
+                 reason = ";".join(errors) or "NO_IN_WINDOW_QUOTE_RPC"
+-                raise ValueError("TDX_NATIVE_QUOTES_UNAVAILABLE:" + reason)
+-            return {"rows": rows, "raw_rows": raw, "source": "PYTDX_HQ_READ_ONLY_QUOTES",
++                counts = ";".join(f"{key}={count}" for key, count in coverage.items())
++                raise ValueError(f"TDX_NATIVE_QUOTES_UNAVAILABLE:{reason};{counts}")
++            return {"rows": rows, "raw_rows": raw, "source": "PYTDX_HQ_READ_ONLY_QUOTES", **coverage,
+                 "source_method": "get_security_quotes", "host": host, "quote_errors": tuple(errors),
+                 "connection_prepared_before_capture": True,
+                 "connection_preparation_errors": tuple(self._connection_errors),
+@@ -299,7 +316,10 @@
+         missing = tuple(s for s in quote_codes if s not in seen)
+         if missing and self._fallback_prepare_error is None and not capability_only and _opening_clock(self.now()) <= cutoff:
+             try:
+-                payload = self.fallback.snapshot(missing, trade_date=trade_date, stage_id=stage_id, cutoff_at=cutoff.isoformat())
++                options = {"continue_after_empty": not accepted} if type(self.fallback) is TdxOpeningQuoteProvider else {}
++                payload = self.fallback.snapshot(
++                    missing, trade_date=trade_date, stage_id=stage_id, cutoff_at=cutoff.isoformat(), **options,
++                )
+                 batches.append(payload)
+                 if any(payload.get(k) is not False for k in ("production_allowed", "buy_gate_updated", "orders_sent")):
+                     raise ValueError("native fallback safety conflict")
+--- a/v4-056-main-append-only-recovery-20261210-r3/app/infrastructure/scheduling/executor_registry.py
++++ b/v4-056-main-append-only-recovery-20261210-r3/app/infrastructure/scheduling/executor_registry.py
+@@ -446,17 +446,12 @@
+             f"exit_code={self.result.get('exit_code')}"
+         )
+ 
+-from types import FunctionType
+-
+ from . import executor_registry_common as _common
+ from . import executor_registry_research as _research
+ from . import executor_registry_preselection as _preselection
+ from . import executor_registry_review as _review
+ 
+-# Review handlers are rebound into this module so their ``self`` methods use
+-# the stable registry facade. Keep their pure dispatch/receipt helpers in the
+-# same global namespace as the rebound handler; otherwise the actual A daily
+-# path fails with NameError before it reaches FixedExecutorRegistry._run.
++# Keep the public facade names while executing each handler in its source module.
+ _NATURAL_DISPATCH_CONTEXT_ENV = _review._NATURAL_DISPATCH_CONTEXT_ENV
+ _natural_dispatch_context = _review._natural_dispatch_context
+ _verified_natural_receipt = _review._verified_natural_receipt
+@@ -1124,44 +1119,20 @@
+ _STATIC_METHOD_NAMES = frozenset({"_decoded_stdout", "_safe_lane_status"})
+ 
+ 
+-def _rebind_function(source: FunctionType) -> FunctionType:
+-    rebound = FunctionType(
+-        source.__code__,
+-        globals(),
+-        name=source.__name__,
+-        argdefs=source.__defaults__,
+-        closure=source.__closure__,
+-    )
+-    rebound.__kwdefaults__ = source.__kwdefaults__
+-    rebound.__annotations__ = source.__annotations__
+-    rebound.__doc__ = source.__doc__
+-    rebound.__dict__ = source.__dict__.copy()
+-    rebound.__qualname__ = (
+-        f"FixedExecutorRegistry.{source.__name__}"
+-        if source.__name__ in _METHOD_NAMES
+-        else source.__qualname__
+-    )
+-    rebound.__module__ = __name__
+-    if hasattr(source, "__type_params__"):
+-        rebound.__type_params__ = source.__type_params__
+-    return rebound
+-
+-
+ for _function_name, _function_source in _FUNCTION_SOURCES.items():
+-    _rebound = _rebind_function(_function_source)
+-    globals()[_function_name] = _rebound
++    globals()[_function_name] = _function_source
+     if _function_name in _METHOD_NAMES:
+         setattr(
+             FixedExecutorRegistry,
+             _function_name,
+-            staticmethod(_rebound)
++            staticmethod(_function_source)
+             if _function_name in _STATIC_METHOD_NAMES
+-            else _rebound,
++            else _function_source,
+         )
+ 
+ del _common, _research, _preselection, _review
+ del _FUNCTION_SOURCES, _METHOD_NAMES, _STATIC_METHOD_NAMES
+-del _function_name, _function_source, _rebound, FunctionType
++del _function_name, _function_source
+ 
+ __all__ = [
+     "ALLOWED_WORKLOAD_IDS",
+--- a/v4-056-main-append-only-recovery-20261210-r3/app/infrastructure/scheduling/executor_registry_preselection.py
++++ b/v4-056-main-append-only-recovery-20261210-r3/app/infrastructure/scheduling/executor_registry_preselection.py
+@@ -262,6 +262,9 @@
+     self, request: DispatchRequest
+ ) -> dict[str, Any]:
+     # The facade rebinds this handler's globals; helpers must be imported locally.
++    from .executor_registry_common import _default_runner
++    from .executor_registry import WorkloadExecutionError, _V192_PRESELECTION_TIMEOUT_SECONDS
++
+     from infrastructure.scheduling.executor_registry_preselection import (
+         _hk_next_target_date, _hk_preselection_source_dates, _retry_missing_hk_only,
+         _verified_formal_pool_reuse,
+--- a/v4-056-main-append-only-recovery-20261210-r3/app/infrastructure/scheduling/executor_registry_research.py
++++ b/v4-056-main-append-only-recovery-20261210-r3/app/infrastructure/scheduling/executor_registry_research.py
+@@ -5,6 +5,7 @@
+ from __future__ import annotations
+ 
+ import json
++import logging
+ import os
+ import re
+ from pathlib import Path
+@@ -20,6 +21,27 @@
+ 
+ _PERIPHERAL_FETCH_TIMEOUT_SECONDS = 10
+ _HK_AUCTION_0920_TIMEOUT_SECONDS = 420
++
++
++def _pdf_post_not_run(error_code: str) -> dict[str, Any]:
++    return {
++        "schema_version": "v4.zsxq_pdf_continuation.v1",
++        "status": "CANNOT_CONFIRM",
++        "error_code": error_code,
++        "processed_document_count": 0,
++        "done_total": 0,
++        "partial_total": 0,
++        "failed_total": 0,
++        "pending_total": 0,
++        "time_budget_seconds": 180,
++        "max_documents": 1,
++        "mode": "ENQUEUE_ONLY_BACKGROUND_DRAIN",
++        "late_processing": True,
++        "pit_status": "NON_PIT_CURRENT_KNOWLEDGE_SUPPLEMENT",
++        "production_allowed": False,
++        "buy_gate_updated": False,
++        "orders_sent": False,
++    }
+ 
+ 
+ def _zsxq_pdf_post_success(self: Any, request: DispatchRequest, result: dict[str, Any]) -> dict[str, Any]:
+@@ -43,7 +65,12 @@
+             or source_status.get("status") not in {"READY", "READY_EMPTY"}
+             or not source_run_id
+         ):
+-            raise ValueError("ZSXQ_SOURCE_STATUS_NOT_READY")
++            logging.getLogger(__name__).warning(
++                "ZSXQ_PDF_POST_SKIPPED date=%s slot=%s reason=ZSXQ_SOURCE_STATUS_NOT_READY",
++                date, slot,
++            )
++            result["pdf_ingestion"] = _pdf_post_not_run("ZSXQ_SOURCE_STATUS_NOT_READY")
++            return result
+         pdf_result = self._run(
+             "ops.run_zsxq_hourly_delta",
+             [
+@@ -58,6 +85,12 @@
+             ],
+             timeout_seconds=290,
+         )
++        if pdf_result.get("status") in {"FAILED", "TIMEOUT"}:
++            exit_code = pdf_result.get("exit_code")
++            logging.getLogger(__name__).warning(
++                "ZSXQ_PDF_POST_CHILD_FAILED date=%s slot=%s status=%s exit=%s",
++                date, slot, pdf_result["status"], exit_code if type(exit_code) is int else "unknown",
++            )
+         try:
+             payload = json.loads(str(pdf_result.get("stdout") or ""))
+         except (json.JSONDecodeError, TypeError):
+@@ -85,24 +118,11 @@
+             "orders_sent": False,
+         }
+     except Exception as error:
+-        result["pdf_ingestion"] = {
+-            "schema_version": "v4.zsxq_pdf_continuation.v1",
+-            "status": "CANNOT_CONFIRM",
+-            "error_code": f"PDF_POST_SUCCESS_FAILED:{type(error).__name__}",
+-            "processed_document_count": 0,
+-            "done_total": 0,
+-            "partial_total": 0,
+-            "failed_total": 0,
+-            "pending_total": 0,
+-            "time_budget_seconds": 180,
+-            "max_documents": 1,
+-            "mode": "ENQUEUE_ONLY_BACKGROUND_DRAIN",
+-            "late_processing": True,
+-            "pit_status": "NON_PIT_CURRENT_KNOWLEDGE_SUPPLEMENT",
+-            "production_allowed": False,
+-            "buy_gate_updated": False,
+-            "orders_sent": False,
+-        }
++        error_type = type(error).__name__
++        logging.getLogger(__name__).warning(
++            "ZSXQ_PDF_POST_FAILED date=%s slot=%s error=%s", date, slot, error_type,
++        )
++        result["pdf_ingestion"] = _pdf_post_not_run(f"PDF_POST_SUCCESS_FAILED:{error_type}")
+     return result
+ 
+ 
+@@ -159,6 +179,9 @@
+ def _hourly_research(
+     self, request: DispatchRequest
+ ) -> dict[str, Any]:
++    from .executor_registry_common import _audited_peripheral_degradation, _audited_peripheral_timeout_reuse, _collector_not_materialized_result
++    from .executor_registry import WorkloadExecutionError
++
+     if request.slot == "1530":
+         # The facade rebinds this function's globals; keep the new helper an
+         # explicit local import from the actual split module, not a new facade.
+@@ -509,6 +532,8 @@
+         active five-minute window; the other variant is a successful no-op and
+         therefore cannot overwrite a same-session phase.
+         """
++    from .executor_registry import WorkloadExecutionError
++
+     module = "ops.us_market_digest"
+     try:
+         capture = resolve_capture_for_shanghai_slot(
+@@ -632,6 +657,9 @@
+ 
+ 
+ def _zsxq_0830(self, request: DispatchRequest) -> dict[str, Any]:
++    from .executor_registry_common import _collector_not_materialized_result
++    from .executor_registry import WorkloadExecutionError
++
+     modules = [
+         "ops.run_zsxq_hourly_delta",
+         "ops.collect_hourly_research_input",
+@@ -731,6 +759,8 @@
+     return _zsxq_pdf_post_success(self, request, result)
+ 
+ def _morning_news_0830(self, request: DispatchRequest) -> dict[str, Any]:
++    from .executor_registry import WorkloadExecutionError
++
+     module = "scripts.run_scheduled_morning_news"
+     modules = [module]
+     if self.shared_data_root is None:
+@@ -786,6 +816,8 @@
+ def _stage_workbench(
+     self, request: DispatchRequest
+ ) -> dict[str, Any]:
++    from .executor_registry import STAGE_BY_SLOT, WorkloadExecutionError
++
+     if self.shared_data_root is None:
+         raise WorkloadExecutionError(
+             self._failure_result(
+@@ -878,6 +910,8 @@
+     preflight, because that is a separate authority and is not an input to
+     this 09:15 lane.
+     """
++    from .executor_registry import WorkloadExecutionError
++
+     capture_module = "ops.run_hkconnect_0915_0920_capture"
+     modules = [capture_module]
+     if self.shared_data_root is None or self.shared_package_root is None:
+--- a/v4-056-main-append-only-recovery-20261210-r3/app/infrastructure/scheduling/executor_registry_review.py
++++ b/v4-056-main-append-only-recovery-20261210-r3/app/infrastructure/scheduling/executor_registry_review.py
+@@ -4,7 +4,6 @@
+ """
+ from __future__ import annotations
+ 
+-import importlib
+ import hashlib
+ import json
+ import os
+@@ -398,13 +397,7 @@
+                 "lanes": {lane: decoded},
+             }
+         return decoded
+-    try:
+-        decoder = _decode_authoritative_payload
+-    except NameError:
+-        decoder = getattr(
+-            importlib.import_module("infrastructure.scheduling." + "executor_" + "registry"),
+-            "_decode_authoritative_payload",
+-        )
++    from .executor_registry import _decode_authoritative_payload as decoder
+ 
+     decoded, _error = decoder(result)
+     if decoded is None:
+@@ -447,6 +440,8 @@
+         This workload only publishes lineage metadata.  It never invokes the
+         A/H producer and never turns a missing receipt into a successful lane.
+         """
++    from .executor_registry import WorkloadExecutionError
++
+     # The fixed registry binds this handler into its facade namespace.
+     # Keep the publisher dependencies local to the handler.
+     from ops.publish_research_panel_runtime_receipt import _canonical_sha
+@@ -536,6 +531,8 @@
+         slot; it does not create a second collector or infer missing inputs.
+         Missing bindings are a typed configuration gap and remain retryable.
+         """
++    from .executor_registry import WorkloadExecutionError
++
+     module = "ops.macos_research_panel_daily"
+     hk_child_binding = None
+     if lane == "HK":
+@@ -659,13 +656,7 @@
+     physical_a = lane == "A" and request.mode.value == "LIVE" and physical_mode()
+     physical_receipt = {}
+     if lane_status == "READY" or partial_a:
+-        try:
+-            receipt_reader = _read_exact_dated_receipt
+-        except NameError:
+-            receipt_reader = getattr(
+-                importlib.import_module("infrastructure.scheduling." + "executor_" + "registry"),
+-                "_read_exact_dated_receipt",
+-            )
++        from .executor_registry import _read_exact_dated_receipt as receipt_reader
+         if physical_a:
+             receipt, receipt_error = receipt_reader(module, arguments, receipt_reference=physical_receipt)
+         else:
+@@ -763,6 +754,8 @@
+ 
+ def _wechat_preselection_sync(self, request: DispatchRequest) -> dict[str, Any]:
+     """Sync the exact pair; missing source is CANNOT_CONFIRM + retryable."""
++    from .executor_registry import WorkloadExecutionError
++
+     module = "ops.wechat_preselection_sync"
+     # The canonical future producer boundary is the V4 input lane.  The
+     # historical 20260821 pair under ``preselection_pools`` was a one-time
+@@ -827,6 +820,8 @@
+ 
+ def _review_core_pool_pipeline(self, request: DispatchRequest) -> dict[str, Any]:
+     """Run the verified natural Review Core adapter at the 21:15 slot."""
++    from .executor_registry import WorkloadExecutionError
++
+     module = "ops.run_review_core_natural_pool_pipeline"
+     package_root = Path(
+         os.environ.get("V4_REVIEW_CORE_PACKAGE_ROOT", str(self.data_root / "review_core"))
+@@ -909,6 +904,8 @@
+ def _run_stage_center_milestone(
+     self, workload: WorkloadDefinition, request: DispatchRequest
+ ) -> dict[str, Any]:
++    from .executor_registry import MILESTONE_BY_WORKLOAD, WorkloadExecutionError
++
+     if self.stage_selection_root is None:
+         raise WorkloadExecutionError(
+             self._failure_result(
+@@ -973,6 +970,8 @@
+ def _run_close_review_node(
+     self, workload: WorkloadDefinition, request: DispatchRequest
+ ) -> dict[str, Any]:
++    from .executor_registry import CLOSE_NODE_BY_WORKLOAD
++
+     node = CLOSE_NODE_BY_WORKLOAD[workload.workload_id]
+     arguments = [
+         "--node", node,
+@@ -988,6 +987,8 @@
+ def _a_share_close_review(
+     self, request: DispatchRequest
+ ) -> dict[str, Any]:
++    from .executor_registry import WorkloadExecutionError
++
+     if self.selector_data_root is None:
+         raise WorkloadExecutionError(
+             self._failure_result(
+@@ -1027,6 +1028,8 @@
+ def _hk_connect_close_review(
+     self, request: DispatchRequest
+ ) -> dict[str, Any]:
++    from .executor_registry import WorkloadExecutionError
++
+     collector_module = "ops.collect_hkconnect_close_snapshot"
+     builder_module = "ops.build_close_review"
+     modules = [collector_module, builder_module]
+--- a/v4-056-main-append-only-recovery-20261210-r3/app/ops/r21_formal_hourly_delivery.py
++++ b/v4-056-main-append-only-recovery-20261210-r3/app/ops/r21_formal_hourly_delivery.py
+@@ -52,6 +52,8 @@
+     archive = source.read_bytes(proof["artifact_ref"], max_bytes=MAX_ARCHIVE)
+     payload = build_handoff(proof, json.loads(incoming)["source_manifest"], archive,
+                             day=day, slot=slot, owner_manifest_sha=pin, now=_now())
++    unsigned = (json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode()
++    payload["handoff_payload_sha256"] = sha256(unsigned).hexdigest()
+     raw = (json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode()
+     if len(raw) > MAX_HANDOFF:
+         raise ValueError("FORMAL_HOURLY_HANDOFF_TOO_LARGE")
+--- a/v4-056-main-append-only-recovery-20261210-r3/app/ops/run_v4_macos_scheduler.py
++++ b/v4-056-main-append-only-recovery-20261210-r3/app/ops/run_v4_macos_scheduler.py
+@@ -14,7 +14,6 @@
+ import sys
+ from datetime import UTC, datetime, timedelta
+ from pathlib import Path
+-from types import FunctionType
+ from typing import Any
+ 
+ from infrastructure.scheduling.executor_registry import STAGE_BY_SLOT
+@@ -85,34 +84,14 @@
+ )
+ 
+ 
+-def _rebind_due_function(source: FunctionType) -> FunctionType:
+-    rebound = FunctionType(
+-        source.__code__,
+-        globals(),
+-        source.__name__,
+-        source.__defaults__,
+-        source.__closure__,
+-    )
+-    rebound.__kwdefaults__ = source.__kwdefaults__
+-    rebound.__annotations__ = source.__annotations__
+-    rebound.__doc__ = source.__doc__
+-    rebound.__dict__.update(source.__dict__)
+-    rebound.__qualname__ = source.__qualname__
+-    rebound.__module__ = __name__
+-    return rebound
+-
+-
+ for _due_constant_name in _DUE_CONSTANT_NAMES:
+     globals()[_due_constant_name] = getattr(_due, _due_constant_name)
+ for _due_function_name in _DUE_FUNCTION_NAMES:
+-    globals()[_due_function_name] = _rebind_due_function(
+-        getattr(_due, _due_function_name)
+-    )
++    globals()[_due_function_name] = getattr(_due, _due_function_name)
+ 
+ 
+ del _due_constant_name, _due_function_name
+-del _DUE_CONSTANT_NAMES, _DUE_FUNCTION_NAMES, _rebind_due_function, _due
+-del FunctionType
++del _DUE_CONSTANT_NAMES, _DUE_FUNCTION_NAMES, _due
+ 
+ 
+ def _is_non_trading_day(business_date: str) -> bool:
+--- a/v4-056-main-append-only-recovery-20261210-r3/app/ops/run_v4_macos_scheduler_daemon.py
++++ b/v4-056-main-append-only-recovery-20261210-r3/app/ops/run_v4_macos_scheduler_daemon.py
+@@ -25,6 +25,7 @@
+ from typing import Any, Callable, Iterable, Mapping
+ from zoneinfo import ZoneInfo
+ 
++from infrastructure.owned_io import SafeRoot
+ from ops import run_v4_macos_scheduler as scheduler
+ from ops.runtime_bytecode_policy import (
+     SOURCE_ONLY_PYCACHE_PREFIX,
+@@ -146,11 +147,85 @@
+     return release_id
+ 
+ 
++_MAIN_SOURCE_ROOTS = frozenset({
++    "apps", "components", "contracts", "deployment", "domains", "infrastructure", "ops", "runtime",
++    "stage_center", "upstreams", "v3_shared_data", "v4", "v5_morning_shared",
++})
++_MAIN_RUNTIME_SUFFIXES = frozenset({".py", ".sh", ".json", ".toml", ".yaml", ".yml"})
++_MAIN_ROOT_CONFIGS = frozenset({"release-manifest.json", "pyproject.toml", "uv.lock"})
++_MAIN_NONRUNTIME = frozenset({"tests", "fixtures", "__pycache__", "research_data"})
++
++
++def _main_runtime_file(relative: str) -> bool:
++    path = Path(relative)
++    return relative in _MAIN_ROOT_CONFIGS or (
++        path.parts[0] in _MAIN_SOURCE_ROOTS and path.suffix in _MAIN_RUNTIME_SUFFIXES
++        and not _MAIN_NONRUNTIME.intersection(path.parts)
++    )
++
++
++def _main_inventory_entries(manifest: dict) -> dict[str, dict]:
++    inventory = manifest.get("application_inventory")
++    entries = inventory.get("entries") if isinstance(inventory, dict) else None
++    if not isinstance(entries, list) or not entries:
++        raise DaemonConfigurationError("LOADED_MAIN_ROLE_INVENTORY_INVALID")
++    by_path = {}
++    for member in entries:
++        if not isinstance(member, dict):
++            raise DaemonConfigurationError("LOADED_MAIN_ROLE_INVENTORY_INVALID")
++        relative = member.get("path")
++        digest = member.get("sha256")
++        size = member.get("size")
++        if (not isinstance(relative, str) or not relative or "\\" in relative
++                or any(part in {"", ".", ".."} for part in relative.split("/"))
++                or member.get("kind") != "file"
++                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
++                or type(size) is not int or size < 0):
++            raise DaemonConfigurationError("LOADED_MAIN_ROLE_INVENTORY_INVALID")
++        if relative in by_path:
++            raise DaemonConfigurationError("LOADED_MAIN_ROLE_INVENTORY_DUPLICATE")
++        by_path[relative] = member
++    return by_path
++
++
++def _verify_main_runtime_role(registration: str, app: Path, release_id: str, manifest: dict) -> None:
++    pin = json.loads(registration)
++    if (not isinstance(pin, dict) or set(pin) != {"path", "role_sha256"}
++            or not isinstance(pin["path"], str) or not isinstance(pin["role_sha256"], str)
++            or not re.fullmatch(r"[0-9a-f]{64}", pin["role_sha256"])):
++        raise DaemonConfigurationError("LOADED_MAIN_ROLE_PIN_INVALID")
++    index_path = Path(pin["path"])
++    if not index_path.is_absolute() or index_path.resolve(strict=True) != index_path:
++        raise DaemonConfigurationError("LOADED_MAIN_ROLE_INDEX_PATH_INVALID")
++    index = json.loads(SafeRoot(index_path.parent).read_bytes(index_path.name, max_bytes=1024 * 1024))
++    if (not isinstance(index, dict) or set(index) != {"schema", "roles"}
++            or index["schema"] != "v4.deployment_role_index.v1" or not isinstance(index["roles"], dict)):
++        raise DaemonConfigurationError("LOADED_MAIN_ROLE_INDEX_INVALID")
++    role_name = "main_scheduler_current_runtime"
++    role = index["roles"].get(role_name)
++    raw_role = json.dumps(role, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
++    if hashlib.sha256(raw_role.encode()).hexdigest() != pin["role_sha256"]:
++        raise DaemonConfigurationError("LOADED_MAIN_ROLE_PIN_MISMATCH")
++    inventory = _main_inventory_entries(manifest)
++    members = {path: {key: member[key] for key in ("sha256", "size")} for path, member in inventory.items()
++               if _main_runtime_file(path)}
++    expected = {"role": role_name, "version": 1, "producer_app_root": str(app),
++                "producer_release_id": release_id, "members": members}
++    if role != expected or type(role["version"]) is not int:
++        raise DaemonConfigurationError("LOADED_MAIN_ROLE_SCOPE_INVALID")
++    root = SafeRoot(app)
++    for path, member in members.items():
++        raw = root.read_bytes(path, max_bytes=2 * 1024 * 1024)
++        if len(raw) != member["size"] or hashlib.sha256(raw).hexdigest() != member["sha256"]:
++            raise DaemonConfigurationError("LOADED_MAIN_ROLE_MEMBER_CHANGED")
++
++
+ def _loaded_daemon_identity(release_id: str) -> dict[str, Any]:
+     app_root_text = os.environ.get("V4_APP_ROOT", "")
+     manifest_text = os.environ.get("V4_RELEASE_MANIFEST_PATH", "")
+     expected_sha = os.environ.get("V4_RELEASE_MANIFEST_SHA256", "")
+-    if not app_root_text or not manifest_text or not expected_sha:
++    role_pin = os.environ.get("V4_MAIN_CURRENT_ROLE_PIN", "")
++    if not app_root_text or not manifest_text or bool(expected_sha) == bool(role_pin):
+         raise DaemonConfigurationError("LOADED_MAIN_RELEASE_BINDING_REQUIRED")
+     app_root = Path(app_root_text)
+     if not app_root.is_absolute() or app_root.resolve(strict=True) != app_root:
+@@ -160,13 +235,22 @@
+     manifest_path = Path(manifest_text)
+     if not manifest_path.is_absolute() or manifest_path.resolve(strict=True) != manifest_path:
+         raise DaemonConfigurationError("LOADED_MAIN_MANIFEST_PATH_INVALID")
+-    manifest_bytes = manifest_path.read_bytes()
++    if role_pin and manifest_path != app_root.parent / "startup-manifest.json":
++        raise DaemonConfigurationError("LOADED_MAIN_MANIFEST_PATH_INVALID")
++    manifest_bytes = SafeRoot(manifest_path.parent).read_bytes(manifest_path.name, max_bytes=8 * 1024 * 1024)
+     manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+-    if manifest_sha != expected_sha:
++    if expected_sha and manifest_sha != expected_sha:
+         raise DaemonConfigurationError("LOADED_MAIN_MANIFEST_SHA_MISMATCH")
+     manifest = json.loads(manifest_bytes)
+-    if manifest.get("app_root") != str(app_root) or manifest.get("release_id") != release_id:
++    if (not isinstance(manifest, dict) or manifest.get("app_root") != str(app_root)
++            or manifest.get("release_id") != release_id):
+         raise DaemonConfigurationError("LOADED_MAIN_MANIFEST_CONTENT_MISMATCH")
++    if role_pin:
++        if (manifest.get("RESEARCH_ONLY") is not True
++                or any(manifest.get(field) is not False for field in SAFETY_FIELDS)):
++            raise DaemonConfigurationError("LOADED_MAIN_MANIFEST_CONTENT_MISMATCH")
++        _verify_main_runtime_role(role_pin, app_root, release_id, manifest)
++        os.environ["V4_RELEASE_MANIFEST_SHA256"] = manifest_sha
+     process = subprocess.run(
+         ["/bin/ps", "-p", str(os.getpid()), "-o", "lstart="],
+         check=True,
+--- a/v4-056-native-hk-stage-paired-20261210-r3/hk_1735_slot.py
++++ b/v4-056-native-hk-stage-paired-20261210-r3/hk_1735_slot.py
+@@ -25,17 +25,109 @@
+ _SHA = re.compile(r"[0-9a-f]{64}")
+ 
+ 
++def _owned(path, limit):
++    meta = path.lstat()
++    if (not path.is_absolute() or path.resolve() != path or not stat.S_ISREG(meta.st_mode)
++            or meta.st_uid != os.getuid() or meta.st_mode & 0o022 or not 0 < meta.st_size <= limit):
++        raise ValueError("HK1735_PIN_UNBOUND")
++
++    def stamp(entry):
++        return entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns
++
++    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
++        if stamp(os.fstat(stream.fileno())) != stamp(meta):
++            raise ValueError("HK1735_FILE_CHANGED")
++        raw = stream.read(limit + 1)
++        if len(raw) != meta.st_size or stamp(os.fstat(stream.fileno())) != stamp(meta):
++            raise ValueError("HK1735_FILE_CHANGED")
++    return raw
++
++
+ def _sealed(path, digest, limit):
+-    meta = path.lstat()
+-    if (not _SHA.fullmatch(digest) or not path.is_absolute() or path.resolve() != path
+-            or not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
+-            or meta.st_mode & 0o022 or not 0 < meta.st_size <= limit):
++    if not _SHA.fullmatch(digest):
+         raise ValueError("HK1735_PIN_UNBOUND")
+-    with path.open("rb") as stream:
+-        raw = stream.read(limit + 1)
+-    if len(raw) != meta.st_size or sha256(raw).hexdigest() != digest:
++    raw = _owned(path, limit)
++    if sha256(raw).hexdigest() != digest:
+         raise ValueError("HK1735_FILE_SHA_MISMATCH")
+     return raw
++
++
++def _base_release(env):
++    root = Path(env["V4_A_WORKBENCH_EXPORT_ORIGINAL_ROOT"])
++    old = env.get("V4_RELEASE_MANIFEST_SHA256", "")
++    registration = env.get("V4_NATIVE_BASE_ROLE_PIN", "")
++    if bool(old) == bool(registration):
++        raise ValueError("NATIVE_BASE_AUTHORITY_AMBIGUOUS")
++    path = root / "release_manifest.json"
++    if old:
++        return json.loads(_sealed(path, old, 8 * 1024 * 1024)), old, old, None
++    pin = json.loads(registration)
++    if (not isinstance(pin, dict) or set(pin) != {"path", "role_sha256"}
++            or not isinstance(pin["path"], str) or not isinstance(pin["role_sha256"], str)
++            or not _SHA.fullmatch(pin["role_sha256"])):
++        raise ValueError("NATIVE_BASE_ROLE_PIN_INVALID")
++    index = json.loads(_owned(Path(pin["path"]), 1024 * 1024))
++    if (not isinstance(index, dict) or set(index) != {"schema", "roles"}
++            or index["schema"] != "v4.deployment_role_index.v1" or not isinstance(index["roles"], dict)):
++        raise ValueError("NATIVE_BASE_ROLE_INDEX_INVALID")
++    name = "native_base_runtime"
++    role = index["roles"].get(name)
++    if (not isinstance(role, dict)
++            or set(role) != {"role", "version", "source_root", "legacy_manifest_sha256", "manifest"}
++            or role["role"] != name or type(role["version"]) is not int or role["version"] != 1
++            or role["source_root"] != str(root) or not isinstance(role["manifest"], dict)
++            or not isinstance(role["legacy_manifest_sha256"], str) or not _SHA.fullmatch(role["legacy_manifest_sha256"])):
++        raise ValueError("NATIVE_BASE_ROLE_SCOPE_INVALID")
++    canonical = (json.dumps(role, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
++                            allow_nan=False) + "\n").encode()
++    if sha256(canonical).hexdigest() != pin["role_sha256"]:
++        raise ValueError("NATIVE_BASE_ROLE_PIN_MISMATCH")
++    raw = _owned(path, 8 * 1024 * 1024)
++    manifest = json.loads(raw)
++    if (not isinstance(manifest, dict) or any(manifest.get(key) is not expected for key, expected in SAFE.items()
++            if key != "production_switch") or manifest.get("production_switch") != "NO_GO"
++            or manifest.get("candidate_commit_sha") != env["V4_CANDIDATE_COMMIT_SHA"]):
++        raise ValueError("NATIVE_BASE_RELEASE_SCOPE_INVALID")
++    # The pinned runtime projection includes every registered source and policy leaf.
++    canonical_manifest = {key: value for key, value in manifest.items() if key != "documentation_note"}
++    if canonical_manifest != role["manifest"]:
++        raise ValueError("NATIVE_BASE_RUNTIME_INVENTORY_UNBOUND")
++    return manifest, sha256(raw).hexdigest(), role["legacy_manifest_sha256"], pin["role_sha256"]
++
++
++def _native_binding(env, base_release_sha):
++    path = Path(env["V4_HK1735_NATIVE_ADDON_MANIFEST_PATH"])
++    legacy = env.get("V4_HK1735_NATIVE_ADDON_MANIFEST_SHA256", "")
++    registration = env.get("V4_HK1735_NATIVE_ROLE_PIN", "")
++    if bool(legacy) == bool(registration):
++        raise ValueError("HK1735_NATIVE_AUTHORITY_AMBIGUOUS")
++    raw = _sealed(path, legacy, 64 * 1024) if legacy else _owned(path, 64 * 1024)
++    manifest = json.loads(raw)
++    if manifest.get("base_release_sha256") != base_release_sha:
++        raise ValueError("HK1735_NATIVE_GENERATION_UNBOUND")
++    proof = {"native_addon_manifest_sha256": sha256(raw).hexdigest()}
++    if legacy:
++        return proof
++    pin = json.loads(registration)
++    if (not isinstance(pin, dict) or set(pin) != {"path", "role_sha256"}
++            or not isinstance(pin["path"], str) or not isinstance(pin["role_sha256"], str)
++            or not _SHA.fullmatch(pin["role_sha256"])):
++        raise ValueError("HK1735_ROLE_PIN_INVALID")
++    index = json.loads(_owned(Path(pin["path"]), 1024 * 1024))
++    if (not isinstance(index, dict) or set(index) != {"schema", "roles"}
++            or index["schema"] != "v4.deployment_role_index.v1" or not isinstance(index["roles"], dict)):
++        raise ValueError("HK1735_ROLE_INDEX_INVALID")
++    name = "native_hk_cache_to_1735"
++    role = index["roles"].get(name)
++    encoded = (json.dumps(role, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode()
++    if sha256(encoded).hexdigest() != pin["role_sha256"]:
++        raise ValueError("HK1735_ROLE_PIN_MISMATCH")
++    expected = {"role": name, "version": 1, "addon_root": str(path.parent),
++                "native_manifest_schema": manifest["schema"], "native_base_release_sha256": base_release_sha,
++                "slot": "1735", "upstream_slot": "1730", **SAFE}
++    if role != expected or type(role["version"]) is not int:
++        raise ValueError("HK1735_ROLE_SCOPE_INVALID")
++    return {**proof, "native_role_sha256": pin["role_sha256"]}
+ 
+ 
+ def binding(entry, env):
+@@ -43,8 +135,7 @@
+         raise ValueError("HK1735_ISOLATED_PYTHON_REQUIRED")
+     _sealed(entry, env["V4_HK1735_ENTRY_SHA256"], 128 * 1024)
+     root = Path(env["V4_A_WORKBENCH_EXPORT_ORIGINAL_ROOT"])
+-    seal = env["V4_RELEASE_MANIFEST_SHA256"]
+-    manifest = json.loads(_sealed(root / "release_manifest.json", seal, 8 * 1024 * 1024))
++    manifest, seal, provenance, base_role_digest = _base_release(env)
+     name = "launch/plan_tick.py"
+     path = root / name
+     raw = _sealed(path, manifest["files"][name], 512 * 1024)
+@@ -55,12 +146,11 @@
+     if plan._sealed_operations(root, release).get("allow_natural_admitted_owner") is not True:
+         raise ValueError("HK1735_NATIVE_OWNER_POLICY_UNBOUND")
+     home = plan._admitted_home(root, release, natural=True)
+-    native_manifest = Path(env["V4_HK1735_NATIVE_ADDON_MANIFEST_PATH"])
+-    native_sha = env["V4_HK1735_NATIVE_ADDON_MANIFEST_SHA256"]
+-    native = json.loads(_sealed(native_manifest, native_sha, 64 * 1024))
+-    if native.get("base_release_sha256") != seal:
+-        raise ValueError("HK1735_NATIVE_GENERATION_UNBOUND")
+-    return root, home, plan, release
++    proof = _native_binding(env, provenance)
++    proof["native_base_release_sha256"] = seal
++    if base_role_digest:
++        proof["native_base_role_sha256"] = base_role_digest
++    return root, home, plan, release, proof
+ 
+ 
+ def _slot_start(at):
+@@ -73,7 +163,7 @@
+ 
+ 
+ def observe(binding_value, now):
+-    root, home, plan, release = binding_value
++    root, home, plan, release, _ = binding_value
+     plan.install_fence(root, release, writable_state=None, runtime=plan._runtime_pins(root, release))
+     from v4_core.contracts.session_calendar import SessionCalendar
+     from v4_core.publications import NativePublications
+@@ -149,10 +239,10 @@
+     env = dict(os.environ)
+     entry = Path(__file__).absolute()
+     admitted = binding(entry, env)
+-    root, home, plan, release = admitted
++    root, home, plan, release, native_proof = admitted
+     if mode == "--inspect":
+         print(json.dumps({"status": "SEALED_OWNER_POLICY", "slot": "1735", "label": LABEL,
+-                          "native_addon_manifest_sha256": env["V4_HK1735_NATIVE_ADDON_MANIFEST_SHA256"], **SAFE}))
++                          **native_proof, **SAFE}))
+         return 0
+     now = datetime.now(ZONE)
+     if mode == "--observe":
+@@ -172,9 +262,7 @@
+     end = _slot_start(now) + timedelta(minutes=1)
+     receipt = supervise([sys.executable, "-IBS", str(entry), "--observe"], env=env, cwd=root,
+                         started=now, timeout=max(0.01, (end - datetime.now(ZONE)).total_seconds()))
+-    receipt.update(business_date=now.date().isoformat(), origin="NATURAL", label=LABEL,
+-                   native_addon_manifest_sha256=env["V4_HK1735_NATIVE_ADDON_MANIFEST_SHA256"],
+-                   native_base_release_sha256=env["V4_RELEASE_MANIFEST_SHA256"])
++    receipt.update(business_date=now.date().isoformat(), origin="NATURAL", label=LABEL, **native_proof)
+     sys.meta_path.insert(0, plan._PinnedFinder(root, release["files"], plan._runtime_pins(root, release), plan._RUNTIME_PACKAGES))
+     from v4_core.runner.state import publish_json
+     receipt_path = home / "logs/hk_1735" / receipt["business_date"] / f"{uuid4().hex}.json"
+--- a/v4-056-native-hk-stage-paired-20261210-r3/native-addon/launch/plan_r21_d1_research_display_addon.py
++++ b/v4-056-native-hk-stage-paired-20261210-r3/native-addon/launch/plan_r21_d1_research_display_addon.py
+@@ -22,20 +22,174 @@
+ _STAGE_MODULE = "v4_core.runner.stage_a_shared_handoff"
+ _MODES = (["--native-plan", "--inspect"], ["--native-plan", "--owner-mode", "natural", "daemon"],
+           ["--recover-display-revision"])
+-
+-
+-def _read(path, pin, limit):
+-    if not isinstance(pin, str) or re.fullmatch(r"[a-f0-9]{64}", pin) is None:
+-        raise ValueError("R21_DYNAMIC_D1_ADDON_SHA_INVALID")
++_INVENTORY_SCOPE = {
++    "native_owner_addon_runtime": {
++        "schema", "base_release_sha256", "formal_hourly_archive", "stage_a_handoff",
++        "manager_open_observation", "v49_entry_sha256", "v49_manifest_sha256", "modules",
++    },
++    "previous_r21_addon_runtime": {
++        "schema", "original_release_sha256", "a_early_entry_sha256", "a_early_manifest_sha256",
++        "r03_entry_sha256", "r03_manifest_sha256", "calendar_sha256", "profile", "modules",
++        "RESEARCH_ONLY", "production_allowed", "buy_gate_updated", "orders_sent",
++    },
++}
++_PRODUCER_SCOPE = {
++    "main_scheduler_current_runtime": {
++        "infrastructure/manager_input_attestation.py", "ops/r21_formal_hourly_delivery.py",
++        "ops/formal_hourly_archive.py", "contracts/runtime_workloads.json",
++    },
++    "stage_center_current_runtime": {
++        "infrastructure/manager_input_attestation.py", "ops/r21_stage_a_delivery.py",
++        "ops/stage_a_shared_handoff.py", "ops/run_stage_center_nodes.py", "stage_center_tick_config.json",
++    },
++}
++
++
++def _owned_bytes(path, limit, *, allow_empty=False):
+     info = path.lstat()
+     if (not path.is_absolute() or path.resolve() != path or not stat.S_ISREG(info.st_mode)
+-            or info.st_uid != os.getuid() or info.st_mode & 0o022 or not 0 < info.st_size <= limit):
++            or info.st_uid != os.getuid() or info.st_mode & 0o022
++            or not int(not allow_empty) <= info.st_size <= limit):
+         raise ValueError("R21_DYNAMIC_D1_ADDON_PATH_UNBOUND")
+-    with path.open("rb") as stream:
++    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
++        identity = lambda row: (row.st_dev, row.st_ino, row.st_size, row.st_ctime_ns, row.st_mtime_ns)
++        if identity(os.fstat(stream.fileno())) != identity(info):
++            raise ValueError("R21_DYNAMIC_D1_ADDON_MEMBER_CHANGED")
+         raw = stream.read(limit + 1)
+-    if len(raw) != info.st_size or sha256(raw).hexdigest() != pin:
++        if len(raw) != info.st_size or identity(os.fstat(stream.fileno())) != identity(info):
++            raise ValueError("R21_DYNAMIC_D1_ADDON_MEMBER_CHANGED")
++    return raw
++
++
++def _valid_sha(digest):
++    return isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest) is not None
++
++
++def _read(path, pin, limit):
++    if not _valid_sha(pin):
++        raise ValueError("R21_DYNAMIC_D1_ADDON_SHA_INVALID")
++    raw = _owned_bytes(path, limit)
++    if sha256(raw).hexdigest() != pin:
+         raise ValueError("R21_DYNAMIC_D1_ADDON_SHA_MISMATCH")
+     return raw
++
++
++def _read_role(registration, role_name):
++    token = json.loads(registration)
++    if (not isinstance(token, dict) or set(token) != {"path", "role_sha256"}
++            or not isinstance(token["path"], str) or not _valid_sha(token["role_sha256"])):
++        raise ValueError("R21_ADDON_ROLE_PIN_INVALID")
++    index = json.loads(_owned_bytes(Path(token["path"]), 1024 * 1024))
++    if (not isinstance(index, dict) or set(index) != {"schema", "roles"}
++            or index["schema"] != "v4.deployment_role_index.v1" or not isinstance(index["roles"], dict)):
++        raise ValueError("R21_ADDON_ROLE_INDEX_INVALID")
++    role = index["roles"].get(role_name)
++    if not isinstance(role, dict) or role.get("role") != role_name or type(role.get("version")) is not int or role["version"] != 1:
++        raise ValueError("R21_ADDON_ROLE_SCOPE_INVALID")
++    canonical = (json.dumps(role, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
++                            allow_nan=False) + "\n").encode()
++    if sha256(canonical).hexdigest() != token["role_sha256"]:
++        raise ValueError("R21_ADDON_ROLE_PIN_MISMATCH")
++    return role, token["role_sha256"]
++
++
++def _role_inventory(registration, role_name, addon):
++    role, digest = _read_role(registration, role_name)
++    keys = {"role", "version", "addon_root", "legacy_manifest_sha256", "binding"}
++    if role_name == "native_owner_addon_runtime":
++        keys.add("previous_role_sha256")
++    elif "r03_runtime_role_sha256" in role:
++        keys.add("r03_runtime_role_sha256")
++    binding_scope = _INVENTORY_SCOPE[role_name]
++    possible_scopes = (binding_scope, binding_scope | {"historical_handoffs"}) if (
++        role_name == "native_owner_addon_runtime") else (binding_scope,)
++    if (set(role) != keys
++            or role["addon_root"] != str(addon) or not _valid_sha(role["legacy_manifest_sha256"])
++            or ("previous_role_sha256" in keys and not _valid_sha(role["previous_role_sha256"]))
++            or ("r03_runtime_role_sha256" in keys and not _valid_sha(role["r03_runtime_role_sha256"]))
++            or not isinstance(role["binding"], dict) or set(role["binding"]) not in possible_scopes):
++        raise ValueError("R21_ADDON_ROLE_SCOPE_INVALID")
++    return role, digest
++
++
++def _producer_manifest_sha(registration, role_name):
++    role, _ = _read_role(registration, role_name)
++    if (set(role) != {"role", "version", "producer_app_root", "producer_release_id", "members"}
++            or not isinstance(role["producer_app_root"], str) or not isinstance(role["producer_release_id"], str)
++            or not isinstance(role["members"], dict) or not _PRODUCER_SCOPE[role_name] <= role["members"].keys()):
++        raise ValueError("R21_HANDOFF_PRODUCER_SCOPE_INVALID")
++    app = Path(role["producer_app_root"])
++    if (not app.is_absolute() or app.resolve(strict=True) != app or app.name != "app"
++            or app.parent.name != role["producer_release_id"]):
++        raise ValueError("R21_HANDOFF_PRODUCER_SCOPE_INVALID")
++    raw = _owned_bytes(app.parent / "startup-manifest.json", 8 * 1024 * 1024)
++    manifest = json.loads(raw)
++    safety = {"RESEARCH_ONLY": True, "production_allowed": False, "orders_sent": False, "buy_gate_updated": False}
++    if (not isinstance(manifest, dict) or manifest.get("app_root") != str(app)
++            or manifest.get("release_id") != role["producer_release_id"]
++            or manifest.get("production_switch") not in (None, "NO_GO")
++            or any(manifest.get(key) is not expected for key, expected in safety.items())):
++        raise ValueError("R21_HANDOFF_PRODUCER_MANIFEST_INVALID")
++    inventory = manifest.get("application_inventory")
++    entries = inventory.get("entries") if isinstance(inventory, dict) else None
++    if not isinstance(entries, list) or any(
++            not isinstance(item, dict) or not isinstance(item.get("path"), str) for item in entries):
++        raise ValueError("R21_HANDOFF_PRODUCER_INVENTORY_INVALID")
++    by_path = {item["path"]: item for item in entries}
++    if len(by_path) != len(entries):
++        raise ValueError("R21_HANDOFF_PRODUCER_INVENTORY_INVALID")
++    for relative, member in role["members"].items():
++        row = by_path.get(relative, {})
++        if (not relative or "\\" in relative or any(part in {"", ".", ".."} for part in relative.split("/"))
++                or not isinstance(member, dict) or set(member) != {"sha256", "size"}
++                or not _valid_sha(member["sha256"]) or type(member["size"]) is not int
++                or not 0 <= member["size"] <= 2 * 1024 * 1024
++                or row.get("kind") != "file" or type(row.get("size")) is not int
++                or row.get("size") != member["size"] or row.get("sha256") != member["sha256"]):
++            raise ValueError("R21_HANDOFF_PRODUCER_MEMBER_UNBOUND")
++        content = _owned_bytes(app / relative, max(1, member["size"]), allow_empty=True)
++        if len(content) != member["size"] or sha256(content).hexdigest() != member["sha256"]:
++            raise ValueError("R21_HANDOFF_PRODUCER_MEMBER_CHANGED")
++    return sha256(raw).hexdigest()
++
++
++def _producer_registration(profile, env, key, role, historical=None):
++    token = env.get(key)
++    cutover = env.get("V4_NATIVE_HANDOFF_ROLES_EFFECTIVE_AT")
++    if bool(token) != bool(cutover):
++        raise ValueError("R21_HANDOFF_PRODUCER_REGISTRATION_INCOMPLETE")
++    if token:
++        if not isinstance(historical, dict):
++            raise ValueError("R21_HANDOFF_HISTORICAL_INVENTORY_UNBOUND")
++        return {**profile, "current_owner_effective_at": cutover,
++                "current_owner_manifest_sha256": _producer_manifest_sha(token, role),
++                "historical_handoff_sha256": historical}
++    return profile
++
++
++def _addon_inventories(addon, previous, env):
++    owner_role = env.get("V4_NATIVE_OWNER_ADDON_ROLE_PIN", "")
++    previous_role = env.get("V4_PREVIOUS_R21_ADDON_ROLE_PIN", "")
++    owner_sha = env.get("V4_DYNAMIC_D1_ADDON_MANIFEST_SHA256", "")
++    previous_sha = env.get("V4_R21_D1_ADDON_MANIFEST_SHA256", "")
++    if owner_role and previous_role and not (owner_sha or previous_sha):
++        native, _ = _role_inventory(owner_role, "native_owner_addon_runtime", addon)
++        old, old_digest = _role_inventory(previous_role, "previous_r21_addon_runtime", previous)
++        if native["previous_role_sha256"] != old_digest:
++            raise ValueError("R21_ADDON_PREVIOUS_ROLE_UNBOUND")
++        r03_pin = env.get("V4_R03_HK_ROLE_PIN", "")
++        if bool(r03_pin) != ("r03_runtime_role_sha256" in old) or (
++                r03_pin and env.get("V4_R03_HK_MANIFEST_SHA256")):
++            raise ValueError("R21_ADDON_R03_AUTHORITY_UNBOUND")
++        if r03_pin:
++            _, digest = _read_role(r03_pin, "hk_r03_addon_runtime")
++            if digest != old["r03_runtime_role_sha256"]:
++                raise ValueError("R21_ADDON_R03_ROLE_UNBOUND")
++        return native["binding"], old["binding"], native["legacy_manifest_sha256"], old["legacy_manifest_sha256"]
++    if owner_sha and previous_sha and not (owner_role or previous_role):
++        native = json.loads(_read(addon / "addon_manifest.json", owner_sha, 64 * 1024))
++        return native, None, owner_sha, previous_sha
++    raise ValueError("R21_ADDON_INVENTORY_AUTHORITY_AMBIGUOUS")
+ 
+ 
+ def _load(name, path, raw):
+@@ -45,16 +199,30 @@
+     return mod
+ 
+ 
+-def _recover(old, previous, root):
++def _configure_base_role(entry, env):
++    if "V4_NATIVE_BASE_PROVENANCE_SHA256" in env:
++        raise ValueError("R21_ADDON_BASE_INTERNAL_PROVENANCE_UNBOUND")
++    if not env.get("V4_NATIVE_BASE_ROLE_PIN"):
++        return env["V4_RELEASE_MANIFEST_SHA256"]
++    helper = entry.parents[2] / "hk_1735_slot.py"
++    resolver = _load("_r21_common_native_base", helper,
++                     _read(helper, env["V4_HK1735_ENTRY_SHA256"], 128 * 1024))
++    _, observed, provenance, _ = resolver._base_release(env)
++    env["V4_RELEASE_MANIFEST_SHA256"] = observed
++    env["V4_NATIVE_BASE_PROVENANCE_SHA256"] = provenance
++    return provenance
++
++
++def _recover(old, previous, root, previous_binding):
+     env = os.environ
+-    original, v49_modules, profile, _member, _index = old._approved(previous.parents[1], root, env)
++    original, v49_modules, profile, _member, _index = old._approved(previous.parents[1], root, env, *previous_binding)
+     files = original["files"]
+     r03_path = Path(env["V4_R21_D1_PREVIOUS_R03_ENTRY"])
+     r03 = _load("_v50_effective_r03", r03_path, _read(r03_path, env["V4_R03_HK_ENTRY_SHA256"], 512 * 1024))
+     early_path = Path(env["V4_R03_PREVIOUS_A_ADDON_ENTRY"])
+     early = _load("_v50_effective_a_early", early_path, _read(early_path, env["V4_A_WORKBENCH_EXPORT_ADDON_SHA256"], 512 * 1024))
+     approved_early = early._verified_addon(early_path.parents[1], env["V4_A_WORKBENCH_EARLY_ADDON_MANIFEST_SHA256"],
+-        env["V4_RELEASE_MANIFEST_SHA256"], files, early._NATIVE_PLAN_FILES)
++        env.get("V4_NATIVE_BASE_PROVENANCE_SHA256", env["V4_RELEASE_MANIFEST_SHA256"]), files, early._NATIVE_PLAN_FILES)
+     approved_r03 = r03.approved_files(r03_path.parents[1], files)
+     finder = r03.extend_finder(old._extend(early._finder, v49_modules), approved_r03)
+     env["V4_R21_D1_DISPLAY_PINS"] = old._canonical(profile).decode()
+@@ -103,7 +271,15 @@
+         raise ValueError("R21_DYNAMIC_D1_ADDON_ENTRY_UNBOUND")
+     _read(entry, env["V4_DYNAMIC_D1_ADDON_ENTRY_SHA256"], 256 * 1024)
+     addon = entry.parents[1]
+-    pins = json.loads(_read(addon / "addon_manifest.json", env["V4_DYNAMIC_D1_ADDON_MANIFEST_SHA256"], 64 * 1024))
++    base_provenance = _configure_base_role(entry, env)
++    previous = Path(env["V4_DYNAMIC_D1_PREVIOUS_ENTRY"])
++    pins, previous_inventory, provenance, previous_provenance = _addon_inventories(
++        addon, previous.parents[1], env)
++    historic = pins.get("historical_handoffs", {})
++    if (not isinstance(historic, dict) or historic.keys() - {"formal", "stage"}
++            or (historic and previous_inventory is None)):
++        raise ValueError("R21_HANDOFF_HISTORICAL_INVENTORY_UNBOUND")
++    previous_binding = () if previous_inventory is None else (previous_inventory,)
+     scope = _MODULES
+     schema = pins.get("schema")
+     if schema == "v4.r21_dynamic_d1_research_with_natural_preopen.v1":
+@@ -123,7 +299,9 @@
+             raise ValueError("R21_FORMAL_HOURLY_REGISTRATION_UNBOUND")
+         module_path = addon / (_HOURLY_MODULE.replace(".", "/") + ".py")
+         enrolled = _load(_HOURLY_MODULE, module_path, _read(module_path, formal["module_sha256"], 128 * 1024))
+-        formal_profile = {key: value for key, value in formal.items() if key != "module_sha256"}
++        formal_profile = _producer_registration(
++            {key: value for key, value in formal.items() if key != "module_sha256"}, env,
++            "V4_NATIVE_FORMAL_MAIN_ROLE_PIN", "main_scheduler_current_runtime", historic.get("formal"))
+         enrolled.validate_registration(formal_profile)
+         env["V4_R21_FORMAL_HOURLY_ARCHIVE_SCOPE"] = json.dumps(formal_profile, sort_keys=True)
+     else:
+@@ -136,11 +314,13 @@
+         raise ValueError("R21_STAGE_A_REGISTRATION_UNBOUND")
+     module_path = addon / (_STAGE_MODULE.replace(".", "/") + ".py")
+     enrolled = _load(_STAGE_MODULE, module_path, _read(module_path, stage["module_sha256"], 128 * 1024))
+-    stage_profile = {key: value for key, value in stage.items() if key != "module_sha256"}
++    stage_profile = _producer_registration(
++        {key: value for key, value in stage.items() if key != "module_sha256"}, env,
++        "V4_NATIVE_STAGE_HANDOFF_ROLE_PIN", "stage_center_current_runtime", historic.get("stage"))
+     enrolled.validate_registration(stage_profile)
+     env["V4_R21_STAGE_A_SCOPE"] = json.dumps(stage_profile, sort_keys=True)
+-    if (pins.get("base_release_sha256") != env["V4_RELEASE_MANIFEST_SHA256"]
+-            or pins.get("v49_manifest_sha256") != env["V4_R21_D1_ADDON_MANIFEST_SHA256"]
++    if (pins.get("base_release_sha256") != base_provenance
++            or pins.get("v49_manifest_sha256") != previous_provenance
+             or pins.get("v49_entry_sha256") != env["V4_R21_D1_ADDON_ENTRY_SHA256"]
+             or set(pins.get("modules", {})) != scope):
+         raise ValueError("R21_DYNAMIC_D1_ADDON_SCOPE_UNBOUND")
+@@ -150,9 +330,12 @@
+         if set(hashes) != {"prior_sha256", "sha256"}:
+             raise ValueError("R21_DYNAMIC_D1_ADDON_MODULE_UNBOUND")
+         replacements[name] = relative, _read(addon / relative, hashes["sha256"], 512 * 1024), hashes["prior_sha256"]
+-    previous = Path(env["V4_DYNAMIC_D1_PREVIOUS_ENTRY"])
+     old = _load("_v50_r21_previous_addon", previous, _read(previous, pins["v49_entry_sha256"], 512 * 1024))
+     original = old._extend
++    if previous_binding:
++        # Preserve the provenance already cited by preopen policy and recovery receipts.
++        env["V4_DYNAMIC_D1_ADDON_MANIFEST_SHA256"] = provenance
++        env["V4_R21_D1_ADDON_MANIFEST_SHA256"] = previous_provenance
+ 
+     def extend(finder, approved):
+         apply = original(finder, replacements)
+@@ -175,9 +358,9 @@
+ 
+     old._extend = extend
+     if sys.argv[1:] == ["--recover-display-revision"]:
+-        _recover(old, previous, Path(env["V4_A_WORKBENCH_EXPORT_ORIGINAL_ROOT"]))
++        _recover(old, previous, Path(env["V4_A_WORKBENCH_EXPORT_ORIGINAL_ROOT"]), previous_binding)
+     else:
+-        old.main()
++        old.main(*previous_binding)
+ 
+ 
+ if __name__ == "__main__":
+--- a/v4-056-native-hk-stage-paired-20261210-r3/native-addon/v4_core/runner/formal_hourly_archive.py
++++ b/v4-056-native-hk-stage-paired-20261210-r3/native-addon/v4_core/runner/formal_hourly_archive.py
+@@ -46,7 +46,25 @@
+     return _instant(f"{day}T{slot[:2]}:{slot[2:]}:00+08:00")
+ 
+ 
++def _validate_handoff_bytes(value, day, slot):
++    if not (setting := os.environ.get("V4_R21_FORMAL_HOURLY_ARCHIVE_SCOPE")):
++        return
++    scope = json.loads(setting)
++    validate_registration(scope)
++    if "current_owner_effective_at" not in scope:
++        return
++    if _start(day, slot) < _instant(scope["current_owner_effective_at"]):
++        body = value
++        expected = scope["historical_handoff_sha256"].get(f"{day}/{slot}")
++    else:
++        body = {key: item for key, item in value.items() if key != "handoff_payload_sha256"}
++        expected = value.get("handoff_payload_sha256")
++    canonical = (json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode()
++    _require(_sha(expected) and sha256(canonical).hexdigest() == expected, "HANDOFF_SHA_MISMATCH")
++
++
+ def _validate_capsule(value, day, slot, owner_manifest_sha, now):
++    _validate_handoff_bytes(value, day, slot)
+     start = _start(day, slot)
+     compact = day.replace("-", "")
+     proof = value.get("shared_publication", {})
+@@ -150,7 +168,10 @@
+                  and not info.st_mode & 0o022 and info.st_size <= MAX_HANDOFF, "MAILBOX_PATH_INVALID")
+         raw = handle.read(MAX_HANDOFF + 1)
+     _require(0 < len(raw) <= MAX_HANDOFF, "MAILBOX_PATH_INVALID")
+-    product = _validate_capsule(json.loads(raw), day, slot, owner_manifest_sha, now)
++    capsule = json.loads(raw)
++    _require((json.dumps(capsule, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode() == raw,
++             "MAILBOX_NONCANONICAL")
++    product = _validate_capsule(capsule, day, slot, owner_manifest_sha, now)
+     return product, sha256(raw).hexdigest()
+ 
+ 
+@@ -160,13 +181,25 @@
+         return None
+     scope = json.loads(raw)
+     validate_registration(scope)
+-    return (scope["owner_manifest_sha256"] if slot in scope["slots"]
+-            and _start(day, slot) > _instant(scope["effective_at"]) else None)
++    start = _start(day, slot)
++    if slot not in scope["slots"] or start <= _instant(scope["effective_at"]):
++        return None
++    if "current_owner_effective_at" in scope and start >= _instant(scope["current_owner_effective_at"]):
++        return scope["current_owner_manifest_sha256"]
++    return scope["owner_manifest_sha256"]
+ 
+ 
+ def validate_registration(scope):
+-    _require(isinstance(scope, dict) and set(scope) == {"owner_manifest_sha256", "effective_at", "slots"}
++    legacy = {"owner_manifest_sha256", "effective_at", "slots"}
++    activation = {"current_owner_effective_at", "current_owner_manifest_sha256", "historical_handoff_sha256"}
++    _require(isinstance(scope, dict) and set(scope) in (legacy, legacy | activation)
+              and _sha(scope["owner_manifest_sha256"]) and isinstance(scope["slots"], list)
+              and bool(scope["slots"]) and set(scope["slots"]) <= SLOTS
+              and len(scope["slots"]) == len(set(scope["slots"])), "REGISTRATION_INVALID")
+-    _instant(scope["effective_at"])
++    enrolled_at = _instant(scope["effective_at"])
++    if activation <= scope.keys():
++        _require(_sha(scope["current_owner_manifest_sha256"])
++                 and _instant(scope["current_owner_effective_at"]) > enrolled_at
++                 and isinstance(scope["historical_handoff_sha256"], dict)
++                 and all(re.fullmatch(r"\d{4}-\d{2}-\d{2}/\d{4}", key) and _sha(value)
++                         for key, value in scope["historical_handoff_sha256"].items()), "REGISTRATION_INVALID")
+--- a/v4-056-native-hk-stage-paired-20261210-r3/native-addon/v4_core/runner/stage_a_shared_handoff.py
++++ b/v4-056-native-hk-stage-paired-20261210-r3/native-addon/v4_core/runner/stage_a_shared_handoff.py
+@@ -97,7 +97,25 @@
+     return rows, rejected
+ 
+ 
++def _validate_handoff_bytes(packet, day, stage):
++    if not (setting := os.environ.get("V4_R21_STAGE_A_SCOPE")):
++        return
++    scope = json.loads(setting)
++    validate_registration(scope)
++    if "current_owner_effective_at" not in scope:
++        return
++    if _window(day, stage)[1] < _time(scope["current_owner_effective_at"]):
++        body = packet
++        expected = scope["historical_handoff_sha256"].get(f"{day}/{stage}")
++    else:
++        body = {key: item for key, item in packet.items() if key != "handoff_payload_sha256"}
++        expected = packet.get("handoff_payload_sha256")
++    canonical = (json.dumps(body, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode()
++    _require(_sha(expected) and sha256(canonical).hexdigest() == expected, "HANDOFF_SHA_MISMATCH")
++
++
+ def _verify(packet, day, stage, owner_manifest_sha, now):
++    _validate_handoff_bytes(packet, day, stage)
+     lower, upper = _window(day, stage)
+     compact = day.replace("-", "")
+     dispatch, raw = packet["owner_dispatch"], packet["raw_receipt"]
+@@ -213,7 +231,10 @@
+                  and not info.st_mode & 0o022 and info.st_size <= MAX_PACKET, "MAILBOX_PATH_INVALID")
+         raw = handle.read(MAX_PACKET + 1)
+     _require(0 < len(raw) <= MAX_PACKET, "MAILBOX_PATH_INVALID")
+-    return json.loads(raw)
++    packet = json.loads(raw)
++    _require((json.dumps(packet, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode() == raw,
++             "MAILBOX_NONCANONICAL")
++    return packet
+ 
+ 
+ def owner_pin(day, stage):
+@@ -221,15 +242,28 @@
+         return None
+     scope = json.loads(setting)
+     validate_registration(scope)
+-    return scope["owner_manifest_sha256"] if stage in scope["stages"] and _window(day, stage)[1] > _time(scope["effective_at"]) else None
++    end = _window(day, stage)[1]
++    if stage not in scope["stages"] or end <= _time(scope["effective_at"]):
++        return None
++    if "current_owner_effective_at" in scope and end >= _time(scope["current_owner_effective_at"]):
++        return scope["current_owner_manifest_sha256"]
++    return scope["owner_manifest_sha256"]
+ 
+ 
+ def validate_registration(scope):
+-    _require(isinstance(scope, dict) and set(scope) == {"stages", "owner_manifest_sha256", "effective_at"}
++    legacy = {"stages", "owner_manifest_sha256", "effective_at"}
++    activation = {"current_owner_effective_at", "current_owner_manifest_sha256", "historical_handoff_sha256"}
++    _require(isinstance(scope, dict) and set(scope) in (legacy, legacy | activation)
+              and _sha(scope["owner_manifest_sha256"]) and isinstance(scope["stages"], list)
+              and 0 < len(scope["stages"]) == len(set(scope["stages"])) and set(scope["stages"]) <= STAGES,
+              "REGISTRATION_INVALID")
+-    _time(scope["effective_at"])
++    enrolled_at = _time(scope["effective_at"])
++    if activation <= scope.keys():
++        _require(_sha(scope["current_owner_manifest_sha256"])
++                 and _time(scope["current_owner_effective_at"]) > enrolled_at
++                 and isinstance(scope["historical_handoff_sha256"], dict)
++                 and all(re.fullmatch(r"\d{4}-\d{2}-\d{2}/STAGE_\d{4}_\d{4}", key) and _sha(value)
++                         for key, value in scope["historical_handoff_sha256"].items()), "REGISTRATION_INVALID")
+ 
+ 
+ def await_stage_group(root, day, stage, pin, d1, clock):
+--- a/v4-056-native-hk-stage-paired-20261210-r3/r03-addon/launch/plan_hk_r03_addon.py
++++ b/v4-056-native-hk-stage-paired-20261210-r3/r03-addon/launch/plan_hk_r03_addon.py
+@@ -16,18 +16,56 @@
+ HK_ENTRY = "launch/plan_hk_export.py"
+ 
+ 
+-def sealed_bytes(path, digest, limit):
+-    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+-        raise ValueError("R03_ADDON_INVALID_SHA")
++def owned_bytes(path, limit):
+     meta = path.lstat()
+     if (not path.is_absolute() or path.resolve() != path or not stat.S_ISREG(meta.st_mode)
+             or meta.st_uid != os.getuid() or meta.st_mode & 0o022 or not 0 < meta.st_size <= limit):
+         raise ValueError("R03_ADDON_UNBOUND_MEMBER")
+-    with path.open("rb") as handle:
++    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
++        before = os.fstat(handle.fileno())
++        identity = lambda entry: (entry.st_dev, entry.st_ino, entry.st_size, entry.st_ctime_ns, entry.st_mtime_ns)
++        if identity(before) != identity(meta):
++            raise ValueError("R03_ADDON_MEMBER_CHANGED")
+         raw = handle.read(limit + 1)
+-    if len(raw) != meta.st_size or sha256(raw).hexdigest() != digest:
++        if len(raw) != meta.st_size or identity(os.fstat(handle.fileno())) != identity(meta):
++            raise ValueError("R03_ADDON_MEMBER_CHANGED")
++    return raw
++
++
++def sealed_bytes(path, digest, limit):
++    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
++        raise ValueError("R03_ADDON_INVALID_SHA")
++    raw = owned_bytes(path, limit)
++    if sha256(raw).hexdigest() != digest:
+         raise ValueError("R03_ADDON_MEMBER_SHA_MISMATCH")
+     return raw
++
++
++def _addon_binding(addon):
++    legacy = os.environ.get("V4_R03_HK_MANIFEST_SHA256", "")
++    registration = os.environ.get("V4_R03_HK_ROLE_PIN", "")
++    if bool(legacy) == bool(registration):
++        raise ValueError("R03_ADDON_AUTHORITY_AMBIGUOUS")
++    if legacy:
++        return json.loads(sealed_bytes(addon / "addon_manifest.json", legacy, 64 * 1024))
++    pin = json.loads(registration)
++    if (not isinstance(pin, dict) or set(pin) != {"path", "role_sha256"} or not isinstance(pin["path"], str)
++            or not isinstance(pin["role_sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", pin["role_sha256"])):
++        raise ValueError("R03_ADDON_ROLE_PIN_INVALID")
++    index = json.loads(owned_bytes(Path(pin["path"]), 1024 * 1024))
++    if (not isinstance(index, dict) or set(index) != {"schema", "roles"}
++            or index["schema"] != "v4.deployment_role_index.v1" or not isinstance(index["roles"], dict)):
++        raise ValueError("R03_ADDON_ROLE_INDEX_INVALID")
++    role_name = "hk_r03_addon_runtime"
++    role = index["roles"].get(role_name)
++    if (not isinstance(role, dict) or set(role) != {"role", "version", "addon_root", "binding"}
++            or role["role"] != role_name or type(role["version"]) is not int or role["version"] != 1
++            or role["addon_root"] != str(addon) or not isinstance(role["binding"], dict)):
++        raise ValueError("R03_ADDON_ROLE_SCOPE_INVALID")
++    raw_role = (json.dumps(role, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode()
++    if sha256(raw_role).hexdigest() != pin["role_sha256"]:
++        raise ValueError("R03_ADDON_ROLE_PIN_MISMATCH")
++    return role["binding"]
+ 
+ 
+ def load_module(name, path, raw):
+@@ -37,9 +75,10 @@
+ 
+ 
+ def approved_files(addon, release):
+-    pins = json.loads(sealed_bytes(addon / "addon_manifest.json", os.environ["V4_R03_HK_MANIFEST_SHA256"], 64 * 1024))
++    pins = _addon_binding(addon)
++    base_provenance = os.environ.get("V4_NATIVE_BASE_PROVENANCE_SHA256", os.environ["V4_RELEASE_MANIFEST_SHA256"])
+     if (pins.get("schema") != "v4.18874_hk_readiness_addon.v1"
+-            or pins.get("original_release_sha256") != os.environ["V4_RELEASE_MANIFEST_SHA256"]
++            or pins.get("original_release_sha256") != base_provenance
+             or pins.get("previous_addon_manifest_sha256") != os.environ["V4_A_WORKBENCH_EARLY_ADDON_MANIFEST_SHA256"]
+             or pins.get("previous_addon_entry_sha256") != os.environ["V4_A_WORKBENCH_EXPORT_ADDON_SHA256"]
+             or set(pins.get("modules", {})) != {HK_OWNER, PLAN_OWNER, NATIVE_CAPTURE}):
+@@ -53,14 +92,26 @@
+             raise ValueError("R03_HK_ORIGINAL_PREIMAGE_UNBOUND")
+         result[key] = (relative, sealed_bytes(addon / relative, hashes["sha256"], 512 * 1024), hashes["original_sha256"])
+     pair = pins.get("main_producer_pair")
+-    if (not isinstance(pair, dict) or set(pair) != {"release_id", "startup_manifest_sha256"}
+-            or not isinstance(pair["release_id"], str)
+-            or not re.fullmatch(r"v4-[a-z0-9][a-z0-9-]{0,115}", pair["release_id"])
+-            or not isinstance(pair["startup_manifest_sha256"], str)
+-            or not re.fullmatch(r"[a-f0-9]{64}", pair["startup_manifest_sha256"])):
++    if (not isinstance(pair, dict) or not isinstance(pair.get("release_id"), str)
++            or not re.fullmatch(r"v4-[a-z0-9][a-z0-9-]{0,115}", pair["release_id"])):
+         raise ValueError("R03_ADDON_MAIN_PRODUCER_PAIR_UNBOUND")
+-    for key, value in (("V4_HK_MAIN_RELEASE_ID", pair["release_id"]),
+-                       ("V4_HK_MAIN_STARTUP_MANIFEST_SHA256", pair["startup_manifest_sha256"])):
++    role_pin = pair.get("role_index")
++    sha_key = "V4_HK_MAIN_STARTUP_MANIFEST_SHA256"
++    role_key = "V4_HK_MAIN_DATA_ROLE_PIN"
++    if set(pair) == {"release_id", "role_index"}:
++        if (not isinstance(role_pin, dict) or set(role_pin) != {"path", "role_sha256"}
++                or not isinstance(role_pin["path"], str) or not Path(role_pin["path"]).is_absolute()
++                or not isinstance(role_pin["role_sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", role_pin["role_sha256"])
++                or os.environ.get(sha_key)):
++            raise ValueError("R03_ADDON_MAIN_PRODUCER_ROLE_UNBOUND")
++        owner_binding = role_key, json.dumps(role_pin, sort_keys=True, separators=(",", ":"))
++    elif (set(pair) == {"release_id", "startup_manifest_sha256"}
++          and isinstance(pair["startup_manifest_sha256"], str)
++          and re.fullmatch(r"[a-f0-9]{64}", pair["startup_manifest_sha256"]) and not os.environ.get(role_key)):
++        owner_binding = sha_key, pair["startup_manifest_sha256"]
++    else:
++        raise ValueError("R03_ADDON_MAIN_PRODUCER_PAIR_UNBOUND")
++    for key, value in (("V4_HK_MAIN_RELEASE_ID", pair["release_id"]), owner_binding):
+         if os.environ.get(key, value) != value:
+             raise ValueError("R03_ADDON_MAIN_PRODUCER_PAIR_CONFLICT")
+         os.environ[key] = value
+--- a/v4-056-native-hk-stage-paired-20261210-r3/r03-addon/v4_core/runner/hk_original_owner.py
++++ b/v4-056-native-hk-stage-paired-20261210-r3/r03-addon/v4_core/runner/hk_original_owner.py
+@@ -18,6 +18,8 @@
+ MAIN_CANDIDATE_ROOT = Path("Library/Application Support/com.lexi.v4.local/candidates")
+ MAIN_RELEASE_ID_ENV = "V4_HK_MAIN_RELEASE_ID"
+ MAIN_RELEASE_MANIFEST_SHA_ENV = "V4_HK_MAIN_STARTUP_MANIFEST_SHA256"
++MAIN_DATA_ROLE_PIN_ENV = "V4_HK_MAIN_DATA_ROLE_PIN"
++MAIN_HK_ROLE = "main_hk_panel_to_native"
+ OWNER_STATE = Path("Library/Application Support/com.lexi.v35.local/state")
+ CACHE_STORE = Path("workspace/v3_shared_data/.runtime/data")
+ CACHE_FILES = {"artifact": "artifact.csv", "manifest": "manifest.json", "receipt": "receipt.json"}
+@@ -53,28 +55,61 @@
+         raise OriginalOwnerPending("HK_ORIGINAL_OWNER_RECEIPT_AFTER_POLL")
+ 
+ 
++def _dispatch_wire(dispatch):
++    return json.dumps(dispatch, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
++
++
+ def dispatch_receipt_digest(dispatch):
+     """Follow the installed original dispatch ledger's compact canonical bytes."""
+     body = {key: value for key, value in dispatch.items() if key != "ledger_sha256"}
+-    raw = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+-    return sha256(raw).hexdigest()
++    return sha256(_dispatch_wire(body)).hexdigest()
+ 
+ 
+ def panel_fields(dispatch_raw, panel_raw):
+     return {"dispatch_receipt": dispatch_raw.decode("utf-8"), "panel_receipt": panel_raw.decode("utf-8"),
+             "dispatch_sha256": sha256(dispatch_raw).hexdigest(), "panel_sha256": sha256(panel_raw).hexdigest()}
++
++
++def _verify_dispatch_role(raw_pin, release_id):
++    pin = mapping(json.loads(raw_pin), "HK_ORIGINAL_1720_MAIN_ROLE_PIN_INVALID")
++    require(set(pin) == {"path", "role_sha256"} and isinstance(pin["path"], str)
++            and isinstance(pin["role_sha256"], str) and SHA256.fullmatch(pin["role_sha256"]),
++            "HK_ORIGINAL_1720_MAIN_ROLE_PIN_INVALID")
++    index_path = Path(pin["path"])
++    require(index_path.is_absolute(), "HK_ORIGINAL_1720_MAIN_ROLE_INDEX_NOT_ABSOLUTE")
++    index = mapping(json.loads(_read(index_path.parent, Path(index_path.name))),
++                    "HK_ORIGINAL_1720_MAIN_ROLE_INDEX_INVALID")
++    require(set(index) == {"schema", "roles"} and index["schema"] == "v4.deployment_role_index.v1"
++            and isinstance(index["roles"], dict), "HK_ORIGINAL_1720_MAIN_ROLE_INDEX_INVALID")
++    role = mapping(index["roles"].get(MAIN_HK_ROLE), "HK_ORIGINAL_1720_MAIN_ROLE_UNBOUND")
++    encoded = (json.dumps(role, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
++    require(sha256(encoded.encode()).hexdigest() == pin["role_sha256"], "HK_ORIGINAL_1720_MAIN_ROLE_PIN_MISMATCH")
++    app = Path.home() / MAIN_CANDIDATE_ROOT / release_id / "app"
++    expected = {
++        "role": MAIN_HK_ROLE, "version": 1, "producer_app_root": str(app), "producer_release_id": release_id,
++        "slot": "1720", "workload": "research_panel_daily_hk", "panel_schema": "v3.macos.research_panel_receipt.v1",
++        "RESEARCH_ONLY": True, **SAFE,
++    }
++    require(role == expected and type(role["version"]) is int and app.is_dir() and app.resolve() == app,
++            "HK_ORIGINAL_1720_MAIN_ROLE_CONTRACT_MISMATCH")
++    return True
+ 
+ 
+ def verified_dispatch_release(dispatch, day):
+     """Verify the Main generation enrolled by this HK export/consume addon."""
+     release_id = os.environ.get(MAIN_RELEASE_ID_ENV, "")
+     manifest_sha = os.environ.get(MAIN_RELEASE_MANIFEST_SHA_ENV, "")
++    role_pin = os.environ.get(MAIN_DATA_ROLE_PIN_ENV, "")
+     require(re.fullmatch(r"v4-[a-z0-9][a-z0-9-]{0,115}", release_id)
+-            and SHA256.fullmatch(manifest_sha), "HK_ORIGINAL_1720_MAIN_RELEASE_PAIR_UNBOUND")
++            and bool(manifest_sha) != bool(role_pin), "HK_ORIGINAL_1720_MAIN_RELEASE_PAIR_UNBOUND")
+     if dispatch.get("release_id") != release_id or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+         return False
++    if role_pin:
++        _verify_dispatch_role(role_pin, release_id)
++    else:
++        require(SHA256.fullmatch(manifest_sha), "HK_ORIGINAL_1720_MAIN_RELEASE_PAIR_UNBOUND")
+     raw = _read(Path.home(), MAIN_CANDIDATE_ROOT / release_id / "startup-manifest.json")
+-    if sha256(raw).hexdigest() != manifest_sha:
++    if not role_pin and sha256(raw).hexdigest() != manifest_sha:
+         return False
+     seal = mapping(json.loads(raw), "HK_ORIGINAL_1720_SHARED_RELEASE_UNBOUND")
+     return seal.get("release_id") == release_id and seal.get("RESEARCH_ONLY") is True and _safe(seal)
+@@ -115,6 +150,8 @@
+     compact = day.replace("-", "")
+     require(dispatch.get("ledger_sha256") == dispatch_receipt_digest(dispatch),
+             "HK_ORIGINAL_1720_DISPATCH_LEDGER_SHA_MISMATCH")
++    if os.environ.get(MAIN_DATA_ROLE_PIN_ENV):
++        require(dispatch_raw == _dispatch_wire(dispatch), "HK_ORIGINAL_1720_DISPATCH_WIRE_FORMAT_UNBOUND")
+     require(dispatch.get("slot") == "1720" and dispatch.get("mode") == "LIVE"
+             and dispatch.get("status") == "SUCCEEDED" and verified_dispatch_release(dispatch, day)
+             and all(dispatch.get(key) == compact for key in ("business_date", "scheduled_date", "target_date"))
+--- a/v4-056-native-hk-stage-paired-20261210-r3/r21-addon/launch/plan_r21_d1_display_addon.py
++++ b/v4-056-native-hk-stage-paired-20261210-r3/r21-addon/launch/plan_r21_d1_display_addon.py
+@@ -52,20 +52,26 @@
+     return build
+ 
+ 
+-def _approved(addon, root, env):
+-    pins = json.loads(_sealed(addon / "addon_manifest.json", env["V4_R21_D1_ADDON_MANIFEST_SHA256"], 32 * 1024))
++def _approved(addon, root, env, inventory=None):
++    pins = inventory
++    if pins is None:
++        pins = json.loads(_sealed(addon / "addon_manifest.json", env["V4_R21_D1_ADDON_MANIFEST_SHA256"], 32 * 1024))
++    base_seal = env["V4_RELEASE_MANIFEST_SHA256"]
++    base_provenance = env.get("V4_NATIVE_BASE_PROVENANCE_SHA256", base_seal)
++    r03_provenance = (pins["r03_manifest_sha256"] if inventory is not None and env.get("V4_R03_HK_ROLE_PIN")
++                      else env["V4_R03_HK_MANIFEST_SHA256"])
+     expected = {
+         "schema": "v4.r21_registered_d1_display_addon.v1",
+-        "original_release_sha256": env["V4_RELEASE_MANIFEST_SHA256"],
++        "original_release_sha256": base_provenance,
+         "r03_entry_sha256": env["V4_R03_HK_ENTRY_SHA256"],
+-        "r03_manifest_sha256": env["V4_R03_HK_MANIFEST_SHA256"],
++        "r03_manifest_sha256": r03_provenance,
+         "a_early_entry_sha256": env["V4_A_WORKBENCH_EXPORT_ADDON_SHA256"],
+         "a_early_manifest_sha256": env["V4_A_WORKBENCH_EARLY_ADDON_MANIFEST_SHA256"],
+         "RESEARCH_ONLY": True, "production_allowed": False, "buy_gate_updated": False, "orders_sent": False,
+     }
+     if any(pins.get(key) != value for key, value in expected.items()) or set(pins.get("modules", {})) != _MODULES:
+         raise ValueError("R21_D1_ADDON_RELEASE_OR_SCOPE_UNBOUND")
+-    release = json.loads(_sealed(root / "release_manifest.json", pins["original_release_sha256"], 8 * 1024 * 1024))
++    release = json.loads(_sealed(root / "release_manifest.json", base_seal, 8 * 1024 * 1024))
+     calendar = release["session_calendar"]
+     if release["files"][calendar] != pins["calendar_sha256"] or release["candidate_commit_sha"] != env["V4_CANDIDATE_COMMIT_SHA"]:
+         raise ValueError("R21_D1_ADDON_CALENDAR_OR_COMMIT_UNBOUND")
+@@ -125,7 +131,7 @@
+                      ensure_ascii=False, sort_keys=True), flush=True)
+ 
+ 
+-def main():
++def main(inventory=None):
+     args = sys.argv[1:]
+     if args not in (_RUN, _INSPECT, _RECOVERY) or not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode):
+         raise ValueError("R21_D1_ADDON_UNAUTHORIZED_INVOCATION")
+@@ -135,7 +141,7 @@
+         raise ValueError("R21_D1_ADDON_ENTRY_PATH_UNBOUND")
+     _sealed(entry, env["V4_R21_D1_ADDON_ENTRY_SHA256"], 512 * 1024)
+     root = Path(env["V4_A_WORKBENCH_EXPORT_ORIGINAL_ROOT"])
+-    release, modules, scope, member, index = _approved(entry.parents[1], root, env)
++    release, modules, scope, member, index = _approved(entry.parents[1], root, env, inventory)
+     r03_path = Path(env["V4_R21_D1_PREVIOUS_R03_ENTRY"])
+     r03 = _load("_r21_verified_r03", r03_path, _sealed(r03_path, env["V4_R03_HK_ENTRY_SHA256"], 512 * 1024))
+     early_path = Path(env["V4_R03_PREVIOUS_A_ADDON_ENTRY"])
+@@ -143,6 +149,13 @@
+     r03_approved = r03.approved_files(r03_path.parents[1], release["files"])
+     extension = r03.extend_finder(_extend(early._finder, modules), r03_approved)
+     env[_PROFILE] = _canonical(scope).decode()
++    if "V4_NATIVE_BASE_PROVENANCE_SHA256" in env:
++        verify_previous = early._verified_addon
++        def verify_early(addon, digest, observed_seal, files, modules):
++            if observed_seal != env["V4_RELEASE_MANIFEST_SHA256"]:
++                raise ValueError("R21_D1_ADDON_BASE_OBSERVATION_UNBOUND")
++            return verify_previous(addon, digest, env["V4_NATIVE_BASE_PROVENANCE_SHA256"], files, modules)
++        early._verified_addon = verify_early
+     if args == _RECOVERY:
+         early_approved = early._verified_addon(early_path.parents[1], env["V4_A_WORKBENCH_EARLY_ADDON_MANIFEST_SHA256"],
+                  env["V4_RELEASE_MANIFEST_SHA256"], release["files"], early._NATIVE_PLAN_FILES)
+--- a/v4-056-native-hk-stage-paired-20261210-r3/stage7_slot_supervisor.py
++++ b/v4-056-native-hk-stage-paired-20261210-r3/stage7_slot_supervisor.py
+@@ -1,7 +1,7 @@
+-"""Wait for the exact natural Stage Center close-stage process and retain its OS exit."""
++"""Supervise observed natural Stage Center nodes and retain their OS exit codes."""
+ from __future__ import annotations
+ 
+-from datetime import datetime, timedelta
++from datetime import datetime
+ from hashlib import sha256
+ import json
+ import os
+@@ -16,38 +16,116 @@
+ 
+ NODE = "STAGE_1445_1500"
+ LABEL = "com.lexi.stage-center.scheduler"
++_NATURAL_STAGE_TIMES = {
++    "STAGE_0930_0935": (9, 35),
++    "STAGE_0935_0940": (9, 40),
++    "STAGE_0940_0945": (9, 45),
++    "STAGE_0945_1030": (10, 30),
++    "STAGE_1300_1315": (13, 15),
++    NODE: (15, 0),
++}
+ ZONE = ZoneInfo("Asia/Shanghai")
+ SAFE = {"RESEARCH_ONLY": True, "production_allowed": False, "buy_gate_updated": False,
+         "orders_sent": False, "production_switch": "NO_GO"}
+ _SHA = re.compile(r"[0-9a-f]{64}")
+-
+-
+-def _file(path, expected, limit):
++_FUTU_SDK_STDOUT = re.compile(
++    r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} \| \d+ \| \d+ \| "
++    r"\[open_context_base\.py:\d+\] (?:_init_connect_sync|on_disconnect): [^\r\n]+"
++)
++
++
++_STAGE_SOURCE_ROOTS = frozenset({
++    "ops", "stage_center", "infrastructure", "domains", "contracts", "apps", "v4", "v3_shared_data", "upstreams",
++})
++_STAGE_RUNTIME_SUFFIXES = frozenset({".py", ".json", ".sh", ".yaml", ".yml", ".toml"})
++_STAGE_RUNTIME_ROOT_FILES = frozenset({"stage_center_tick_config.json", "pyproject.toml", "uv.lock"})
++
++
++def _stage_runtime_file(relative):
++    path = Path(relative)
++    return relative in _STAGE_RUNTIME_ROOT_FILES or (
++        path.parts[0] in _STAGE_SOURCE_ROOTS and not {"tests", "__pycache__"} & set(path.parts)
++        and path.suffix in _STAGE_RUNTIME_SUFFIXES
++    )
++
++
++def _owned(path, limit):
+     info = path.lstat()
+-    if (not isinstance(expected, str) or not _SHA.fullmatch(expected)
+-            or path.resolve() != path or not stat.S_ISREG(info.st_mode)
++    if (path.resolve() != path or not stat.S_ISREG(info.st_mode)
+             or info.st_uid != os.getuid() or info.st_mode & 0o022 or not 0 < info.st_size <= limit):
+         raise ValueError("STAGE7_SLOT_ENTRY_UNBOUND")
+-    with path.open("rb") as handle:
++
++    def identity(entry):
++        return entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns
++
++    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as handle:
++        if identity(os.fstat(handle.fileno())) != identity(info):
++            raise ValueError("STAGE7_SLOT_ENTRY_CHANGED")
+         raw = handle.read(limit + 1)
+-    if len(raw) != info.st_size or sha256(raw).hexdigest() != expected:
++        if len(raw) != info.st_size or identity(os.fstat(handle.fileno())) != identity(info):
++            raise ValueError("STAGE7_SLOT_ENTRY_CHANGED")
++    return raw
++
++
++def _file(path, expected, limit):
++    if not isinstance(expected, str) or not _SHA.fullmatch(expected):
++        raise ValueError("STAGE7_SLOT_ENTRY_UNBOUND")
++    raw = _owned(path, limit)
++    if sha256(raw).hexdigest() != expected:
+         raise ValueError("STAGE7_SLOT_ENTRY_DIGEST_CHANGED")
+     return raw
++
++
++def _check_stage_runtime_role(registration, app, release_id, entries):
++    pin = json.loads(registration)
++    if (not isinstance(pin, dict) or set(pin) != {"path", "role_sha256"}
++            or not isinstance(pin["path"], str) or not isinstance(pin["role_sha256"], str)
++            or not _SHA.fullmatch(pin["role_sha256"])):
++        raise ValueError("STAGE7_ROLE_PIN_INVALID")
++    index = json.loads(_owned(Path(pin["path"]), 1024 * 1024))
++    if (not isinstance(index, dict) or set(index) != {"schema", "roles"}
++            or index["schema"] != "v4.deployment_role_index.v1" or not isinstance(index["roles"], dict)):
++        raise ValueError("STAGE7_ROLE_INDEX_INVALID")
++    name = "stage_center_current_runtime"
++    role = index["roles"].get(name)
++    canonical = json.dumps(role, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
++    if sha256(canonical.encode()).hexdigest() != pin["role_sha256"]:
++        raise ValueError("STAGE7_ROLE_PIN_MISMATCH")
++    items = {row["path"]: row for row in entries}
++    if len(items) != len(entries):
++        raise ValueError("STAGE7_INVENTORY_DUPLICATE")
++    members = {path: {key: row[key] for key in ("size", "sha256")}
++               for path, row in items.items() if row.get("kind") == "file" and _stage_runtime_file(path)}
++    expected = {"role": name, "version": 1, "producer_app_root": str(app), "producer_release_id": release_id,
++                "members": members}
++    if role != expected or type(role["version"]) is not int:
++        raise ValueError("STAGE7_ROLE_SCOPE_INVALID")
++    for path, bound in expected["members"].items():
++        if len(_file(app / path, bound["sha256"], 2 * 1024 * 1024)) != bound["size"]:
++            raise ValueError("STAGE7_ROLE_MEMBER_SIZE_MISMATCH")
+ 
+ 
+ def stage_binding(entry, env):
+     _file(entry, env["V4_STAGE7_OS_SUPERVISOR_SHA256"], 128 * 1024)
+     app = Path(env["V4_APP_ROOT"])
+     manifest_path = Path(env["V4_RELEASE_MANIFEST_PATH"])
+-    manifest_sha = env["V4_RELEASE_MANIFEST_SHA256"]
++    manifest_sha = env.get("V4_RELEASE_MANIFEST_SHA256", "")
++    role_pin = env.get("V4_STAGE_CURRENT_ROLE_PIN", "")
+     if not app.is_absolute() or app.resolve() != app or manifest_path != app.parent / "startup-manifest.json":
+         raise ValueError("STAGE7_SLOT_RELEASE_PATH_UNBOUND")
+-    manifest = json.loads(_file(manifest_path, manifest_sha, 4 * 1024 * 1024))
++    if bool(manifest_sha) == bool(role_pin):
++        raise ValueError("STAGE7_SLOT_AUTHORITY_AMBIGUOUS")
++    raw = (_owned(manifest_path, 4 * 1024 * 1024) if role_pin
++           else _file(manifest_path, manifest_sha, 4 * 1024 * 1024))
++    manifest = json.loads(raw)
+     if (manifest.get("app_root") != str(app) or manifest.get("release_id") != env["V4_RELEASE_ID"]
+             or any(manifest.get(key) is not SAFE[key] for key in
+                 ("RESEARCH_ONLY", "production_allowed", "buy_gate_updated", "orders_sent"))):
+         raise ValueError("STAGE7_SLOT_RELEASE_IDENTITY_UNBOUND")
+     entries = manifest["application_inventory"]["entries"]
++    if role_pin:
++        _check_stage_runtime_role(role_pin, app, env["V4_RELEASE_ID"], entries)
++        env["V4_RELEASE_MANIFEST_SHA256"] = sha256(raw).hexdigest()
+     indexed = {item["path"]: item["sha256"] for item in entries}
+     runner, config = "ops/run_stage_center_nodes.py", "stage_center_tick_config.json"
+     _file(app / runner, indexed[runner], 2 * 1024 * 1024)
+@@ -59,36 +137,51 @@
+     return command, receipt_root
+ 
+ 
+-def _stage7_window(now):
+-    start = now.astimezone(ZONE).replace(hour=15, minute=0, second=0, microsecond=0)
+-    return start <= now < start + timedelta(minutes=1)
+-
+-
+-def wait_stage7(command, *, env, cwd, started):
+-    with subprocess.Popen([*command, "--node", NODE], env=env, cwd=cwd, stdout=subprocess.PIPE,
++def observed_stage_node(now):
++    local = now.astimezone(ZONE)
++    return next((node for node, hhmm in _NATURAL_STAGE_TIMES.items()
++                 if hhmm == (local.hour, local.minute)), None)
++
++
++def _decode_owner_result(stdout):
++    lines = stdout.strip().splitlines()
++    # The Futu SDK can emit these lifecycle messages before the Stage JSON.
++    if not lines or any(not _FUTU_SDK_STDOUT.fullmatch(line) for line in lines[:-1]):
++        # Preserve the original contract for a standalone, possibly formatted JSON object.
++        payload = stdout
++    else:
++        payload = lines[-1]
++    try:
++        result = json.loads(payload)
++    except ValueError:
++        return {}
++    return result if isinstance(result, dict) else {}
++
++
++def wait_stage7(command, *, env, cwd, started, node_id=NODE):
++    node_option = "--node" if node_id == NODE else "--supervised-node"
++    with subprocess.Popen([*command, node_option, node_id], env=env, cwd=cwd, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True, encoding="utf-8") as child:
+         stdout, stderr = child.communicate()
+         code = child.returncode
+     day = started.astimezone(ZONE).strftime("%Y%m%d")
+-    try:
+-        result = json.loads(stdout)
+-    except (TypeError, ValueError):
+-        result = {}
+-    if not isinstance(result, dict):
+-        result = {}
++    result = _decode_owner_result(stdout)
+     nodes = result.get("nodes")
+     node = nodes[0] if isinstance(nodes, list) and len(nodes) == 1 and isinstance(nodes[0], dict) else {}
+     try:
+         evaluated = datetime.fromisoformat(result["evaluated_at"])
+-        valid_eval = evaluated.utcoffset() is not None and started <= evaluated and _stage7_window(evaluated)
++        valid_eval = evaluated.utcoffset() is not None and started <= evaluated and observed_stage_node(evaluated) == node_id
+     except (KeyError, TypeError, ValueError):
+         valid_eval = False
+-    bound = (valid_eval and result.get("trade_date") == day and node.get("node_id") == NODE
++    bound = (valid_eval and result.get("trade_date") == day and node.get("node_id") == node_id
+              and node.get("dispatch_mode") == "NATURAL"
+              and all(result.get(key) is SAFE[key] for key in ("production_allowed", "buy_gate_updated", "orders_sent")))
+-    return {"schema": "stage_center.stage7_slot_process_receipt.v1", "trade_date": day, "stage_id": NODE,
++    schema = ("stage_center.stage7_slot_process_receipt.v1" if node_id == NODE
++              else "stage_center.slot_process_receipt.v1")
++    scope = ("STAGE_CENTER_NATURAL_CLOSE_NODE" if node_id == NODE else "STAGE_CENTER_NATURAL_NODE")
++    return {"schema": schema, "trade_date": day, "stage_id": node_id,
+             "started_at": started.isoformat(), "finished_at": datetime.now(ZONE).isoformat(),
+-            "scope": "STAGE_CENTER_NATURAL_CLOSE_NODE" if bound else "STAGE_CENTER_CHILD_OUTPUT_UNBOUND",
++            "scope": scope if bound else "STAGE_CENTER_CHILD_OUTPUT_UNBOUND",
+             "origin": "NATURAL", "slot_os_exit_code": code if bound else None,
+             "stage_owner_process_exit_code": code, "stage_owner_process_pid": child.pid,
+             "supervisor_pid": os.getpid(), "stage_owner_result_status": result.get("status"),
+@@ -101,7 +194,7 @@
+     from infrastructure.owned_io import SafeRoot
+ 
+     encoded = (json.dumps(receipt, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode()
+-    relative = f"slot_os_receipts/{receipt['trade_date']}/{NODE}/{uuid4().hex}.json"
++    relative = f"slot_os_receipts/{receipt['trade_date']}/{receipt['stage_id']}/{uuid4().hex}.json"
+     SafeRoot(receipt_root).write_bytes(relative, encoded, require_absent=True)
+     return receipt_root / relative, sha256(encoded).hexdigest()
+ 
+@@ -118,9 +211,12 @@
+         return 0
+     now = datetime.now(ZONE)
+     natural_supervisor = os.getppid() == 1 and env.get("XPC_SERVICE_NAME") == LABEL
+-    if not natural_supervisor or not _stage7_window(now):
+-        os.execv(sys.executable, command)
+-    receipt, stdout, stderr = wait_stage7(command, env=env, cwd=env["V4_APP_ROOT"], started=now)
++    node_id = observed_stage_node(now)
++    if not natural_supervisor or node_id is None:
++        os.execve(sys.executable, command, env)
++    receipt, stdout, stderr = wait_stage7(
++        command, env=env, cwd=env["V4_APP_ROOT"], started=now, node_id=node_id,
++    )
+     sys.stdout.write(stdout)
+     sys.stderr.write(stderr)
+     receipt["stage_release_manifest_sha256"] = env["V4_RELEASE_MANIFEST_SHA256"]
+@@ -128,6 +224,14 @@
+     path, digest = _publish(receipt_root, receipt)
+     print(json.dumps({"path": str(path), "sha256": digest, **receipt}, sort_keys=True), file=sys.stderr)
+     code = receipt["stage_owner_process_exit_code"]
++    if node_id != NODE:
++        # Preserve other due/recovery nodes without invoking the supervised node twice.
++        remaining = subprocess.run(
++            [*command, "--after-supervised-node", node_id], env=env, cwd=env["V4_APP_ROOT"],
++            check=False,
++        )
++        if code == 0:
++            code = remaining.returncode
+     return code if code >= 0 else 128 - code
+ 
+ 
+--- a/v4-056-stage8-verified-batch-quota-20261210-r3/app/infrastructure/manager_input_attestation.py
++++ b/v4-056-stage8-verified-batch-quota-20261210-r3/app/infrastructure/manager_input_attestation.py
+@@ -671,13 +671,59 @@
+     return manifest
+ 
+ 
++_MAIN_STAGE_ROLE = 'main_hourly_research_to_stage'
++
++
++def _verify_main_research_role(app: Path, release_id: str, manifest_path: str | None,
++                               pin: dict) -> str:
++    """Authenticate this role independently of other entries in the deployment index."""
++    from infrastructure.owned_io import SafeRoot
++    if (not isinstance(pin, dict) or set(pin) != {'path', 'role_sha256'}
++        or not isinstance(pin['path'], str) or not isinstance(pin['role_sha256'], str)
++        or not re.fullmatch('[0-9a-f]{64}', pin['role_sha256'])):
++        raise PublicationError('RESEARCH_ROLE_PIN_INVALID')
++    locator = Path(pin['path'])
++    if (not locator.is_absolute() or '..' in locator.parts or str(locator) != pin['path']
++        or locator.suffix != '.json'):
++        raise PublicationError('RESEARCH_ROLE_INDEX_PATH_INVALID')
++    raw_index = SafeRoot(locator.parent).read_bytes(locator.name, max_bytes=256 * 1024)
++    try:
++        index = json.loads(raw_index)
++    except (UnicodeDecodeError, json.JSONDecodeError) as error:
++        raise PublicationError('RESEARCH_ROLE_INDEX_INVALID') from error
++    if (not isinstance(index, dict) or set(index) != {'schema', 'roles'}
++        or index['schema'] != 'v4.deployment_role_index.v1'
++        or not isinstance(index['roles'], dict)):
++        raise PublicationError('RESEARCH_ROLE_INDEX_INVALID')
++    role = index['roles'].get(_MAIN_STAGE_ROLE)
++    if not isinstance(role, dict) or digest(encoded(role)) != pin['role_sha256']:
++        raise PublicationError('RESEARCH_ROLE_PIN_MISMATCH')
++
++    # Keep the byte hash for provenance and for the second read in the data
++    # witness. Admission comes from the configured role and its exact leaves.
++    observed_sha = digest(_owner_release_manifest_bytes(app, manifest_path, None))
++    manifest = _release_manifest(app, release_id, observed_sha, _MAIN_RESEARCH_FILES, manifest_path)
++    entries = {entry['path']: entry for entry in manifest['application_inventory']['entries']}
++    expected = {
++        'role': _MAIN_STAGE_ROLE,
++        'version': 1,
++        'producer_app_root': str(app),
++        'producer_release_id': release_id,
++        'members': {name: {'size': entries[name]['size'], 'sha256': entries[name]['sha256']}
++                    for name in _MAIN_RESEARCH_FILES},
++    }
++    if encoded(role) != encoded(expected):
++        raise PublicationError('RESEARCH_ROLE_CONTENT_MISMATCH')
++    return observed_sha
++
++
+ def _trusted_research_owner(stage_app: Path, data_root: Path) -> tuple[Path, Path, tuple[str, ...], dict]:
+     """Resolve Main only through the existing launcher's Stage release pins.
+ 
+     There is no input-derived owner path, artifact-provided code allowlist,
+     current/latest discovery, root override argument or symlink fallback.
+-    Publication control must seal Main first, pin it in Stage's fixed config,
+-    seal Stage, then update the existing launcher's Stage identity tuple.
++    The sealed Stage config pins either the exact legacy Main manifest or
++    the independently admitted Main hourly-research role.
+     """
+     from infrastructure.owned_io import SafeRoot
+     stage = _absolute_release_app(os.environ.get('V4_APP_ROOT'))
+@@ -705,15 +751,24 @@
+     with SafeRoot(configured_data).directory():
+         pass
+     binding = config.get('research_owner_binding')
+-    binding_fields = {'app_root', 'release_id', 'manifest_sha256'}
++    binding_fields = {'app_root', 'release_id'}
++    owner_pins = {'manifest_sha256', 'role_index'}
+     if (not isinstance(binding, dict) or not binding_fields <= binding.keys()
+-        or binding.keys() - binding_fields - {'manifest_path', 'preopen_0830_protocol'}
++        or len(owner_pins & binding.keys()) != 1
++        or binding.keys() - binding_fields - owner_pins - {'manifest_path', 'preopen_0830_protocol'}
+         or ('preopen_0830_protocol' in binding and binding['preopen_0830_protocol'] != _SPLIT_MORNING_PROTOCOL)
+         or not isinstance(binding.get('release_id'), str) or not binding['release_id']):
+         raise PublicationError('RESEARCH_OWNER_BINDING_MISSING')
+     owner = _absolute_release_app(binding['app_root'])
+-    _release_manifest(owner, binding['release_id'], binding['manifest_sha256'], _MAIN_RESEARCH_FILES,
+-                      manifest_path=binding.get('manifest_path'))
++    if 'role_index' in binding:
++        source_sha = _verify_main_research_role(
++            owner, binding['release_id'], binding.get('manifest_path'), binding['role_index'],
++        )
++        binding = {**binding, 'manifest_sha256': source_sha}
++        config = {**config, 'research_owner_binding': binding}
++    else:
++        _release_manifest(owner, binding['release_id'], binding['manifest_sha256'], _MAIN_RESEARCH_FILES,
++                          manifest_path=binding.get('manifest_path'))
+     ledger_root = config.get('research_scheduler_ledger_root')
+     if (not isinstance(ledger_root, str) or not ledger_root.startswith('/')
+         or '..' in Path(ledger_root).parts or str(Path(ledger_root)) != ledger_root):
+@@ -725,6 +780,8 @@
+         f'v4_research_stage_config_sha256={digest(config_raw)}',
+         f"v4_research_owner_release_id={binding['release_id']}",
+         f"v4_research_owner_manifest_sha256={binding['manifest_sha256']}",
++        *((f"v4_research_owner_role_sha256={binding['role_index']['role_sha256']}",)
++          if 'role_index' in binding else ()),
+     ), config
+ 
+ 
+--- a/v4-056-stage8-verified-batch-quota-20261210-r3/app/ops/_run_stage_center_nodes_parts/node_entry.py
++++ b/v4-056-stage8-verified-batch-quota-20261210-r3/app/ops/_run_stage_center_nodes_parts/node_entry.py
+@@ -379,10 +379,15 @@
+         if node is None:
+             raise _v4_global(_v4_scope, 'ValueError')(f"unknown node {explicit_node!r}")
+         return (node,) if _v4_global(_v4_scope, '_node_due')(node, trade_date, current) else ()
+-    excluded_id = _v4_scope.get('A_PRECAPTURE_NODE_ID')
++    excluded_ids = {_v4_scope.get('A_PRECAPTURE_NODE_ID'), config.get("_after_supervised_node")}
++    supervised_node = config.get("_supervised_node")
+     due = [
+         node for node in _v4_global(_v4_scope, 'NODES')
+-        if (excluded_id is None or node.node_id != excluded_id)
++        if node.node_id not in excluded_ids
++        and (supervised_node is None or (
++            node.node_id == supervised_node
++            and _v4_global(_v4_scope, '_node_mode')(node, trade_date, current) == "NATURAL"
++        ))
+         and _v4_global(_v4_scope, '_node_due')(node, trade_date, current)
+     ]
+     unsettled = []
+@@ -454,10 +459,13 @@
+             "node_schedule_version": _v4_global(_v4_scope, 'NODE_SCHEDULE_VERSION'),
+             **_v4_global(_v4_scope, '_safe_flags')(),
+         }
++    max_nodes = _v4_global(_v4_scope, '_config_int')(config, "node_max_nodes_per_run", _v4_global(_v4_scope, 'DEFAULT_MAX_NODES_PER_RUN'))
++    if config.get("_after_supervised_node"):
++        max_nodes -= 1
+     nodes = _v4_global(_v4_scope, '_node_candidates')(
+         trade_date, evaluated, explicit_node=explicit_node, config=config
+     )
+-    if not nodes:
++    if not nodes or max_nodes <= 0:
+         status = "TOO_EARLY" if explicit_node else "NO_NODE_DUE"
+         return {
+             "status": status,
+@@ -474,8 +482,8 @@
+     attempted_node_ids: set[str] = set()
+     deferred_recovery_nodes: list[str] = []
+     convergence_passes = 0
+-    max_nodes = _v4_global(_v4_scope, '_config_int')(config, "node_max_nodes_per_run", _v4_global(_v4_scope, 'DEFAULT_MAX_NODES_PER_RUN'))
+-    active_nodes = list(nodes)
++    supervised_node = config.get("_supervised_node")
++    active_nodes = list(nodes[:max_nodes])
+     while active_nodes and len(results) < max_nodes:
+         convergence_passes += 1
+         preempted_for_rescan = False
+@@ -616,7 +624,7 @@
+                     )
+             results.append(result)
+ 
+-        if explicit_node is not None or clock is None or len(results) >= max_nodes:
++        if supervised_node or explicit_node is not None or clock is None or len(results) >= max_nodes:
+             break
+         evaluated = _v4_global(_v4_scope, '_as_shanghai')(clock())
+         next_candidates = [
+@@ -767,6 +775,14 @@
+     parser = _v4_global(_v4_scope, 'argparse').ArgumentParser(description="Run one bounded stage-center calendar node")
+     parser.add_argument("--config", required=True, type=_v4_global(_v4_scope, 'Path'))
+     parser.add_argument("--node", choices=_v4_global(_v4_scope, 'NODE_IDS'))
++    supervised_stages = (
++        "STAGE_0930_0935", "STAGE_0935_0940", "STAGE_0940_0945", "STAGE_0945_1030", "STAGE_1300_1315",
++    )
++    supervision = parser.add_mutually_exclusive_group()
++    supervision.add_argument("--supervised-node", choices=supervised_stages,
++                             help=_v4_global(_v4_scope, 'argparse').SUPPRESS)
++    supervision.add_argument("--after-supervised-node", choices=supervised_stages,
++                             help=_v4_global(_v4_scope, 'argparse').SUPPRESS)
+     parser.add_argument("--trade-date")
+     parser.add_argument("--evaluated-at")
+     parser.add_argument("--check", action="store_true")
+@@ -776,6 +792,12 @@
+     parser.add_argument("--snapshot-recovery-input", type=_v4_global(_v4_scope, 'Path'))
+     parser.add_argument("--snapshot-recovery-receipt", type=_v4_global(_v4_scope, 'Path'))
+     args = parser.parse_args(argv)
++    if (args.supervised_node or args.after_supervised_node) and (
++        args.node or args.trade_date or args.evaluated_at or args.check or args.deadline_only
++        or args.historical_backfill or args.snapshot_recovery
++        or args.snapshot_recovery_input or args.snapshot_recovery_receipt
++    ):
++        parser.error("supervision requires the natural Stage Center entry")
+     trace = None
+     try:
+         if _v4_global(_v4_scope, 'os').environ.get("V4_STAGE_CANARY_ROOT"):
+@@ -786,6 +808,10 @@
+         )
+         _v4_global(_v4_scope, '_deadline').checkpoint("IMPORTS_ARGUMENTS_DONE")
+         config = _v4_global(_v4_scope, '_load_config')(args.config)
++        if args.supervised_node:
++            config = dict(config, _supervised_node=args.supervised_node)
++        if args.after_supervised_node:
++            config = dict(config, _after_supervised_node=args.after_supervised_node)
+         _v4_global(_v4_scope, '_deadline').checkpoint("CONFIG_LOADED")
+         now = _v4_global(_v4_scope, 'datetime').now(_v4_global(_v4_scope, 'SHANGHAI'))
+         evaluated = (
+--- a/v4-056-stage8-verified-batch-quota-20261210-r3/app/ops/r21_stage_a_delivery.py
++++ b/v4-056-stage8-verified-batch-quota-20261210-r3/app/ops/r21_stage_a_delivery.py
+@@ -39,6 +39,8 @@
+     packet = build_stage_packet(json.loads(dispatch), json.loads(receipt), sha256(dispatch).hexdigest(),
+         raw["receipt_sha256"], artifact, bundle["receipt"], bundle["receipt_sha256"], day=day, stage=stage,
+         owner_manifest_sha=pin, now=datetime.now(ZONE))
++    unsigned = (json.dumps(packet, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode()
++    packet["handoff_payload_sha256"] = sha256(unsigned).hexdigest()
+     payload = (json.dumps(packet, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode()
+     if len(payload) > MAX_PACKET:
+         raise ValueError("STAGE_A_DELIVERY_PACKET_TOO_LARGE")
