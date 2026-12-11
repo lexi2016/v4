@@ -1,0 +1,46 @@
+{
+  "FIT": 0,
+  "NO_GO": true,
+  "NO_PARAMETER_TUNING": true,
+  "RESEARCH_ONLY": true,
+  "buy_gate_updated": false,
+  "deployment_evidence": {
+    "m3_v4_auction": {
+      "hub_active_owner": "CANNOT_CONFIRM",
+      "readback_sha256": "c188997ee3369be8df9ec9cc10957772ac6995ced39491bcfa581cbee969554a"
+    },
+    "main": {
+      "after_pid": 2992,
+      "before_pid": 87258,
+      "readback_sha256": "785057211193c4a1a42759c86da97e32efd66d6f4475c693192ae402683c79a9"
+    }
+  },
+  "natural": "NOT_RUN",
+  "orders_sent": false,
+  "production_allowed": false,
+  "reviewed_scopes": {
+    "m1_manifest_binding": {
+      "independent_record_sha256": "4e59c626c763875f018a7e0af454b1edee8df52b80dc3b06885ef864350bb6e6",
+      "verdict": "PASS",
+      "writer_record_sha256": "34982fd3b120491341b87ea229daa1d92e3fc15d9e128773e1b42e836943cafc"
+    },
+    "m3_v4_auction": {
+      "independent_record_sha256": "025d0a805ce22a6e0f2d9b8ca5199cd85554906097d84359652f20ec9516236d",
+      "verdict": "PASS",
+      "writer_record_sha256": "b1162b27d10230a76e543bd32f0b216680e5826977160069ce12394e50e26b1a"
+    }
+  },
+  "source_and_test_sha256": {
+    "ops/release_overlays/v4_064/main_source/ops/selector_pointer_contract.py": "3b8b3cebd7954c946f8151c2842edd31bf1eba2e1874ed0f6038c455a8aca9f3",
+    "ops/release_overlays/v4_064/precapture_source/infrastructure/a_auction_final.py": "899222fa8574ee342774c4d3a5a4701535bec50ca3cb8f5bc07e9e35fc3decc3",
+    "ops/release_overlays/v4_064/precapture_source/ops/_run_stage_center_nodes_parts/node_entry.py": "517eb24c00944ab4b0af0d6c8d1bcdd10f433c28cb3699dd2c51c34bd34b6acb",
+    "ops/release_overlays/v4_064/stage_source/infrastructure/a_auction_final.py": "899222fa8574ee342774c4d3a5a4701535bec50ca3cb8f5bc07e9e35fc3decc3",
+    "ops/release_overlays/v4_064/stage_source/ops/_run_stage_center_nodes_parts/node_entry.py": "fcbefb636b9ef729b39b13d7a921460f44289ebd26caa1ef7a0d011ed9a081f3",
+    "ops/release_overlays/v4_064/stage_source/stage_center/_live_collectors_parts/collector_registry.py": "37a19360d8432c33d51774fe837c41c533a4bfb897b66fe329addcbcd9939010",
+    "ops/release_overlays/v4_064/stage_source/stage_center/_live_collectors_parts/selection_builder_registry.py": "46c6b1d64d93cb678513b043fe20adede9837748417bdf58f2309c8e0d599e9d",
+    "ops/release_overlays/v4_064/stage_source/stage_center/_runner_parts/slot_execution.py": "751d3e497c2cca266b43072dba8c24cdae98552c4b62f9eeadd8fbe92d3c33cc",
+    "ops/release_overlays/v4_064/tests/auction/test_a_auction_final.py": "e25533987e1082e29f29bcdda520fac10a416494f0949d6b897560c22df4e9c6",
+    "ops/release_overlays/v4_064/tests/main/test_bound_selector_manifest.py": "14c270d102b0ac4ba6f3502e4c21c882fc04180e4efe2e0b8ded332135b497e3"
+  },
+  "task": "V4-064 v1.0"
+}
