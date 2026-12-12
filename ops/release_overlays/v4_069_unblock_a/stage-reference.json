@@ -1,0 +1,38 @@
+[
+  {
+    "stage": "0930_0935",
+    "old_sha": "abdd54cba08d4b15af4f9627c1915306514afa89627cd9344eb80f7841adf9ef",
+    "market": "A",
+    "old": 10
+  },
+  {
+    "stage": "0935_0940",
+    "old_sha": "edb29213ff79aeef32b92ec4596135e1d3e9508487b8ee6686a43274a59dd193",
+    "market": "A",
+    "old": 10
+  },
+  {
+    "stage": "0940_0945",
+    "old_sha": "29c077286c72ef88a13ea1381bf2f390118c64f05498b5936027ecfaab745cda",
+    "market": "A",
+    "old": 10
+  },
+  {
+    "stage": "0945_1030",
+    "old_sha": "2d1e476f5c6193e41dc65296430249130326234123f5e0ba4a4fcef138ae5025",
+    "market": "A",
+    "old": 10
+  },
+  {
+    "stage": "1300_1315",
+    "old_sha": "97e6f95f5f74eaa679dd1d714689b70ca51bae0afd6a21b7d07bc881d40a4ea2",
+    "market": "A",
+    "old": 10
+  },
+  {
+    "stage": "1445_1500",
+    "old_sha": "d9d28f42f2738974d1f692ea88d03b65cff2af386fe5b33e431600bc394c31a1",
+    "market": "A",
+    "old": 10
+  }
+]

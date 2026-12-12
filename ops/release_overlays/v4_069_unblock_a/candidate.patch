@@ -1,0 +1,1249 @@
+diff --git a/apps/web/src/App.spec.ts b/apps/web/src/App.spec.ts
+index 3a184444be841bbb8ab3c826d463aa5dae6ad7aa..7737b5aaba4376fcb6b9f82793e37024652ea465 100644
+--- a/apps/web/src/App.spec.ts
++++ b/apps/web/src/App.spec.ts
+@@ -281,7 +281,7 @@ describe("V4 legacy-compatible stage workbench", () => {
+     }
+     expect(within(screen.getByRole("region", { name: "阶段上下文" })).getAllByRole("button")).toHaveLength(20);
+     expect(screen.getByText("9A. 15:00 A股收盘：全池 / 七阶段 Top200")).toBeTruthy();
+-    expect(screen.getByText("19. 21:15 8873 页面与接口验收")).toBeTruthy();
++    expect(screen.getByText("19. 21:15 历史页面与接口验收（非现役）")).toBeTruthy();
+   }, 10_000);
+ 
+   it("opens the UI-only A-share pool Top200 panel from node 9A without a task receipt", async () => {
+@@ -1021,7 +1021,7 @@ describe("V4 legacy-compatible stage workbench", () => {
+     const fetchMock = vi.mocked(fetch);
+     render(App);
+     await waitFor(() => {
+-      expect(fetchMock).toHaveBeenCalledWith("/api/v1/runs/date-list");
++      expect(fetchMock).toHaveBeenCalledWith("/api/v1/runs/date-list", { cache: "no-store" });
+       expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/dates");
+       expectPoolRequest("20260730");
+       expect(fetchMock).toHaveBeenCalledWith(
+diff --git a/apps/web/src/App.vue b/apps/web/src/App.vue
+index 52d258c1e8cf04a865f1970e8538b66c26a1ed09..35da8c776a59301c69715261394077ddded89164 100644
+--- a/apps/web/src/App.vue
++++ b/apps/web/src/App.vue
+@@ -133,6 +133,7 @@ const {
+   selectedDateContext,
+   dateInputMin,
+   dateInputMax,
++  intradayDates,
+   dateInputTitle,
+   currentStageDefinition,
+   isPreopenStage,
+@@ -323,7 +324,7 @@ const aEmptyStateDetails = computed(() => {
+     </header>
+ 
+     <section class="control-panel" aria-label="页面控制">
+-      <label>{{ researchActive ? "研究自然日" : "交易日" }}
++      <label>{{ researchActive ? "研究自然日" : "目标交易日" }}
+         <input
+           type="date"
+           aria-label="交易日（日历选择）"
+@@ -334,6 +335,14 @@ const aEmptyStateDetails = computed(() => {
+           @change="onDateInputChange"
+         />
+       </label>
++      <label v-if="!researchActive && !aTop200Active && !closeReviewActive && !taskStatusActive && !sopActive">
++        盘中可查日
++        <select :value="intradayDates.includes(selectedDate) ? selectedDate : ''"
++                @change="selectDate(($event.target as HTMLSelectElement).value)">
++          <option value="" disabled>目标日暂无盘中记录</option>
++          <option v-for="day in intradayDates" :key="day" :value="day">{{ formatDateInput(day) }}</option>
++        </select>
++      </label>
+       <button type="button" data-testid="go-today" @click="goToday">今日</button>
+       <button
+         v-if="nextFutureTargetDate"
+@@ -394,6 +403,7 @@ const aEmptyStateDetails = computed(() => {
+       :owner-live="ownerLiveToday"
+       :initial-feed-filter="researchArchiveEntry ? 'wechat' : 'latest'"
+     />
++    <p v-else-if="aTop200Active && todayDate && selectedDate > todayDate" role="status">{{ selectedDate }} 尚未到收盘日，暂无当日收盘结果。</p>
+     <AShareTop200Panel v-else-if="aTop200Active" :date="selectedDate" :publication-id="viewPublicationId" @close="closeAShareTop200" @select-date="selectDate" />
+     <template v-else>
+ 
+diff --git a/apps/web/src/app_shell/formatters.ts b/apps/web/src/app_shell/formatters.ts
+index 6809ed0f69177ee70d5a527acec1aa6625fe13bb..8e28985f049d0b5d30acd10d72a5d05270eb6139 100644
+--- a/apps/web/src/app_shell/formatters.ts
++++ b/apps/web/src/app_shell/formatters.ts
+@@ -110,7 +110,8 @@ export function rowCode(row: StageRow) {
+   return row.code || row.symbol || row.stock_code || "WATCH_ONLY";
+ }
+ export function rowName(row: StageRow) {
+-  return row.name || row.stock_name || rowCode(row);
++  const alias = row.historical_alias;
++  return row.name || row.stock_name || (alias ? `${alias.name}（${alias.observed_on} 名录）` : rowCode(row));
+ }
+ export function rowRank(row: StageRow) {
+   return row.rank ?? row.stage_rank ?? row.pool_rank ?? "-";
+diff --git a/apps/web/src/app_shell/publication.view.spec.ts b/apps/web/src/app_shell/publication.view.spec.ts
+index 7a0ac3c3c5245861bb0e85a685af9dff7d8ffc64..ae412a54e6f46371303d3f984486bfd9f4cd95d5 100644
+--- a/apps/web/src/app_shell/publication.view.spec.ts
++++ b/apps/web/src/app_shell/publication.view.spec.ts
+@@ -38,7 +38,7 @@ const Harness = defineComponent({
+   setup: useAppShell,
+   template: `<div>
+     <button @click="goToday">当前版本</button><button @click="loadCloseReview('A')">收盘复盘</button>
+-    <output data-testid="pin">{{ viewPublicationId }}</output>
++    <output data-testid="chosen">{{ selectedDate }}</output><output data-testid="pin">{{ viewPublicationId }}</output>
+     <output data-testid="pool">{{ pool?.rows[0]?.name || loadError }}</output>
+     <output data-testid="stage">{{ stageWorkbench?.stage?.display_status || stageError }}</output>
+     <output data-testid="timeline">{{ timelineStageStatus('STAGE_0930_0935') }}</output>
+@@ -141,3 +141,21 @@ it("blocks business requests when the native catalogue declares an invalid pin",
+   await waitFor(() => expect(text("pool")).toContain("数据发布版本 CANNOT_CONFIRM"));
+   expect(fetcher.mock.calls.every(([url]) => !isBusiness(new URL(url, window.location.origin)))).toBe(true);
+ });
++
++it.each(["stage=STAGE_0930_0935", "view=a-top200", "view=a-review", "view=tasks"])("keeps an explicit future target without a pool %s", async query => {
++  window.history.replaceState({}, "", "/?date=20261214&" + query);
++  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
++    const request = new URL(url, window.location.origin);
++    return request.pathname.endsWith("/date-list") ? json(catalog(a)) : missing;
++  }));
++  render(Harness);
++  await waitFor(() => expect(text("pin")).toBe(a));
++  await nextTick();
++  expect(text("chosen")).toBe("20261214");
++  expect(new URL(location.href).searchParams.get("date")).toBe("20261214");
++  for (const [url] of vi.mocked(fetch).mock.calls) {
++    const request = new URL(String(url), window.location.origin);
++    expect(request.pathname).not.toBe("/api/v4/tasks/status");
++    if (isBusiness(request)) expect(request.searchParams.get("date")).toBe("20261214");
++  }
++});
+diff --git a/apps/web/src/app_shell/timeline.remediation.spec.ts b/apps/web/src/app_shell/timeline.remediation.spec.ts
+index f3496fefa20976ce881f1706d9eedfee0c7a77f4..6d0fc855f3bbeba3fb1ee3f3660998a4944886c2 100644
+--- a/apps/web/src/app_shell/timeline.remediation.spec.ts
++++ b/apps/web/src/app_shell/timeline.remediation.spec.ts
+@@ -14,7 +14,7 @@ describe("closing timeline evidence projection",()=>{
+     expect(createTimeline().stageDefinitions).toHaveLength(8);
+     expect(definitions).toHaveLength(12);
+     expect(definitions[1].label).toBe("9A. 15:00 A股收盘：全池 / 七阶段 Top200");
+-    expect(definitions[11].label).toContain("8873 页面与接口验收");
++    expect(definitions[11].label).toContain("历史页面与接口验收（非现役）");
+   });
+   it.each(["PLANNED","QUEUED","RUNNING","WAITING_DEPENDENCY","FAILED","PARTIAL","READY"])("shows %s only from exact date and owner",state=>{
+     expect(projectClosingTimeline(definitions,response("20261026",state),"20261026")[3].state).toBe(state);
+diff --git a/apps/web/src/app_shell/timeline.ts b/apps/web/src/app_shell/timeline.ts
+index 40d8be150362a3d655ddf787121c86f0dd3962ac..7802efc7aad54514f9f0aec0f9f3b6eb188b5e2b 100644
+--- a/apps/web/src/app_shell/timeline.ts
++++ b/apps/web/src/app_shell/timeline.ts
+@@ -25,7 +25,7 @@ const closingTimeline: ClosingTimelineNode[] = [
+   { node_id: "FUPAN_VIDEO_TABLE_OCR_ALIGN", label: "16. 21:05 视频表格OCR/ASR/新闻对齐", owner_id: "v35_dispatcher.fupan_video_table_ocr_align" },
+   { node_id: "FUPAN_VIDEO_GAP", label: "17. 21:08 页面复盘对视频差距", owner_id: "v35_dispatcher.fupan_video_gap" },
+   { node_id: "FUPAN_V3_PUBLISH", label: "18. 21:10 第三版复盘发布", owner_id: "v35_dispatcher.fupan_v3_publish" },
+-  { node_id: "FUPAN_8771_VERIFY", label: "19. 21:15 8873 页面与接口验收", owner_id: "v35_dispatcher.fupan_8873_verify" },
++  { node_id: "FUPAN_8771_VERIFY", label: "19. 21:15 历史页面与接口验收（非现役）", owner_id: "v35_dispatcher.fupan_8873_verify" },
+ ];
+   return { stageDefinitions, closingTimeline };
+ }
+diff --git a/apps/web/src/app_shell/types.ts b/apps/web/src/app_shell/types.ts
+index 3775b621a042a9dc759dcfc56d4e63a2163357c8..271420c96dbef9fc6b82d7715b0434cce76d2365 100644
+--- a/apps/web/src/app_shell/types.ts
++++ b/apps/web/src/app_shell/types.ts
+@@ -10,6 +10,7 @@ import type {
+ export type StageDefinition = { id: string; label: string; timeline: string };
+ 
+ export type DateResponse = {
++  display_generation?: string; calendar_generation?: string;
+   publication_id?: string; source_scope?: string;
+   default_date: string; stage_dates: string[]; review_dates?: string[]; research_dates?: string[]; future_target_dates: string[];
+   dates?: string[]; system_date?: string; navigation_date?: string; navigation_timezone?: string;
+@@ -51,6 +52,7 @@ export type PoolResponse = {
+   hk_pool_version?: string; hk_pool_role?: string; blocking_reasons: string[];
+ };
+ export type StageRow = {
++  historical_alias?: {name: string; observed_on: string; sha256: string};
+   market?: string; code?: string; symbol?: string; stock_code?: string; name?: string; stock_name?: string;
+   rank?: number | string; stage_rank?: number | string; pool_rank?: number | string;
+   score?: number; stage_score?: number; stage_rtdata_score?: number;
+diff --git a/apps/web/src/app_shell/useAppShell.ts b/apps/web/src/app_shell/useAppShell.ts
+index 90acb7ed6bcf97893d3088aa1ee8067e670b8765..75289ad875da4c34a3f8e7b4ebf5bee72f3a5320 100644
+--- a/apps/web/src/app_shell/useAppShell.ts
++++ b/apps/web/src/app_shell/useAppShell.ts
+@@ -33,6 +33,7 @@ export function useAppShell() {
+     if (closingRefreshTimer !== null) clearTimeout(closingRefreshTimer);
+     closingRefreshTimer = null;
+     closingStatus.value = null;
++    if (viewPublicationId.value && todayDate.value && selectedDate.value > todayDate.value && !dateData.value.stage_dates.includes(selectedDate.value)) return;
+     if (!/^\d{8}$/.test(selectedDate.value)) return;
+     const date = selectedDate.value;
+     const pin = viewPublicationId.value;
+@@ -61,6 +62,7 @@ const loading = ref(false);
+ const loadError = ref("");
+ let requestVersion = 0;
+ let poolRequestController: AbortController | null = null;
++let loadedDisplayGeneration: string | undefined;
+ let loadedPoolDate = "";
+ let loadedPoolPin: PublicationPin;
+ const poolPageOffset = ref(0);
+@@ -207,7 +209,7 @@ const isHkObservationOnlyDate = computed(() =>
+   Boolean(dateData.value.hk_observation_only_dates?.includes(selectedDate.value)),
+ );
+ const dateInputMin = computed(() => formatDateInput(activeDateOptions.value[0] ?? ""));
+-const dateInputMax = computed(() => formatDateInput(activeDateOptions.value.at(-1) ?? ""));
++const dateInputMax = computed(() => researchActive.value || !usesPublishedDates.value ? formatDateInput(activeDateOptions.value.at(-1) ?? "") : "");
+ const dateInputTitle = computed(() =>
+   researchActive.value
+     ? "研究自然日（周末材料可用）"
+@@ -397,6 +399,12 @@ function closeAShareTop200() {
+   void loadPool();
+   void loadStageFromUser(selectedStage.value);
+ }
++function exactRequestedDay(date: string) {
++  if (!/^\d{8}$/.test(date)) return false;
++  const parsed = new Date(formatDateInput(date) + "T00:00:00Z");
++  return Number.isFinite(parsed.valueOf()) && parsed.toISOString().slice(0, 10) === formatDateInput(date);
++}
++const intradayDates = computed(() => dateData.value.stage_dates.filter(exactRequestedDay).sort().reverse());
+ function isHistoricalTradingDate(date: string) {
+   const anchor = dateData.value.navigation_date || dateData.value.default_date;
+   return /^\d{8}$/.test(date) && Boolean(anchor) && date < anchor;
+@@ -407,6 +415,7 @@ function isAllowedDateForView(date: string) {
+     : tradingDateOptions.value.includes(date) || isHistoricalTradingDate(date);
+ }
+ function resolveTradingDate(candidate = selectedDate.value) {
++  if (fixedDate.value && usesPublishedDates.value && exactRequestedDay(candidate)) return candidate;
+   const options = tradingDateOptions.value;
+   return [
+     candidate,
+@@ -424,6 +433,7 @@ function resolveTradingEntryDate() {
+ }
+ function resolveResearchDate(candidate = selectedDate.value) {
+   const options = researchDateOptions.value;
++  if (fixedDate.value && usesPublishedDates.value && exactRequestedDay(candidate)) return candidate;
+   if (!options.length) return /^\d{8}$/.test(candidate) ? candidate : "";
+   return [candidate, options.at(-1), dateData.value.navigation_date, dateData.value.default_date]
+     .find((date): date is string => typeof date === "string" && options.includes(date)) ?? options.at(-1) ?? "";
+@@ -516,12 +526,13 @@ async function scrollToPool() {
+ async function loadPool(date = selectedDate.value, offset?: number) {
+   if (!date) return;
+   const pin = viewPublicationId.value;
+-  const samePool = date === loadedPoolDate && pin === loadedPoolPin;
++  const generation = dateData.value.display_generation;
++  const samePool = date === loadedPoolDate && pin === loadedPoolPin && generation === loadedDisplayGeneration;
+   const requestedOffset = samePool ? offset ?? poolPageOffset.value : 0;
+   if (!samePool) { poolPageOffset.value = 0; firstPoolPage = null; }
+   const version = ++requestVersion;
+   const requestedDate = date;
+-  const current = () => version === requestVersion && requestedDate === selectedDate.value
++  const current = () => generation === dateData.value.display_generation && version === requestVersion && requestedDate === selectedDate.value
+     && pin === viewPublicationId.value;
+   poolRequestController?.abort();
+   const controller = new AbortController();
+@@ -548,6 +559,7 @@ async function loadPool(date = selectedDate.value, offset?: number) {
+       poolPageOffset.value = settledOffset;
+       loadedPoolDate = requestedDate;
+       loadedPoolPin = pin;
++      loadedDisplayGeneration = generation;
+     }
+   } catch (reason) {
+     if (current()) {
+@@ -932,7 +944,7 @@ async function applyNavigationFromUrl() {
+   }
+   if (["review", "a-review", "research-review"].includes(requestedView)) {
+     const explicitTradingDate = /^\d{8}$/.test(requestedDate)
+-      && (tradingDateOptions.value.includes(requestedDate) || isHistoricalTradingDate(requestedDate))
++      && (exactRequestedDay(requestedDate))
+       ? requestedDate
+       : "";
+     selectedDate.value = explicitTradingDate || resolveTradingDate("");
+@@ -942,7 +954,7 @@ async function applyNavigationFromUrl() {
+   }
+ 
+   const explicitTradingDate = /^\d{8}$/.test(requestedDate)
+-    && (tradingDateOptions.value.includes(requestedDate) || isHistoricalTradingDate(requestedDate))
++    && (exactRequestedDay(requestedDate))
+     ? requestedDate
+     : "";
+   selectedDate.value = explicitTradingDate || resolveTradingDate("");
+@@ -973,7 +985,7 @@ async function selectDate(date: string) {
+ async function onDateInputChange(event: Event) {
+   const input = event.currentTarget as HTMLInputElement;
+   const compact = compactDateInput(input.value);
+-  if (!activeDateOptions.value.includes(compact)) {
++  if (!activeDateOptions.value.includes(compact) && (researchActive.value || !usesPublishedDates.value || !exactRequestedDay(compact))) {
+     input.setCustomValidity(researchActive.value ? "请选择已有研究材料的自然日" : "请选择日历中的有效交易日");
+     input.value = formatDateInput(selectedDate.value);
+     input.reportValidity();
+@@ -1002,6 +1014,9 @@ async function refreshNavigationDate(force = false) {
+     const result: DateResponse = await response.json();
+     if (version !== navigationRequestVersion || intent !== userDateIntentVersion || fixedDate.value) return;
+     const previousPin = viewPublicationId.value;
++    const navigationChanged = dateData.value.navigation_date !== result.navigation_date ||
++      dateData.value.calendar_generation !== result.calendar_generation ||
++      dateData.value.display_generation !== result.display_generation;
+     const nextPin = publicationPin(result);
+     if (previousPin !== undefined && nextPin === undefined) return;
+     dateData.value = nextPin === undefined
+@@ -1009,13 +1024,19 @@ async function refreshNavigationDate(force = false) {
+       : result;
+     const date = researchActive.value ? defaultResearchDate.value : defaultTradingDate.value;
+     if (!/^\d{8}$/.test(date)) return;
+-    const changed = selectedDate.value !== date || previousPin !== nextPin;
++    const changed = selectedDate.value !== date || previousPin !== nextPin || navigationChanged;
+     selectedDate.value = date;
+     writeSelectedDateToUrl(date);
+     if (changed || force) await onDateChange();
+   } catch { /* Keep the visible date and its gaps when the calendar is unavailable. */ }
+   finally { if (version === navigationRequestVersion) restoringDate = false; }
+ }
++let navigationTimer: ReturnType<typeof setTimeout>;
++function scheduleRefresh() {
++  const day = 86400000;
++  const delay = Math.min(60000, day - ((Date.now() + 8 * 3600000) % day));
++  navigationTimer = setTimeout(() => { void refreshNavigationDate(); scheduleRefresh(); }, delay);
++}
+ function onPageRestore() { void refreshNavigationDate(); }
+ 
+ onMounted(async () => {
+@@ -1027,7 +1048,8 @@ onMounted(async () => {
+   window.addEventListener("pageshow", onPageRestore);
+   document.addEventListener("visibilitychange", onPageRestore);
+   try {
+-    const catalog = await fetch("/api/v1/runs/date-list");
++    scheduleRefresh();
++    const catalog = await fetch("/api/v1/runs/date-list", { cache: "no-store" });
+     if (!catalog.ok) throw new Error("request failed");
+     const dateList: DateResponse = await catalog.json();
+     if (publicationPin(dateList) === undefined) {
+@@ -1067,7 +1089,7 @@ onMounted(async () => {
+     } else if (requestedView === "research") {
+       const explicitResearchDate = requestedDate
+         && /^\d{8}$/.test(requestedDate)
+-        && (researchDateOptions.value.includes(requestedDate) || researchDateOptions.value.length === 0)
++        && exactRequestedDay(requestedDate)
+         ? requestedDate
+         : "";
+       selectedDate.value = userSelectedDate || explicitResearchDate ||
+@@ -1076,7 +1098,7 @@ onMounted(async () => {
+     } else if (["review", "a-review", "research-review"].includes(requestedView || "")) {
+       const explicitTradingDate = requestedDate
+         && /^\d{8}$/.test(requestedDate)
+-        && (tradingDateOptions.value.includes(requestedDate) || isHistoricalTradingDate(requestedDate))
++        && (exactRequestedDay(requestedDate))
+         ? requestedDate
+         : "";
+       selectedDate.value = userSelectedDate || explicitTradingDate || defaultTradingDate.value;
+@@ -1084,7 +1106,7 @@ onMounted(async () => {
+     } else {
+       const explicitTradingDate = requestedDate
+         && /^\d{8}$/.test(requestedDate)
+-        && (tradingDateOptions.value.includes(requestedDate) || isHistoricalTradingDate(requestedDate))
++        && (exactRequestedDay(requestedDate))
+         ? requestedDate
+         : "";
+       selectedDate.value = userSelectedDate || explicitTradingDate || defaultTradingDate.value;
+@@ -1100,6 +1122,8 @@ onMounted(async () => {
+ });
+ 
+ onBeforeUnmount(() => {
++  clearTimeout(navigationTimer);
++  navigationRequestVersion += 1;
+   window.removeEventListener("popstate", onBrowserHistoryChange);
+   window.removeEventListener("focus", onPageRestore);
+   window.removeEventListener("pageshow", onPageRestore);
+@@ -1194,6 +1218,7 @@ onBeforeUnmount(() => {
+     selectedDateContext,
+     dateInputMin,
+     dateInputMax,
++    intradayDates,
+     dateInputTitle,
+     currentStageDefinition,
+     isPreopenStage,
+diff --git a/r16_v4_core/launch/serve_act032_read_only.py b/r16_v4_core/launch/serve_act032_read_only.py
+index a3497c73876a0761bc3d48ce775d3df8b35ae342..ba43f29b895804aaccb5b1856809f9276831534f 100644
+--- a/r16_v4_core/launch/serve_act032_read_only.py
++++ b/r16_v4_core/launch/serve_act032_read_only.py
+@@ -17,6 +17,8 @@ import sys
+ 
+ _SOURCE_FILES = {
+     "r16_v4_core/v4_core/api/app.py",
++    "r16_v4_core/v4_core/read_models/native_access.py",
++    "r16_v4_core/v4_core/read_models/same_source_replay.py",
+     "r16_v4_core/launch/serve_act032_read_only.py",
+ }
+ _SCHEDULER_SOURCE_FILES = {
+@@ -38,6 +40,7 @@ _WORKBENCH_RELEASE_PROJECTION_SOURCE_FILES = {
+     "r16_v4_core/v4_core/read_models/workbench_native.py",
+ }
+ _NETWORK_GUARD_INSTALLED = False
++_PROTECTED_DENIALS = 0
+ _WORKER_MANIFEST = "V4_ACT032_WORKER_MANIFEST"
+ _WORKER_MANIFEST_SHA = "V4_ACT032_WORKER_MANIFEST_SHA256"
+ 
+@@ -64,6 +67,11 @@ def _install_network_guard() -> None:
+         return
+ 
+     def deny_network(event: str, args: tuple) -> None:
++        global _PROTECTED_DENIALS
++        if event in ("open", "os.listdir", "os.scandir") and args and isinstance(args[0], (str, bytes)):
++            if "com.lexi.v35.local" in os.fsdecode(args[0]).split("/"):
++                _PROTECTED_DENIALS += 1
++                raise PermissionError("PROTECTED_OWNER_ACCESS_DENIED")
+         if event == "socket.connect":
+             raise PermissionError("ACT032_OUTBOUND_NETWORK_DISABLED")
+         if event == "socket.getaddrinfo":
+@@ -139,7 +147,7 @@ def _closure_digest(files: dict[str, str]) -> str:
+ 
+ 
+ def _required_source_paths(inputs: dict) -> set[str]:
+-    expected_files = set(_SOURCE_FILES)
++    expected_files = set(_SOURCE_FILES) | {"r16_v4_core/v4_core/read_models/natural_selection.py"}
+     if "frontend_navigation_sha256" in inputs:
+         expected_files.add("r16_v4_core/v4_core/api/navigation_bundle.py")
+     if "scheduler_registration" in inputs:
+@@ -239,7 +247,7 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
+         ["git", "-C", str(source_root), "rev-parse", "HEAD"],
+         check=True, capture_output=True, text=True,
+     ).stdout.strip()
+-    if actual_commit != commit:
++    if actual_commit != commit or os.environ.get("V4_CANDIDATE_COMMIT_SHA", commit) != commit:
+         raise ValueError("ACT032_RUNNING_SOURCE_COMMIT_MISMATCH")
+     inputs = manifest["inputs"]
+     _verified_owner_sources(manifest, source_root)
+@@ -255,27 +263,15 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
+         if (not isinstance(closure, dict) or static != closure.get("files")
+                 or _closure_digest(static) != closure.get("sha256")):
+             raise ValueError("ACT032_OWNER_STATIC_CLOSURE_SHA_MISMATCH")
+-    owner_path = Path(inputs["owner_root"])
+-    audit_input = Path(inputs["audit_path"])
+-    owner_root = owner_path.resolve(strict=True)
+-    audit_path = audit_input.resolve(strict=True)
+-    if (owner_root != Path(os.path.abspath(owner_path))
+-            or audit_path != Path(os.path.abspath(audit_input))):
+-        raise ValueError("ACT032_OWNER_OR_AUDIT_PATH_SYMLINK")
++    from v4_core.read_models.native_access import NativeAccess
+     from v4_core.api.mapping_catalog import FrozenMappingCatalog
+     from v4_core.config import V4Config
+-    from v4_core.read_models.same_source_replay import SameSourceReplay
+     from v4_core.read_models.scheduler_registration import SchedulerRegistration
+     from v4_core.read_models.workbench_native import WorkbenchReleaseProjections
+     from v4_core.read_models.workbench_owner_evidence import WorkbenchOwnerEvidence
+ 
+-    replay = SameSourceReplay.from_audit(
+-        audit_path=audit_path,
+-        audit_sha256=inputs["audit_sha256"],
+-        owner_root=owner_root,
+-        publication_id=inputs["publication_id"],
+-    )
+-
++    access = NativeAccess.verify(inputs)
++    owner_root = access.root
+     publication_input = Path(inputs["publication_root"])
+     publication_root = publication_input.resolve(strict=True)
+     if publication_root != Path(os.path.abspath(publication_input)):
+@@ -288,7 +284,7 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
+         publication_root,
+         publication_root.parent / "logs",
+         frontend_root,
+-        audit_path.parent,
++
+     )
+     mapping_catalog = FrozenMappingCatalog(inputs["mapping_catalog"]) if "mapping_catalog" in inputs else None
+     if mapping_catalog is not None:
+@@ -309,7 +305,7 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
+         SchedulerRegistration(inputs["scheduler_registration"]) if "scheduler_registration" in inputs else None
+     )
+     navigation_bundle = None
+-    if "frontend_navigation_sha256" in inputs:
++    if inputs["navigation_mode"] == "sealed_rollback":
+         from v4_core.api.navigation_bundle import build_navigation_bundle
+ 
+         script = identity["frontend_script"]
+@@ -320,22 +316,40 @@ def _verified_release(manifest_path: Path, expected_sha: str | None = None):
+         )
+         if navigation_bundle.sha256 != inputs["frontend_navigation_sha256"]:
+             raise ValueError("ACT032_NAVIGATION_BUNDLE_SHA_MISMATCH")
+-    return (config, commit, release_sha, publication_root, frontend_root, identity, replay,
++    elif inputs["navigation_mode"] == "native_vue":
++        if (identity["frontend_sha256"] != inputs["frontend_navigation_sha256"]
++                or identity["frontend_script"] not in (frontend_root / "dist/index.html").read_text()):
++            raise ValueError("ACT032_NAVIGATION_BUNDLE_SHA_MISMATCH")
++    else:
++        raise ValueError("NATIVE_NAVIGATION_MODE_INVALID")
++    return (config, commit, release_sha, publication_root, frontend_root, identity, access,
+             workbench_owner, scheduler_registration, mapping_catalog, owner_research_peripherals, release_projections,
+-            inputs.get('d1_owner_display'), navigation_bundle)
++            inputs.get('d1_owner_display'), navigation_bundle, inputs.get("display_alias_master"))
+ 
+ 
+ def build_app(manifest_path: Path, expected_sha: str | None = None):
+     _install_network_guard()
+-    (config, commit, release_sha, publication_root, frontend_root, identity, replay,
++    (config, commit, release_sha, publication_root, frontend_root, identity, access,
+      workbench_owner, scheduler_registration, mapping_catalog, owner_research_peripherals, release_projections,
+-     d1_owner_display_scope, navigation_bundle) = _verified_release(
++     d1_owner_display_scope, navigation_bundle, alias_master) = _verified_release(
+         manifest_path, expected_sha)
+ 
+     from v4_core.api.app import create_app
+     from v4_core.publication_index import PublicationIndex
+ 
+     publication_index = PublicationIndex(publication_root, publication_root.parent / "logs")
++    stage_root = access.root / "stage"
++    if stage_root.resolve(strict=True) != stage_root or not stage_root.is_dir():
++        raise ValueError("V4_STAGE_ROOT_UNVERIFIED")
++    publication_index.verified_stage_root = stage_root
++    publication_index.alias_master_root = access.root / "data" / "security_master"
++    if alias_master is not None:
++        if (not isinstance(alias_master, dict) or not isinstance(alias_master.get("path"), str)
++                or Path(alias_master["path"]).parent != publication_index.alias_master_root
++                or not re.fullmatch(r"[A-Za-z0-9_-]+[.]csv", Path(alias_master["path"]).name)
++                or not re.fullmatch("[a-f0-9]{64}", str(alias_master.get("sha256")))):
++            raise ValueError("V4_DISPLAY_ALIAS_BINDING_INVALID")
++    publication_index.alias_master = alias_master
+     runtime = {
+         "status": "MANIFEST_EXECUTION_FILES_VERIFIED",
+         "pid": os.getpid(),
+@@ -343,11 +357,12 @@ def build_app(manifest_path: Path, expected_sha: str | None = None):
+         "bundle_sha256": identity["frontend_sha256"],
+         "release_manifest_sha256": release_sha,
+         "candidate_commit_sha": commit,
+-        "serving_role": "ISOLATED_READ_ONLY_ARCHIVE_18874",
++        "serving_role": "ISOLATED_READ_ONLY_NATIVE_18874",
+         "process_status": "RUNNING",
+         "process_started_at": datetime.now().astimezone().isoformat(),
+         "production_switch": "NO_GO",
+-        "content_projection": "READ_ONLY_ARCHIVE_REPLAY",
++        "content_projection": "NATIVE_READ_ONLY",
++        "history_status": access.status,
+         "RESEARCH_ONLY": True,
+         "production_allowed": False,
+         "buy_gate_updated": False,
+@@ -361,7 +376,8 @@ def build_app(manifest_path: Path, expected_sha: str | None = None):
+         default_ui_compat=True,
+         runtime_identity=runtime,
+         scheduler_registration=scheduler_registration,
+-        same_source_replay=replay,
++        native_access=access,
++        same_source_replay=access.history,
+         read_only_replay=True,
+         workbench_owner_evidence=workbench_owner,
+         workbench_release_projections=release_projections,
+@@ -371,6 +387,7 @@ def build_app(manifest_path: Path, expected_sha: str | None = None):
+     )
+     # Only the verified release manifest can opt this isolated read-only instance in.
+     app.state.d1_owner_display_scope = d1_owner_display_scope
++    app.state.protected_open_denials = lambda: _PROTECTED_DENIALS
+     return app
+ 
+ 
+@@ -403,7 +420,8 @@ def main() -> None:
+         listener = {"host": "127.0.0.1", "port": 18874}
+     options = {**listener, "log_level": "warning", "access_log": False, "workers": args.workers}
+     if args.workers == 1:
+-        uvicorn.run(build_app(args.manifest), **options)
++        digest = os.environ["V4_RELEASE_MANIFEST_SHA256"]
++        uvicorn.run(build_app(args.manifest, digest), **options)
+         return
+ 
+     # Fail on a bad release before binding a listener. Initialize private
+diff --git a/r16_v4_core/v4_core/api/app.py b/r16_v4_core/v4_core/api/app.py
+index b3f60963b4f6ef3fcef5d1113d8d1500f7dde88d..7148a051f1a5517ca6ffa48ac88b609ab1b82abc 100644
+--- a/r16_v4_core/v4_core/api/app.py
++++ b/r16_v4_core/v4_core/api/app.py
+@@ -8,7 +8,6 @@ from html.parser import HTMLParser
+ import os
+ import re
+ from pathlib import Path
+-from urllib.parse import urlencode
+ 
+ from fastapi import FastAPI, HTTPException, Request
+ from fastapi.middleware.gzip import GZipMiddleware
+@@ -30,6 +29,7 @@ from v4_core.config import V4Config
+ from v4_core.contracts.workflows import ALIASES, SHA256
+ from v4_core.read_cache import ReadCache
+ from v4_core.read_models.same_source_replay import SameSourceReplay
++from v4_core.read_models.native_access import NativeAccess
+ from v4_core.read_models.workbench_native import WorkbenchReleaseProjections
+ from v4_core.read_models.workbench_owner_evidence import WorkbenchOwnerEvidence
+ from v4_core.storage.db import V4Store
+@@ -203,6 +203,7 @@ def create_app(
+     mapping_catalog: FrozenMappingCatalog | None = None,
+     owner_research_peripherals: bool = False,
+     navigation_bundle: NavigationBundle | None = None,
++    native_access: NativeAccess | None = None,
+ ) -> FastAPI:
+     cfg = config or V4Config.from_env()
+     if default_ui_compat and (not cfg.native_workflows or (publication_index and publication_index.reference)):
+@@ -221,7 +222,10 @@ def create_app(
+         raise ValueError("FROZEN_MAPPING_CATALOG_REQUIRES_EXPLICIT_READ_ONLY_18874")
+     if owner_research_peripherals and not replay_allowed:
+         raise ValueError("OWNER_RESEARCH_PERIPHERALS_REQUIRES_EXPLICIT_READ_ONLY_18874")
+-    if read_only_replay and (same_source_replay is None or not replay_allowed):
++    if native_access is not None and (not replay_allowed or native_access.history is not same_source_replay):
++        raise ValueError("NATIVE_ACCESS_REQUIRES_BOUND_18874")
++    owner_access = native_access or same_source_replay
++    if read_only_replay and (owner_access is None or not replay_allowed):
+         raise ValueError("READ_ONLY_REPLAY_REQUIRES_EXPLICIT_18874_ADAPTER")
+     if navigation_bundle is not None and not read_only_replay:
+         raise ValueError("NAVIGATION_BUNDLE_REQUIRES_READ_ONLY_18874")
+@@ -243,6 +247,15 @@ def create_app(
+     app.state.store = store
+     app.state.event_bus = event_bus
+     app.state.read_only_replay = read_only_replay
++    if native_access is not None:
++        @app.get("/api/v4/runtime/history-status", include_in_schema=False)
++        def history_status():
++            import resource
++            import sys
++            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
++            return {"trade_date": "20261204", "status": native_access.status, "read_only": True,
++                    "pid": os.getpid(), "rss_peak_bytes": peak if sys.platform == "darwin" else peak * 1024,
++                    "protected_open_denials": app.state.protected_open_denials() if hasattr(app.state, "protected_open_denials") else None}
+     index = publication_index or PublicationIndex(cfg.data_dir, cfg.logs_dir)
+     app.state.publication_index = index
+     native = cfg.native_workflows and not index.reference
+@@ -310,30 +323,14 @@ def create_app(
+             return HTMLResponse(navigation_bundle.index, headers={"Cache-Control": "no-cache"})
+         html = _read_html_or_default(
+             dist_dir / "index.html" if dist_dir else None,
+-            "<!doctype html><html><head><meta charset='utf-8'><title>V4</title></head><body><h1>V4 Core 8873</h1></body></html>",
++            "<!doctype html><html><head><meta charset='utf-8'><title>V4</title></head><body><h1>V4 Core</h1></body></html>",
+         )
+         return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
+ 
+-    def stock_research_entry(request: Request):
+-        params = {key: request.query_params[key] for key in ("source_date", "observation_date", "symbol")
+-                  if key in request.query_params}
+-        raw_date = request.query_params.get("date", "")
+-        if len(raw_date) == 8 and raw_date.isascii() and raw_date.isdigit() and "source_date" not in params:
+-            params["source_date"] = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:]}"
+-        query = params if {"source_date", "observation_date"} & params.keys() else {"mode": "current", **params}
+-        return RedirectResponse(f"/research-panel/workbench.html?{urlencode(query)}")
+-
+-    def review_entry(request: Request):
+-        params = {"view": "review"}
+-        if requested := request.query_params.get("date"):
+-            params["date"] = requested
+-        return RedirectResponse(f"/?{urlencode(params)}")
+-
+-    default_entries = {"stock": stock_research_entry, "review": review_entry}
+-    for alias, role in ALIASES.items():
+-        handler = default_entries.get(role, root_page) if default_ui_compat else root_page
++    # Vue main.ts resolves all three v45 surfaces and preserves the query.
++    for alias in ALIASES:
+         for target in (alias, f"{alias}/", f"{alias}/index.html"):
+-            app.add_api_route(target, handler, methods=["GET"], include_in_schema=False)
++            app.add_api_route(target, root_page, methods=["GET"], include_in_schema=False)
+ 
+     @app.get("/manager-selection/", response_class=HTMLResponse)
+     @app.get("/manager-selection/index.html", response_class=HTMLResponse)
+@@ -371,7 +368,7 @@ def create_app(
+     # Their first request then avoids materializing unrelated route contexts.
+     research_router = build_research_router(store, index, native=native, dashboard_router=(
+         app.router if default_ui_compat else None
+-    ), same_source_replay=same_source_replay, mapping_catalog=mapping_catalog,
++    ), same_source_replay=same_source_replay, owner_access=owner_access, mapping_catalog=mapping_catalog,
+         owner_research_peripherals=owner_research_peripherals)
+ 
+     # Four consolidated pure-V4 domain routers (92 kept URLs; pure V4 namespace only; 6 pruned routes excluded)
+@@ -383,10 +380,10 @@ def create_app(
+     app.include_router(build_sse_router(event_bus, store=store, publication_index=index if native else None))
+     docs = sop_root or Path(os.environ.get("V4_SOP_ROOT", Path(__file__).resolve().parents[3] / "docs"))
+     app.include_router(build_stage_router(store, index, native=native, default_ui_compat=default_ui_compat,
+-                                          same_source_replay=same_source_replay, pool_pages_cache=pool_pages_cache))
++                                          same_source_replay=same_source_replay, owner_access=owner_access, pool_pages_cache=pool_pages_cache))
+     app.include_router(research_router)
+     app.include_router(build_review_router(store, index, native=native, sop_root=docs.resolve(),
+-                                           default_ui_compat=default_ui_compat, same_source_replay=same_source_replay))
++                                           default_ui_compat=default_ui_compat, same_source_replay=same_source_replay, owner_access=owner_access))
+     app.include_router(build_workflow_router(index, store))
+ 
+     if panel_dir and panel_dir.is_dir():
+diff --git a/r16_v4_core/v4_core/api/default_ui.py b/r16_v4_core/v4_core/api/default_ui.py
+index d7059f139fca5028248d956ee03b3a8d7da4cd8a..e4b369e926b450ba14ee6dbf2d3ce656a647d465 100644
+--- a/r16_v4_core/v4_core/api/default_ui.py
++++ b/r16_v4_core/v4_core/api/default_ui.py
+@@ -16,9 +16,9 @@ class JSONBodyLimitExceeded(ValueError):
+ class IncrementalJSONResponse(JSONResponse):
+     """Encode archive DTOs without building a second full-size JSON string."""
+ 
+-    def __init__(self, *args, maximum_body_bytes: int | None = None, **kwargs):
++    def __init__(self, content, status_code: int = 200, *args, maximum_body_bytes: int | None = None, **kwargs):
+         self._maximum_body_bytes = maximum_body_bytes
+-        super().__init__(*args, **kwargs)
++        super().__init__(content, status_code, *args, **kwargs)
+ 
+     def render(self, content: Any) -> bytes:
+         encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+diff --git a/r16_v4_core/v4_core/api/manager_saved.py b/r16_v4_core/v4_core/api/manager_saved.py
+index 85f06352f9d584d08163175de483567f35b3140d..0182ee909393c1279374dbd61bc51d2d5c2c7747 100644
+--- a/r16_v4_core/v4_core/api/manager_saved.py
++++ b/r16_v4_core/v4_core/api/manager_saved.py
+@@ -159,7 +159,7 @@ def _owner_pointer_matches(root: Path, day: str, phase: str, indexed: dict) -> b
+ 
+ 
+ def _owner_root(replay) -> Path:
+-    return replay.root.parent.parent / "com.lexi.v4.local/state/manager_workbench/manager_workbench"
++    return replay.root / "manager_workbench/manager_workbench"
+ 
+ 
+ def latest_native_manager_day(snapshot, through: str) -> str | None:
+diff --git a/r16_v4_core/v4_core/api/routes_research.py b/r16_v4_core/v4_core/api/routes_research.py
+index bd16826f7761846d72ee2644afdd09c8b2d89bc8..a4560019ce9b6ac74706695cd9fa47294fa4ad8f 100644
+--- a/r16_v4_core/v4_core/api/routes_research.py
++++ b/r16_v4_core/v4_core/api/routes_research.py
+@@ -293,8 +293,9 @@ def _clue_observation(row: dict, date: str) -> tuple[str, bool] | None:
+ 
+ def build_research_router(
+     store: V4Store, publication_index=None, *, native=False, dashboard_router: APIRouter | None = None,
+-    same_source_replay=None, mapping_catalog: FrozenMappingCatalog | None = None, owner_research_peripherals=False,
++    owner_access=None, same_source_replay=None, mapping_catalog: FrozenMappingCatalog | None = None, owner_research_peripherals=False,
+ ) -> APIRouter:
++    owner_access = owner_access or same_source_replay
+     prefix, tags = "/api/v4", ["research-command"]
+     router = APIRouter(prefix=prefix, tags=tags)
+     dashboard = dashboard_router if dashboard_router is not None else router
+@@ -360,11 +361,13 @@ def build_research_router(
+ 
+     def native_research_lane(reads, endpoint_mode, *, owner_view=None, owner_inputs=None):
+         payload = reads.research(endpoint_mode, same_source_replay=same_source_replay)
++        if reads.compact == "20261204" and owner_access is not None and same_source_replay is None:
++            payload = {**payload, "history_status": owner_access.status}
+         if owner_view is not None:
+             owner_peripherals = owner_view.research_peripherals() if owner_research_peripherals else {}
+             payload = owner_view.research(reads, payload, endpoint_mode, inputs=owner_inputs,
+                                           peripherals=owner_peripherals)
+-        if same_source_replay is not None and endpoint_mode == "LATEST":
++        if owner_access is not None and endpoint_mode == "LATEST":
+             payload = {**payload, "selected_date": reads.compact, "source_date": payload["research_date"]}
+         native_data = (
+             getattr(publication_index, "data", None)
+@@ -578,7 +581,7 @@ def build_research_router(
+     # --- Manager workbench command views (6) ---
+ 
+     @router.get("/manager-workbench/days/{date}",
+-                response_class=IncrementalJSONResponse if native and same_source_replay is not None else JSONResponse)
++                response_class=IncrementalJSONResponse if native and owner_access is not None else JSONResponse)
+     def get_manager_workbench_day(
+         date: str,
+         phase: str | None = Query(default=None),
+@@ -593,7 +596,7 @@ def build_research_router(
+         if native:
+             day = request_day(date).replace("-", "")
+             if current := select_current_owner_manager(
+-                publication_index, same_source_replay, day, phase, run_id, publication_id,
++                publication_index, owner_access, day, phase, run_id, publication_id,
+             ):
+                 saved, versions, pin = current
+                 return archived_manager_response(
+@@ -647,7 +650,7 @@ def build_research_router(
+                 raise HTTPException(422, "INVALID_MANAGER_RECOMMENDATION_LANE")
+             day = request_day(date).replace("-", "")
+             if current := select_current_owner_manager(
+-                publication_index, same_source_replay, day, phase, run_id, publication_id,
++                publication_index, owner_access, day, phase, run_id, publication_id,
+             ):
+                 if view not in (None, "compact") or symbol is not None:
+                     raise HTTPException(409, "MANAGER_OWNER_SELECTION_IDENTITY_UNAVAILABLE")
+@@ -712,7 +715,7 @@ def build_research_router(
+             if date is not None:
+                 day = request_day(date).replace("-", "")
+                 if current := select_current_owner_manager(
+-                    publication_index, same_source_replay, day, None, None, publication_id,
++                    publication_index, owner_access, day, None, None, publication_id,
+                 ):
+                     saved, versions, pin = current
+                     return archived_manager_response(saved, history=True, owner_versions=versions, current_pin=pin)
+@@ -720,7 +723,7 @@ def build_research_router(
+                 if saved is not None:
+                     return archived_manager_response(saved, history=True)
+             else:
+-                if current := select_latest_owner_manager(publication_index, same_source_replay):
++                if current := select_latest_owner_manager(publication_index, owner_access):
+                     saved, versions, pin = current
+                     return archived_manager_response(saved, history=True, owner_versions=versions, current_pin=pin)
+                 if publication_index.native.manifests.claimed():
+@@ -1104,7 +1107,7 @@ def build_research_router(
+         replay_day = same_source_replay.morning_archive_date(snapshot.publication_id) if same_source_replay else None
+         if replay_day and replay_day <= today:
+             available.setdefault(replay_day, [])
+-        owner_view = LiveOwnerView.open(publication_index, same_source_replay, snapshot,
++        owner_view = LiveOwnerView.open(publication_index, owner_access, snapshot,
+                                         requested or today, publication_id, owner_live)
+         if owner_view is not None:
+             available.setdefault(today, [])
+@@ -1401,10 +1404,10 @@ def build_research_router(
+     ):
+         endpoint_mode = "EXACT" if (research_date or date) else "LATEST"
+         if native and publication_index.native.manifests.claimed():
+-            if endpoint_mode == "LATEST" and same_source_replay is not None and (publication_id is None or owner_live):
++            if endpoint_mode == "LATEST" and owner_access is not None and (publication_id is None or owner_live):
+                 today = shanghai_request_date(publication_index.clock()).isoformat()
+                 snapshot = snapshot_for_read(publication_id)
+-                if owner_view := LiveOwnerView.open(publication_index, same_source_replay, snapshot,
++                if owner_view := LiveOwnerView.open(publication_index, owner_access, snapshot,
+                                                     today, publication_id, owner_live):
+                     reads = workflow_reads(publication_index, today, snapshot=snapshot,
+                                            kinds=frozenset({"research", "preopen", "stage", "pool", "stocks"}))
+@@ -1425,7 +1428,7 @@ def build_research_router(
+                                             endpoint_mode)
+             reads = exact_research(research_date or date, publication_id,
+                                    kinds=frozenset({"research", "preopen", "stage", "pool", "stocks"}))
+-            owner_view = LiveOwnerView.open(publication_index, same_source_replay, reads.snapshot,
++            owner_view = LiveOwnerView.open(publication_index, owner_access, reads.snapshot,
+                                             reads.day, publication_id, owner_live)
+             return native_research_lane(reads, endpoint_mode, owner_view=owner_view)
+         raw_date = research_date or date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().strftime("%Y%m%d"))
+diff --git a/r16_v4_core/v4_core/api/routes_review.py b/r16_v4_core/v4_core/api/routes_review.py
+index 30f59b7d9755942ec8f36f4b0410560e5cc0f0a0..81108f9f73b9c3fc22d766c75d461c39d6ced63c 100644
+--- a/r16_v4_core/v4_core/api/routes_review.py
++++ b/r16_v4_core/v4_core/api/routes_review.py
+@@ -186,7 +186,8 @@ def _scheduler_registration(request: Request) -> dict | None:
+ 
+ 
+ def build_review_router(store: V4Store, publication_index=None, *, native=False, sop_root=None,
+-                        default_ui_compat=False, same_source_replay=None) -> APIRouter:
++                        default_ui_compat=False, owner_access=None, same_source_replay=None) -> APIRouter:
++    owner_access = owner_access or same_source_replay
+     router = APIRouter(tags=["review-status"])
+ 
+     @router.get("/readyz")
+@@ -209,9 +210,9 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
+             raise HTTPException(422, "MANAGER_BOOTSTRAP_PHASE_OUTSIDE_MANAGER_SCOPE")
+         if native and (manager_owner or manager_run_id is not None):
+             current = (select_current_owner_manager(
+-                publication_index, same_source_replay, date, manager_phase, manager_run_id or None, publication_id,
++                publication_index, owner_access, date, manager_phase, manager_run_id or None, publication_id,
+             ) if date is not None else select_latest_owner_manager(
+-                publication_index, same_source_replay, manager_phase,
++                publication_index, owner_access, manager_phase,
+             ) if publication_id is None else None)
+             if current:
+                 saved, _, pin = current
+@@ -376,11 +377,13 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
+                 hk["status"] in {"CANNOT_CONFIRM", "NOT_MATERIALIZED"}
+                 and not hk.get("model_selection_review")
+                 and (view := LiveOwnerView.open(
+-                    publication_index, same_source_replay, reads.snapshot, reads.day, publication_id, owner_live,
++                    publication_index, owner_access, reads.snapshot, reads.day, publication_id, owner_live,
+                 ))
+             ):
+                 if observed := owner_read(read_hk_owner_close, view.root, view.day, view.now):
+                     response["market_reviews"]["HK"] = {**hk, **observed}
++            if reads.compact == "20261204" and owner_access is not None and same_source_replay is None:
++                response["history_status"] = owner_access.status
+             return same_source_replay.review(response) if same_source_replay is not None else response
+         requested_date = date or (store.list_run_dates()[0] if store.list_run_dates() else shanghai_request_date().isoformat())
+         target_date = request_day(requested_date)
+@@ -440,7 +443,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
+                     report,
+                 )
+             if publication_id is not None and (current := select_current_owner_manager(
+-                publication_index, same_source_replay, request_day(date).replace("-", ""),
++                publication_index, owner_access, request_day(date).replace("-", ""),
+                 None, plan_run_id, publication_id,
+             )):
+                 saved, _, pin = current
+diff --git a/r16_v4_core/v4_core/api/routes_stage.py b/r16_v4_core/v4_core/api/routes_stage.py
+index 2c040c2da403843005573b7614238b3d40fa7826..6ab00ed5e84df3aac914dda0cda0ccf78eed914d 100644
+--- a/r16_v4_core/v4_core/api/routes_stage.py
++++ b/r16_v4_core/v4_core/api/routes_stage.py
+@@ -268,7 +268,8 @@ _STAGE_READ_KINDS = frozenset({"stage", "observation", "pool", "stocks", "resear
+ _STAGE_BINDINGS_ONLY = frozenset({("research", "day")})
+ 
+ def build_stage_router(store: V4Store, publication_index=None, *, native=False, default_ui_compat=False,
+-                       same_source_replay=None, pool_pages_cache: ReadCache | None = None) -> APIRouter:
++                       owner_access=None, same_source_replay=None, pool_pages_cache: ReadCache | None = None) -> APIRouter:
++    owner_access = owner_access or same_source_replay
+     router = APIRouter(prefix="/api/v4", tags=["stage-selection"])
+ 
+     @router.get("/meta/stages")
+@@ -333,7 +334,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False,
+         if native:
+             reads = workflow_reads(publication_index, req_date, publication_id, snapshot=snapshot,
+                                    kinds=frozenset({"pool"}) if composite else None, include_bindings=not composite)
+-            owner_display = registered_optional_pool_display(request.app.state, reads, same_source_replay)
++            owner_display = registered_optional_pool_display(request.app.state, reads, owner_access)
+             result = (compat_pool_response(reads, limit, offset, page, owner_display) if default_ui_compat
+                       else reads.pools(limit=limit, offset=offset, page=page))
+             if result is not None:
+@@ -486,7 +487,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False,
+             include_coverage: bool = False,
+         ):
+             reads = workflow_reads(publication_index, date, publication_id)
+-            owner_display = registered_optional_pool_display(request.app.state, reads, same_source_replay)
++            owner_display = registered_optional_pool_display(request.app.state, reads, owner_access)
+             payload = reads.pools(limit=sys.maxsize, offset=0, page=1, owner_display=owner_display)
+             if not payload or payload.get("input_fingerprint") != input_fingerprint:
+                 raise HTTPException(404, "D1_EXPORT_EXACT_SCOPE_UNAVAILABLE")
+@@ -552,7 +553,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False,
+             reads = workflow_reads(publication_index, target_date, publication_id, snapshot=snapshot,
+                                    kinds=_STAGE_READ_KINDS if composite else None,
+                                    binding_slots=_STAGE_BINDINGS_ONLY if composite else frozenset(),
+-                                   project_research_news=composite and same_source_replay is not None)
++                                   project_research_news=composite and owner_access is not None)
+             if backfill_run_id is not None:
+                 record = reads.publication.owned.get("stage", {}).get(stage)
+                 if (not record or record["execution_mode"] != "BACKFILL"
+@@ -560,10 +561,10 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False,
+                     raise HTTPException(404, "PUBLICATION_STAGE_BACKFILL_UNAVAILABLE")
+             market = market.upper() if market else None
+             result = reads.stage(stage, market, limit,
+-                                 same_source_replay=same_source_replay if backfill_run_id is None else None)
++                                 allow_natural=backfill_run_id is None, same_source_replay=same_source_replay if backfill_run_id is None else None)
+             if backfill_run_id is not None:
+                 result["backfill_run_id"] = backfill_run_id
+-            elif owner_view := LiveOwnerView.open(publication_index, same_source_replay, reads.snapshot,
++            elif owner_view := LiveOwnerView.open(publication_index, owner_access, reads.snapshot,
+                                                   reads.day, publication_id, owner_live):
+                 result = owner_view.stage(reads, result, market, limit)
+             return result
+@@ -621,13 +622,13 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False,
+         workflow = workflow_reads(publication_index, target_date, publication_id, snapshot=snapshot,
+                                   kinds=_STAGE_READ_KINDS if composite else None,
+                                   binding_slots=_STAGE_BINDINGS_ONLY if composite else frozenset(),
+-                                  project_research_news=composite and same_source_replay is not None) if native else None
++                                  project_research_news=composite and owner_access is not None) if native else None
+         reads = publication_reads(publication_index, target_date, publication_id) if not native and (
+             publication_id is not None or SLICE_STAGE in stage_list) else None
+         if reads and publication_id is not None and any(stage != SLICE_STAGE for stage in stage_list):
+             raise HTTPException(412, "STAGE_BATCH_PIN_DOES_NOT_COVER_REQUESTED_STAGES")
+-        replay_bound = bool(workflow and workflow.snapshot and same_source_replay is not None)
+-        owner_view = LiveOwnerView.open(publication_index, same_source_replay, workflow.snapshot,
++        replay_bound = bool(workflow and workflow.snapshot and owner_access is not None)
++        owner_view = LiveOwnerView.open(publication_index, owner_access, workflow.snapshot,
+                                         workflow.day, publication_id, owner_live) if replay_bound else None
+         results, summaries, projected, owner_generations = [], {}, {}, {}
+         for stage_id in stage_list:
+diff --git a/r16_v4_core/v4_core/read_models/live_owner_view.py b/r16_v4_core/v4_core/read_models/live_owner_view.py
+index b8d977cdc1587df0b9def4226f56ad716cf18b13..6c19985e3efea6e971bddd6cb641b825d53a2527 100644
+--- a/r16_v4_core/v4_core/read_models/live_owner_view.py
++++ b/r16_v4_core/v4_core/read_models/live_owner_view.py
+@@ -107,6 +107,9 @@ class LiveOwnerView:
+         if f"{self.day}/stage/{stage}" in reads.snapshot.references and not native:
+             return payload
+         choices = ("HK",) if stage == "STAGE_1545_1555" else ("A", "HK")
++        scoped = payload.get("natural_selection_scope") == "A"
++        if scoped:
++            choices = ("HK",)
+         requested = payload["market"]
+         missing = [key for key in choices if (requested not in {"A", "HK"} or key == requested) and (
+             key not in native or (native[key]["data_completeness"] == "CANNOT_CONFIRM" and not native[key]["rows"])
+@@ -176,7 +179,11 @@ class LiveOwnerView:
+             source_index={**publication.source_index, **index},
+             gaps=tuple(gap for gap in publication.gaps if gap != "STAGE_PUBLICATION_UNAVAILABLE"),
+         )
+-        result = VerticalReads(view, stage).stage(market, limit)
++        if scoped:
++            from .natural_selection import display
++            result = display(reads, reads.index.verified_stage_root, stage, market, limit, publication=view)
++        else:
++            result = VerticalReads(view, stage).stage(market, limit)
+         if stage != "STAGE_0925" and index.get(f"A/{stage}", {}).get("execution_mode") in {"OWNER_NATURAL_READ_ONLY", "OWNER_RECOVERY_READ_ONLY"}:
+             missing_names = [row for row in result["rows"] if row["market"] == "A" and not row.get("name")]
+             if missing_names:
+diff --git a/r16_v4_core/v4_core/read_models/native_access.py b/r16_v4_core/v4_core/read_models/native_access.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..eba47abdad9dd0367296387077e36ca6188fac65
+--- /dev/null
++++ b/r16_v4_core/v4_core/read_models/native_access.py
+@@ -0,0 +1,65 @@
++"""Bind the installed V4 read roots separately from the optional archive."""
++from dataclasses import dataclass
++from hashlib import sha256
++from pathlib import Path
++import re
++
++from .same_source_replay import SameSourceReplay
++
++
++def _directory(path: Path) -> list[int]:
++    if path.resolve(strict=True) != path or not path.is_dir():
++        raise ValueError("NATIVE_ROOT_NOT_PHYSICAL")
++    info = path.stat()
++    return [info.st_dev, info.st_ino]
++
++
++def _pinned_file(path: Path, expected: str):
++    if (not re.fullmatch("[a-f0-9]{64}", expected) or path.resolve(strict=True) != path
++            or not path.is_file() or path.stat().st_nlink != 1 or path.stat().st_size > 16 * 1024**2
++            or sha256(path.read_bytes()).hexdigest() != expected):
++        raise ValueError("NATIVE_FILE_UNVERIFIED")
++
++
++@dataclass(frozen=True)
++class NativeAccess:
++    root: Path
++    history: SameSourceReplay | None
++
++    @property
++    def status(self):
++        return "HISTORICAL_SOURCE_UNAVAILABLE" if self.history is None else "HISTORICAL_SOURCE_VERIFIED"
++
++    @classmethod
++    def verify(cls, inputs):
++        base = Path.home() / "Library/Application Support/com.lexi.v4.local"
++        state = base / "state"
++        publication = Path(inputs["publication_root"])
++        if (inputs["owner_root"] != str(state) or not publication.is_relative_to(base / "candidates")
++                or ".." in publication.parts or {"audit_path", "audit_sha256"} & inputs.keys()):
++            raise ValueError("NATIVE_ROOT_OUT_OF_SCOPE")
++        roots = {"state": state, "data": state / "data", "stage": state / "stage", "publication": publication}
++        if inputs["native_roots"] != {key: _directory(path) for key, path in roots.items()}:
++            raise ValueError("NATIVE_ROOT_IDENTITY_CHANGED")
++        pin = inputs["publication_id"]
++        if not re.fullmatch("[a-f0-9]{64}", pin):
++            raise ValueError("NATIVE_PUBLICATION_ID_INVALID")
++        _pinned_file(publication / "publications" / "composite" / (pin + ".json"), pin)
++        policy = inputs["historical_replay"]
++        if policy == {"mode": "unavailable", "date": "20261204"}:
++            return cls(state, None)
++        if (not isinstance(policy, dict) or set(policy) != {"mode", "date", "sha256"}
++                or policy["mode"] != "verified" or policy["date"] != "20261204"):
++            raise ValueError("HISTORICAL_POLICY_INVALID")
++        audit = state / "data/owner_audits/20261204.json"
++        _pinned_file(audit, policy["sha256"])
++        history = SameSourceReplay.from_audit(audit_path=audit, audit_sha256=policy["sha256"],
++                                              owner_root=state, publication_id=pin)
++        history._a_fields()
++        history._hk_source()
++        history._news()
++        if history.external_finance:
++            history._finance()
++        if history.a_auction:
++            history._auction()
++        return cls(state, history)
+diff --git a/r16_v4_core/v4_core/read_models/natural_selection.py b/r16_v4_core/v4_core/read_models/natural_selection.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f57c320d3d8e959ac87419c8ff4b8e5914aff88
+--- /dev/null
++++ b/r16_v4_core/v4_core/read_models/natural_selection.py
+@@ -0,0 +1,120 @@
++"""A-share selection display only. No ranking, publication writes or prior-day fallback."""
++from dataclasses import replace
++from datetime import datetime
++import re
++
++
++def display(reads, root, stage, market, limit, *, publication=None):
++    from .live_owner_view import _STAGE_STARTS, ZONE
++    from .vertical import VerticalReads
++    from v4_core.runner.main_windows import _materialize_market, observe_stage_receipt
++    if (market not in (None, "A", "A_SHARE") or stage not in _STAGE_STARTS
++            or stage in {"STAGE_0925", "STAGE_1545_1555"}):
++        return None
++    day, pub, snap = reads.day, publication or reads.publication, reads.snapshot
++    groups = dict(pub.owned_stages.get(stage, {}))
++    groups.pop("A", None)
++    index = dict(pub.source_index)
++    key = f"A/{stage}"
++    index.pop(key, None)
++    reason = "NATURAL_SELECTION_UNVERIFIED"
++    try:
++        hour, minute = _STAGE_STARTS[stage]
++        start = datetime.fromisoformat(day).replace(tzinfo=ZONE, hour=hour, minute=minute)
++        if snap is None or reads.index.native.manifests.active().publication_id != snap.publication_id:
++            raise ValueError("unbound head")
++        receipt, owner = observe_stage_receipt(root, start, stage, datetime.now(ZONE))
++        material = _materialize_market(root, day, stage, "A", owner)
++        selected = material["owner_selection"]
++        raw = material["source"]
++        rows = material["owner_rows"]
++        if not rows or material["status"] not in ("READY", "PARTIAL"):
++            raise ValueError("no selection")
++        gaps = list(dict.fromkeys(material["cannot_confirm"] + selected["cannot_confirm"]))
++        index[key] = dict(execution_mode="OWNER_NATURAL_READ_ONLY",
++                          cutoff_at=None if "STAGE_RAW_TEMPORAL_CUTOFF_UNVERIFIED" in gaps else raw["cutoff_at"],
++                          source_rows=raw["row_count"], manifest_sha256=selected["manifest_canonical_sha256"],
++                          artifact_sha256=selected["artifact"]["sha256"],
++                          receipt_sha256=selected["receipt_canonical_sha256"])
++        groups["A"] = dict(rows=rows, data_completeness=material["status"], gaps=gaps)
++    except (ValueError, OSError, KeyError, TypeError, AttributeError):
++        pass
++    view = replace(pub, owned_stages={**pub.owned_stages, stage: groups}, source_index=index)
++    result = VerticalReads(view, stage).stage(market, limit)
++    result["natural_selection_scope"] = "A"
++    group = result["markets"]["A"]
++    if "A" not in groups:
++        group["cannot_confirm"] = [reason]
++        return result
++    group["source_evidence"].extend([f"natural receipt sha256={receipt.sha256}",
++                                    "selection artifact sha256=" + index[key]["artifact_sha256"]])
++    dates = (k.split("/", 1)[0] for k in snap.references if k.endswith("/workbench/daily"))
++    source = max((d for d in dates if d < day), default=None)
++    try:
++        names = reads.index.native.workbench_names(snap, source) if source else None
++    except (KeyError, TypeError, ValueError, OSError):
++        names = None
++    if (names and names.get("observation_date") == day and isinstance(names.get("master_sha256"), str)
++            and re.fullmatch("[0-9a-f]{64}", names["master_sha256"])):
++        for row in group["rows"]:
++            name = names["names"].get(row["symbol"])
++            if not row.get("name") and isinstance(name, str) and name.strip():
++                row.update(name=name, stock_name=name, display_name=name)
++        group["source_evidence"].append("display master sha256=" + names["master_sha256"])
++    missing = {r["symbol"] for r in group["rows"] if not r.get("name")}
++    aliases = historical_aliases(getattr(reads.index, "alias_master", None), day, missing,
++                                 root=getattr(reads.index, "alias_master_root", None))
++    for row in group["rows"]:
++        if not row.get("name"):
++            row["display_name_status"] = "SECURITY_NAME_UNVERIFIED"
++            if alias := aliases.get(row["symbol"]):
++                row["historical_alias"] = alias
++    return result
++
++
++def historical_aliases(ref, day, missing, *, root):
++    """Only render dated aliases. Do not feed owner names, rankings or research joins."""
++    if not ref or not missing or not root:
++        return {}
++    import csv
++    from datetime import date
++    from hashlib import sha256
++    from io import StringIO
++    from pathlib import Path
++    try:
++        # The anchor comes from the trusted V4 owner, never from manifest input.
++        # Reject foreign paths lexically before any filesystem lookup.
++        path = Path(ref["path"])
++        if (not path.is_absolute() or path.parent != root or ".." in path.parts
++                or not re.fullmatch(r"[A-Za-z0-9_-]+[.]csv", path.name)
++                or not re.fullmatch("[a-f0-9]{64}", ref["sha256"])
++                or root.is_symlink() or root.resolve(strict=True) != root):
++            return {}
++        import os
++        import stat
++        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
++        try:
++            fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
++            with os.fdopen(fd, "rb") as stream:
++                info = os.fstat(fd)
++                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
++                    return {}
++                raw = stream.read(1024*1024+1)
++        finally:
++            os.close(directory)
++        if len(raw) > 1024*1024 or sha256(raw).hexdigest() != ref["sha256"]:
++            return {}
++        aliases = {}
++        for item in csv.DictReader(StringIO(raw.decode("utf-8-sig")), strict=True):
++            code = item["ts_code"]
++            if code not in missing:
++                continue
++            if code in aliases:
++                return {}
++            asof = date.fromisoformat(item["name_observed_on"])
++            name = item["name"].strip()
++            if asof <= date.fromisoformat(day) and name and re.search(r"[一-龥]", name):
++                aliases[code] = dict(name=name, observed_on=asof.isoformat(), sha256=ref["sha256"])
++        return aliases
++    except (OSError, KeyError, ValueError, TypeError, AttributeError, csv.Error):
++        return {}
+diff --git a/r16_v4_core/v4_core/read_models/workflows.py b/r16_v4_core/v4_core/read_models/workflows.py
+index ce64188351cd2f78b3b7a55dcb4aac4f1ceb9dfd..d259ddaa433b57ca6302afed7e40cb144de7e5d6 100644
+--- a/r16_v4_core/v4_core/read_models/workflows.py
++++ b/r16_v4_core/v4_core/read_models/workflows.py
+@@ -208,9 +208,15 @@ class WorkflowReads:
+             pass
+         return self
+ 
+-    def stage(self, stage: str | None, market=None, limit=50, *, same_source_replay=None):
++    def stage(self, stage: str | None, market=None, limit=50, *, same_source_replay=None, allow_natural=True):
+         stage = stage or (max(self.publication.owned_stages, key=STAGE_CLOCKS.get)
+                           if self.publication.owned_stages else "STAGE_0925")
++        root = getattr(self.index, "verified_stage_root", None)
++        if allow_natural and root is not None:
++            from .natural_selection import display
++            selected = display(self, root, stage, market, limit)
++            if selected is not None:
++                return selected
+         result = VerticalReads(self.publication, stage).stage(market, limit)
+         if same_source_replay is not None and stage == "STAGE_0925":
+             groups = self.publication.owned_stages.get(stage, {})
+@@ -820,7 +826,7 @@ def _native_window_row(index, day: str, clock: str, phase: str, run: dict, origi
+ 
+ def schedule_registrations(logs: Path, day: str, index, *, snapshot=None) -> dict:
+     """Project same-window receipts and verify product evidence under the supplied snapshot."""
+-    from v4_core.runner.cli import NATIVE_WORKFLOW_WINDOWS
++    from v4_core.runner.schedule import NATIVE_WORKFLOW_WINDOWS
+     from v4_core.runner.state import last_window_record
+ 
+     timeline, registrations = {}, {}
+diff --git a/r16_v4_core/v4_core/runner/a_workbench_original_owner.py b/r16_v4_core/v4_core/runner/a_workbench_original_owner.py
+index b74d5c5cff28535422d964d415f1d7b9d4a71ca8..996c193a4ac25fb68354e52f6ba10f7e6a7ccaa6 100644
+--- a/r16_v4_core/v4_core/runner/a_workbench_original_owner.py
++++ b/r16_v4_core/v4_core/runner/a_workbench_original_owner.py
+@@ -19,7 +19,7 @@ from v4_core.runner.workbench_authority import (
+ )
+ 
+ OWNER_APP = Path("Library/Application Support/com.lexi.v4.local/candidates/v4-r2-20261201-workbench-perfect-pattern-scheduler-r1/app")
+-OWNER_STATE = Path("Library/Application Support/com.lexi.v35.local/state")
++OWNER_STATE = Path("Library/Application Support/com.lexi.v4.local/state")
+ PRODUCT_BASE = Path("Desktop/学习/因子工厂/research/a_daily_update_path_20261029_r1/dashboard_completion_r1")
+ PRODUCT = PRODUCT_BASE / "today_full_r1/daily_products/a_share"
+ FORMULA = PRODUCT_BASE / "dashboard_resume_20261030/workbench_engineering_rectification_20261030/formula_groups"
+diff --git a/r16_v4_core/v4_core/runner/hk_original_owner.py b/r16_v4_core/v4_core/runner/hk_original_owner.py
+index f63df21bed27fb1e45308b4a9443d165900dbc80..db3abb8469074ff4fdb999b58054114eb234f02d 100644
+--- a/r16_v4_core/v4_core/runner/hk_original_owner.py
++++ b/r16_v4_core/v4_core/runner/hk_original_owner.py
+@@ -19,7 +19,7 @@ LEGACY_RELEASE = "v4-r2-20261201-workbench-perfect-pattern-scheduler-r1"
+ DAILY_SPLIT_RELEASE = "v4-a-daily-symbol-isolation-20261207-4a3f65d50"
+ DAILY_SPLIT_RELEASE_SHA256 = "d689d5f4033e8f708c33290ea7eb87ecb7571bf050cf933b5cc4a3053e4aeb95"
+ DAILY_SPLIT_MANIFEST = Path("Library/Application Support/com.lexi.v4.local/candidates") / DAILY_SPLIT_RELEASE / "startup-manifest.json"
+-OWNER_STATE = Path("Library/Application Support/com.lexi.v35.local/state")
++OWNER_STATE = Path("Library/Application Support/com.lexi.v4.local/state")
+ CACHE_STORE = Path("workspace/v3_shared_data/.runtime/data")
+ CACHE_FILES = {"artifact": "artifact.csv", "manifest": "manifest.json", "receipt": "receipt.json"}
+ _RUN_ID = re.compile(r"[a-zA-Z0-9_-]{1,120}")
+diff --git a/r16_v4_core/v4_core/runner/live_research_owner.py b/r16_v4_core/v4_core/runner/live_research_owner.py
+index 165f981dafc8c1289d8b0fd6a9510c90c5f33f66..6975cc7938dbd1623a88c3655bb61561b769c34b 100644
+--- a/r16_v4_core/v4_core/runner/live_research_owner.py
++++ b/r16_v4_core/v4_core/runner/live_research_owner.py
+@@ -1,4 +1,4 @@
+-"""Read exact-date V35 owner publications under their existing file bindings."""
++"""Read exact-date V4 owner publications under their existing file bindings."""
+ from datetime import date, datetime
+ from hashlib import sha256
+ import json
+@@ -15,7 +15,7 @@ ZONE = ZoneInfo("Asia/Shanghai")
+ SAFETY = {"production_allowed": False, "buy_gate_updated": False, "orders_sent": False}
+ SHA = re.compile(r"[0-9a-f]{64}")
+ STOCK = re.compile(r"(?:0[0-3]|30|60|68|[48][0-9]|92)[0-9]{4}|HK\.[0-9]{5}")
+-V35_HOME = Path.home() / "Library/Application Support/com.lexi.v35.local/state"
++NATIVE_HOME = Path.home() / "Library/Application Support/com.lexi.v4.local/state"
+ MARKET_HOME = Path.home() / "Library/Application Support/com.lexi.v4.local/state/data"
+ RESEARCH_PERIPHERALS = ("external_finance", "ai_news")
+ _US_0515_SECTOR_PINS = {
+@@ -32,10 +32,7 @@ _PERIPHERAL_GAP = re.compile(r"[A-Z][A-Z0-9_]{0,127}")
+ 
+ 
+ def owner_roots():
+-    owner = Path(os.environ.get("V4_V35_OWNER_ROOT") or V35_HOME)
+-    news = Path(os.environ.get("V4_MORNING_NEWS_DATA_ROOT") or
+-                owner / "workspace/v3_shared_data/.runtime/data")
+-    return owner / "data", news
++    return MARKET_HOME, NATIVE_HOME / "workspace/v3_shared_data/.runtime/data"
+ 
+ 
+ def instant(value):
+diff --git a/r16_v4_core/v4_core/runner/native_d1.py b/r16_v4_core/v4_core/runner/native_d1.py
+index 63e97eb172bd451b37a1d03f34b141668b7aa947..c8a4ff1683bbae7000c9022e938b0937224f0682 100644
+--- a/r16_v4_core/v4_core/runner/native_d1.py
++++ b/r16_v4_core/v4_core/runner/native_d1.py
+@@ -24,7 +24,7 @@ from v4_core.runner.state import file_identity
+ 
+ HOURLY_RESEARCH_POOL = "a_share_research_recommendation_pool"
+ HOURLY_RESEARCH_ROLE = "VERIFIED_HOURLY_RESEARCH"
+-_HOURLY_RESEARCH_ROOT = (Path.home() / "Library/Application Support/com.lexi.v35.local/state/data/preselection_pools")
++_HOURLY_RESEARCH_ROOT = (Path.home() / "Library/Application Support/com.lexi.v4.local/state/data/preselection_pools")
+ _HOURLY_RESEARCH_ARTICLE_ID = re.compile(r"[A-Za-z0-9._:-]+")
+ _HOURLY_RESEARCH_WIRE = (
+     ("artifact_json_b64", "source_sha256", 4 * 1024**2),
+diff --git a/r16_v4_core/v4_core/runner/zsxq_owner_export.py b/r16_v4_core/v4_core/runner/zsxq_owner_export.py
+index 63e3f6b99d443d808e599447e814c0ce0a2ff041..f46f3068e55f52c8a282b3635d497fe3eb1e27e9 100644
+--- a/r16_v4_core/v4_core/runner/zsxq_owner_export.py
++++ b/r16_v4_core/v4_core/runner/zsxq_owner_export.py
+@@ -474,7 +474,7 @@ def main():
+         parser.error("--scheduled requires an admitted --stage-home")
+     # The owner process is separate from the sealed web/scheduler. It has no
+     # ability to invoke the OAuth CLI or pass its credential environment.
+-    root = Path.home() / "Library/Application Support/com.lexi.v35.local/state/data"
++    root = Path.home() / "Library/Application Support/com.lexi.v4.local/state/data"
+     try:
+         slot = scheduled_owner_slot(args.date, now) if args.scheduled else args.owner_slot
+         if slot is None:

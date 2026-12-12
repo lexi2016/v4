@@ -1,0 +1,4 @@
+# V4-069 UNBLOCK-A
+Only the 18874 read-only web service. Apply candidate.patch against 6b27198bf40879581150242fca6a0525a6eff827 in its own source repository. Result 690298bd82d9110322496cd4e15b116e71ff0865. The GitHub overlay is a transport record. No production manifest, data or credentials included.
+Use the existing release ID. Verify physical V4 state, stage, data and publication roots and pinned composite. Bind historical_replay to mode unavailable and date 20261204 until native evidence exists. No old-root fallback. Only the web job sets MallocLargeCache=0 and returns to the default allocator. Keep native checks on rollback.
+Run accept.py with the isolated verified manifest and stage-reference.json under the deny-network Seatbelt profile with only scratch writes. WebKit and full traversal are separate from unit gates.
