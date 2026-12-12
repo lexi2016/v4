@@ -1,0 +1,164 @@
+[
+  {
+    "path": "core/v4_core/api/app.py",
+    "before": "eef139b3b36b2b6a261a933544fa5185a55406892b70155995db35a8b441fda5",
+    "after": "c95eb5dd71d534c3e2b48951639625ef73fe0eb4849952d61012a23a81a98334",
+    "lines": [
+      401,
+      384
+    ]
+  },
+  {
+    "path": "core/v4_core/api/default_ui.py",
+    "before": "5e5d80c60f62b890868790e48b5c1a78b861ca0006f211a1ef031276ce76427a",
+    "after": "46e4f5c66cba1c5025166937ac77158ae12f298ac76d8827b94e60205771095d",
+    "lines": [
+      86,
+      86
+    ]
+  },
+  {
+    "path": "core/v4_core/read_models/live_owner_view.py",
+    "before": "dd190de07463d529621cb627104ba1009199ce711b5bbcff13e8c3b6169dad41",
+    "after": "4c56bb36fb61bf046b1fd04dc30a6b1ff4b0c08189ef91bd74c8326ee6d7b54b",
+    "lines": [
+      205,
+      212
+    ]
+  },
+  {
+    "path": "core/v4_core/read_models/natural_selection.py",
+    "before": null,
+    "after": "471ee1671b64737d3c5959df1f06718d47cf97156dc3b6cc7e5bdd4f97664093",
+    "lines": [
+      0,
+      120
+    ]
+  },
+  {
+    "path": "core/v4_core/read_models/workflows.py",
+    "before": "d318e49de81f56b8ff7ac893956d1e912309e6bdba5d208c2343e8572289fc2d",
+    "after": "cca537bd4f4d0dbba4f7066729aed267a24e3908c0d90746679f2b7a8777d99f",
+    "lines": [
+      894,
+      900
+    ]
+  },
+  {
+    "path": "launcher/launch/serve_act032_read_only.py",
+    "before": "7836d7d0b2c999f25161a72099b2b3b7f6a033d55256bd433561e71964f9d983",
+    "after": "e74d4aae690740ec91b08ce20c84b72796edc425d099416053d1756b10d24611",
+    "lines": [
+      424,
+      433
+    ]
+  },
+  {
+    "path": "stage/infrastructure/a_auction_final.py",
+    "before": "b7862622af20f8f2ce2dba21f7df82cfa668391c7270b4df66acf6e29c88e072",
+    "after": "e74abb7a01073dd59ce7431e2841b11428c5f1fe9cace333a2f9bc009914d3ac",
+    "lines": [
+      615,
+      619
+    ]
+  },
+  {
+    "path": "stage/stage_center/hk_stage8/rtdata.py",
+    "before": "688917a16d16ac5f908aa5dcfe002eedd9614493c04947d559371600e2c903e8",
+    "after": "03def3e64cca1baa79198518972e46777446e89449a117a90ab68c693bc80e02",
+    "lines": [
+      972,
+      978
+    ]
+  },
+  {
+    "path": "stage/stage_center/hk_stage8/watchdog.py",
+    "before": null,
+    "after": "d0e66e31ead07d7de8b2f25f17e360bd88135ce18e457b9478805ed0b9fbb9a9",
+    "lines": [
+      0,
+      68
+    ]
+  },
+  {
+    "path": "prep/ops/_run_stage_center_nodes_parts/node_entry.py",
+    "before": "add892838e2816f437b676cfa3e389daf0ed268d3d53e87b372852186d7767ac",
+    "after": "0256639fb0418e65bba22492c1ae7a2f59bbd453902735ebf7a8dd9308cd7bc1",
+    "lines": [
+      961,
+      955
+    ]
+  },
+  {
+    "path": "web/src/App.spec.ts",
+    "before": "d1b2102f7fb324f631aff51c02d72ba3663b366476333b591bb8667f11635ba4",
+    "after": "eab95b43befd872bb18438dd8ba1302bbd9b42b0b0e93a227a8259c5767a17ef",
+    "lines": [
+      2879,
+      2879
+    ]
+  },
+  {
+    "path": "web/src/App.vue",
+    "before": "f535035b015800931a269c408134f8f43ded82bc9f7dfc8f9cc2a5a60a555858",
+    "after": "c45e58edd25227515f3c78e3e61d19e18aef0460df1abc36ffab5bcd58e81e56",
+    "lines": [
+      831,
+      840
+    ]
+  },
+  {
+    "path": "web/src/app_shell/formatters.ts",
+    "before": "ef2d96975ec6fa030d0d0e714268aeeccfd7e8ad2a3b73fec3f3b55665798c01",
+    "after": "e30e06fe0205842dab7f4f9d84366dc10a9a59717a869fce41bc4c7db7ff8617",
+    "lines": [
+      270,
+      271
+    ]
+  },
+  {
+    "path": "web/src/app_shell/publication.view.spec.ts",
+    "before": "d41a73537c6aeda4926e0ccc454d4e98304b2c03ffa5085a1dd35a7fcbb4c891",
+    "after": "4a1b8bd7665edbcf374d9760128016075ad06f705983bfe7cc7662561b772266",
+    "lines": [
+      143,
+      160
+    ]
+  },
+  {
+    "path": "web/src/app_shell/timeline.remediation.spec.ts",
+    "before": "ffc0f309e43e9fa21e60ff0824ab24998393e9614c9ab2a83bdbd23d2e375bb4",
+    "after": "258eca1809f7e0fe2a18da743c61a993528e6b2b87058e4a42eb4ba5a47b8a94",
+    "lines": [
+      67,
+      67
+    ]
+  },
+  {
+    "path": "web/src/app_shell/timeline.ts",
+    "before": "689f4695b1b3c4f27dc3590d993e3e9958f81fcae0968c8264931d4a03d16118",
+    "after": "3d8e7cb0b3f7047bea8a1c3a80aba6a004306a5b7e26875182f64d0169f11b7d",
+    "lines": [
+      69,
+      69
+    ]
+  },
+  {
+    "path": "web/src/app_shell/types.ts",
+    "before": "f1f7b0ec347b4f1e563f1cbb4dfc9f9c768b1b02c9c166e8edf9ffb10b265c8a",
+    "after": "66f0846e01e5bb6589a1472b3d1cb8a185c1baee58440c3ad6bf549f2b95d53f",
+    "lines": [
+      205,
+      207
+    ]
+  },
+  {
+    "path": "web/src/app_shell/useAppShell.ts",
+    "before": "5ca8292686a7ea527ef2a9a36ac10ccdc4d40b6f4a88924c5725151df4b27407",
+    "after": "c235d284164a2b2f67547d04c783c7a19d6daabafc4ed6a84831d8c353319eb9",
+    "lines": [
+      1239,
+      1263
+    ]
+  }
+]

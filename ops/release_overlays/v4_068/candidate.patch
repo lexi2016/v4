@@ -1,0 +1,820 @@
+--- a/core/v4_core/api/app.py
++++ b/core/v4_core/api/app.py
+@@ -8,7 +8,6 @@
+ import os
+ import re
+ from pathlib import Path
+-from urllib.parse import urlencode
+ 
+ from fastapi import FastAPI, HTTPException, Request
+ from fastapi.middleware.gzip import GZipMiddleware
+@@ -310,30 +309,14 @@
+             return HTMLResponse(navigation_bundle.index, headers={"Cache-Control": "no-cache"})
+         html = _read_html_or_default(
+             dist_dir / "index.html" if dist_dir else None,
+-            "<!doctype html><html><head><meta charset='utf-8'><title>V4</title></head><body><h1>V4 Core 8873</h1></body></html>",
++            "<!doctype html><html><head><meta charset='utf-8'><title>V4</title></head><body><h1>V4 Core</h1></body></html>",
+         )
+         return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
+ 
+-    def stock_research_entry(request: Request):
+-        params = {key: request.query_params[key] for key in ("source_date", "observation_date", "symbol")
+-                  if key in request.query_params}
+-        raw_date = request.query_params.get("date", "")
+-        if len(raw_date) == 8 and raw_date.isascii() and raw_date.isdigit() and "source_date" not in params:
+-            params["source_date"] = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:]}"
+-        query = params if {"source_date", "observation_date"} & params.keys() else {"mode": "current", **params}
+-        return RedirectResponse(f"/research-panel/workbench.html?{urlencode(query)}")
+-
+-    def review_entry(request: Request):
+-        params = {"view": "review"}
+-        if requested := request.query_params.get("date"):
+-            params["date"] = requested
+-        return RedirectResponse(f"/?{urlencode(params)}")
+-
+-    default_entries = {"stock": stock_research_entry, "review": review_entry}
+-    for alias, role in ALIASES.items():
+-        handler = default_entries.get(role, root_page) if default_ui_compat else root_page
++    # Vue main.ts resolves all three v45 surfaces and preserves the query.
++    for alias in ALIASES:
+         for target in (alias, f"{alias}/", f"{alias}/index.html"):
+-            app.add_api_route(target, handler, methods=["GET"], include_in_schema=False)
++            app.add_api_route(target, root_page, methods=["GET"], include_in_schema=False)
+ 
+     @app.get("/manager-selection/", response_class=HTMLResponse)
+     @app.get("/manager-selection/index.html", response_class=HTMLResponse)
+--- a/core/v4_core/api/default_ui.py
++++ b/core/v4_core/api/default_ui.py
+@@ -16,9 +16,9 @@
+ class IncrementalJSONResponse(JSONResponse):
+     """Encode archive DTOs without building a second full-size JSON string."""
+ 
+-    def __init__(self, *args, maximum_body_bytes: int | None = None, **kwargs):
++    def __init__(self, content, status_code: int = 200, *args, maximum_body_bytes: int | None = None, **kwargs):
+         self._maximum_body_bytes = maximum_body_bytes
+-        super().__init__(*args, **kwargs)
++        super().__init__(content, status_code, *args, **kwargs)
+ 
+     def render(self, content: Any) -> bytes:
+         encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+--- a/core/v4_core/read_models/live_owner_view.py
++++ b/core/v4_core/read_models/live_owner_view.py
+@@ -107,6 +107,9 @@
+         if f"{self.day}/stage/{stage}" in reads.snapshot.references and not native:
+             return payload
+         choices = ("HK",) if stage == "STAGE_1545_1555" else ("A", "HK")
++        scoped = payload.get("natural_selection_scope") == "A"
++        if scoped:
++            choices = ("HK",)
+         requested = payload["market"]
+         missing = [key for key in choices if (requested not in {"A", "HK"} or key == requested) and (
+             key not in native or (native[key]["data_completeness"] == "CANNOT_CONFIRM" and not native[key]["rows"])
+@@ -176,7 +179,11 @@
+             source_index={**publication.source_index, **index},
+             gaps=tuple(gap for gap in publication.gaps if gap != "STAGE_PUBLICATION_UNAVAILABLE"),
+         )
+-        result = VerticalReads(view, stage).stage(market, limit)
++        if scoped:
++            from .natural_selection import display
++            result = display(reads, reads.index.verified_stage_root, stage, market, limit, publication=view)
++        else:
++            result = VerticalReads(view, stage).stage(market, limit)
+         if stage != "STAGE_0925" and index.get(f"A/{stage}", {}).get("execution_mode") in {"OWNER_NATURAL_READ_ONLY", "OWNER_RECOVERY_READ_ONLY"}:
+             missing_names = [row for row in result["rows"] if row["market"] == "A" and not row.get("name")]
+             if missing_names:
+--- /dev/null
++++ b/core/v4_core/read_models/natural_selection.py
+@@ -0,0 +1,120 @@
++"""A-share selection display only. No ranking, publication writes or prior-day fallback."""
++from dataclasses import replace
++from datetime import datetime
++import re
++
++
++def display(reads, root, stage, market, limit, *, publication=None):
++    from .live_owner_view import _STAGE_STARTS, ZONE
++    from .vertical import VerticalReads
++    from v4_core.runner.main_windows import _materialize_market, observe_stage_receipt
++    if (market not in (None, "A", "A_SHARE") or stage not in _STAGE_STARTS
++            or stage in {"STAGE_0925", "STAGE_1545_1555"}):
++        return None
++    day, pub, snap = reads.day, publication or reads.publication, reads.snapshot
++    groups = dict(pub.owned_stages.get(stage, {}))
++    groups.pop("A", None)
++    index = dict(pub.source_index)
++    key = f"A/{stage}"
++    index.pop(key, None)
++    reason = "NATURAL_SELECTION_UNVERIFIED"
++    try:
++        hour, minute = _STAGE_STARTS[stage]
++        start = datetime.fromisoformat(day).replace(tzinfo=ZONE, hour=hour, minute=minute)
++        if snap is None or reads.index.native.manifests.active().publication_id != snap.publication_id:
++            raise ValueError("unbound head")
++        receipt, owner = observe_stage_receipt(root, start, stage, datetime.now(ZONE))
++        material = _materialize_market(root, day, stage, "A", owner)
++        selected = material["owner_selection"]
++        raw = material["source"]
++        rows = material["owner_rows"]
++        if not rows or material["status"] not in ("READY", "PARTIAL"):
++            raise ValueError("no selection")
++        gaps = list(dict.fromkeys(material["cannot_confirm"] + selected["cannot_confirm"]))
++        index[key] = dict(execution_mode="OWNER_NATURAL_READ_ONLY",
++                          cutoff_at=None if "STAGE_RAW_TEMPORAL_CUTOFF_UNVERIFIED" in gaps else raw["cutoff_at"],
++                          source_rows=raw["row_count"], manifest_sha256=selected["manifest_canonical_sha256"],
++                          artifact_sha256=selected["artifact"]["sha256"],
++                          receipt_sha256=selected["receipt_canonical_sha256"])
++        groups["A"] = dict(rows=rows, data_completeness=material["status"], gaps=gaps)
++    except (ValueError, OSError, KeyError, TypeError, AttributeError):
++        pass
++    view = replace(pub, owned_stages={**pub.owned_stages, stage: groups}, source_index=index)
++    result = VerticalReads(view, stage).stage(market, limit)
++    result["natural_selection_scope"] = "A"
++    group = result["markets"]["A"]
++    if "A" not in groups:
++        group["cannot_confirm"] = [reason]
++        return result
++    group["source_evidence"].extend([f"natural receipt sha256={receipt.sha256}",
++                                    "selection artifact sha256=" + index[key]["artifact_sha256"]])
++    dates = (k.split("/", 1)[0] for k in snap.references if k.endswith("/workbench/daily"))
++    source = max((d for d in dates if d < day), default=None)
++    try:
++        names = reads.index.native.workbench_names(snap, source) if source else None
++    except (KeyError, TypeError, ValueError, OSError):
++        names = None
++    if (names and names.get("observation_date") == day and isinstance(names.get("master_sha256"), str)
++            and re.fullmatch("[0-9a-f]{64}", names["master_sha256"])):
++        for row in group["rows"]:
++            name = names["names"].get(row["symbol"])
++            if not row.get("name") and isinstance(name, str) and name.strip():
++                row.update(name=name, stock_name=name, display_name=name)
++        group["source_evidence"].append("display master sha256=" + names["master_sha256"])
++    missing = {r["symbol"] for r in group["rows"] if not r.get("name")}
++    aliases = historical_aliases(getattr(reads.index, "alias_master", None), day, missing,
++                                 root=getattr(reads.index, "alias_master_root", None))
++    for row in group["rows"]:
++        if not row.get("name"):
++            row["display_name_status"] = "SECURITY_NAME_UNVERIFIED"
++            if alias := aliases.get(row["symbol"]):
++                row["historical_alias"] = alias
++    return result
++
++
++def historical_aliases(ref, day, missing, *, root):
++    """Only render dated aliases. Do not feed owner names, rankings or research joins."""
++    if not ref or not missing or not root:
++        return {}
++    import csv
++    from datetime import date
++    from hashlib import sha256
++    from io import StringIO
++    from pathlib import Path
++    try:
++        # The anchor comes from the trusted V4 owner, never from manifest input.
++        # Reject foreign paths lexically before any filesystem lookup.
++        path = Path(ref["path"])
++        if (not path.is_absolute() or path.parent != root or ".." in path.parts
++                or not re.fullmatch(r"[A-Za-z0-9_-]+[.]csv", path.name)
++                or not re.fullmatch("[a-f0-9]{64}", ref["sha256"])
++                or root.is_symlink() or root.resolve(strict=True) != root):
++            return {}
++        import os
++        import stat
++        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
++        try:
++            fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
++            with os.fdopen(fd, "rb") as stream:
++                info = os.fstat(fd)
++                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
++                    return {}
++                raw = stream.read(1024*1024+1)
++        finally:
++            os.close(directory)
++        if len(raw) > 1024*1024 or sha256(raw).hexdigest() != ref["sha256"]:
++            return {}
++        aliases = {}
++        for item in csv.DictReader(StringIO(raw.decode("utf-8-sig")), strict=True):
++            code = item["ts_code"]
++            if code not in missing:
++                continue
++            if code in aliases:
++                return {}
++            asof = date.fromisoformat(item["name_observed_on"])
++            name = item["name"].strip()
++            if asof <= date.fromisoformat(day) and name and re.search(r"[一-龥]", name):
++                aliases[code] = dict(name=name, observed_on=asof.isoformat(), sha256=ref["sha256"])
++        return aliases
++    except (OSError, KeyError, ValueError, TypeError, AttributeError, csv.Error):
++        return {}
+--- a/core/v4_core/read_models/workflows.py
++++ b/core/v4_core/read_models/workflows.py
+@@ -211,6 +211,12 @@
+     def stage(self, stage: str | None, market=None, limit=50, *, same_source_replay=None):
+         stage = stage or (max(self.publication.owned_stages, key=STAGE_CLOCKS.get)
+                           if self.publication.owned_stages else "STAGE_0925")
++        root = getattr(self.index, "verified_stage_root", None)
++        if same_source_replay is not None and root is not None:
++            from .natural_selection import display
++            selected = display(self, root, stage, market, limit)
++            if selected is not None:
++                return selected
+         result = VerticalReads(self.publication, stage).stage(market, limit)
+         if same_source_replay is not None and stage == "STAGE_0925":
+             groups = self.publication.owned_stages.get(stage, {})
+@@ -820,7 +826,7 @@
+ 
+ def schedule_registrations(logs: Path, day: str, index, *, snapshot=None) -> dict:
+     """Project same-window receipts and verify product evidence under the supplied snapshot."""
+-    from v4_core.runner.cli import NATIVE_WORKFLOW_WINDOWS
++    from v4_core.runner.schedule import NATIVE_WORKFLOW_WINDOWS
+     from v4_core.runner.state import last_window_record
+ 
+     timeline, registrations = {}, {}
+--- a/launcher/launch/serve_act032_read_only.py
++++ b/launcher/launch/serve_act032_read_only.py
+@@ -139,7 +139,7 @@
+ 
+ 
+ def _required_source_paths(inputs: dict) -> set[str]:
+-    expected_files = set(_SOURCE_FILES)
++    expected_files = set(_SOURCE_FILES) | {"r16_v4_core/v4_core/read_models/natural_selection.py"}
+     if "frontend_navigation_sha256" in inputs:
+         expected_files.add("r16_v4_core/v4_core/api/navigation_bundle.py")
+     if "scheduler_registration" in inputs:
+@@ -255,7 +255,10 @@
+         if (not isinstance(closure, dict) or static != closure.get("files")
+                 or _closure_digest(static) != closure.get("sha256")):
+             raise ValueError("ACT032_OWNER_STATIC_CLOSURE_SHA_MISMATCH")
++    v4_state = Path.home() / "Library/Application Support/com.lexi.v4.local/state"
+     owner_path = Path(inputs["owner_root"])
++    if owner_path != v4_state or owner_path.is_symlink():
++        raise ValueError("V4_NATIVE_OWNER_AUDIT_REQUIRED")
+     audit_input = Path(inputs["audit_path"])
+     owner_root = owner_path.resolve(strict=True)
+     audit_path = audit_input.resolve(strict=True)
+@@ -310,32 +313,38 @@
+     )
+     navigation_bundle = None
+     if "frontend_navigation_sha256" in inputs:
+-        from v4_core.api.navigation_bundle import build_navigation_bundle
+-
+-        script = identity["frontend_script"]
+-        dist = frontend_root / "dist"
+-        navigation_bundle = build_navigation_bundle(
+-            (dist / script.lstrip("/")).read_bytes(), (dist / "index.html").read_bytes(),
+-            script, identity["files"]["dist/index.html"]["sha256"],
+-        )
+-        if navigation_bundle.sha256 != inputs["frontend_navigation_sha256"]:
++        # The sealed Vue build now owns date navigation. Reject runtime rewrites.
++        if (identity["frontend_sha256"] != inputs["frontend_navigation_sha256"]
++                or identity["frontend_script"] not in (frontend_root / "dist/index.html").read_text()):
+             raise ValueError("ACT032_NAVIGATION_BUNDLE_SHA_MISMATCH")
+     return (config, commit, release_sha, publication_root, frontend_root, identity, replay,
+             workbench_owner, scheduler_registration, mapping_catalog, owner_research_peripherals, release_projections,
+-            inputs.get('d1_owner_display'), navigation_bundle)
++            inputs.get('d1_owner_display'), navigation_bundle, inputs.get("display_alias_master"))
+ 
+ 
+ def build_app(manifest_path: Path, expected_sha: str | None = None):
+     _install_network_guard()
+     (config, commit, release_sha, publication_root, frontend_root, identity, replay,
+      workbench_owner, scheduler_registration, mapping_catalog, owner_research_peripherals, release_projections,
+-     d1_owner_display_scope, navigation_bundle) = _verified_release(
++     d1_owner_display_scope, navigation_bundle, alias_master) = _verified_release(
+         manifest_path, expected_sha)
+ 
+     from v4_core.api.app import create_app
+     from v4_core.publication_index import PublicationIndex
+ 
+     publication_index = PublicationIndex(publication_root, publication_root.parent / "logs")
++    stage_root = replay.root / "stage"
++    if stage_root.resolve(strict=True) != stage_root or not stage_root.is_dir():
++        raise ValueError("V4_STAGE_ROOT_UNVERIFIED")
++    publication_index.verified_stage_root = stage_root
++    publication_index.alias_master_root = replay.root / "data" / "security_master"
++    if alias_master is not None:
++        if (not isinstance(alias_master, dict) or not isinstance(alias_master.get("path"), str)
++                or Path(alias_master["path"]).parent != publication_index.alias_master_root
++                or not re.fullmatch(r"[A-Za-z0-9_-]+[.]csv", Path(alias_master["path"]).name)
++                or not re.fullmatch("[a-f0-9]{64}", str(alias_master.get("sha256")))):
++            raise ValueError("V4_DISPLAY_ALIAS_BINDING_INVALID")
++    publication_index.alias_master = alias_master
+     runtime = {
+         "status": "MANIFEST_EXECUTION_FILES_VERIFIED",
+         "pid": os.getpid(),
+--- a/stage/infrastructure/a_auction_final.py
++++ b/stage/infrastructure/a_auction_final.py
+@@ -170,7 +170,7 @@
+ 
+ def _scope(candidate, trade_date):
+     codes = tuple(candidate.codes)
+-    if (candidate.trade_date != trade_date or not codes or len(codes) > 400 or len(set(codes)) != len(codes)
++    if (candidate.trade_date != trade_date or not codes or len(set(codes)) != len(codes)
+             or any(re.fullmatch(r"A\.\d{6}", code) is None for code in codes)
+             or re.fullmatch(r"[a-f0-9]{64}", candidate.current_sha256) is None
+             or not isinstance(candidate.run_id, str) or not candidate.run_id):
+@@ -192,12 +192,14 @@
+             or not isinstance(batch.get("provider_batch_id"), str) or not batch["provider_batch_id"].strip()
+             or not isinstance(batch.get("rows"), list)):
+         raise ValueError("AUCTION_FINAL_PROVIDER_BINDING_INVALID")
++    requested = set(scope["requested_codes"])
+     seen = set()
+     for row in batch["rows"]:
+-        if (not isinstance(row, Mapping) or row.get("code") not in scope["requested_codes"]
++        if (not isinstance(row, Mapping) or row.get("code") not in requested
+                 or row["code"] in seen or row.get("trade_date") != scope["trade_date"]
+                 or row.get("market", "A_SHARE") != "A_SHARE"
+                 or row.get("is_final_auction_match") is not True
++                or row.get("is_virtual") is not False
+                 or _clock(row.get("market_event_time")) != edge
+                 or not edge <= _clock(row.get("data_available_at")) <= available):
+             raise ValueError("AUCTION_FINAL_ROW_IDENTITY_OR_CLOCK_INVALID")
+@@ -339,6 +341,8 @@
+         record.update(status=BLIND, reason=reason, provider_errors=errors)
+     if available < edge:
+         raise ValueError("AUCTION_REAL_CLOCK_BEFORE_EDGE")
++    if len(_canonical(record)) + 1 > 4 * 1024 * 1024:
++        raise ValueError("AUCTION_RECEIPT_TOO_LARGE")
+     if not _write_new(store, relative, record):
+         return dict(read_final_auction(root, candidate), write_performed=False)
+     if record["status"] == READY:
+@@ -543,7 +547,7 @@
+             raise ValueError(self.unavailable)
+         edge = market_event_time
+         cutoff = min(deadline, edge + timedelta(seconds=5)) if self.name == "TDX" else deadline
+-        if not 1 <= len(codes) <= 400 or edge.weekday() >= 5:
++        if not codes or edge.weekday() >= 5:
+             raise ValueError("AUCTION_SCOPE_OR_CALENDAR")
+         rows, batch_ids = [], set()
+         for start in range(0, len(codes), 200):
+@@ -574,7 +578,7 @@
+                     raise ValueError("AUCTION_PROVIDER_CODE_MISMATCH")
+                 batch_ids.add(raw["provider_batch_id"])
+                 row = {key: raw.get(key) for key in ("ts_code", "market_event_time", "trade_date",
+-                       "is_final_auction_match", "auction_price_0925", "auction_volume_shares",
++                       "is_final_auction_match", "is_virtual", "auction_price_0925", "auction_volume_shares",
+                        "auction_amount_rmb", "preclose", "auction_open_gap_pct", "snapshot_ts_bjt")}
+                 rows.append(dict(row, code=code, data_available_at=observed.isoformat()))
+         if len(batch_ids) != 1:
+--- a/stage/stage_center/hk_stage8/rtdata.py
++++ b/stage/stage_center/hk_stage8/rtdata.py
+@@ -255,6 +255,12 @@
+                                          clock, deadline, has_budget, diagnostics)
+             for attempt in range(2):
+                 if before is not None or not same_connection() or not has_budget(clock()):
++                    break
++                delay = 0.05 * (attempt + 1)
++                if not has_budget(clock() + delay):
++                    break
++                sleep(delay)
++                if not same_connection() or not has_budget(clock()):
+                     break
+                 before = _query_stage8_quota(context, subtype, ret_ok, scope, "cleanup_before_retry",
+                                              clock, deadline, has_budget, diagnostics)
+--- /dev/null
++++ b/stage/stage_center/hk_stage8/watchdog.py
+@@ -0,0 +1,68 @@
++"""External read-only Stage8 observer. Run after owner exit, without opening OpenD."""
++import fcntl
++import hashlib
++import json
++import os
++import re
++import stat
++import sys
++from pathlib import Path
++
++from infrastructure.owned_io import SafeRoot
++from .rtdata import _snapshot_codes_sha
++
++
++def inspect_claim(root, day):
++    if not re.fullmatch(r"[0-9]{8}", day):
++        return "INVALID_DAY"
++    stage = "STAGE_1545_1555"
++    prefix = f".hk_stage8_rtdata_leases/{day}/{stage}"
++    def scoped(obj):
++        return (isinstance(obj, dict) and obj.get("trade_date") == day
++                and obj.get("stage_id") == stage and obj.get("market") == "HK_CONNECT")
++    try:
++        store = SafeRoot(Path(root))
++        with store.parent(prefix + "/.owner.lock", create=False) as (parent, name):
++            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
++            try:
++                info = os.fstat(fd)
++                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
++                    return "INVALID_LOCK"
++                try:
++                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
++                except BlockingIOError:
++                    return "OWNER_BUSY"
++                raw = store.read_bytes(prefix + "/claim.json", max_bytes=65536)
++                claim = json.loads(raw)
++                digest = hashlib.sha256(raw).hexdigest()
++                receipt = json.loads(store.read_bytes(f"{prefix}/{digest}.cleanup.json", max_bytes=524288))
++                sha = receipt["capture_sha256"]
++                if not re.fullmatch("[a-f0-9]{64}", sha):
++                    return "INVALID_CAPTURE"
++                capture = store.read_bytes(f".hk_stage8_rtdata_captures/{day}/{stage}/{sha}.json",
++                                           max_bytes=64*1024*1024)
++                data = json.loads(capture)
++                cleanup = receipt["cleanup"]
++                if (all(map(scoped, [claim, receipt, data]))
++                        and claim["schema_version"] == "stage_center.hk_stage8_lease_claim.v1"
++                        and receipt["schema_version"] == "stage_center.hk_stage8_lease_cleanup.v1"
++                        and data["schema_version"] == "stage_center.hk_stage8_rtdata_capture.v1"
++                        and receipt["claim_sha256"] == digest and hashlib.sha256(capture).hexdigest() == sha
++                        and claim["started_at"] == data["provider_started_at"]
++                        and claim["code_count"] == len(data["codes"]) > 0
++                        and claim["codes_sha256"] == _snapshot_codes_sha(data["codes"])
++                        and receipt["status"] == cleanup["status"] == "VERIFIED"
++                        and cleanup["context_closed"] is True and cleanup["cleanup_complete"] is True
++                        and cleanup["pending_reconciliation"] == []):
++                    return "CLEANUP_RECEIPT_VERIFIED"
++            finally:
++                os.close(fd)
++    except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
++        pass
++    return "PENDING_RECONCILIATION"
++
++
++if __name__ == "__main__":
++    state = inspect_claim(*sys.argv[1:])
++    print(json.dumps(dict(status=state, read_only=True)))
++    sys.exit(0 if state == "CLEANUP_RECEIPT_VERIFIED" else 2)
+--- a/prep/ops/_run_stage_center_nodes_parts/node_entry.py
++++ b/prep/ops/_run_stage_center_nodes_parts/node_entry.py
+@@ -187,12 +187,6 @@
+         return {**gate, "node_id": _v4_global(_v4_scope, 'PREP_NODE_ID')}
+     # Explicit source bindings must pass the materializer and its physical
+     # revalidation. A prior target pointer alone does not verify a new source.
+-    existing = None
+-    if "preselection_source_root" not in config:
+-        existing = _v4_global(_v4_scope, '_candidate_current_is_verified')(config, trade_date)
+-    if existing is not None:
+-        return {**existing, "node_id": _v4_global(_v4_scope, 'PREP_NODE_ID')}
+-
+     # Target owns the strict current; source owns the exact-date physical
+     # pool trios. Never infer a source from whichever directory has rows.
+     if materializer is None:
+@@ -202,20 +196,13 @@
+ 
+         materializer = materialize_stage_acquisition_universe
+     root = _v4_global(_v4_scope, 'Path')(_v4_global(_v4_scope, 'str')(config["candidate_acquisition_root"])).expanduser()
+-    if "preselection_source_root" not in config:
+-        # Preserve the legacy same-root normalization. With an explicit source,
+-        # leave the target lexical so resolve_source_root can reject symlinks
+-        # before any canonical path resolution.
+-        root = root.resolve()
+     try:
+-        if "preselection_source_root" in config:
+-            from infrastructure.stage_source_roots import resolve_source_root
+-            if config["preselection_source_root"] is None:
+-                raise ValueError("explicit preselection source root must not be null")
+-            source = resolve_source_root(root, config["preselection_source_root"])
+-            output = materializer(root, trade_date, preselection_source_root=source)
+-        else:
+-            output = materializer(root, trade_date)
++        from infrastructure.stage_source_roots import resolve_source_root
++        from stage_center.candidate_input import read_candidate_input
++        # The V4 acquisition owner consumes its own physical A pools only.
++        # Never resolve the legacy shared/HK source on this branch.
++        source = resolve_source_root(root, root)
++        output = materializer(root, trade_date, preselection_source_root=source)
+         if not _v4_global(_v4_scope, 'isinstance')(output, _v4_global(_v4_scope, 'Mapping')):
+             raise _v4_global(_v4_scope, 'ValueError')("canonical candidate materializer returned a non-object")
+         if output.get("trade_date") not in (None, trade_date):
+@@ -224,6 +211,13 @@
+             raise _v4_global(_v4_scope, 'ValueError')(
+                 f"canonical candidate materializer status is {output.get('status')!r}"
+             )
++        digest = output.get("current_bytes_sha256")
++        if not digest or output.get("trade_date") != trade_date:
++            raise ValueError("PREP_UNBOUND_CURRENT")
++        check = read_candidate_input(root, trade_date, expected_current_bytes_sha256=digest)
++        if (check.current_bytes_sha256 != digest or check.run_id != output.get("run_id")
++                or check.original_row_count != output.get("row_count") or not check.codes):
++            raise ValueError("PREP_READBACK_MISMATCH")
+         result = {"node_id": _v4_global(_v4_scope, 'PREP_NODE_ID'), **_v4_global(_v4_scope, 'dict')(output), **_v4_global(_v4_scope, '_safe_flags')()}
+         result.setdefault("status", "PREP_READY")
+         return result
+--- a/web/src/App.spec.ts
++++ b/web/src/App.spec.ts
+@@ -281,7 +281,7 @@
+     }
+     expect(within(screen.getByRole("region", { name: "阶段上下文" })).getAllByRole("button")).toHaveLength(20);
+     expect(screen.getByText("9A. 15:00 A股收盘：全池 / 七阶段 Top200")).toBeTruthy();
+-    expect(screen.getByText("19. 21:15 8873 页面与接口验收")).toBeTruthy();
++    expect(screen.getByText("19. 21:15 历史页面与接口验收（非现役）")).toBeTruthy();
+   }, 10_000);
+ 
+   it("opens the UI-only A-share pool Top200 panel from node 9A without a task receipt", async () => {
+@@ -1021,7 +1021,7 @@
+     const fetchMock = vi.mocked(fetch);
+     render(App);
+     await waitFor(() => {
+-      expect(fetchMock).toHaveBeenCalledWith("/api/v1/runs/date-list");
++      expect(fetchMock).toHaveBeenCalledWith("/api/v1/runs/date-list", { cache: "no-store" });
+       expect(fetchMock).toHaveBeenCalledWith("/api/v4/research/dates");
+       expectPoolRequest("20260730");
+       expect(fetchMock).toHaveBeenCalledWith(
+--- a/web/src/App.vue
++++ b/web/src/App.vue
+@@ -133,6 +133,7 @@
+   selectedDateContext,
+   dateInputMin,
+   dateInputMax,
++  intradayDates,
+   dateInputTitle,
+   currentStageDefinition,
+   isPreopenStage,
+@@ -323,7 +324,7 @@
+     </header>
+ 
+     <section class="control-panel" aria-label="页面控制">
+-      <label>{{ researchActive ? "研究自然日" : "交易日" }}
++      <label>{{ researchActive ? "研究自然日" : "目标交易日" }}
+         <input
+           type="date"
+           aria-label="交易日（日历选择）"
+@@ -333,6 +334,14 @@
+           :title="dateInputTitle"
+           @change="onDateInputChange"
+         />
++      </label>
++      <label v-if="!researchActive && !aTop200Active && !closeReviewActive && !taskStatusActive && !sopActive">
++        盘中可查日
++        <select :value="intradayDates.includes(selectedDate) ? selectedDate : ''"
++                @change="selectDate(($event.target as HTMLSelectElement).value)">
++          <option value="" disabled>目标日暂无盘中记录</option>
++          <option v-for="day in intradayDates" :key="day" :value="day">{{ formatDateInput(day) }}</option>
++        </select>
+       </label>
+       <button type="button" data-testid="go-today" @click="goToday">今日</button>
+       <button
+--- a/web/src/app_shell/formatters.ts
++++ b/web/src/app_shell/formatters.ts
+@@ -110,7 +110,8 @@
+   return row.code || row.symbol || row.stock_code || "WATCH_ONLY";
+ }
+ export function rowName(row: StageRow) {
+-  return row.name || row.stock_name || rowCode(row);
++  const alias = row.historical_alias;
++  return row.name || row.stock_name || (alias ? `${alias.name}（${alias.observed_on} 名录）` : rowCode(row));
+ }
+ export function rowRank(row: StageRow) {
+   return row.rank ?? row.stage_rank ?? row.pool_rank ?? "-";
+--- a/web/src/app_shell/publication.view.spec.ts
++++ b/web/src/app_shell/publication.view.spec.ts
+@@ -38,7 +38,7 @@
+   setup: useAppShell,
+   template: `<div>
+     <button @click="goToday">当前版本</button><button @click="loadCloseReview('A')">收盘复盘</button>
+-    <output data-testid="pin">{{ viewPublicationId }}</output>
++    <output data-testid="chosen">{{ selectedDate }}</output><output data-testid="pin">{{ viewPublicationId }}</output>
+     <output data-testid="pool">{{ pool?.rows[0]?.name || loadError }}</output>
+     <output data-testid="stage">{{ stageWorkbench?.stage?.display_status || stageError }}</output>
+     <output data-testid="timeline">{{ timelineStageStatus('STAGE_0930_0935') }}</output>
+@@ -141,3 +141,20 @@
+   await waitFor(() => expect(text("pool")).toContain("数据发布版本 CANNOT_CONFIRM"));
+   expect(fetcher.mock.calls.every(([url]) => !isBusiness(new URL(url, window.location.origin)))).toBe(true);
+ });
++
++it.each(["stage=STAGE_0930_0935", "view=a-top200", "view=a-review", "view=tasks"])("keeps an explicit future target without a pool %s", async query => {
++  window.history.replaceState({}, "", "/?date=20261214&" + query);
++  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
++    const request = new URL(url, window.location.origin);
++    return request.pathname.endsWith("/date-list") ? json(catalog(a)) : missing;
++  }));
++  render(Harness);
++  await waitFor(() => expect(text("pin")).toBe(a));
++  await nextTick();
++  expect(text("chosen")).toBe("20261214");
++  expect(new URL(location.href).searchParams.get("date")).toBe("20261214");
++  for (const [url] of vi.mocked(fetch).mock.calls) {
++    const request = new URL(String(url), window.location.origin);
++    if (isBusiness(request)) expect(request.searchParams.get("date")).toBe("20261214");
++  }
++});
+--- a/web/src/app_shell/timeline.remediation.spec.ts
++++ b/web/src/app_shell/timeline.remediation.spec.ts
+@@ -14,7 +14,7 @@
+     expect(createTimeline().stageDefinitions).toHaveLength(8);
+     expect(definitions).toHaveLength(12);
+     expect(definitions[1].label).toBe("9A. 15:00 A股收盘：全池 / 七阶段 Top200");
+-    expect(definitions[11].label).toContain("8873 页面与接口验收");
++    expect(definitions[11].label).toContain("历史页面与接口验收（非现役）");
+   });
+   it.each(["PLANNED","QUEUED","RUNNING","WAITING_DEPENDENCY","FAILED","PARTIAL","READY"])("shows %s only from exact date and owner",state=>{
+     expect(projectClosingTimeline(definitions,response("20261026",state),"20261026")[3].state).toBe(state);
+--- a/web/src/app_shell/timeline.ts
++++ b/web/src/app_shell/timeline.ts
+@@ -25,7 +25,7 @@
+   { node_id: "FUPAN_VIDEO_TABLE_OCR_ALIGN", label: "16. 21:05 视频表格OCR/ASR/新闻对齐", owner_id: "v35_dispatcher.fupan_video_table_ocr_align" },
+   { node_id: "FUPAN_VIDEO_GAP", label: "17. 21:08 页面复盘对视频差距", owner_id: "v35_dispatcher.fupan_video_gap" },
+   { node_id: "FUPAN_V3_PUBLISH", label: "18. 21:10 第三版复盘发布", owner_id: "v35_dispatcher.fupan_v3_publish" },
+-  { node_id: "FUPAN_8771_VERIFY", label: "19. 21:15 8873 页面与接口验收", owner_id: "v35_dispatcher.fupan_8873_verify" },
++  { node_id: "FUPAN_8771_VERIFY", label: "19. 21:15 历史页面与接口验收（非现役）", owner_id: "v35_dispatcher.fupan_8873_verify" },
+ ];
+   return { stageDefinitions, closingTimeline };
+ }
+--- a/web/src/app_shell/types.ts
++++ b/web/src/app_shell/types.ts
+@@ -10,6 +10,7 @@
+ export type StageDefinition = { id: string; label: string; timeline: string };
+ 
+ export type DateResponse = {
++  display_generation?: string; calendar_generation?: string;
+   publication_id?: string; source_scope?: string;
+   default_date: string; stage_dates: string[]; review_dates?: string[]; research_dates?: string[]; future_target_dates: string[];
+   dates?: string[]; system_date?: string; navigation_date?: string; navigation_timezone?: string;
+@@ -51,6 +52,7 @@
+   hk_pool_version?: string; hk_pool_role?: string; blocking_reasons: string[];
+ };
+ export type StageRow = {
++  historical_alias?: {name: string; observed_on: string; sha256: string};
+   market?: string; code?: string; symbol?: string; stock_code?: string; name?: string; stock_name?: string;
+   rank?: number | string; stage_rank?: number | string; pool_rank?: number | string;
+   score?: number; stage_score?: number; stage_rtdata_score?: number;
+--- a/web/src/app_shell/useAppShell.ts
++++ b/web/src/app_shell/useAppShell.ts
+@@ -61,6 +61,7 @@
+ const loadError = ref("");
+ let requestVersion = 0;
+ let poolRequestController: AbortController | null = null;
++let loadedDisplayGeneration: string | undefined;
+ let loadedPoolDate = "";
+ let loadedPoolPin: PublicationPin;
+ const poolPageOffset = ref(0);
+@@ -207,7 +208,7 @@
+   Boolean(dateData.value.hk_observation_only_dates?.includes(selectedDate.value)),
+ );
+ const dateInputMin = computed(() => formatDateInput(activeDateOptions.value[0] ?? ""));
+-const dateInputMax = computed(() => formatDateInput(activeDateOptions.value.at(-1) ?? ""));
++const dateInputMax = computed(() => researchActive.value || !usesPublishedDates.value ? formatDateInput(activeDateOptions.value.at(-1) ?? "") : "");
+ const dateInputTitle = computed(() =>
+   researchActive.value
+     ? "研究自然日（周末材料可用）"
+@@ -397,6 +398,12 @@
+   void loadPool();
+   void loadStageFromUser(selectedStage.value);
+ }
++function exactRequestedDay(date: string) {
++  if (!/^\d{8}$/.test(date)) return false;
++  const parsed = new Date(formatDateInput(date) + "T00:00:00Z");
++  return Number.isFinite(parsed.valueOf()) && parsed.toISOString().slice(0, 10) === formatDateInput(date);
++}
++const intradayDates = computed(() => dateData.value.stage_dates.filter(exactRequestedDay).sort().reverse());
+ function isHistoricalTradingDate(date: string) {
+   const anchor = dateData.value.navigation_date || dateData.value.default_date;
+   return /^\d{8}$/.test(date) && Boolean(anchor) && date < anchor;
+@@ -407,6 +414,7 @@
+     : tradingDateOptions.value.includes(date) || isHistoricalTradingDate(date);
+ }
+ function resolveTradingDate(candidate = selectedDate.value) {
++  if (fixedDate.value && usesPublishedDates.value && exactRequestedDay(candidate)) return candidate;
+   const options = tradingDateOptions.value;
+   return [
+     candidate,
+@@ -424,6 +432,7 @@
+ }
+ function resolveResearchDate(candidate = selectedDate.value) {
+   const options = researchDateOptions.value;
++  if (fixedDate.value && usesPublishedDates.value && exactRequestedDay(candidate)) return candidate;
+   if (!options.length) return /^\d{8}$/.test(candidate) ? candidate : "";
+   return [candidate, options.at(-1), dateData.value.navigation_date, dateData.value.default_date]
+     .find((date): date is string => typeof date === "string" && options.includes(date)) ?? options.at(-1) ?? "";
+@@ -516,12 +525,13 @@
+ async function loadPool(date = selectedDate.value, offset?: number) {
+   if (!date) return;
+   const pin = viewPublicationId.value;
+-  const samePool = date === loadedPoolDate && pin === loadedPoolPin;
++  const generation = dateData.value.display_generation;
++  const samePool = date === loadedPoolDate && pin === loadedPoolPin && generation === loadedDisplayGeneration;
+   const requestedOffset = samePool ? offset ?? poolPageOffset.value : 0;
+   if (!samePool) { poolPageOffset.value = 0; firstPoolPage = null; }
+   const version = ++requestVersion;
+   const requestedDate = date;
+-  const current = () => version === requestVersion && requestedDate === selectedDate.value
++  const current = () => generation === dateData.value.display_generation && version === requestVersion && requestedDate === selectedDate.value
+     && pin === viewPublicationId.value;
+   poolRequestController?.abort();
+   const controller = new AbortController();
+@@ -548,6 +558,7 @@
+       poolPageOffset.value = settledOffset;
+       loadedPoolDate = requestedDate;
+       loadedPoolPin = pin;
++      loadedDisplayGeneration = generation;
+     }
+   } catch (reason) {
+     if (current()) {
+@@ -932,7 +943,7 @@
+   }
+   if (["review", "a-review", "research-review"].includes(requestedView)) {
+     const explicitTradingDate = /^\d{8}$/.test(requestedDate)
+-      && (tradingDateOptions.value.includes(requestedDate) || isHistoricalTradingDate(requestedDate))
++      && (exactRequestedDay(requestedDate))
+       ? requestedDate
+       : "";
+     selectedDate.value = explicitTradingDate || resolveTradingDate("");
+@@ -942,7 +953,7 @@
+   }
+ 
+   const explicitTradingDate = /^\d{8}$/.test(requestedDate)
+-    && (tradingDateOptions.value.includes(requestedDate) || isHistoricalTradingDate(requestedDate))
++    && (exactRequestedDay(requestedDate))
+     ? requestedDate
+     : "";
+   selectedDate.value = explicitTradingDate || resolveTradingDate("");
+@@ -973,7 +984,7 @@
+ async function onDateInputChange(event: Event) {
+   const input = event.currentTarget as HTMLInputElement;
+   const compact = compactDateInput(input.value);
+-  if (!activeDateOptions.value.includes(compact)) {
++  if (!activeDateOptions.value.includes(compact) && (researchActive.value || !usesPublishedDates.value || !exactRequestedDay(compact))) {
+     input.setCustomValidity(researchActive.value ? "请选择已有研究材料的自然日" : "请选择日历中的有效交易日");
+     input.value = formatDateInput(selectedDate.value);
+     input.reportValidity();
+@@ -1002,6 +1013,9 @@
+     const result: DateResponse = await response.json();
+     if (version !== navigationRequestVersion || intent !== userDateIntentVersion || fixedDate.value) return;
+     const previousPin = viewPublicationId.value;
++    const navigationChanged = dateData.value.navigation_date !== result.navigation_date ||
++      dateData.value.calendar_generation !== result.calendar_generation ||
++      dateData.value.display_generation !== result.display_generation;
+     const nextPin = publicationPin(result);
+     if (previousPin !== undefined && nextPin === undefined) return;
+     dateData.value = nextPin === undefined
+@@ -1009,12 +1023,18 @@
+       : result;
+     const date = researchActive.value ? defaultResearchDate.value : defaultTradingDate.value;
+     if (!/^\d{8}$/.test(date)) return;
+-    const changed = selectedDate.value !== date || previousPin !== nextPin;
++    const changed = selectedDate.value !== date || previousPin !== nextPin || navigationChanged;
+     selectedDate.value = date;
+     writeSelectedDateToUrl(date);
+     if (changed || force) await onDateChange();
+   } catch { /* Keep the visible date and its gaps when the calendar is unavailable. */ }
+   finally { if (version === navigationRequestVersion) restoringDate = false; }
++}
++let navigationTimer: ReturnType<typeof setTimeout>;
++function scheduleRefresh() {
++  const day = 86400000;
++  const delay = Math.min(60000, day - ((Date.now() + 8 * 3600000) % day));
++  navigationTimer = setTimeout(() => { void refreshNavigationDate(); scheduleRefresh(); }, delay);
+ }
+ function onPageRestore() { void refreshNavigationDate(); }
+ 
+@@ -1027,7 +1047,8 @@
+   window.addEventListener("pageshow", onPageRestore);
+   document.addEventListener("visibilitychange", onPageRestore);
+   try {
+-    const catalog = await fetch("/api/v1/runs/date-list");
++    scheduleRefresh();
++    const catalog = await fetch("/api/v1/runs/date-list", { cache: "no-store" });
+     if (!catalog.ok) throw new Error("request failed");
+     const dateList: DateResponse = await catalog.json();
+     if (publicationPin(dateList) === undefined) {
+@@ -1067,7 +1088,7 @@
+     } else if (requestedView === "research") {
+       const explicitResearchDate = requestedDate
+         && /^\d{8}$/.test(requestedDate)
+-        && (researchDateOptions.value.includes(requestedDate) || researchDateOptions.value.length === 0)
++        && exactRequestedDay(requestedDate)
+         ? requestedDate
+         : "";
+       selectedDate.value = userSelectedDate || explicitResearchDate ||
+@@ -1076,7 +1097,7 @@
+     } else if (["review", "a-review", "research-review"].includes(requestedView || "")) {
+       const explicitTradingDate = requestedDate
+         && /^\d{8}$/.test(requestedDate)
+-        && (tradingDateOptions.value.includes(requestedDate) || isHistoricalTradingDate(requestedDate))
++        && (exactRequestedDay(requestedDate))
+         ? requestedDate
+         : "";
+       selectedDate.value = userSelectedDate || explicitTradingDate || defaultTradingDate.value;
+@@ -1084,7 +1105,7 @@
+     } else {
+       const explicitTradingDate = requestedDate
+         && /^\d{8}$/.test(requestedDate)
+-        && (tradingDateOptions.value.includes(requestedDate) || isHistoricalTradingDate(requestedDate))
++        && (exactRequestedDay(requestedDate))
+         ? requestedDate
+         : "";
+       selectedDate.value = userSelectedDate || explicitTradingDate || defaultTradingDate.value;
+@@ -1100,6 +1121,8 @@
+ });
+ 
+ onBeforeUnmount(() => {
++  clearTimeout(navigationTimer);
++  navigationRequestVersion += 1;
+   window.removeEventListener("popstate", onBrowserHistoryChange);
+   window.removeEventListener("focus", onPageRestore);
+   window.removeEventListener("pageshow", onPageRestore);
+@@ -1194,6 +1217,7 @@
+     selectedDateContext,
+     dateInputMin,
+     dateInputMax,
++    intradayDates,
+     dateInputTitle,
+     currentStageDefinition,
+     isPreopenStage,
