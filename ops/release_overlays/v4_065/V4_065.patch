@@ -1,0 +1,167 @@
+--- a/infrastructure/scheduling/executor_registry.py
++++ b/infrastructure/scheduling/executor_registry.py
+@@ -697,7 +697,12 @@
+         if not isinstance(returncode, int):
+             returncode = 1
+         payload, payload_error = _decode_authoritative_payload(completed)
+-        if payload is None and payload_error != "AUTHORITATIVE_PAYLOAD_AMBIGUOUS":
++        scheduled_a = (module == "ops.macos_research_panel_daily"
++                       and "--lane" in arguments[:-1] and arguments[arguments.index("--lane") + 1] == "A"
++                       and env is not None and "V4_NATURAL_DISPATCH_CONTEXT_JSON" in env)
++        if scheduled_a and type(returncode) is not int:
++            returncode = 1
++        if not scheduled_a and payload is None and payload_error != "AUTHORITATIVE_PAYLOAD_AMBIGUOUS":
+             receipt_payload, receipt_error = _read_exact_dated_receipt(module, arguments)
+             if receipt_payload is not None:
+                 payload, payload_error = receipt_payload, None
+@@ -826,8 +831,7 @@
+         self._active_workload_id = "research_panel_daily_a"
+         try:
+             # A slot migration must not re-acquire an already completed date.
+-            # Preserve the strict receipt status; this is dated artifact reuse,
+-            # never evidence that a provider run occurred.
++            # A prior receipt is an admission check only.
+             if request.mode.value == "LIVE" and request.slot in A_DAILY_PANEL_SLOTS:
+                 moment = shanghai_now()
+                 in_window = (moment.strftime("%Y%m%d") == request.business_date
+@@ -860,6 +864,13 @@
+                             if daily_factor_retry_due(input_path(Path(data_root).resolve()), int(request.business_date)):
+                                 self._check_a_daily_physical_space()
+                                 return self._research_panel_daily(request, lane="A")
++                        # The scheduled chain must never publish or complete from a prior run.
++                        # Keep the standalone migration path outside scheduled_storage intact.
++                        from ops.research_a_daily_physical import physical_mode
++                        if (physical_mode() or os.environ.get("V4_DISPATCH_LEDGER_ROOT")
++                                or os.environ.get("V4_DAEMON_MODE") == "persistent-minute"):
++                            raise WorkloadExecutionError(self._failure_result("research_panel_daily_a", [],
++                                "A_DAILY_PRIOR_RECEIPT_DIAGNOSTIC_ONLY"))
+                         leaf = {"status": "CANNOT_CONFIRM", "reason": "A_DAILY_OUTSIDE_WINDOW_ALERT_ONLY"}
+                         if in_window:
+                             try:
+--- a/infrastructure/scheduling/executor_registry_review.py
++++ b/infrastructure/scheduling/executor_registry_review.py
+@@ -8,6 +8,9 @@
+ import json
+ import os
+ import re
++import time
++from datetime import datetime
++from infrastructure.market_time import SHANGHAI
+ from pathlib import Path
+ from typing import Any, Mapping
+ 
+@@ -519,7 +522,61 @@
+         raise WorkloadExecutionError(result)
+     result["status"] = "SUCCEEDED"
+     return result
++
++def _completion_binding(request, context, receipt, ref, envelope, started_ns):
++    """Bind the raw QFQ owner manifest and locally observed completion to this claim."""
++    from .executor_registry import shanghai_now
++    from ops.run_v4_macos_scheduler_due import _slot_retry_deadline
++    from ops.research_a_daily_physical import ready_receipts
++
++    date = request.business_date
++    try:
++        qfq = receipt["formula"]["natural_execution"]
++        paths = {role: receipt[role] for role in ("selector", "backtest")}
++        refs = ready_receipts(qfq["return_root"], qfq["run_dir"], qfq["generation_id"],
++                              int(date), qfq["input_sha256"], paths)
++        manifest = refs["candidate_receipt"]["sha256"]
++        if any(qfq[key] != value for key, value in refs.items()):
++            return None
++        lane = envelope["lanes"]["A"]
++        if (envelope.get("target_date") != date or lane.get("target_date") != date
++                or lane.get("sha256") != receipt["sha256"]
++                or envelope.get("status") != receipt["status"]
++                or envelope.get("overall_status") != receipt["status"]
++                or lane.get("status") != receipt["status"]
++                or request.target_date != date or _natural_dispatch_context(request)[0] != context):
++            return None
++        path = Path(ref["path"])
++        stamp = path.stat().st_mtime_ns
++        if _dated_source_receipt_ref(str(path.parent), date, receipt) != ref:
++            return None
++        now = shanghai_now()
++        finished = time.time_ns()
++        if (not started_ns <= stamp <= finished or now.strftime("%Y%m%d") != date
++                or now.strftime("%H%M") < request.slot or now.hour >= 17
++                or now > _slot_retry_deadline(date, request.slot)):
++            return None
++        for obj in (receipt, envelope, lane, qfq, receipt["formula"]["authority"], receipt["sync"]):
++            if any(obj.get(k, context[k]) != context[k] for k in
++                   ("dispatch_claim_sha256", "workload_claim_sha256")):
++                return None
++            if (str(obj.get("asof_trade_date", date)) != date
++                    or obj.get("source_manifest_sha256", manifest) != manifest
++                    or obj.get("run_id", context["run_id"]) != context["run_id"]
++                    or obj.get("batch_id", context["run_id"]) != context["run_id"]
++                    or obj.get("slot", request.slot) != request.slot):
++                return None
++            if "data_available_at" in obj:
++                raw = obj["data_available_at"]
++                if not raw.endswith("+08:00") or not started_ns/1e9 <= datetime.fromisoformat(raw).timestamp() <= finished/1e9:
++                    return None
++        return dict(asof_trade_date=date, data_available_at=datetime.fromtimestamp(finished/1e9, SHANGHAI).isoformat(),
++                    source_manifest_sha256=manifest, **{k: context[k] for k in
++                    ("slot", "run_id", "dispatch_claim_sha256", "workload_claim_sha256")})
++    except (KeyError, ValueError, TypeError, AttributeError, OSError, RuntimeError, OverflowError):
++        return None
+ 
++
+ def _research_panel_daily(
+     self, request: DispatchRequest, *, lane: str
+ ) -> dict[str, Any]:
+@@ -609,6 +666,7 @@
+             failure.update(reason=reason, failure_class="INVALID_INPUT",
+                            natural_dispatch_provenance_error=dispatch_context_error)
+             raise WorkloadExecutionError(failure)
++    started_ns = time.time_ns()
+     if lane == "HK" and hk_child_binding is not None:
+         result = self._run(
+             module,
+@@ -697,7 +755,7 @@
+             lane_status = "PARTIAL_WITH_ROWS"
+             result.update(
+                 {
+-                    "status": "SUCCEEDED",
++                    "status": "PARTIAL" if request.mode.value == "LIVE" and request.slot in A_DAILY_PANEL_SLOTS else "SUCCEEDED",
+                     "row_count": receipt.get("row_count"),
+                     "coverage_rate": receipt.get("coverage_rate"),
+                     "accepted_target_date_file_count": receipt.get("accepted_target_date_file_count"),
+@@ -719,9 +777,12 @@
+                 env["V4_RESEARCH_PANEL_RECEIPT_ROOT"], request.business_date, receipt
+             )
+     if lane == "A":
+-        natural_proof_valid = receipt_valid and _verified_natural_receipt(
+-            receipt, dispatch_context, request.business_date, audited_status=lane_status
+-        ) and dated_source_receipt is not None
++        try:
++            natural_proof_valid = receipt_valid and _verified_natural_receipt(
++                receipt, dispatch_context, request.business_date, audited_status=lane_status
++            ) and dated_source_receipt is not None
++        except (ValueError, KeyError, TypeError, OSError, AttributeError):
++            natural_proof_valid = False
+         # These explicit booleans are derived from the raw provider invocation
+         # and terminal QFQ evidence, never from absence of a reuse flag.
+         result.update(
+@@ -729,6 +790,19 @@
+             source_recomputed=bool(natural_proof_valid),
+             migration_reuse=False,
+         )
++        if request.mode.value == "LIVE" and request.slot in A_DAILY_PANEL_SLOTS:
++            binding = (_completion_binding(request, dispatch_context, receipt, dated_source_receipt,
++                                           payload, started_ns) if natural_proof_valid else None)
++            if not binding or result.get("exit_code") != 0 or partial_a or result["status"] != "SUCCEEDED":
++                partial = bool(binding and partial_a and result.get("exit_code") == 0)
++                raise WorkloadExecutionError(dict(
++                    status="PARTIAL" if partial else "FAILED", workload_id="research_panel_daily_a",
++                    modules=[module], lane="A", exit_code=result.get("exit_code"), stderr=result.get("stderr"),
++                    reason="A_DAILY_PARTIAL" if partial else "A_DAILY_EXIT_OR_PROOF_INVALID",
++                    failure_class="UPSTREAM_NOT_READY", provider_invoked=bool(binding),
++                    source_recomputed=bool(binding), migration_reuse=False,
++                    diagnostic_sha256=(dated_source_receipt or {}).get("sha256"), **(binding or {})))
++            result.update(binding)
+         if dated_source_receipt is not None:
+             result["dated_source_receipt"] = dated_source_receipt
+         if not natural_proof_valid:

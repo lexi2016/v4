@@ -1,0 +1,18 @@
+{
+  "main": {
+    "infrastructure/scheduling/executor_registry.py": {
+      "before": "41695082a1d2b3f549e471bd22708b0bfefb08eda5fb246ebc425b99d3b477ad",
+      "after": "cf36a5f9fd282c0b19ec1aa576e59c0ece54acdeebb9810d620ee6eee1fa064f",
+      "source": "ops/release_overlays/v4_065/candidate/executor_registry.py"
+    },
+    "infrastructure/scheduling/executor_registry_review.py": {
+      "before": "eed7982b538f50bb8dcb17f26fd5e1a465b927c54972f9b8256cab1fa9616d86",
+      "after": "e1cffdfa03990cbe64f92410e65a1453a841ba49bf0a780799ab21cd8fa8787b",
+      "source": "ops/release_overlays/v4_065/candidate/executor_registry_review.py"
+    }
+  },
+  "patch_sha256": "3089b5ad8dc9811d97edcd7b422cd07547809c997441e22fa56633410a346a03",
+  "base": "d52da8eaf60157689ed03d2323fe3d09eecb5025",
+  "reviewed_commit": "b73a7d3e6a73ced64f41132d64cff32b0c02fe3e",
+  "natural": "NOT_RUN"
+}
