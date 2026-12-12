@@ -122,7 +122,7 @@ def signal_distribution(v, tag, orders):
         data = frame[(v.cal.year[d] >= first) & (v.cal.year[d] <= last)]
         for k in ["pulse", "pulse_q", "mv_q", "amount_q"]:
             x = data[k].dropna()
-            stats = dict(zip(("P10", "P25", "P50", "P75", "P90"), x.quantile([.10, .25, .50, .75]))) if len(x) else {}
+            stats = dict(zip(("P10", "P25", "P50", "P75", "P90"), x.quantile([.10, .25, .50, .75, .90]), strict=True)) if len(x) else {}
             if k != "pulse":
                 stats["quintiles"] = np.histogram(x, [0, .2, .4, .6, .8, 1])[0].tolist()
             rows.append(dict(period=f"{first}-{last}", measure=k, valid=len(x), unknown=len(data)-len(x), **stats))

@@ -4,7 +4,7 @@ import socket
 from types import SimpleNamespace as NS
 
 from .io import INPUT, ROOT, PIT, dates_ok, gate_required, json, np, read, verified
-from .ledger import slots, opening
+from .ledger import Book, slots, opening
 from .proposal import Anchor, Demand, transition, whole_exit, window_features
 
 
@@ -75,6 +75,20 @@ def run():
     ok("day_40", whole_exit(v, 0, 0, 39, 8.) == "TRAIL_10")
     v.live[0, 59] = False
     ok("time_exit_pending", whole_exit(v, 0, 0, 59, 8.) == "TIME_60")
+    # A held symbol reaches its last quote. A synthetic later print cannot free cash or a slot.
+    sample = NS(nd=4, dates=["d0", "d1", "d2", "d3"], term=np.array([2]),
+                live=np.ones((1, 4), bool), ok=np.ones((1, 4), bool), lu=np.zeros((1, 4), bool),
+                ld=np.zeros((1, 4), bool), resume=np.zeros((1, 4), bool),
+                o=np.array([[8., 10., 11., 99.]]), c=np.array([[9., 10., 12., 99.]]))
+    policy = NS(offer=lambda d, held, cooldown: [(0, -1, "TEST", (3, "pending"), None)] if d == 0 else [],
+                exit_at_close=lambda lot, d: None)
+    for clock in ("R08", "R03"):
+        test = Book(sample, policy, clock, 75).run()
+        item = test.lots[0]
+        ok(clock + "_mark_locked", item.state == "OPEN_MTM" and item.net is None and item.end == -1
+           and item.reason == "DELIST_UNSETTLED" and test.days.positions.tolist() == [0, 1, 1, 1])
+        ok(clock + "_no_cash_release", test.cash == .9 and item.mark == 12 and not item.sell_fee
+           and test.days.nav.iloc[-1] == test.days.nav.iloc[-2] and test.days.buy_limit.iloc[-1] == 9)
     print(json.dumps(dict(total=len(checks), checks=checks, status="PASS")))
 
 

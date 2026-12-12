@@ -73,7 +73,7 @@ class Book:
         if self.record:
             self.orders.append((decision, d, i, rank, side, result))
 
-    def sell(self, lot, d, price, terminal=False):
+    def sell(self, lot, d, price):
         assert d > lot.start and price > 0
         gross = lot.qty * price
         lot.sell_fee = gross * self.sell_fee
@@ -82,11 +82,8 @@ class Book:
         self.sales += gross
         self.fees += lot.sell_fee
         lot.end, lot.exit_price = d, price
-        lot.state = "FORCED_MARK" if terminal else "CLOSED"
-        if terminal:
-            lot.reason = "DELIST_LAST_MARK"
-        else:
-            lot.net = proceeds / lot.cost - 1
+        lot.state = "CLOSED"
+        lot.net = proceeds / lot.cost - 1
         lot.pnl[d] -= lot.sell_fee
         assert abs(math.fsum(lot.pnl.values()) - (proceeds - lot.cost)) < 1e-11
         self.closed.add(lot.i)
@@ -101,6 +98,8 @@ class Book:
             lot.halt_days += int(not live)
             self.halts += int(not live)
             lot.long_halt |= bool(v.resume[i, d] or lot.streak >= 19)
+            if lot.reason == "DELIST_UNSETTLED":
+                continue
             if live and v.o[i, d] > 0:
                 lot.change(d, float(v.o[i, d]))
             if lot.due is None or d < lot.due:
@@ -149,10 +148,13 @@ class Book:
             capacity = slots(self.clock, start, len(self.closed))
             self.buy_open(d, capacity)
             for i, lot in list(self.held.items()):
+                if lot.reason == "DELIST_UNSETTLED":
+                    continue
                 if v.live[i, d] and v.c[i, d] > 0:
                     lot.change(d, float(v.c[i, d]))
                 if v.term[i] == d:
-                    self.sell(lot, d, lot.mark, terminal=True)
+                    # A final quoted mark is not settled cash. Keep the inventory and slot.
+                    lot.due, lot.reason = None, "DELIST_UNSETTLED"
                 elif lot.due is None:
                     signal = self.policy.exit_at_close(lot, d)
                     if signal:
