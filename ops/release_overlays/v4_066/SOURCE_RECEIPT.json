@@ -1,0 +1,23 @@
+{
+  "status": "PARTIAL_NO_GO",
+  "natural": "NOT_RUN",
+  "main_0800": "UPSTREAM_POOL_MISSING",
+  "auction": "BLOCKED_AUTHENTIC_PROVIDER",
+  "review": "SELECTOR_PIT_UNVERIFIED",
+  "lease_seatbelt": 12,
+  "auction_seatbelt": 49,
+  "dualcore_seatbelt": 11,
+  "rows": 5448,
+  "ordered_key_sha256": "665c53d5cb3150abb8945ae229dea9a2d21d3d35124028f44c7fdc576b9e090c",
+  "raw_field_differences": 86703,
+  "schema_cast_differences": 0,
+  "live_sha256": {
+    "main_source/ops/run_v4_macos_scheduler.py": "5a25bdc67a1712d458d368daa9b54266083b0db40bf4c9583a5fa206cb1e57eb",
+    "main_source/ops/dualcore_freeze.py": "ac9e92f39889e6860a4f9df58cf6fb3c1447ab8e80884e761f793e80c46fb54b",
+    "stage_source/infrastructure/a_auction_final.py": "b7862622af20f8f2ce2dba21f7df82cfa668391c7270b4df66acf6e29c88e072",
+    "stage_source/stage_center/hk_stage8/rtdata.py": "688917a16d16ac5f908aa5dcfe002eedd9614493c04947d559371600e2c903e8",
+    "stage_source/ops/_run_stage_center_nodes_parts/node_entry.py": "e7682d40ad493d730f1ff0bd6a8e68d266ab6a04d252d1ee9516f7aab43b51c2",
+    "precapture_source/infrastructure/a_auction_final.py": "b7862622af20f8f2ce2dba21f7df82cfa668391c7270b4df66acf6e29c88e072",
+    "precapture_source/ops/_run_stage_center_nodes_parts/node_entry.py": "add892838e2816f437b676cfa3e389daf0ed268d3d53e87b372852186d7767ac"
+  }
+}
