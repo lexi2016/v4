@@ -1,0 +1,47 @@
+{
+  "J/HK050_RESEARCH_PANEL_2015.parquet": {
+    "payload": 86809,
+    "rows": 75591,
+    "sha256": "88b47b33dc1e1f896d7259ae899dd9f72a3771fb1b0b5713937febf56330a7a4"
+  },
+  "J/HK050_RESEARCH_PANEL_2016.parquet": {
+    "payload": 77312,
+    "rows": 64191,
+    "sha256": "cb15ec2be5b4d59758b4cb41e561adaf454a9f4b5b753d090704f5beda646508"
+  },
+  "J/HK050_RESEARCH_PANEL_2017.parquet": {
+    "payload": 85656,
+    "rows": 77454,
+    "sha256": "82ce7816ef0951644800ac48abc933cff2fdc096c40b604330a3ecb54783958e"
+  },
+  "J/HK050_RESEARCH_PANEL_2018.parquet": {
+    "payload": 84222,
+    "rows": 76295,
+    "sha256": "63618fc687f8ed832dde2a259dbc9f2d6252e41d01504efbfa2385cde98b9af9"
+  },
+  "J/HK050_RESEARCH_PANEL_2019.parquet": {
+    "payload": 84654,
+    "rows": 74743,
+    "sha256": "99b5660eef0def57df725b71084edeb7057bcda5f912e046052e9a0dfc75e058"
+  },
+  "J/HK050_RESEARCH_PANEL_2020_H1.parquet": {
+    "payload": 46625,
+    "rows": 37034,
+    "sha256": "9493460aad382666a9df43525ced42637a3c886eed4e9a95620b4f67fd8adb8d"
+  },
+  "J/HK050_RESEARCH_PANEL_2020_H2.parquet": {
+    "payload": 58124,
+    "rows": 47459,
+    "sha256": "32dcd00418e99e355520d570c87d679635558bae3f676fd916dfb4bebf75d1d1"
+  },
+  "J/HK050_RESEARCH_PANEL_2021_H1.parquet": {
+    "payload": 64983,
+    "rows": 51485,
+    "sha256": "135bec974975a61f66ee2fc7f7897c6ce3bd46448e44f97535efb861fc804fc1"
+  },
+  "J/HK050_RESEARCH_PANEL_2021_H2.parquet": {
+    "payload": 63301,
+    "rows": 50148,
+    "sha256": "a2c5df1afd7436819b69f0c4e1ae480aad91ee762e380238f40787b336895d8b"
+  }
+}
