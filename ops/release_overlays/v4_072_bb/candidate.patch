@@ -1,0 +1,1199 @@
+diff --git a/apps/web/src/App.vue b/apps/web/src/App.vue
+index 35da8c776a59301c69715261394077ddded89164..73a718072a6e761edb55297353932668a4c33a27 100644
+--- a/apps/web/src/App.vue
++++ b/apps/web/src/App.vue
+@@ -4,6 +4,7 @@
+ import { computed, ref, watch } from "vue";
+ import TaskStatusView from "./views/TaskStatusView.vue";
+ import ManualCollectionControls from "./components/ManualCollectionControls.vue";
++import HubReadOnly from "./components/research/HubReadOnly.vue";
+ import AShareTop200Panel from "./components/research/AShareTop200Panel.vue";
+ import ReviewView from "./views/ReviewView.vue";
+ import ResearchView from "./views/ResearchView.vue";
+@@ -182,6 +183,18 @@ function formatFixed(value: unknown, digits: number): string {
+   return Number.isFinite(number) ? number.toFixed(digits) : "—";
+ }
+ 
++function strategyLink(code: string) {
++  const symbol = code.toUpperCase().replace(/^(SH|SZ|BJ)\.(\d{6})$/, "$2.$1");
++  if (!/^\d{6}\.(SH|SZ|BJ)$/.test(symbol)) return undefined;
++  return "/?" + new URLSearchParams({date:selectedDate.value, view:"a-top200", hub_symbol:symbol}).toString();
++}
++
++const sameDayStage = computed(() => {
++  const row = stageWorkbench.value;
++  return row?.trade_date === selectedDate.value && row?.stage?.stage_id === selectedStage.value ? row : null;
++});
++const sameDayTotals = computed(() => pool.value?.trade_date === selectedDate.value ? pool.value.market_totals : undefined);
++
+ const poolExports = computed(() => {
+   if (!pool.value) return [];
+   const { trade_date: date, publication_id, input_fingerprint, export_markets } = pool.value;
+@@ -374,6 +387,11 @@ const aEmptyStateDetails = computed(() => {
+       <button type="button" @click="scrollToPool()">D-1 预选池</button>
+       <button :class="{ active: researchActive }" type="button" @click="openResearch()">研报决策台</button>
+       <a class="entry-nav-link research-panel-entry" href="/research-panel/workbench.html?mode=current">研究看板</a>
++      <a v-if="selectedDate" class="entry-nav-link research-panel-entry" :href="'/manager-selection/?date='+selectedDate">经理选股工作台</a>
++      <a v-if="selectedDate" class="entry-nav-link research-panel-entry" :href="'/daily-research-command/?date='+selectedDate">全天研究指挥台</a>
++      <a v-if="selectedDate" class="entry-nav-link research-panel-entry" :href="'/v45/selection/?date='+selectedDate">今日选股</a>
++      <a v-if="selectedDate" class="entry-nav-link research-panel-entry" :href="'/v45/research/?date='+selectedDate">个股研究</a>
++      <a v-if="selectedDate" class="entry-nav-link research-panel-entry" :href="'/v45/review/?date='+selectedDate">复盘验证</a>
+       <button :class="{ active: sopActive }" type="button" @click="openSop()">SOP</button>
+       <button :class="{ active: taskStatusActive }" type="button" @click="openTaskStatus()">任务状态</button>
+       <button :class="{ active: closeReviewActive && reviewFocus === 'A' }" :aria-pressed="closeReviewActive && reviewFocus === 'A'" type="button" @click="loadCloseReview('A')">A股复盘</button>
+@@ -404,8 +422,16 @@ const aEmptyStateDetails = computed(() => {
+       :initial-feed-filter="researchArchiveEntry ? 'wechat' : 'latest'"
+     />
+     <p v-else-if="aTop200Active && todayDate && selectedDate > todayDate" role="status">{{ selectedDate }} 尚未到收盘日，暂无当日收盘结果。</p>
+-    <AShareTop200Panel v-else-if="aTop200Active" :date="selectedDate" :publication-id="viewPublicationId" @close="closeAShareTop200" @select-date="selectDate" />
++    <HubReadOnly v-else-if="aTop200Active" :date="selectedDate">
++      <AShareTop200Panel :date="selectedDate" :publication-id="viewPublicationId" @close="closeAShareTop200" @select-date="selectDate" />
++    </HubReadOnly>
+     <template v-else>
++    <HubReadOnly v-if="!closeReviewActive && selectedDate" compact :date="selectedDate"
++      :pool-a="sameDayTotals?.A" :pool-h-k="sameDayTotals?.HK"
++      :stage="sameDayStage ? currentStageDefinition.label + ' · A股 ' + aMarketStateText + ' / 港股 ' + hkMarketStateText : undefined"
++      :risk="stageError || loadError ? '请求异常，请查看明细' : sameDayStage?.cannot_confirm?.length ? '阶段证据不完整' : sameDayStage?.status"
++      @open="loadAShareTop200" />
++    <a v-if="closeReviewActive && reviewFocus==='A'" :href="'/?date='+selectedDate+'&amp;view=a-top200'">9A · 同日收盘榜与策略结果</a>
+ 
+     <details v-if="!closeReviewActive" class="panel" :open="globalIndustryMapOpen" @toggle="onGlobalIndustryMapToggle">
+       <summary>全球行业参考地图</summary>
+@@ -621,6 +647,7 @@ const aEmptyStateDetails = computed(() => {
+             </article>
+           </template>
+           <article v-for="row in aRows" :key="rowCode(row)" class="candidate-card">
++            <a v-if="sameDayStage && strategyLink(rowCode(row))" :href="strategyLink(rowCode(row))">另看当日策略记录 · 不参与阶段排序</a>
+             <div class="candidate-head"><div><strong>{{ rowName(row) }}</strong><span>{{ rowCode(row) }} · 排名 {{ rowRank(row) }}</span></div><b>{{ row.stage_display_decision || "观察" }}</b></div>
+             <dl>
+               <div><dt>涨幅</dt><dd>{{ formatPercent(aShareChangePct(row)) }}</dd></div>
+@@ -752,6 +779,8 @@ const aEmptyStateDetails = computed(() => {
+               {{ collapsedPools[group.pool_id] ? "展开" : "收起" }}
+             </button>
+           </div>
++          <a v-if="group.pool_id === 'a_all_pool_summary' && pool?.trade_date === selectedDate"
++             :href="'/?date='+selectedDate+'&amp;view=a-top200'">查看同日 9A · 独立于预选池</a>
+           <p v-if="group.pool_id === 'a_all_pool_summary'" class="preview-note">只要汇总池有股票即可进行阶段选股，无需所有子池齐全。</p>
+           <template v-if="group.pool_id === 'a_all_pool_summary' && pool?.a_all_pool_rows !== undefined">
+             <p class="preview-note" data-testid="pool-page-label">{{ aPoolPageLabel }}</p>
+@@ -832,6 +861,9 @@ const aEmptyStateDetails = computed(() => {
+ </template>
+ 
+ <style scoped>
++.entry-nav { flex-wrap:wrap; align-items:center; }
++.entry-nav > * { white-space:nowrap; }
++.entry-nav > a, .entry-nav > button { font-size: 14px; padding: 8px 12px; }
+ .stage-lineage-panel { margin: 16px; padding: 16px; border: 1px solid #d9e1e8; border-radius: 8px; background: #f8fafc; }
+ .stage-lineage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 16px; margin-top: 12px; }
+ .stage-lineage-card { display: flex; flex-direction: column; gap: 6px; min-width: 0; line-height: 1.6; font-size: 13px; }
+diff --git a/apps/web/src/components/daily-research-command/DailyResearchMetrics.spec.ts b/apps/web/src/components/daily-research-command/DailyResearchMetrics.spec.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a4e3a6ba49f79ce937e42d234c396145b5562b9d
+--- /dev/null
++++ b/apps/web/src/components/daily-research-command/DailyResearchMetrics.spec.ts
+@@ -0,0 +1,12 @@
++import { cleanup, render } from "@testing-library/vue";
++import { afterEach, expect, it } from "vitest";
++import DailyResearchMetrics from "./DailyResearchMetrics.vue";
++import type { DailyResearchPayload } from "./types";
++
++afterEach(cleanup);
++it.each(["NOT_MATERIALIZED", "CANNOT_CONFIRM", "READY"])("keeps unavailable counts distinct from confirmed zero for %s", status => {
++  const payload = { status, counts: { raw_rows:0, evidence_rows:0, mention_pairs:0, stock_rollups:0 } } as DailyResearchPayload;
++  const {container} = render(DailyResearchMetrics,{props:{payload}});
++  const metrics = [...container.querySelectorAll("strong")].map(e => e.textContent?.split(" ")[0]);
++  expect(metrics).toEqual(Array(4).fill(status === "READY" ? "0" : "—"));
++});
+diff --git a/apps/web/src/components/daily-research-command/DailyResearchMetrics.vue b/apps/web/src/components/daily-research-command/DailyResearchMetrics.vue
+index aa77af1affb16c51342d16922d0b055128f0fd74..f87e382613a86eb959315b54ec2b807aa9c745f7 100644
+--- a/apps/web/src/components/daily-research-command/DailyResearchMetrics.vue
++++ b/apps/web/src/components/daily-research-command/DailyResearchMetrics.vue
+@@ -3,7 +3,9 @@ import type { DailyResearchPayload } from "./types";
+ 
+ const props = defineProps<{ payload: DailyResearchPayload }>();
+ 
+-const count = (key: keyof DailyResearchPayload["counts"]) => props.payload.counts?.[key] ?? 0;
++const count = (key: keyof DailyResearchPayload["counts"]) =>
++  ["NOT_MATERIALIZED", "CANNOT_CONFIRM"].includes(props.payload.status ?? "")
++    ? "—" : props.payload.counts?.[key] ?? "—";
+ </script>
+ 
+ <template>
+@@ -40,7 +42,10 @@ const count = (key: keyof DailyResearchPayload["counts"]) => props.payload.count
+         <span class="daily-research-command__metric-detail">research pool</span>
+       </div>
+     </div>
+-    <div class="daily-research-command__metric-footnotes">
++    <p v-if="['NOT_MATERIALIZED','CANNOT_CONFIRM'].includes(payload.status ?? '')" role="status">
++      全天归档未确认，无法判断实际条数。小时材料仅供核对。
++    </p>
++    <div v-else class="daily-research-command__metric-footnotes">
+       <span class="daily-research-command__metric-footnote">{{ count("urls") }} URLs</span>
+       <span class="daily-research-command__metric-footnote">{{ count("duplicate_pairs") }} duplicate pairs</span>
+       <span class="daily-research-command__metric-footnote">excluded {{ count("excluded_rows") }} · date/PIT/invalid {{ props.payload.exclusions ? Object.values(props.payload.exclusions).join("/") : "—" }}</span>
+diff --git a/apps/web/src/components/research/HubReadOnly.spec.ts b/apps/web/src/components/research/HubReadOnly.spec.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8703551e5e0526e9c4c9475907e03212eb2c366c
+--- /dev/null
++++ b/apps/web/src/components/research/HubReadOnly.spec.ts
+@@ -0,0 +1,46 @@
++import { cleanup, fireEvent, render, screen } from "@testing-library/vue";
++import { afterEach, expect, it, vi } from "vitest";
++import HubReadOnly from "./HubReadOnly.vue";
++
++afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
++const day = "2024-05-10";
++const answer = (market = "A", date = day) => ({
++  ok:true, json:async () => ({ status:"BOUND", trade_date:date, view:{
++    schema_version:"hub.readonly.v1", trade_date:date, as_of:date+"T15:00:00+08:00", market,
++    today_picks:{ state:"VALID_ZERO", display:"0", rows:[] },
++    daily_health_lights:[], tomorrow_top3_feedback:[],
++    real_20d_ledger:{status:"NOT_RUN",round_trip_bp:60,observation_only:null},
++  }}),
++});
++it("shows a verified zero separately from a missing receipt and keeps the close board",async()=>{
++  vi.stubGlobal("fetch",vi.fn().mockResolvedValueOnce(answer()).mockResolvedValueOnce({
++    ok:true,json:async()=>({trade_date:"2024-05-13",status:"MISSING"}),
++  }));
++  const {rerender}=render(HubReadOnly,{props:{date:"20240510"},slots:{default:"原榜单"}});
++  expect(screen.getByText("原榜单")).toBeTruthy();
++  await fireEvent.click(screen.getByText("策略结果"));
++  expect(await screen.findByText(/确认零入选/)).toBeTruthy();
++  await fireEvent.click(screen.getByText("20 日账本"));
++  expect(screen.getByText(/真实账本未运行/)).toBeTruthy();
++  await rerender({date:"20240513"});
++  expect(await screen.findByText(/当日原件或回执未绑定/)).toBeTruthy();
++  expect(screen.queryByText(/真实账本未运行/)).toBeNull();
++});
++it.each([["HK",day],["A","2024-05-09"]])("rejects wrong market or day %s %s",async(market,date)=>{
++  vi.stubGlobal("fetch",vi.fn().mockResolvedValue(answer(market,date)));
++  render(HubReadOnly,{props:{date:"20240510",compact:true,poolA:0,poolHK:10}});
++  expect(await screen.findByText(/文件校验未通过/)).toBeTruthy();
++  expect(screen.getByText(/港股通 10/)).toBeTruthy();
++});
++it("does not restore a stale reply after changing dates",async()=>{
++  let finish!: (v:unknown)=>void;
++  const pending=new Promise(resolve=>{finish=resolve});
++  vi.stubGlobal("fetch",vi.fn().mockReturnValueOnce(pending).mockRejectedValueOnce(Error("offline")));
++  const {rerender}=render(HubReadOnly,{props:{date:"20240510",compact:true}});
++  await rerender({date:"20240513",compact:true});
++  await screen.findByText(/读取失败/);
++  finish(answer());
++  await new Promise(resolve=>setTimeout(resolve,0));
++  expect(screen.queryByText(/确认零入选/)).toBeNull();
++  expect(screen.getByText(/读取失败/)).toBeTruthy();
++});
+diff --git a/apps/web/src/components/research/HubReadOnly.vue b/apps/web/src/components/research/HubReadOnly.vue
+new file mode 100644
+index 0000000000000000000000000000000000000000..40a72a9fc4f1bebaea971be8aa29c86934ca7318
+--- /dev/null
++++ b/apps/web/src/components/research/HubReadOnly.vue
+@@ -0,0 +1,114 @@
++<script setup lang="ts">
++import { computed, ref, shallowRef, watch } from "vue";
++
++type Pick = { ts_code: string; selected: boolean; reasons: string[]; risks: string[]; first_block: string | null };
++type Light = { node: string; owner: string; business_status: string; started_at: string | null;
++  deadline: string; observed_at: string | null; process_exit_code: number | null; on_time: boolean | null; missing: string[] };
++type Feedback = { severity: number; owner: string; node: string; reason: string; verification: string };
++type View = {
++  as_of: string; trade_date: string; signal_date: string | null; entry_date: string | null; settlement_date: string | null;
++  market: "A"; schema_version: string;
++  today_picks: { display: string; state: string; rejection: string | null; rows: Pick[] };
++  daily_health_lights: Light[]; tomorrow_top3_feedback: Feedback[];
++  real_20d_ledger: { status: "NOT_RUN"; round_trip_bp: number; observation_only: Record<string, Record<string, unknown>> | null };
++};
++const props = defineProps<{ date:string; compact?:boolean; poolA?:number; poolHK?:number; stage?:string; risk?:string }>();
++defineEmits<{ open: [] }>();
++const labels: Record<string,string> = {
++  LOADING:"核对当日回执中", MISSING:"当日原件或回执未绑定", INVALID:"当日文件校验未通过",
++  ERROR:"读取失败", NOT_DUE:"尚未到所选日期", NOT_RUN:"尚未运行", DATA_MISSING:"资料不全",
++  BLIND:"无法判定", VALID_ZERO:"已运行，确认零入选", SELECTED:"已入选",
++};
++const tabs = ["收盘回看","策略结果","运行节点","20 日账本","明日核查"];
++const initial = new URLSearchParams(window.location.search);
++const deepSymbol = initial.get("view") === "a-top200" ? initial.get("hub_symbol") ?? "" : "";
++const tab = ref(/^\d{6}\.(SH|SZ|BJ)$/.test(deepSymbol) && initial.get("date") === props.date ? 1 : 0);
++const view = shallowRef<View | null>(null);
++const status = ref("LOADING");
++const query = ref("");
++const rows = computed(() => view.value?.today_picks.rows.filter(r => r.ts_code.includes(query.value.trim().toUpperCase())) ?? []);
++const day = computed(() => props.date.replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3"));
++const label = computed(() => labels[view.value?.today_picks.state ?? status.value] ?? "未确认");
++const retry = ref(0);
++watch([day, retry], async ([requested], _, cleanup) => {
++  view.value = null;
++  query.value = tab.value === 1 && initial.get("date") === props.date && /^\d{6}\.(SH|SZ|BJ)$/.test(deepSymbol) ? deepSymbol : "";
++  status.value = "LOADING";
++  if (!/^\d{4}-\d{2}-\d{2}$/.test(requested)) return;
++  const controller = new AbortController();
++  cleanup(() => controller.abort());
++  try {
++    const response = await fetch("/api/v4/research/a-share/top200-hub?date=" + requested,
++      { cache:"no-store", signal:controller.signal });
++    if (!response.ok) throw new Error("hub request");
++    const payload = await response.json();
++    if (controller.signal.aborted) return;
++    const doc = payload.view;
++    if (payload.trade_date !== requested) status.value = "INVALID";
++    else if (payload.status !== "BOUND") status.value = ["MISSING","INVALID","NOT_DUE"].includes(payload.status) ? payload.status : "INVALID";
++    else if (doc?.trade_date === requested && doc.market === "A" && doc.schema_version === "hub.readonly.v1") view.value = doc;
++    else status.value = "INVALID";
++  } catch {
++    if (!controller.signal.aborted) status.value = "ERROR";
++  }
++}, { immediate:true });
++</script>
++
++<template>
++  <section v-if="compact" class="overview" aria-label="综合摘要">
++    <div><small>D−1 去重名单</small><strong>A 股 {{ poolA ?? '—' }}　港股通 {{ poolHK ?? '—' }}</strong></div>
++    <div><small>当前阶段</small><strong>{{ stage || '等待同日结果' }}</strong></div>
++    <div><small>数据风险</small><strong>{{ risk || '证据待核' }}</strong></div>
++    <button type="button" @click="$emit('open')"><small>9A · A 股 Top200　↗</small><strong>{{ view?.today_picks.display ?? '—' }}　{{ label }}</strong></button>
++  </section>
++  <template v-else>
++    <div class="hub-tabs" aria-label="9A 栏目">
++      <button v-for="(name,i) in tabs" :key="name" type="button" :aria-pressed="i===tab" @click="tab=i">{{ name }}</button>
++    </div>
++    <div v-show="tab===0"><slot /></div>
++    <section v-if="tab!==0" class="panel hub-body">
++      <h2>{{ tabs[tab] }}　{{ day }}</h2>
++      <p v-if="!view" role="status">{{ label }} · 不沿用其他日期。
++        <button v-if="status!=='LOADING'" type="button" @click="retry++">重新读取</button>
++      </p>
++      <template v-else>
++        <p>截至 {{ view.as_of }}　·　仅供 A 股研究　·　与收盘涨幅榜独立</p>
++        <template v-if="tab===1">
++          <h3>{{ label }}　{{ view.today_picks.display }}</h3>
++          <p>信号日 {{ view.signal_date ?? '—' }}　入场日 {{ view.entry_date ?? '—' }}　结算日 {{ view.settlement_date ?? '—' }}</p>
++          <p v-if="view.today_picks.rejection">{{ view.today_picks.rejection }}</p>
++          <label v-if="view.today_picks.rows.length">查找证券 <input v-model="query" type="search" placeholder="代码或交易所"></label>
++          <table v-if="rows.length"><thead><tr><th>证券</th><th>入选状态</th><th>原始理由</th><th>风险</th><th>首个阻断项</th></tr></thead>
++            <tbody><tr v-for="r in rows" :key="r.ts_code">
++              <td><a :href="'/v45/research/?date='+date+'&amp;symbol='+encodeURIComponent(r.ts_code)+'&amp;view=stock'">{{ r.ts_code }}</a></td>
++              <td>{{ r.selected ? '入选' : (['SELECTED','VALID_ZERO'].includes(view.today_picks.state) ? '未入选' : '待核') }}</td>
++              <td>{{ r.reasons.join(' · ') || '—' }}</td><td>{{ r.risks.join(' · ') || '—' }}</td><td>{{ r.first_block ?? '—' }}</td>
++            </tr></tbody></table>
++          <p v-else-if="query">没有匹配代码</p>
++        </template>
++        <table v-else-if="tab===2"><thead><tr><th>节点 / 责任方</th><th>开始 / 截止</th><th>业务状态</th><th>退出码</th><th>按时</th><th>观察时间 / 缺口</th></tr></thead>
++          <tbody><tr v-for="n in view.daily_health_lights" :key="n.node"><td>{{ n.node }} / {{ n.owner }}</td><td>{{ n.started_at ?? '—' }}<br>{{ n.deadline }}</td><td>{{ n.business_status }}</td><td>{{ n.process_exit_code ?? '—' }}</td><td>{{ n.on_time==null ? '—' : n.on_time ? '是' : '否' }}</td><td>{{ n.observed_at ?? '—' }} {{ n.missing.join(' · ') }}</td></tr></tbody></table>
++        <template v-else-if="tab===3">
++          <h3>真实账本未运行　·　往返 {{ view.real_20d_ledger.round_trip_bp }} bp</h3>
++          <p>F / S / C 真实净额、费用、回撤及持仓均未确认。</p>
++          <details v-if="view.real_20d_ledger.observation_only"><summary>观察记录，独立于真实账本</summary>
++            <pre>{{ JSON.stringify(view.real_20d_ledger.observation_only,null,2) }}</pre></details>
++        </template>
++        <template v-else><p v-if="!view.tomorrow_top3_feedback.length">当前没有待核问题记录。</p>
++          <p v-for="(item,i) in view.tomorrow_top3_feedback" :key="i">{{ item.severity }} · {{ item.node }} / {{ item.owner }}　{{ item.reason }}　{{ item.verification }}</p>
++        </template>
++      </template>
++    </section>
++  </template>
++</template>
++<style scoped>
++.overview {display:grid;padding:0 clamp(16px,2.3vw,32px);grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin:12px 0}
++.overview>* {background:white;border:1px solid #d6e0ea;border-radius:9px;padding:12px 16px;text-align:left;color:#19374b}
++.overview strong {display:block;font-size:15px;line-height:1.55;margin-top:4px}
++.overview small {color:#576d82;font-size:12px}
++.overview button,.hub-tabs button[aria-pressed=true] {background:#e4f5f0;color:#006550;border-color:#86c5b2}
++.hub-tabs button {padding:8px 15px;background:white;border:1px solid #9eb5c8;color:#254d71;font-weight:600;border-radius:6px}
++.hub-tabs {display:flex;padding:0 clamp(16px,2.3vw,32px);flex-wrap:wrap;gap:8px;margin:14px 0}
++.hub-body {overflow:auto}.hub-body th,.hub-body td {text-align:left;padding:10px;vertical-align:top;border-bottom:1px solid #dce4ed}
++.hub-body table {width:100%}.hub-body pre {white-space:pre-wrap}
++</style>
+diff --git a/apps/web/src/views/V45ReadView.vue b/apps/web/src/views/V45ReadView.vue
+index 836e23f34309b7c03a690a481b7de0a5ca769013..fd5cea9ab4902aa4f8f4aa5c809ecd2f3fe7e2de 100644
+--- a/apps/web/src/views/V45ReadView.vue
++++ b/apps/web/src/views/V45ReadView.vue
+@@ -212,6 +212,8 @@ onBeforeUnmount(() => inFlight?.abort());
+     <section v-else-if="surface === 'stock'">
+       <h2>{{ research?.name ?? f10?.display_name ?? (selectedSymbol || "选择证券") }}</h2>
+       <p v-if="selectedSymbol">{{ selectedSymbol }}</p>
++      <a v-if="!f10Only && day && /^\d{6}\.(SH|SZ|BJ)$/.test(selectedSymbol)"
++         :href="'/?date='+day.source_date.replaceAll('-', '')+'&amp;view=a-top200&amp;hub_symbol='+selectedSymbol">查看来源日策略依据与风险</a>
+       <dl v-if="selectedSymbol">
+         <template v-if="!f10Only">
+         <dt>五分评分</dt><dd>{{ score == null ? evidenceGap : `${score}/5` }}</dd>
+diff --git a/r16_v4_core/tests/test_hub_read.py b/r16_v4_core/tests/test_hub_read.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b85792ae31393ad1dcdbd73f54a634792067591
+--- /dev/null
++++ b/r16_v4_core/tests/test_hub_read.py
+@@ -0,0 +1,121 @@
++import hashlib
++import json
++from pathlib import Path
++
++import pytest
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++
++from v4_core.api.routes_top200 import build_top200_router
++from v4_core.contracts.hub_view import View, NODES
++from v4_core.read_models import hub_view as hub
++
++DAY = "2024-05-10"
++STAMP = DAY + "T16:30:00+08:00"
++
++
++def test_schema():
++    schema = Path(hub.__file__).parents[1] / "contracts/hub_18874_readonly_view.schema.json"
++    obj = json.loads(schema.read_bytes())
++    assert obj.pop("$schema").endswith("2020-12/schema")
++    assert View.model_json_schema() == obj
++
++
++@pytest.fixture
++def source(tmp_path, monkeypatch):
++    root = tmp_path.resolve()
++    monkeypatch.setattr(hub, "OUTPUTS", root)
++    folder = root / DAY / "readonly"
++    folder.mkdir(parents=True)
++    lights = [dict(node=node, owner="test", event_at=STAMP, deadline=STAMP,
++                   started_at=None, business_status="NOT_RUN", observed_at=None,
++                   missing=[], process_exit_code=None, on_time=None) for node in NODES]
++    book = dict(net_fen=None, fees_fen=None, max_drawdown=None,
++                locked_basis_fen=None, blocked_positions=None)
++    doc = dict(schema_version="hub.readonly.v1", trade_date=DAY, as_of=STAMP,
++               signal_date=None, entry_date=None, settlement_date=None, market="A",
++               RESEARCH_ONLY=True, FIT=0, orders_sent=False, production_allowed=False,
++               buy_gate_updated=False, daily_health_lights=lights, tomorrow_top3_feedback=[],
++               real_20d_ledger=dict(status="NOT_RUN", round_trip_bp=60,
++                                    accounts=dict.fromkeys("FSC", book), observation_only=None),
++               today_picks=dict(state="VALID_ZERO", count=0, display="0", rejection=None, rows=[]))
++    body = folder / (hub.NAME + ".json")
++    marker = folder / (hub.NAME + ".receipt.json")
++
++    def write():
++        raw = json.dumps(doc).encode()
++        body.write_bytes(raw)
++        marker.write_text(json.dumps(dict(trade_date=DAY, as_of=STAMP, bytes=len(raw),
++                                          sha256=hashlib.sha256(raw).hexdigest())))
++    write()
++    return doc, body, marker, write
++
++
++def test_read(source):
++    app = FastAPI()
++    app.include_router(build_top200_router(None))
++    client = TestClient(app)
++    url = "/api/v4/research/a-share/top200-hub?date="
++    response = client.get(url + DAY)
++    assert response.headers["cache-control"] == "no-store"
++    assert response.json()["view"] == source[0]
++    assert client.get(url + "2024-05-11").json()["status"] == "MISSING"
++    assert client.get(url + "2024-02-31").json()["status"] == "INVALID"
++    assert client.post(url + DAY).status_code == 405
++
++
++@pytest.mark.parametrize("case", ["hash", "missing", "schema", "market", "stale", "date", "time",
++                                  "duplicate", "count", "ledger", "link", "replace", "orders", "hk"])
++def test_reject(source, case, monkeypatch):
++    doc, body, marker, write = source
++    if case == "schema":
++        doc["unknown"] = True
++    if case == "market":
++        doc["market"] = "HK"
++    if case == "stale":
++        doc["trade_date"] = "2024-05-09"
++    if case == "date":
++        doc["signal_date"] = "2024-02-31"
++    if case == "time":
++        doc["daily_health_lights"][0]["observed_at"] = DAY + "T17:30:00+08:00"
++    if case == "count":
++        doc["today_picks"]["count"] = 4
++    if case == "ledger":
++        doc["real_20d_ledger"]["accounts"]["F"]["net_fen"] = 0
++    if case == "orders":
++        doc["orders_sent"] = 0
++    if case == "hk":
++        doc["today_picks"]["rows"] = [dict(ts_code="00001.HK", selected=False, reasons=[], risks=[], first_block=None)]
++    write()
++    if case == "hash":
++        body.write_bytes(body.read_bytes() + b" ")
++    if case == "missing":
++        marker.unlink()
++    if case == "duplicate":
++        marker.write_text('{"bytes":0,' + marker.read_text()[1:])
++    if case == "link":
++        other = body.rename(body.with_suffix(".other"))
++        body.symlink_to(other)
++    if case == "replace":
++        original = hub.read_file
++
++        def race(fd, name, limit):
++            value = original(fd, name, limit)
++            if name == body.name:
++                marker.write_bytes(marker.read_bytes() + b" ")
++            return value
++        monkeypatch.setattr(hub, "read_file", race)
++    assert hub.read_hub(DAY)["status"] == ("MISSING" if case == "missing" else "INVALID")
++
++
++@pytest.mark.parametrize("state", ["SELECTED", "NOT_RUN", "BLIND", "DATA_MISSING"])
++def test_distinct_pick_states(source, state):
++    doc, _, _, write = source
++    selected = state == "SELECTED"
++    doc["today_picks"] = dict(state=state, count=1 if selected else None,
++                              display="1" if selected else "—",
++                              rejection="insufficient evidence" if state == "BLIND" else None,
++                              rows=[dict(ts_code="600001.SH", selected=True, reasons=["sample"],
++                                         risks=["unknown"], first_block=None)] if selected else [])
++    write()
++    assert hub.read_hub(DAY)["view"]["today_picks"] == doc["today_picks"]
+diff --git a/r16_v4_core/v4_core/api/routes_top200.py b/r16_v4_core/v4_core/api/routes_top200.py
+index de64990867de456327c8b6469509f80d49ec3f67..a4dcda3c5c696f9b9d1d3f8ee42695b87c2bc543 100644
+--- a/r16_v4_core/v4_core/api/routes_top200.py
++++ b/r16_v4_core/v4_core/api/routes_top200.py
+@@ -4,7 +4,9 @@ from __future__ import annotations
+ import hashlib
+ import json
+ 
+-from fastapi import APIRouter, HTTPException, Query
++from fastapi import APIRouter, HTTPException, Query, Response
++
++from v4_core.read_models.hub_view import read_hub
+ 
+ from v4_core.api.routes_workbench import require_current_workbench_revision, workbench_revision_unavailable
+ from v4_core.composite_manifest import PublicationUnavailable
+@@ -25,6 +27,11 @@ def _to_bool_eligibility(val: object) -> bool:
+ def build_top200_router(store: V4Store, publication_index=None) -> APIRouter:
+     router = APIRouter(prefix="/api/v4/research", tags=["research-top200"])
+ 
++    @router.get("/a-share/top200-hub")
++    def get_hub(response: Response, date: str = Query(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")):
++        response.headers["Cache-Control"] = "no-store"
++        return read_hub(date)
++
+     @router.get("/workbench/days/{source_date}/top200")
+     def get_top200(source_date: str, revision: str | None = Query(default=None)):
+         if publication_index is not None:
+diff --git a/r16_v4_core/v4_core/contracts/hub_18874_readonly_view.schema.json b/r16_v4_core/v4_core/contracts/hub_18874_readonly_view.schema.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..757c8c02f09c4d080fe369188f220bd1c14e6126
+--- /dev/null
++++ b/r16_v4_core/v4_core/contracts/hub_18874_readonly_view.schema.json
+@@ -0,0 +1,494 @@
++{
++  "$schema": "https://json-schema.org/draft/2020-12/schema",
++  "$defs": {
++    "Accounts": {
++      "additionalProperties": false,
++      "properties": {
++        "F": {
++          "$ref": "#/$defs/Book"
++        },
++        "S": {
++          "$ref": "#/$defs/Book"
++        },
++        "C": {
++          "$ref": "#/$defs/Book"
++        }
++      },
++      "required": [
++        "F",
++        "S",
++        "C"
++      ],
++      "title": "Accounts",
++      "type": "object"
++    },
++    "Book": {
++      "additionalProperties": false,
++      "properties": {
++        "net_fen": {
++          "anyOf": [
++            {
++              "type": "integer"
++            },
++            {
++              "type": "null"
++            }
++          ],
++          "title": "Net Fen"
++        },
++        "fees_fen": {
++          "anyOf": [
++            {
++              "type": "integer"
++            },
++            {
++              "type": "null"
++            }
++          ],
++          "title": "Fees Fen"
++        },
++        "max_drawdown": {
++          "anyOf": [
++            {
++              "type": "number"
++            },
++            {
++              "type": "null"
++            }
++          ],
++          "title": "Max Drawdown"
++        },
++        "locked_basis_fen": {
++          "anyOf": [
++            {
++              "type": "integer"
++            },
++            {
++              "type": "null"
++            }
++          ],
++          "title": "Locked Basis Fen"
++        },
++        "blocked_positions": {
++          "anyOf": [
++            {
++              "items": {
++                "type": "string"
++              },
++              "type": "array"
++            },
++            {
++              "type": "null"
++            }
++          ],
++          "title": "Blocked Positions"
++        }
++      },
++      "required": [
++        "net_fen",
++        "fees_fen",
++        "max_drawdown",
++        "locked_basis_fen",
++        "blocked_positions"
++      ],
++      "title": "Book",
++      "type": "object"
++    },
++    "Feedback": {
++      "additionalProperties": false,
++      "properties": {
++        "severity": {
++          "title": "Severity",
++          "type": "integer"
++        },
++        "node": {
++          "title": "Node",
++          "type": "string"
++        },
++        "owner": {
++          "title": "Owner",
++          "type": "string"
++        },
++        "reason": {
++          "title": "Reason",
++          "type": "string"
++        },
++        "verification": {
++          "enum": [
++            "UNVERIFIED",
++            "CONFIRMED_BLOCK"
++          ],
++          "title": "Verification",
++          "type": "string"
++        }
++      },
++      "required": [
++        "severity",
++        "node",
++        "owner",
++        "reason",
++        "verification"
++      ],
++      "title": "Feedback",
++      "type": "object"
++    },
++    "Ledger": {
++      "additionalProperties": false,
++      "properties": {
++        "status": {
++          "const": "NOT_RUN",
++          "title": "Status",
++          "type": "string"
++        },
++        "round_trip_bp": {
++          "const": 60,
++          "title": "Round Trip Bp",
++          "type": "integer"
++        },
++        "accounts": {
++          "$ref": "#/$defs/Accounts"
++        },
++        "observation_only": {
++          "anyOf": [
++            {
++              "$ref": "#/$defs/Accounts"
++            },
++            {
++              "type": "null"
++            }
++          ]
++        }
++      },
++      "required": [
++        "status",
++        "round_trip_bp",
++        "accounts",
++        "observation_only"
++      ],
++      "title": "Ledger",
++      "type": "object"
++    },
++    "Light": {
++      "additionalProperties": false,
++      "properties": {
++        "node": {
++          "title": "Node",
++          "type": "string"
++        },
++        "owner": {
++          "title": "Owner",
++          "type": "string"
++        },
++        "event_at": {
++          "title": "Event At",
++          "type": "string"
++        },
++        "started_at": {
++          "anyOf": [
++            {
++              "type": "string"
++            },
++            {
++              "type": "null"
++            }
++          ],
++          "title": "Started At"
++        },
++        "deadline": {
++          "title": "Deadline",
++          "type": "string"
++        },
++        "business_status": {
++          "enum": [
++            "SUCCESS",
++            "DATA_MISSING",
++            "WAITING_INPUT",
++            "FAIL_CLOSED",
++            "NOT_RUN"
++          ],
++          "title": "Business Status",
++          "type": "string"
++        },
++        "process_exit_code": {
++          "anyOf": [
++            {
++              "type": "integer"
++            },
++            {
++              "type": "null"
++            }
++          ],
++          "title": "Process Exit Code"
++        },
++        "on_time": {
++          "anyOf": [
++            {
++              "type": "boolean"
++            },
++            {
++              "type": "null"
++            }
++          ],
++          "title": "On Time"
++        },
++        "missing": {
++          "items": {
++            "type": "string"
++          },
++          "title": "Missing",
++          "type": "array"
++        },
++        "observed_at": {
++          "anyOf": [
++            {
++              "type": "string"
++            },
++            {
++              "type": "null"
++            }
++          ],
++          "title": "Observed At"
++        }
++      },
++      "required": [
++        "node",
++        "owner",
++        "event_at",
++        "started_at",
++        "deadline",
++        "business_status",
++        "process_exit_code",
++        "on_time",
++        "missing",
++        "observed_at"
++      ],
++      "title": "Light",
++      "type": "object"
++    },
++    "Picks": {
++      "additionalProperties": false,
++      "properties": {
++        "state": {
++          "enum": [
++            "NOT_RUN",
++            "DATA_MISSING",
++            "VALID_ZERO",
++            "BLIND",
++            "SELECTED"
++          ],
++          "title": "State",
++          "type": "string"
++        },
++        "count": {
++          "anyOf": [
++            {
++              "type": "integer"
++            },
++            {
++              "type": "null"
++            }
++          ],
++          "title": "Count"
++        },
++        "display": {
++          "title": "Display",
++          "type": "string"
++        },
++        "rejection": {
++          "anyOf": [
++            {
++              "type": "string"
++            },
++            {
++              "type": "null"
++            }
++          ],
++          "title": "Rejection"
++        },
++        "rows": {
++          "items": {
++            "$ref": "#/$defs/Stock"
++          },
++          "title": "Rows",
++          "type": "array"
++        }
++      },
++      "required": [
++        "state",
++        "count",
++        "display",
++        "rejection",
++        "rows"
++      ],
++      "title": "Picks",
++      "type": "object"
++    },
++    "Stock": {
++      "additionalProperties": false,
++      "properties": {
++        "ts_code": {
++          "title": "Ts Code",
++          "type": "string"
++        },
++        "selected": {
++          "title": "Selected",
++          "type": "boolean"
++        },
++        "reasons": {
++          "items": {
++            "type": "string"
++          },
++          "title": "Reasons",
++          "type": "array"
++        },
++        "risks": {
++          "items": {
++            "type": "string"
++          },
++          "title": "Risks",
++          "type": "array"
++        },
++        "first_block": {
++          "anyOf": [
++            {
++              "type": "string"
++            },
++            {
++              "type": "null"
++            }
++          ],
++          "title": "First Block"
++        }
++      },
++      "required": [
++        "ts_code",
++        "selected",
++        "reasons",
++        "risks",
++        "first_block"
++      ],
++      "title": "Stock",
++      "type": "object"
++    }
++  },
++  "additionalProperties": false,
++  "properties": {
++    "schema_version": {
++      "const": "hub.readonly.v1",
++      "title": "Schema Version",
++      "type": "string"
++    },
++    "trade_date": {
++      "title": "Trade Date",
++      "type": "string"
++    },
++    "signal_date": {
++      "anyOf": [
++        {
++          "type": "string"
++        },
++        {
++          "type": "null"
++        }
++      ],
++      "title": "Signal Date"
++    },
++    "entry_date": {
++      "anyOf": [
++        {
++          "type": "string"
++        },
++        {
++          "type": "null"
++        }
++      ],
++      "title": "Entry Date"
++    },
++    "settlement_date": {
++      "anyOf": [
++        {
++          "type": "string"
++        },
++        {
++          "type": "null"
++        }
++      ],
++      "title": "Settlement Date"
++    },
++    "as_of": {
++      "title": "As Of",
++      "type": "string"
++    },
++    "market": {
++      "const": "A",
++      "title": "Market",
++      "type": "string"
++    },
++    "RESEARCH_ONLY": {
++      "const": true,
++      "title": "Research Only",
++      "type": "boolean"
++    },
++    "orders_sent": {
++      "const": false,
++      "title": "Orders Sent",
++      "type": "boolean"
++    },
++    "production_allowed": {
++      "const": false,
++      "title": "Production Allowed",
++      "type": "boolean"
++    },
++    "buy_gate_updated": {
++      "const": false,
++      "title": "Buy Gate Updated",
++      "type": "boolean"
++    },
++    "FIT": {
++      "const": 0,
++      "title": "Fit",
++      "type": "integer"
++    },
++    "daily_health_lights": {
++      "items": {
++        "$ref": "#/$defs/Light"
++      },
++      "title": "Daily Health Lights",
++      "type": "array"
++    },
++    "today_picks": {
++      "$ref": "#/$defs/Picks"
++    },
++    "real_20d_ledger": {
++      "$ref": "#/$defs/Ledger"
++    },
++    "tomorrow_top3_feedback": {
++      "items": {
++        "$ref": "#/$defs/Feedback"
++      },
++      "maxItems": 3,
++      "title": "Tomorrow Top3 Feedback",
++      "type": "array"
++    }
++  },
++  "required": [
++    "schema_version",
++    "trade_date",
++    "signal_date",
++    "entry_date",
++    "settlement_date",
++    "as_of",
++    "market",
++    "RESEARCH_ONLY",
++    "orders_sent",
++    "production_allowed",
++    "buy_gate_updated",
++    "FIT",
++    "daily_health_lights",
++    "today_picks",
++    "real_20d_ledger",
++    "tomorrow_top3_feedback"
++  ],
++  "title": "View",
++  "type": "object"
++}
+diff --git a/r16_v4_core/v4_core/contracts/hub_view.py b/r16_v4_core/v4_core/contracts/hub_view.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..842f4bb7941ec0fbbf35504b32542a935ff72ea4
+--- /dev/null
++++ b/r16_v4_core/v4_core/contracts/hub_view.py
+@@ -0,0 +1,113 @@
++"""Consumer types pinned to the Hub public JSON schema. No producer import."""
++from datetime import datetime
++from typing import Literal
++from pydantic import BaseModel, ConfigDict, Field, model_validator
++
++
++def require(ok, error):
++    if not ok:
++        raise ValueError(error)
++
++
++NODES = (
++    "sop12_check", "issue", "lock", "premarket_check", "capture", "commit",
++    "read", "sop4_midday", "close", "sop5_close",
++)
++
++
++class Object(BaseModel):
++    model_config=ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
++
++
++class Light(Object):
++    node: str
++    owner: str
++    event_at: str
++    started_at: str | None
++    deadline: str
++    business_status: Literal["SUCCESS", "DATA_MISSING", "WAITING_INPUT", "FAIL_CLOSED", "NOT_RUN"]
++    process_exit_code: int | None
++    on_time: bool | None
++    missing: list[str]
++    observed_at: str | None
++
++
++class Stock(Object):
++    ts_code: str
++    selected: bool
++    reasons: list[str]
++    risks: list[str]
++    first_block: str | None
++
++
++class Picks(Object):
++    state: Literal["NOT_RUN", "DATA_MISSING", "VALID_ZERO", "BLIND", "SELECTED"]
++    count: int | None
++    display: str
++    rejection: str | None
++    rows: list[Stock]
++
++    @model_validator(mode="after")
++    def consistent(self):
++        n = sum(r.selected for r in self.rows)
++        expected = n if self.state in ("VALID_ZERO", "SELECTED") else None
++        require(self.count == expected and (self.state == "SELECTED") == bool(n)
++                and (self.state != "BLIND" or bool(self.rejection)), "ambiguous picks")
++        require(self.display == ("—" if expected is None else str(expected)), "wrong empty display")
++        return self
++
++
++class Book(Object):
++    net_fen: int | None
++    fees_fen: int | None
++    max_drawdown: float | None
++    locked_basis_fen: int | None
++    blocked_positions: list[str] | None
++
++
++class Accounts(Object):
++    F: Book
++    S: Book
++    C: Book
++
++
++class Ledger(Object):
++    status: Literal["NOT_RUN"]
++    round_trip_bp: Literal[60]
++    accounts: Accounts
++    observation_only: Accounts | None
++
++
++class Feedback(Object):
++    severity: int
++    node: str
++    owner: str
++    reason: str
++    verification: Literal["UNVERIFIED", "CONFIRMED_BLOCK"]
++
++
++class View(Object):
++    schema_version: Literal["hub.readonly.v1"]
++    trade_date: str
++    signal_date: str | None
++    entry_date: str | None
++    settlement_date: str | None
++    as_of: str
++    market: Literal["A"]
++    RESEARCH_ONLY: Literal[True]
++    orders_sent: Literal[False]
++    production_allowed: Literal[False]
++    buy_gate_updated: Literal[False]
++    FIT: Literal[0]
++    daily_health_lights: list[Light]
++    today_picks: Picks
++    real_20d_ledger: Ledger
++    tomorrow_top3_feedback: list[Feedback] = Field(max_length=3)
++
++    @model_validator(mode="after")
++    def verify(self):
++        require(datetime.fromisoformat(self.as_of).date().isoformat() == self.trade_date, "view date")
++        require([r.node for r in self.daily_health_lights] == list(NODES), "node coverage")
++        require(all(v is None for row in self.real_20d_ledger.accounts.model_dump().values()
++                    for v in row.values()), "real ledger premature")
++        return self
+diff --git a/r16_v4_core/v4_core/read_models/hub_view.py b/r16_v4_core/v4_core/read_models/hub_view.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..72d46ddf82fefbd6f205aa8eafe726bf9eaa16b3
+--- /dev/null
++++ b/r16_v4_core/v4_core/read_models/hub_view.py
+@@ -0,0 +1,102 @@
++"""Read only the date-bound A-share Hub contract. No strategy or history fallback."""
++import hashlib
++import json
++import os
++import re
++import stat
++from datetime import date, datetime, timedelta, timezone
++from pathlib import Path
++
++from pydantic import ValidationError
++
++from v4_core.contracts.hub_view import View
++
++NAME = "hub_18874_readonly_view"
++OUTPUTS = Path.home() / "Library/Application Support/com.top200.hub.research/outputs"
++CST = timezone(timedelta(hours=8))
++
++
++def unique(pairs):
++    obj = dict(pairs)
++    if len(obj) != len(pairs):
++        raise ValueError("duplicate key")
++    return obj
++
++
++def read_file(folder, name, limit):
++    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
++    with os.fdopen(fd, "rb") as stream:
++        info = os.fstat(fd)
++        if not stat.S_ISREG(info.st_mode) or info.st_size > limit or info.st_nlink != 1:
++            raise ValueError("invalid file")
++        data = stream.read(limit + 1)
++        if len(data) != info.st_size:
++            raise ValueError("file changed")
++        return data
++
++
++def parse_folder(folder, day):
++    receipt_name = NAME + ".receipt.json"
++    before = read_file(folder, receipt_name, 2048)
++    receipt = json.loads(before, object_pairs_hook=unique)
++    if (not isinstance(receipt, dict) or set(receipt) != {"trade_date", "bytes", "sha256", "as_of"}
++            or receipt["trade_date"] != day or type(receipt["bytes"]) is not int):
++        raise ValueError("receipt identity")
++    raw = read_file(folder, NAME + ".json", 2**20)
++    if len(raw) != receipt["bytes"] or hashlib.sha256(raw).hexdigest() != receipt["sha256"]:
++        raise ValueError("unbound view")
++    obj = json.loads(raw, object_pairs_hook=unique)
++    if not isinstance(obj, dict) or any(obj.get(k) is not flag for k, flag in
++            (("RESEARCH_ONLY", True), ("orders_sent", False), ("production_allowed", False),
++             ("buy_gate_updated", False))) or type(obj.get("FIT")) is not int:
++        raise ValueError("research boundary")
++    view = View.model_validate(obj)
++    stamp = datetime.fromisoformat(view.as_of)
++    if (view.trade_date != day or receipt["as_of"] != view.as_of or stamp.utcoffset() != timedelta(hours=8)
++            or stamp > datetime.now(CST)):
++        raise ValueError("wrong time")
++    for value in (view.signal_date, view.entry_date, view.settlement_date):
++        if value is not None and date.fromisoformat(value).isoformat() != value:
++            raise ValueError("invalid date")
++    for light in view.daily_health_lights:
++        for value in (light.event_at, light.deadline, light.started_at, light.observed_at):
++            if value is not None:
++                when = datetime.fromisoformat(value)
++                if when.utcoffset() != timedelta(hours=8) or when.date().isoformat() != day:
++                    raise ValueError("wrong event date")
++        if light.observed_at and datetime.fromisoformat(light.observed_at) > stamp:
++            raise ValueError("future evidence")
++    codes = [r.ts_code for r in view.today_picks.rows]
++    if len(set(codes)) != len(codes) or any(not re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", c) for c in codes):
++        raise ValueError("market or duplicate")
++    if read_file(folder, receipt_name, 2048) != before:
++        raise ValueError("receipt changed")
++    return view.model_dump()
++
++
++def read_hub(day: str):
++    result = {"trade_date": day, "status": "INVALID"}
++    try:
++        if date.fromisoformat(day).isoformat() != day:
++            return result
++        if date.fromisoformat(day) > datetime.now(CST).date():
++            return {**result, "status": "NOT_DUE"}
++        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
++        fd = os.open("/", flags)
++        try:
++            for part in (*OUTPUTS.parts[1:], day, "readonly"):
++                nxt = os.open(part, flags, dir_fd=fd)
++                os.close(fd)
++                fd = nxt
++            ident = os.fstat(fd)
++            data = parse_folder(fd, day)
++            target = OUTPUTS / day / "readonly"
++            if target.resolve(strict=True) != target or not os.path.samestat(ident, target.stat()):
++                return result
++            return {**result, "status": "BOUND", "view": data}
++        finally:
++            os.close(fd)
++    except FileNotFoundError:
++        return {**result, "status": "MISSING"}
++    except (ValidationError, ValueError, OSError, OverflowError, RecursionError):
++        return result

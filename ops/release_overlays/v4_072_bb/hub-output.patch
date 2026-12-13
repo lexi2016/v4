@@ -1,0 +1,71 @@
+--- a/hub_workflow.py
++++ b/hub_workflow.py
+@@ -132,6 +132,53 @@
+                 natural_20d="NOT_RUN",formal_0845=alarm.NO_PUBLISH,**details)
+     return result
+ 
++def publish_readonly_copy(folder, day):
++    """Mirror only the verified current-day pair under the producer-owned root."""
++    import fcntl
++    import os
++    import stat
++
++    runtime = Path(__file__).absolute().parent
++    require(runtime == runtime.resolve() and runtime.name == "runtime", "unbound runtime")
++    require(folder == folder.resolve() and folder.name == "readonly"
++            and folder.parent.name == day and day == clock().date().isoformat(), "invalid source day")
++    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
++    try:
++        fcntl.flock(fd, fcntl.LOCK_EX)
++        require(os.path.samestat(os.fstat(fd), folder.stat()), "source directory changed")
++        for name, limit in ((view.MARKER, 2048), (view.NAME, 2**20)):
++            info = (folder / name).lstat()
++            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= limit,
++                    "invalid source member")
++        marker = (folder / view.MARKER).read_bytes()
++        doc = view.validate(folder / view.NAME, day)
++        data = (folder / view.NAME).read_bytes()
++        require(marker == (folder / view.MARKER).read_bytes()
++                and json.loads(marker) == dict(trade_date=day, as_of=doc.as_of,
++                                               bytes=len(data), sha256=view.sha(data))
++                and instant(doc.as_of) <= clock(), "unstable source pair")
++        dest = runtime.parent
++        for part in ("outputs", day, "readonly"):
++            dest = dest / part
++            dest.mkdir(mode=0o700, exist_ok=True)
++            info = dest.lstat()
++            require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
++                    and not info.st_mode & 0o022 and dest == dest.resolve(), "unsafe output path")
++        require(dest != folder, "formal output must be separate")
++        for name in (view.NAME, view.MARKER):
++            target = dest / name
++            if target.is_symlink() or target.exists():
++                info = target.lstat()
++                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid(),
++                        "unsafe output member")
++        require(day == clock().date().isoformat(), "day rollover")
++        view.kit.atomic_write(dest / view.NAME, data)
++        view.kit.atomic_write(dest / view.MARKER, marker)
++        view.validate(dest / view.NAME, day)
++    finally:
++        os.close(fd)
++
++
+ def dispatch(args):
+     now=clock()
+     day=now.date().isoformat()
+@@ -166,8 +213,13 @@
+                 old["node"]==node and old["audit"]["job_sha256"]==event["audit"]["job_sha256"],
+                 "prior event mismatch")
+         view.validate(folder/view.NAME,day)
++        if args.scheduled:
++            publish_readonly_copy(folder, day)
+         return event
+-    view.publish(layout["outputs"]/day/"readonly",event,clock(),days)
++    folder = layout["outputs"] / day / "readonly"
++    view.publish(folder, event, clock(), days)
++    if args.scheduled:
++        publish_readonly_copy(folder, day)
+     return event
+ 
+ def main(argv):

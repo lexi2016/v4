@@ -1,0 +1,61 @@
+{
+  "base": "1db21e658769aaa4553a2e11115c8228646828da",
+  "commit": "4afb4fb48c78c615c9d08fc6dd8046dfc2b89136",
+  "items": [
+    {
+      "path": "apps/web/src/App.vue",
+      "after": "2ad14dd83505929fbaec9f2478ff7e1952acfe2cefebdbe4dfaa19a6ef523ee0",
+      "before": "214f26dace21a75c2a2dc32d62dc5cbb3eda21234b00d2d1cbf79a4308e71ee1"
+    },
+    {
+      "path": "apps/web/src/components/daily-research-command/DailyResearchMetrics.spec.ts",
+      "after": "ea33bfa4c296eefb37a9828e39d713260d4563defb400f7e1bcdb5a3036e529b",
+      "before": null
+    },
+    {
+      "path": "apps/web/src/components/daily-research-command/DailyResearchMetrics.vue",
+      "after": "b412cb5b21fa1524ef01069cdfbd9767f1c789fa851f535c02a684ad631197ef",
+      "before": "71f4f68432a9f8a9b23022aa2aae929954a6aa5100972042f9b4746ae3dcb3f4"
+    },
+    {
+      "path": "apps/web/src/components/research/HubReadOnly.spec.ts",
+      "after": "aebe796c934bd7acb8f9b5c098bb7f6b30fdd7f15caafc65c86fe0bbb95146d5",
+      "before": null
+    },
+    {
+      "path": "apps/web/src/components/research/HubReadOnly.vue",
+      "after": "1e582b2bfdc77d26bfcaf8e9c3c782fdee4674b5358581106dfd1622712f46bd",
+      "before": null
+    },
+    {
+      "path": "apps/web/src/views/V45ReadView.vue",
+      "after": "548ca44465b74908319c5056fae0bcc5927af2dbf315d4c84688a26e12f9e14e",
+      "before": "e5d18a075244f6907d9d94e439f426e30e1e4e35a96554d05b2192b1ddd6f16a"
+    },
+    {
+      "path": "r16_v4_core/tests/test_hub_read.py",
+      "after": "3beb8c5dcd6ae30b974c3c5b3bad115726cdcf0d517da7617597fe429b9c5c71",
+      "before": null
+    },
+    {
+      "path": "r16_v4_core/v4_core/api/routes_top200.py",
+      "after": "d3be8849155a3b1bf158d20d2a8dcaabb14422b18ad24986c683cd8f15c50407",
+      "before": "2f9af330500a99f10635b8cafbf4d0281762412e9e3e8dfaaec3bad5c63056a0"
+    },
+    {
+      "path": "r16_v4_core/v4_core/contracts/hub_18874_readonly_view.schema.json",
+      "after": "14cf52141f6b09bfc8c73b19e3f3f3960727c48e70a763037b3c962aa1aecf11",
+      "before": null
+    },
+    {
+      "path": "r16_v4_core/v4_core/contracts/hub_view.py",
+      "after": "1bf8e85ef5dc1eef39ec09047f39309658c8dbd5129014e599e88d8cf3545163",
+      "before": null
+    },
+    {
+      "path": "r16_v4_core/v4_core/read_models/hub_view.py",
+      "after": "ffca9abc907783edfb046ecf9b9608b2d16aa24a6fa744f6c0e24f2570a79db6",
+      "before": null
+    }
+  ]
+}

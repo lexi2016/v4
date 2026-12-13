@@ -1,0 +1,75 @@
+{
+  "status": "PARTIAL / NO_GO",
+  "date": "2026-12-13",
+  "source": "4afb4fb48c78c615c9d08fc6dd8046dfc2b89136",
+  "label": "com.lexi.v4core.r21-isolated-18874",
+  "hub_sha256": "a120b9efd096822baa8244a7b5b589e7240d61ab3475acb92a0194c99207087a",
+  "candidate_tests": {
+    "python": 33,
+    "frontend": 631,
+    "frontend_skipped": 2,
+    "hub": 10,
+    "isolated_signatures": 9,
+    "seatbelt": "PASS",
+    "recovery_positions": 23
+  },
+  "pid": 39802,
+  "rounds": 30,
+  "requests": 4020,
+  "http": {
+    "200": 3090,
+    "307": 90,
+    "404": 840
+  },
+  "steady_max": 168.953125,
+  "peak": 193.609375,
+  "slope": 0.0004700854700854701,
+  "tiers": {
+    "1": {
+      "steady": 169.046875,
+      "ru_maxrss_MiB": 193.609375,
+      "sample_peak": 171.890625,
+      "max_lane_inflight": 1,
+      "n": 500,
+      "p95": 361.265375,
+      "p99": 482.913125,
+      "lane_p95": 482.913125,
+      "lane_p99": 512.046
+    },
+    "2": {
+      "steady": 195.03125,
+      "ru_maxrss_MiB": 200.09375,
+      "sample_peak": 199.25,
+      "max_lane_inflight": 2,
+      "n": 500,
+      "p95": 479.705958,
+      "p99": 510.518208,
+      "lane_p95": 509.398083,
+      "lane_p99": 535.085416
+    },
+    "4": {
+      "steady": 197.28125,
+      "ru_maxrss_MiB": 206.390625,
+      "sample_peak": 205.359375,
+      "max_lane_inflight": 4,
+      "n": 500,
+      "p95": 745.549958,
+      "p99": 947.887833,
+      "lane_p95": 743.063083,
+      "lane_p99": 873.831
+    }
+  },
+  "webkit": {
+    "bookmark_and_date_cases": 17,
+    "page_cases": 15,
+    "errors": 0
+  },
+  "stage_match": 6,
+  "pending": [
+    "functional parity",
+    "natural formal Hub publication",
+    "native scheduler and pool lineage",
+    "producer enrollment and real signatures",
+    "legacy retirement"
+  ]
+}
