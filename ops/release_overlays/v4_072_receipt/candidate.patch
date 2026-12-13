@@ -1,0 +1,717 @@
+diff --git a/apps/web/src/api/research_lane.ts b/apps/web/src/api/research_lane.ts
+index c365544ab11a6d81b59a76e2b9e3ac09a1e83d1e..5baa964b17bab8706d71847c2b117ad758b32987 100644
+--- a/apps/web/src/api/research_lane.ts
++++ b/apps/web/src/api/research_lane.ts
+@@ -1,5 +1,8 @@
+ // Research decision-desk lane API (aligned to the V3 research lane).
+ export interface ResearchLane {
++  evening_evidence?: { status: "DISPLAY_ONLY" | "CANNOT_CONFIRM"; trade_date: string;
++    added_urls?: number; added_stocks?: number; added_pairs?: number;
++    entries?: Array<{ source_slot: string; source_title: string; stock_code: string; stock_name: string; url: string }> };
+   research_date: string;
+   endpoint_mode: string;
+   status?: string;
+@@ -412,6 +415,22 @@ export function validateResearchLaneResponse(
+       if (!hasOwn(payload, field) || payload[field] === undefined) invalidResponse(`research lane ${field} is missing`);
+     }
+   }
++  const evening = payload.evening_evidence;
++  if (evening !== undefined && (!isRecord(evening) || typeof evening.trade_date !== "string"
++      || evening.trade_date.replaceAll("-", "") !== payload.research_date
++      || (evening.status !== "CANNOT_CONFIRM" && (evening.status !== "DISPLAY_ONLY"
++        || evening.formal_eligible !== false || evening.selection_eligible !== false
++        || !Array.isArray(evening.slots) || evening.slots.length !== 4
++        || !Array.isArray(evening.entries) || evening.entries.length !== evening.added_pairs
++        || !evening.entries.every((entry) => isRecord(entry) && typeof entry.url === "string"
++          && /^https?:\/\//i.test(entry.url) && typeof entry.stock_code === "string"
++          && typeof entry.source_slot === "string" && typeof entry.stock_name === "string"
++          && typeof entry.source_title === "string")
++        || !evening.slots.every((row, i) => isRecord(row) && row.slot === ["2000", "2100", "2200", "2300"][i])
++        || ![evening.added_pairs, evening.added_urls, evening.added_stocks].every(
++          (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0))))) {
++    invalidResponse("evening evidence is invalid");
++  }
+   return payload as ResearchLane;
+ }
+ 
+@@ -466,7 +485,7 @@ function sameDailyValue(left: unknown, right: unknown): boolean {
+     && keys.every((key) => hasOwn(right, key) && sameDailyValue(left[key], right[key]));
+ }
+ 
+-function validateV4ResearchDayContent(payload: Record<string, unknown>): void {
++function validateV4ResearchDayContent(payload: Record<string, unknown>, display = false): void {
+   const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
+   const count = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value >= 0;
+   const digest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+@@ -486,9 +505,9 @@ function validateV4ResearchDayContent(payload: Record<string, unknown>): void {
+     return rows;
+   };
+ 
+-  if (payload.contract_id !== RESEARCH_DAY_SCHEMA || payload.pass_signal !== "V4_DAILY_RESEARCH_AUTHORITY_PASS_V1"
++  if (payload.contract_id !== RESEARCH_DAY_SCHEMA || (display ? hasOwn(payload, "pass_signal") : payload.pass_signal !== "V4_DAILY_RESEARCH_AUTHORITY_PASS_V1")
+       || payload.timezone !== "Asia/Shanghai" || payload.date_mode !== "EXACT" || payload.RESEARCH_ONLY !== true
+-      || payload.is_full_day !== true || payload.loading_complete !== true
++      || payload.is_full_day !== !display || payload.loading_complete !== true
+       || !Array.isArray(payload.expected_slots)
+       || payload.expected_slots.length !== V4_DAILY_SLOTS.length
+       || !V4_DAILY_SLOTS.every((slot, index) => (payload.expected_slots as unknown[])[index] === slot)) {
+@@ -631,6 +650,21 @@ export function validateResearchDayResponse(
+   }
+   if (v4) {
+     validateV4ResearchDayContent(value);
++    const view = value.hourly_projection;
++    if (view !== undefined) {
++      if (value.status !== "NOT_MATERIALIZED" || value.endpoint_mode !== "EXACT"
++          || typeof value.publication_id !== "string" || !/^[0-9a-f]{64}$/.test(value.publication_id)
++          || !isRecord(view) || view.publication_id !== value.publication_id
++          || view.schema_version !== "v4.hourly_research_projection.v1" || hasOwn(view, "workflow_name")
++          || view.archive_date !== actualDate || view.status !== "READY_WITH_DECLARED_GAPS"
++          || view.selection_eligible !== false || view.authoritative !== false
++          || view.production_allowed !== false || view.orders_sent !== false || view.buy_gate_updated !== false
++          || view.write_policy !== "read_only" || view.recommendation_status !== "RESEARCH_ONLY"
++          || !isRecord(view.coverage) || view.coverage.complete !== true || !isRecord(view.lineage)) {
++        invalidResponse("hourly display binding is invalid");
++      }
++      validateV4ResearchDayContent(view, true);
++    }
+   } else if (value.status !== "NOT_MATERIALIZED") {
+     if (value.is_full_day !== true) invalidResponse("research day is_full_day is invalid");
+     validateResearchDayCounts(value);
+diff --git a/apps/web/src/components/daily-research-command/DailyResearchMetrics.vue b/apps/web/src/components/daily-research-command/DailyResearchMetrics.vue
+index f87e382613a86eb959315b54ec2b807aa9c745f7..a17f7bec214888ab48f463d6b5c19981fbaf53ce 100644
+--- a/apps/web/src/components/daily-research-command/DailyResearchMetrics.vue
++++ b/apps/web/src/components/daily-research-command/DailyResearchMetrics.vue
+@@ -1,9 +1,9 @@
+ <script setup lang="ts">
+-import type { DailyResearchPayload } from "./types";
++import type { DailyResearchDisplay } from "./types";
+ 
+-const props = defineProps<{ payload: DailyResearchPayload }>();
++const props = defineProps<{ payload: DailyResearchDisplay }>();
+ 
+-const count = (key: keyof DailyResearchPayload["counts"]) =>
++const count = (key: keyof DailyResearchDisplay["counts"]) =>
+   ["NOT_MATERIALIZED", "CANNOT_CONFIRM"].includes(props.payload.status ?? "")
+     ? "—" : props.payload.counts?.[key] ?? "—";
+ </script>
+diff --git a/apps/web/src/components/daily-research-command/DailyResearchPools.vue b/apps/web/src/components/daily-research-command/DailyResearchPools.vue
+index 6c393e97f7a862422ee081d100f727d40ba88a21..7a952a0f0b0cee4a386ba015646c242d33f8ede6 100644
+--- a/apps/web/src/components/daily-research-command/DailyResearchPools.vue
++++ b/apps/web/src/components/daily-research-command/DailyResearchPools.vue
+@@ -1,7 +1,7 @@
+ <script setup lang="ts">
+-import type { DailyResearchPayload } from "./types";
++import type { DailyResearchDisplay } from "./types";
+ 
+-const props = defineProps<{ payload: DailyResearchPayload }>();
++const props = defineProps<{ payload: DailyResearchDisplay }>();
+ 
+ function text(value: unknown, fallback = "—") {
+   return value === undefined || value === null || value === "" ? fallback : String(value);
+diff --git a/apps/web/src/components/daily-research-command/DailyResearchSlotMatrix.vue b/apps/web/src/components/daily-research-command/DailyResearchSlotMatrix.vue
+index 817bc287e1d6556c0bd31db91f8d99afaa6e2a51..35d1b4fe5613181eb4f739d3df963d97aa6b3992 100644
+--- a/apps/web/src/components/daily-research-command/DailyResearchSlotMatrix.vue
++++ b/apps/web/src/components/daily-research-command/DailyResearchSlotMatrix.vue
+@@ -1,10 +1,10 @@
+ <script setup lang="ts">
+ import { computed } from "vue";
+ 
+-import type { DailyResearchPayload, DailyResearchSlotRow } from "./types";
++import type { DailyResearchDisplay, DailyResearchSlotRow } from "./types";
+ import { DAILY_RESEARCH_SLOTS } from "./types";
+ 
+-const props = defineProps<{ payload: DailyResearchPayload }>();
++const props = defineProps<{ payload: DailyResearchDisplay }>();
+ 
+ const rows = computed<DailyResearchSlotRow[]>(() => {
+   const source = new Map((props.payload.slot_matrix ?? props.payload.coverage?.slot_matrix ?? []).map((row) => [row.slot, row]));
+diff --git a/apps/web/src/components/daily-research-command/types.ts b/apps/web/src/components/daily-research-command/types.ts
+index 2264b43a2b4a2acfcaedd6a861e2826d67d2984b..7d0ab8fa00fd7c45574bae5de426e0e1a97ff9c2 100644
+--- a/apps/web/src/components/daily-research-command/types.ts
++++ b/apps/web/src/components/daily-research-command/types.ts
+@@ -64,6 +64,8 @@ export type DailyResearchHourlyDiagnostic = Pick<
+ >;
+ 
+ export type DailyResearchPayload = ResearchDayProduct & {
++  hourly_projection?: DailyResearchDisplay;
++  hourly_projection_status?: "CANNOT_CONFIRM";
+   alerts?: DailyResearchAlert[];
+   hourly_latest?: DailyResearchHourlyDiagnostic;
+   requested_date?: string | null;
+@@ -73,6 +75,11 @@ export type DailyResearchPayload = ResearchDayProduct & {
+   stock_rollups: ResearchStockRollup[];
+ };
+ 
++export type DailyResearchDisplay = Pick<DailyResearchPayload,
++  "counts" | "exclusions" | "high_priority_status" | "status" | "coverage" | "slot_matrix"
++  | "archive_date" | "date_mode" | "lineage" | "resolved_date" | "evidence_rows" | "high_priority"
++  | "mention_pairs" | "stock_rollups">;
++
+ export type DailyResearchSlotRow = {
+   slot: string;
+   status: string;
+diff --git a/apps/web/src/views/DailyResearchCommandView.vue b/apps/web/src/views/DailyResearchCommandView.vue
+index fef4b1c1015f04fd5c5f1bd95f7aff6e308e52a3..5752b6a7816a573bf6b03a9654745f507b2e0814 100644
+--- a/apps/web/src/views/DailyResearchCommandView.vue
++++ b/apps/web/src/views/DailyResearchCommandView.vue
+@@ -323,11 +323,16 @@ onBeforeUnmount(() => {
+         <p>{{ errorMessage ?? "response was not promoted into the selected date" }}</p>
+       </section>
+       <template v-else-if="payload">
+-        <DailyResearchMetrics :payload="payload" />
+-        <DailyResearchSlotMatrix :payload="payload" />
++        <section v-if="payload.hourly_projection" role="status" data-testid="hourly-projection">
++          <h2>10–17 点原生小时汇总 · 仅供查阅</h2>
++          <p>正式日档未发布。下列数据来自同日八个已核验时段，未进入选股。高优先级名录缺失。</p>
++        </section>
++        <p v-else-if="payload.hourly_projection_status" role="status">小时来源未通过核验，暂不显示汇总。</p>
++        <DailyResearchMetrics :payload="payload.hourly_projection ?? payload" />
++        <DailyResearchSlotMatrix :payload="payload.hourly_projection ?? payload" />
+         <DailyResearchLineage :payload="payload" />
+         <DailyResearchHourlyDiagnostic :payload="payload" />
+-        <DailyResearchPools :payload="payload" />
++        <DailyResearchPools :payload="payload.hourly_projection ?? payload" />
+       </template>
+     </div>
+ 
+diff --git a/apps/web/src/views/ResearchView.vue b/apps/web/src/views/ResearchView.vue
+index 326d88ad93ef9facbc246a234188ed4f71e5fbac..7b70f759c0f04b08a5e599e2e4575411ac060f12 100644
+--- a/apps/web/src/views/ResearchView.vue
++++ b/apps/web/src/views/ResearchView.vue
+@@ -349,6 +349,21 @@ watch([pin, position25Symbol], clearPosition25, { flush: "sync" });
+     </section>
+ 
+     <template v-else-if="payload">
++      <p v-if="payload.evening_evidence?.status === 'DISPLAY_ONLY'" role="status" data-testid="evening-source">
++        晚间 20–23 点 · 已保留恢复记录，按同日网址和股票去重后，原生登记件补充
++        {{ payload.evening_evidence.added_urls }} 个网址、{{ payload.evening_evidence.added_stocks }} 只股票、
++        {{ payload.evening_evidence.added_pairs }} 条关联。仅供查阅，不进入选股。
++      </p>
++      <p v-else-if="payload.evening_evidence" role="status">晚间登记件未通过核验，仅展示原有记录。</p>
++      <details v-if="payload.evening_evidence?.status === 'DISPLAY_ONLY'" data-testid="evening-details">
++        <summary>查看晚间补充明细</summary>
++        <ol>
++          <li v-for="entry in payload.evening_evidence.entries" :key="entry.url + '#' + entry.stock_code">
++            {{ entry.source_slot.slice(0, 2) }} 点 · {{ entry.stock_name }} {{ entry.stock_code }} ·
++            <a :href="entry.url" target="_blank" rel="noreferrer noopener">{{ entry.source_title || entry.url }}</a>
++          </li>
++        </ol>
++      </details>
+       <section class="hourly-desk" id="hourlyInvestmentDesk" aria-label="研报决策台三栏">
+         <ResearchStatusStrip
+           :payload="payload"
+diff --git a/r16_v4_core/tests/test_hourly_projection.py b/r16_v4_core/tests/test_hourly_projection.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..afe71e5bdfde99f17e584ea3556cd9d7b029deec
+--- /dev/null
++++ b/r16_v4_core/tests/test_hourly_projection.py
+@@ -0,0 +1,85 @@
++"""A display attachment must never turn into a trading source or saved archive."""
++from types import SimpleNamespace
++from hashlib import sha256
++import json
++
++import pytest
++from v4_core.read_models import hourly_projection as hp
++
++
++@pytest.fixture
++def view():
++    day, doc = next(iter(hp._REGISTRY["days"].items()))
++    refs = {f"{day}/research/{s}": sig for s, sig in doc["pins"].items()}
++    owned = {s: dict(trade_date=day, slot=s, publication_id=p["current"], execution_mode="RECOVERY")
++             for s, p in doc["eve"].items()}
++    reads = SimpleNamespace(day=day, compact=day.replace("-", ""),
++                            snapshot=SimpleNamespace(publication_id="a" * 64, references=refs),
++                            publication=SimpleNamespace(owned={"research": owned}))
++    lane = dict(hp._SAFETY, source_verified=True, publication_id="a" * 64, research_date=reads.compact,
++                zsxq_hourly=dict(items=[]), stock_research_timeline=[], stock_research_daily=[])
++    return reads, lane
++
++
++def test_slot_gap_never_creates_day(view):
++    reads, _ = view
++    assert hp.day_projection(reads) == {"hourly_projection_status": "CANNOT_CONFIRM"}
++    reads.snapshot.references.clear()
++    assert "hourly_projection" not in hp.day_projection(reads)
++    reads.day = "2026-12-04"
++    assert hp.day_projection(reads) == {}
++
++
++@pytest.mark.parametrize("bad", ["source", "selection", "day", "pin", "missing", "recovery", "last", None])
++def test_evening_atomic(view, monkeypatch, tmp_path, bad):
++    reads, payload = view
++    if bad == "source":
++        payload["source_verified"] = False
++    if bad == "selection":
++        payload["buy_gate_updated"] = True
++    if bad == "day":
++        payload["research_date"] = "19991231"
++    if bad == "pin":
++        reads.snapshot.references[reads.day + "/research/2300"] = "0" * 64
++    if bad == "missing":
++        reads.publication.owned["research"].pop("2200")
++    if bad == "recovery":
++        reads.publication.owned["research"]["2100"]["execution_mode"] = "NATURAL"
++
++    def rows(root, day, slot, pin):
++        if slot == "2300" and bad == "last":
++            raise ValueError("wrong digest")
++        row = dict(article_id="a", stock_code="000001", stock_name="sample", source_title="sample",
++                   source_type="zsxq", recommendation_status="RESEARCH_ONLY", archive_date=reads.compact,
++                   url="https://example.org", published_at=day + "T20:00:00+08:00")
++        return [row, dict(row, published_at="1999-12-31T19:00:00+08:00", stock_code="600001")]
++    monkeypatch.setattr(hp, "_read_handoff", rows)
++    result = hp.evening_projection(payload, reads, tmp_path)
++    assert not payload["zsxq_hourly"]["items"] and result["stock_research_daily"] == []
++    if bad:
++        assert result["evening_evidence"]["status"] == "CANNOT_CONFIRM"
++        assert not result["stock_research_timeline"]
++    else:
++        assert len(result["stock_research_timeline"]) == 1
++        assert result["stock_research_timeline"][0]["selection_eligible"] is False
++        assert result["evening_evidence"]["added_pairs"] == 1
++    reads.publication.owned["research"]["day"] = {}
++    assert hp.evening_projection(payload, reads, tmp_path) is payload
++
++
++@pytest.mark.parametrize("mode", ["link", "size", "digest", "inner"])
++def test_untrusted_handoff(view, tmp_path, mode):
++    reads, _ = view
++    root = tmp_path / "registered_hourly_archives" / reads.day
++    root.mkdir(parents=True)
++    body = root / "2000.json"
++    raw = json.dumps({"handoff_payload_sha256": "0" * 64}).encode()
++    if mode == "link":
++        target = tmp_path / "copy"
++        target.write_bytes(raw)
++        body.symlink_to(target)
++    else:
++        body.write_bytes(raw)
++    pin = dict(bytes=len(raw) + (mode == "size"), handoff="0" * 64 if mode == "digest" else sha256(raw).hexdigest())
++    with pytest.raises((OSError, ValueError)):
++        hp._read_handoff(tmp_path, reads.day, "2000", pin)
+diff --git a/r16_v4_core/tests/test_hub_read.py b/r16_v4_core/tests/test_hub_read.py
+index 7b85792ae31393ad1dcdbd73f54a634792067591..d34d2d538a110e7aa82682d4fdcca3bc6205cf43 100644
+--- a/r16_v4_core/tests/test_hub_read.py
++++ b/r16_v4_core/tests/test_hub_read.py
+@@ -119,3 +119,42 @@ def test_distinct_pick_states(source, state):
+                                          risks=["unknown"], first_block=None)] if selected else [])
+     write()
+     assert hub.read_hub(DAY)["view"]["today_picks"] == doc["today_picks"]
++
++
++@pytest.mark.parametrize("code,valid", [
++    ("600001.SZ", False), ("000001.SH", False), ("920001.SH", False),
++    ("600001.SH", True), ("300001.SZ", True), ("920001.BJ", True), ("830001.BJ", True),
++])
++def test_exchange_binding(source, code, valid):
++    doc, _, _, write = source
++    doc["today_picks"] = dict(state="SELECTED", count=1, display="1", rejection=None,
++                              rows=[dict(ts_code=code, selected=True, reasons=["sample"],
++                                         risks=["unknown"], first_block=None)])
++    write()
++    assert hub.read_hub(DAY)["status"] == ("BOUND" if valid else "INVALID")
++
++
++@pytest.mark.parametrize("case", ["root", "day", "folder", "body", "marker", "uid", "fit",
++                                  "fit_bool", "as_of", "bytes", "sha_length", "wrong_schema"])
++def test_local_receipt_boundary(source, case, monkeypatch):
++    doc, body, marker, write = source
++    if case == "fit":
++        doc["FIT"] = 1
++    if case == "fit_bool":
++        doc["FIT"] = False
++    if case == "as_of":
++        doc["as_of"] = "2024-05-11T00:01:00+08:00"
++    if case == "wrong_schema":
++        doc["schema_version"] = "hub.readonly.v2"
++    write()
++    paths = dict(root=hub.OUTPUTS, day=body.parent.parent, folder=body.parent, body=body, marker=marker)
++    if case in paths:
++        path = paths[case]
++        path.chmod(path.stat().st_mode | 0o020)
++    if case == "uid":
++        monkeypatch.setattr(hub.os, "geteuid", lambda: -1)
++    if case in ("bytes", "sha_length"):
++        rec = json.loads(marker.read_bytes())
++        rec["bytes" if case == "bytes" else "sha256"] = True if case == "bytes" else rec["sha256"][:63]
++        marker.write_text(json.dumps(rec))
++    assert hub.read_hub(DAY)["status"] == "INVALID"
+diff --git a/r16_v4_core/tests/test_v4_act032p_d1_top200.py b/r16_v4_core/tests/test_v4_act032p_d1_top200.py
+index a9d76e47f7ebbdce866033bb0bf05733cc673e26..ed30481728b4593d54ec4e2c5ba4425bd2cdd045 100644
+--- a/r16_v4_core/tests/test_v4_act032p_d1_top200.py
++++ b/r16_v4_core/tests/test_v4_act032p_d1_top200.py
+@@ -114,7 +114,12 @@ def test_top200_publishes_through_the_existing_prepared_d1_owner(monkeypatch, ca
+     payload = response.json()
+     assert payload["execution_mode"] == native_d1.PREPARED_MODE
+     assert payload["row_count"] == 200
+-    lane, = payload["pools"]
++    lane, baimao, wechat = payload["pools"]
++    assert (baimao["pool_id"], wechat["pool_id"]) == (
++        "a_share_baimao_research_map", "wechat_public_account_v3_preselect")
++    for missing in (baimao, wechat):
++        assert missing["status"] == "CANNOT_CONFIRM" and missing["pool_size"] == 0
++        assert missing["rows"] == []
+     assert lane["pool_id"] == LANE and lane["status"] == "PARTIAL_WITH_ROWS"
+     assert [row["rank"] for row in lane["rows"]] == list(range(1, 201))
+     assert lane["rows"][0]["recommendation_status"] == "WATCH_ONLY"
+diff --git a/r16_v4_core/tests/test_v4_live_owner_view.py b/r16_v4_core/tests/test_v4_live_owner_view.py
+index 84c7144c2346d0ee54159afda4773214583d0edf..a6f4ceb071ed5645ad18f59d194c96e1233a60d9 100644
+--- a/r16_v4_core/tests/test_v4_live_owner_view.py
++++ b/r16_v4_core/tests/test_v4_live_owner_view.py
+@@ -182,7 +182,7 @@ def test_manager_owner_product_pin_survives_head_and_pointer_rotation(tmp_path):
+         path.write_text(json.dumps(value))
+ 
+     root = tmp_path / "com.lexi.v4.local/state/manager_workbench/manager_workbench"
+-    replay = SimpleNamespace(root=tmp_path / "com.lexi.v35.local/state")
++    replay = SimpleNamespace(root=tmp_path / "com.lexi.v4.local/state")
+     source = SimpleNamespace(head=SimpleNamespace(publication_id=HEAD, references={}))
+     native = SimpleNamespace(manifests=SimpleNamespace(active=lambda: source.head))
+     index = SimpleNamespace(native=native, clock=lambda: datetime(2026, 12, 7, 10, tzinfo=owner.ZONE))
+diff --git a/r16_v4_core/v4_core/api/routes_research.py b/r16_v4_core/v4_core/api/routes_research.py
+index 46564a0fb8798f9066d6c0c97b199bf547ca3477..510947a476bc4c17e85441831adb538a937b1796 100644
+--- a/r16_v4_core/v4_core/api/routes_research.py
++++ b/r16_v4_core/v4_core/api/routes_research.py
+@@ -35,6 +35,7 @@ from v4_core.contracts.session_calendar import SessionCalendar, US_CALENDAR_URL,
+ from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SHA256, aware_timestamp, shanghai_request_date, timestamp
+ from v4_core.decoupled.wechat_archive import ArchiveError
+ from v4_core.strategies.manager_us.common import membership
++from v4_core.read_models.hourly_projection import day_projection, evening_projection
+ from v4_core.read_models.live_owner_view import LiveOwnerView
+ from v4_core.runner.live_research_owner import approved_us_0515_sector_dates, owner_read, read_us_0515_sector_snapshot
+ from v4_core.read_models.research_projections import CARD_LIMIT, machine_cards_v1, string_list, unavailable_stock_clues_v1
+@@ -380,6 +381,7 @@ def build_research_router(
+             pdf_summary = read_pdf_partial_enqueue_summary(native_data, reads.day)
+             if pdf_summary is not None:
+                 payload = {**payload, "pdf_partial_enqueue": pdf_summary}
++            payload = evening_projection(payload, reads, native_data)
+         return ResearchLaneResponse.for_payload(payload)
+ 
+     def wechat_record_missing(snapshot, record_id, artifact_id=None):
+@@ -1291,7 +1293,7 @@ def build_research_router(
+             })
+         gap = "BOUND_RESEARCH_DAY_ARCHIVE_INVALID" if record else "BOUND_RESEARCH_DAY_ARCHIVE_UNAVAILABLE"
+         slots = list(DAILY_SLOTS)
+-        return {**metadata, **source, "schema_version": DAILY_SCHEMA, "contract_id": DAILY_SCHEMA,
++        gap_view = {**metadata, **source, "schema_version": DAILY_SCHEMA, "contract_id": DAILY_SCHEMA,
+                 "workflow_name": DAILY_WORKFLOW, "pass_signal": DAILY_PASS,
+                 "date_mode": "EXACT", "timezone": "Asia/Shanghai", "execution_origin": "CANNOT_CONFIRM",
+                 "status": "NOT_MATERIALIZED", "authoritative": False, "endpoint_mode": mode,
+@@ -1309,6 +1311,9 @@ def build_research_router(
+                 "lineage": None, "cannot_confirm": [gap], "RESEARCH_ONLY": True, **_NO_SIDE_EFFECTS,
+                 "write_policy": "read_only", "recommendation_status": "RESEARCH_ONLY"}
+ 
++        display = day_projection(reads) if not record and mode == "EXACT" else {}
++        return ResearchLaneResponse.for_payload({**gap_view, **display}) if display else gap_view
++
+     @router.get("/research/evidence-search")
+     def get_research_evidence_search(
+         text: str | None = Query(default=None),
+diff --git a/r16_v4_core/v4_core/read_models/hourly_projection.json b/r16_v4_core/v4_core/read_models/hourly_projection.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..de2c3044db479e08566aef63714013947819ed17
+--- /dev/null
++++ b/r16_v4_core/v4_core/read_models/hourly_projection.json
+@@ -0,0 +1,56 @@
++{
++  "components": {
++    "contracts/__init__.py": "6334176641872990a56b559f965a9dc6d65f29ab0a0efc0752ef1a73fe42bc7d",
++    "contracts/research_day_product.py": "3efe626bc78c69fd607a43f4c8b109590aeef9ff48dbde0643e5f82c9c77ba7c",
++    "domains/_research_day_product_parts/__init__.py": "29b3765f63f15078432ca53a34b28cb726c961e7dd0839022b8a87b3d8b373d8",
++    "domains/_research_day_product_parts/_namespace.py": "45da791482883c7c371268a99056960c577f299b43a5629394b3178fbea9f8b1",
++    "domains/_research_day_product_parts/day_assembly.py": "82121e84dcdd3eb126806ff58dc8126146ff8136e8624b4bb76da02a90c98b74",
++    "domains/_research_day_product_parts/primitives.py": "eda01992bf6c72f24c01cecded2da3ae02becf67963dc12bba659298bb32bfbc",
++    "domains/_research_day_product_parts/source_lineage.py": "4a92c46f5ec67044a0dc874a8b3b8a5ed5ba724a25c36ce86a79df6d2f51bc99",
++    "domains/research_day_product.py": "cff2745ee6f7740756d9f93559b08650bbd8d84b9c8dddab85ee397df9498800"
++  },
++  "days": {
++    "2026-12-11": {
++      "eve": {
++        "2000": {
++          "archive": "fbba2d22e85555a315befb181e89150f39a3fc9b248ecbee805782db5924df03",
++          "bytes": 945062,
++          "current": "f42b198e0d627acb194c1a713dc5d1d8ce2532a522aabda20b7ba04a599fe2c7",
++          "handoff": "0c9dacc0bc7375a25a39a7061bdd45088a198ab31706be207424dca9e52557f9"
++        },
++        "2100": {
++          "archive": "3fb6af63e6e8661ac26c4de2517344df139c0a97875f36f4cb227ba87bce2b57",
++          "bytes": 936804,
++          "current": "a16b365ae22fe07cb8e4c45d6407ec8b2f5303f823e6ddedfae1d3b46019e53a",
++          "handoff": "1caa9e0577e9fc09e95f9c66539350edb3bcec00cd291cdb08768335c9971645"
++        },
++        "2200": {
++          "archive": "6f61b1534d8d144060cb52d57db4e1ca2bd2b6899de7e29a0a98d710bef06367",
++          "bytes": 940089,
++          "current": "c5bd99f4aec56964c8bd7b20763a9e49d1e8500dcafafd95d6ae41e8f6f4b3e8",
++          "handoff": "78c06fcc8f44f52a641fe380265edce09ab0a5840121a33126471a47f22bf6e7"
++        },
++        "2300": {
++          "archive": "d28af1a8ca9468fc563d8a81fbd6362a2e749d50bcc0db220d37faa474dae110",
++          "bytes": 923069,
++          "current": "55d634986bd14e5c445a14afb9976d181da56ed464ea09a54eb14b2aeea5a58d",
++          "handoff": "5d45214c82ec60f4e15744d0557619d899741a5a8155d2d350b4c9f868e49e47"
++        }
++      },
++      "pins": {
++        "1000": "12b5e8c524895acd83c365bbc6f0525e08d03c726db02be93e3445ad8aebcad1",
++        "1100": "ef3d0a2b25e10f3af768ed58c361b923bbf53e1a68029567ab5a4469530d8959",
++        "1200": "f78e4a45b9d148074da925baf97edb8ac731f6aec7ef2a0f4f8379537d4869dc",
++        "1300": "3f29d66a95b71a9e003b001200e67d84f0adc0830aa99b4d198ab7ff39e889be",
++        "1400": "28bb4d0a2d41dd26d4b9654b4a3c442e0b866b7f37ac67f36d576bb846dd80f5",
++        "1500": "8e8f7d5edcd81fef3b5287c4cc953eea2c427d269bbd1cbae5e95c97c2204143",
++        "1600": "d65f2ad3a1e9388db083d8c90cc7a96aa1ebc6d74a9480e4ca09576729cf9ccc",
++        "1700": "3b394503c52ae34e3aebbb9e53ffcfdb0415a47337eff89609c287faa1c20e1c",
++        "2000": "f42b198e0d627acb194c1a713dc5d1d8ce2532a522aabda20b7ba04a599fe2c7",
++        "2100": "a16b365ae22fe07cb8e4c45d6407ec8b2f5303f823e6ddedfae1d3b46019e53a",
++        "2200": "c5bd99f4aec56964c8bd7b20763a9e49d1e8500dcafafd95d6ae41e8f6f4b3e8",
++        "2300": "55d634986bd14e5c445a14afb9976d181da56ed464ea09a54eb14b2aeea5a58d"
++      }
++    }
++  }
++}
+diff --git a/r16_v4_core/v4_core/read_models/hourly_projection.py b/r16_v4_core/v4_core/read_models/hourly_projection.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..493851bc43a98bbb7ae8ee57a2f3ef0b88705a22
+--- /dev/null
++++ b/r16_v4_core/v4_core/read_models/hourly_projection.py
+@@ -0,0 +1,180 @@
++"""Display-only reconstruction from exact, independently pinned V4 publications."""
++from hashlib import sha256
++from importlib import import_module
++import json
++from pathlib import Path
++import sys
++
++from v4_core.contracts.research_day import PASS_SIGNAL, SLOTS, WORKFLOW, valid_daily_archive
++from v4_core.read_models.report_roles import project_report_roles
++
++_REGISTRY = json.loads(Path(__file__).with_suffix(".json").read_bytes())
++_EVENING = ("2000", "2100", "2200", "2300")
++_ERRORS = (KeyError, TypeError, ValueError, OSError, OverflowError, AttributeError, IndexError)
++_SAFETY = dict(RESEARCH_ONLY=True, production_allowed=False, orders_sent=False, buy_gate_updated=False)
++
++
++def _require(ok):
++    if not ok:
++        raise ValueError("HOURLY_PROJECTION_UNBOUND")
++
++
++def _load_builder():
++    """Import the existing V4 assembler once during router import, before any requests."""
++    root = Path(__file__).resolve().parents[3]
++    files = _REGISTRY["components"]
++    for relative, digest in files.items():
++        path = root / relative
++        _require(path.is_relative_to(root) and path.resolve(strict=True) == path
++                 and sha256(path.read_bytes()).hexdigest() == digest)
++    sys.path.insert(0, str(root))
++    try:
++        for relative in files:
++            name = relative.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
++            module = import_module(name)
++            _require(Path(module.__file__).resolve() == root / relative)
++        from domains.research_day_product import build_research_day_product
++    finally:
++        sys.path.remove(str(root))
++    identity = {"schema_version": "v3_5.research_day_transformer_identity.v1",
++                "components": {key + ".research_day_product": files[key + "/research_day_product.py"]
++                               for key in ("contracts", "domains")}}
++    digest = sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
++    return build_research_day_product, digest
++
++
++_BUILD, _IDENTITY = _load_builder()
++
++
++def _bound_day(reads, slots):
++    day = reads.day
++    record = _REGISTRY["days"][day]
++    _require(reads.compact == day.replace("-", "") and reads.snapshot is not None)
++    for slot in slots:
++        _require(reads.snapshot.references.get(f"{day}/research/{slot}") == record["pins"][slot])
++    return record
++
++
++def day_projection(reads):
++    """Never replace a missing day role or promote a retrospective result."""
++    if not reads or not reads.snapshot or reads.day not in _REGISTRY["days"]:
++        return {}
++    try:
++        pins = _bound_day(reads, SLOTS)["pins"]
++        hours, refs = {}, {}
++        for slot in SLOTS:
++            rec = reads.publication.owned["research"][slot]
++            _require(rec["trade_date"] == reads.day and rec["slot"] == slot
++                     and rec["publication_id"] == pins[slot] and rec["execution_mode"] == "NATURAL")
++            data = rec["payload"]
++            source = data["shared_publication"]
++            _require(data["archive_date"] == reads.compact == source["trade_date"]
++                     and source["slot"] == slot and source["source_input_sha256"] == data["source_input_sha256"]
++                     and all(source[k] is v for k, v in _SAFETY.items()))
++            refs[slot] = {k: source[k.replace("_path", "_ref")] for k in
++                          ("slot", "artifact_path", "receipt_path", "artifact_sha256",
++                           "receipt_sha256", "source_input_sha256")}
++            hours[slot] = data
++        product = _BUILD(reads.compact, hours, source_refs=refs, stock_mentions_registry=None,
++                         transformer_identity_sha256=_IDENTITY)
++        _require(product["authoritative"] is False and product["status"] == "READY_WITH_DECLARED_GAPS"
++                 and valid_daily_archive(dict(product, workflow_name=WORKFLOW, pass_signal=PASS_SIGNAL),
++                                         reads.compact))
++        # Use a separate display contract. Never emit the daily authority's PASS signal.
++        product.pop("workflow_name")
++        product.pop("pass_signal")
++        product.update(schema_version="v4.hourly_research_projection.v1", is_full_day=False,
++                       loading_complete=True, selection_eligible=False, publication_id=reads.snapshot.publication_id)
++        return {"hourly_projection": product}
++    except _ERRORS:
++        return {"hourly_projection_status": "CANNOT_CONFIRM"}
++
++
++def _read_handoff(root, day, slot, pin):
++    import os
++    import stat
++    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
++    fd = os.open(root, flags)
++    try:
++        for part in ("registered_hourly_archives", day):
++            child = os.open(part, flags, dir_fd=fd)
++            os.close(fd)
++            fd = child
++        raw_fd = os.open(slot + ".json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
++        with os.fdopen(raw_fd, "rb") as stream:
++            info = os.fstat(raw_fd)
++            _require(stat.S_ISREG(info.st_mode) and info.st_size == pin["bytes"] <= 2**21)
++            raw = stream.read(pin["bytes"] + 1)
++    finally:
++        os.close(fd)
++    _require(len(raw) == pin["bytes"] and sha256(raw).hexdigest() == pin["handoff"])
++    doc = json.loads(raw)
++    expected = doc.pop("handoff_payload_sha256")
++    wire = (json.dumps(doc, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode()
++    _require(sha256(wire).hexdigest() == expected and doc["schema"] == "v4.r21_formal_hourly_archive.v1"
++             and doc["trade_date"] == day and doc["slot"] == slot and doc["native_stage_eligible"] is False)
++    pub = doc["shared_publication"]
++    _require(all(doc[k] is v and pub[k] is v for k, v in _SAFETY.items())
++             and sha256(doc["archive_raw"].encode()).hexdigest() == pin["archive"] == pub["artifact_sha256"])
++    archive = json.loads(doc["archive_raw"])
++    _require(archive["schema_version"] == "v3_5.research_archive.v1" and pub["slot"] == slot
++             and archive["archive_date"] == pub["trade_date"] == day.replace("-", "")
++             and archive["source_input_sha256"] == pub["source_input_sha256"]
++             and all(archive[key] is False for key in ("orders_sent", "production_allowed", "buy_gate_updated")))
++    return archive["articles"]
++
++
++def _pair(row):
++    return row.get("url"), row.get("stock_code")
++
++
++def evening_projection(payload, reads, root):
++    """Append only new same-day evidence links. Recovery, stock pools and scores remain intact."""
++    if not reads.snapshot or reads.day not in _REGISTRY["days"] or "day" in reads.publication.owned.get("research", {}):
++        return payload
++    try:
++        pins = _bound_day(reads, _EVENING)["eve"]
++        _require(payload["publication_id"] == reads.snapshot.publication_id
++                 and payload["research_date"] == reads.compact and payload["source_verified"] is True
++                 and all(payload[k] is v for k, v in _SAFETY.items()))
++        feed = payload["zsxq_hourly"]
++        items, timeline = feed["items"], payload["stock_research_timeline"]
++        original = {_pair(row) for row in items}
++        seen, extra, receipts = set(original), [], []
++        for slot in _EVENING:
++            rec = reads.publication.owned["research"][slot]
++            pin = pins[slot]
++            _require(rec["execution_mode"] == "RECOVERY" and rec["publication_id"] == pin["current"]
++                     and rec["trade_date"] == reads.day and rec["slot"] == slot)
++            articles = _read_handoff(root, reads.day, slot, pin)
++            start = len(extra)
++            for row in articles:
++                if row["published_at"][:10] != reads.day or _pair(row) in seen:
++                    continue
++                _require(row["archive_date"] == reads.compact and row["source_type"] == "zsxq"
++                         and row["recommendation_status"] == "RESEARCH_ONLY" and row["article_id"]
++                         and row["stock_code"] and row["url"])
++                seen.add(_pair(row))
++                extra.append(dict(row, evidence_id=row["article_id"], event_id=row["article_id"],
++                                  event_time=row["published_at"], source_slot=slot,
++                                  source_archive_sha256=pin["archive"], source_scope="REGISTERED_EVENING_DISPLAY",
++                                  formal_eligible=False, selection_eligible=False))
++            receipts.append(dict(slot=slot, registered_sha256=pin["archive"], recovery_id=pin["current"],
++                                 handoff_sha256=pin["handoff"], added_pairs=len(extra) - start))
++        delta = project_report_roles({"zsxq_hourly": {"items": extra}, "stock_research_timeline": extra})
++        extra_items = delta["zsxq_hourly"]["items"]
++        added = seen - original
++        entries = [{k: row[k] for k in ("source_slot", "source_title", "stock_name", "stock_code", "url")}
++                   for row in extra_items]
++        summary = dict(status="DISPLAY_ONLY", trade_date=reads.day, slots=receipts, added_pairs=len(added),
++                       entries=entries,
++                       added_urls=len({x for x, _ in added} - {x for x, _ in original}),
++                       added_stocks=len({x for _, x in added} - {x for _, x in original}),
++                       formal_eligible=False, selection_eligible=False)
++        count = len(items) + len(extra_items)
++        return dict(payload, evening_evidence=summary,
++                    zsxq_hourly=dict(feed, items=items + extra_items, item_count=count, topic_count=count),
++                    stock_research_timeline=timeline + delta["stock_research_timeline"],
++                    research_event_count=len(timeline) + len(extra_items))
++    except _ERRORS:
++        return dict(payload, evening_evidence={"status": "CANNOT_CONFIRM", "trade_date": reads.day})
+diff --git a/r16_v4_core/v4_core/read_models/hub_view.py b/r16_v4_core/v4_core/read_models/hub_view.py
+index 72d46ddf82fefbd6f205aa8eafe726bf9eaa16b3..b978b8503875752f98842789c7fe2cf5d5e4abd6 100644
+--- a/r16_v4_core/v4_core/read_models/hub_view.py
++++ b/r16_v4_core/v4_core/read_models/hub_view.py
+@@ -23,10 +23,16 @@ def unique(pairs):
+     return obj
+ 
+ 
++def check_owner(info):
++    if info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
++        raise ValueError("untrusted local handoff")
++
++
+ def read_file(folder, name, limit):
+     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+     with os.fdopen(fd, "rb") as stream:
+         info = os.fstat(fd)
++        check_owner(info)
+         if not stat.S_ISREG(info.st_mode) or info.st_size > limit or info.st_nlink != 1:
+             raise ValueError("invalid file")
+         data = stream.read(limit + 1)
+@@ -48,11 +54,11 @@ def parse_folder(folder, day):
+     obj = json.loads(raw, object_pairs_hook=unique)
+     if not isinstance(obj, dict) or any(obj.get(k) is not flag for k, flag in
+             (("RESEARCH_ONLY", True), ("orders_sent", False), ("production_allowed", False),
+-             ("buy_gate_updated", False))) or type(obj.get("FIT")) is not int:
++             ("buy_gate_updated", False))) or type(obj.get("FIT")) is not int or obj["FIT"] != 0:
+         raise ValueError("research boundary")
+     view = View.model_validate(obj)
+     stamp = datetime.fromisoformat(view.as_of)
+-    if (view.trade_date != day or receipt["as_of"] != view.as_of or stamp.utcoffset() != timedelta(hours=8)
++    if (view.trade_date != day or stamp.date().isoformat() != day or receipt["as_of"] != view.as_of or stamp.utcoffset() != timedelta(hours=8)
+             or stamp > datetime.now(CST)):
+         raise ValueError("wrong time")
+     for value in (view.signal_date, view.entry_date, view.settlement_date):
+@@ -67,7 +73,8 @@ def parse_folder(folder, day):
+         if light.observed_at and datetime.fromisoformat(light.observed_at) > stamp:
+             raise ValueError("future evidence")
+     codes = [r.ts_code for r in view.today_picks.rows]
+-    if len(set(codes)) != len(codes) or any(not re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", c) for c in codes):
++    symbol = r"(?:6[0-9]{5}\.SH|[03][0-9]{5}\.SZ|(?:[48][0-9]{5}|92[0-9]{4})\.BJ)"
++    if len(set(codes)) != len(codes) or any(not re.fullmatch(symbol, c) for c in codes):
+         raise ValueError("market or duplicate")
+     if read_file(folder, receipt_name, 2048) != before:
+         raise ValueError("receipt changed")
+@@ -84,10 +91,12 @@ def read_hub(day: str):
+         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+         fd = os.open("/", flags)
+         try:
+-            for part in (*OUTPUTS.parts[1:], day, "readonly"):
++            for i, part in enumerate((*OUTPUTS.parts[1:], day, "readonly"), 1):
+                 nxt = os.open(part, flags, dir_fd=fd)
+                 os.close(fd)
+                 fd = nxt
++                if i >= len(OUTPUTS.parts) - 1:
++                    check_owner(os.fstat(fd))
+             ident = os.fstat(fd)
+             data = parse_folder(fd, day)
+             target = OUTPUTS / day / "readonly"

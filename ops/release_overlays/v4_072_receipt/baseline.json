@@ -1,0 +1,81 @@
+{
+  "base": "8e8456b8475274bdb84707b2b3a6b38e8440481c",
+  "commit": "63c04c06e06239e14bbcba03a160add74f633fd8",
+  "items": [
+    {
+      "path": "apps/web/src/api/research_lane.ts",
+      "after": "955cadf0a99fef65c527817bde1da18f250caed474b611efac41c5aeb9884626",
+      "before": "18b95b5117d7e510f693f8bcd8b9051936ee867b62a7a9afdd610360ce114bca"
+    },
+    {
+      "path": "apps/web/src/components/daily-research-command/DailyResearchMetrics.vue",
+      "after": "d4ff5abb6b2353fbbc741cf0919a89c4c83b301244d815e2b4dc18ac10ca9c09",
+      "before": "b412cb5b21fa1524ef01069cdfbd9767f1c789fa851f535c02a684ad631197ef"
+    },
+    {
+      "path": "apps/web/src/components/daily-research-command/DailyResearchPools.vue",
+      "after": "c57c3c90d3a1a96884fd1b9cc06e9904ccfee5e11cc701710bf5c217bedfbb7a",
+      "before": "b03af7d1ca0f0abfcd6231bb9ba53f4e272349cf740b2bf179bcd0543ebfc395"
+    },
+    {
+      "path": "apps/web/src/components/daily-research-command/DailyResearchSlotMatrix.vue",
+      "after": "257d3496574585c077a3d1d5c8956e73090665bf4d7ac4140de32ab6f5297c06",
+      "before": "ac61c10627dfa1b5cd0269efc22ae50412f681c91db88e8b6d4ae7845e845d57"
+    },
+    {
+      "path": "apps/web/src/components/daily-research-command/types.ts",
+      "after": "f3705cdaf6837ef8f040f43f58ad81d0bd3c7efaebd6d82d23be8d43841871ab",
+      "before": "1320160c8fb2984a1d591cb588d256538042f743a762e155a592850f914ebdaa"
+    },
+    {
+      "path": "apps/web/src/views/DailyResearchCommandView.vue",
+      "after": "173c9cc5fd6249972d68f95befbd13a3a7022510a48693c21cb12534a69654b5",
+      "before": "8eff28de2677e5d9db6fa54a0ccca5bfaf167a0c1418ebe0df4ef14505c93fb8"
+    },
+    {
+      "path": "apps/web/src/views/ResearchView.vue",
+      "after": "2fda727cc748771fcbbdbe4c6a87aaf022dcc19fced595df696fecea8fba23f8",
+      "before": "e0ff600a60f34c66a3284983899b4a77d8660e2d5959f55e1c78ab92db01b481"
+    },
+    {
+      "path": "r16_v4_core/tests/test_hourly_projection.py",
+      "after": "64b5662f8b9fc8913cfe05755b6da037ac1989760a749b50b0f967edc586c057",
+      "before": null
+    },
+    {
+      "path": "r16_v4_core/tests/test_hub_read.py",
+      "after": "85b45c50e383cc142f31d72f28b783968400c3eadcf737b2653a771b689e1436",
+      "before": "3beb8c5dcd6ae30b974c3c5b3bad115726cdcf0d517da7617597fe429b9c5c71"
+    },
+    {
+      "path": "r16_v4_core/tests/test_v4_act032p_d1_top200.py",
+      "after": "5f51d26c55c6c59307bc07c77d06dbc552b3490b91e68ff6fd5c5df71c2c6f82",
+      "before": "ccb5c43fd9f9948c0d24e69107ff724c5f1c30b9ace32a685874d993c4c1cd34"
+    },
+    {
+      "path": "r16_v4_core/tests/test_v4_live_owner_view.py",
+      "after": "e7e12387deac2be53693e83772d4de22f88ced9575c3edf0ffe82eef1f55facb",
+      "before": "b42725a7e922f75ef16a24f775c3bc4b986806f43641fa7324209744183fa6dd"
+    },
+    {
+      "path": "r16_v4_core/v4_core/api/routes_research.py",
+      "after": "0c2fa4ff2644fc7951ea62adab3b0864bb776846619c742094316b551b3a0194",
+      "before": "59002599dc88ad56fa58738ab2c714eae820b4f77af3d4dc0df2a2831ff309fc"
+    },
+    {
+      "path": "r16_v4_core/v4_core/read_models/hourly_projection.json",
+      "after": "50bd0869f56d2e700adc00d2ab0d9f5bdd34dee13b74dc1e7f63fe04fc18e094",
+      "before": null
+    },
+    {
+      "path": "r16_v4_core/v4_core/read_models/hourly_projection.py",
+      "after": "28990fdae18e6f1f7478812f81bf9f96dd10b758136e6a256da4b4f9318d6d32",
+      "before": null
+    },
+    {
+      "path": "r16_v4_core/v4_core/read_models/hub_view.py",
+      "after": "c012fb1f020598f182a65021b6533daa56eeec9d323df1b52719d96e7ddb100c",
+      "before": "ffca9abc907783edfb046ecf9b9608b2d16aa24a6fa744f6c0e24f2570a79db6"
+    }
+  ]
+}
