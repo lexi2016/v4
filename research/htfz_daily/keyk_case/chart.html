@@ -1,0 +1,28 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<title>000547 · 关键K线与成交量</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eef2f4;color:#183046;font:15px/1.65 system-ui,'PingFang SC',sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1450px;margin:auto;padding:20px}header,nav,.row{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+header{justify-content:space-between;margin:4px 0 15px}h1,h2,p{margin:0}h1{font-size:25px;letter-spacing:.5px}
+h2{font-size:18px}small,.caption{font-size:13px;color:#50687a}b{font-weight:650}section,aside,nav{background:white;border:1px solid #dce3e8;border-radius:13px;padding:16px}
+nav{padding:12px}input,textarea,select,button{font:inherit;font-size:14px;border:1px solid #cbd7dc;border-radius:7px;background:#fff;padding:7px 10px;color:#16364d;max-width:100%}
+button{cursor:pointer}button:hover{background:#e9f2f3}button.primary{background:#126353;color:white;border-color:#126353}button:disabled{opacity:.45}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 322px;gap:12px;margin:12px 0}.chart{background:#102436;color:#eee;border-color:#102436;min-width:0}.chart small{color:#bed0dd}
+canvas{display:block;width:100%;height:412px;cursor:crosshair}#data{min-height:32px;font-size:14px;color:#ebf5ff}#slider{width:100%;padding:0;accent-color:#23a687}
+#stage{font-weight:700;font-size:19px;margin:6px 0 14px;color:#146555}aside b{color:#5d6d7a;font-size:13px}aside p{margin-bottom:11px}
+#outcome{border-top:1px solid #dce3e8;padding-top:12px;margin-top:14px;color:#734907}.compact{padding:10px 16px}textarea{flex:1;min-width:180px;resize:vertical}#notes{white-space:pre-wrap;max-height:155px;overflow:auto;overflow-wrap:anywhere}
+footer{margin:14px 0;color:#50687a;font-size:13px}.badge{background:#e0ede9;color:#15594e;font-size:13px;padding:4px 10px;border-radius:6px}label{cursor:pointer}
+@media(max-width:920px){main{padding:10px}.grid{grid-template-columns:1fr}canvas{height:330px}nav{gap:6px}h1{font-size:20px}}
+</style><main>
+<header><div><h1>000547 · 关键K线与成交量</h1><p class="caption">闽福发 A / 航天发展　｜　历史教学复盘　·　原始价格（元）</p></div><span class="badge">单股开发案例　·　不作交易建议</span></header>
+<nav><select id="period" aria-label="研究段"><option>2006–2021　历史研究</option><option selected>2022 起　冻结规则回放</option></select>
+<input type="date" id="day" aria-label="日期"><button id="prev">前一日</button><button id="next" class="primary">下一日 →</button>
+<button id="key">下一根异动K</button><select id="scale" aria-label="图形窗口"><option>20</option><option selected>60</option><option>120</option><option>250</option><option value="9999">全段</option></select>日
+<label><input type="checkbox" id="show">揭示事后结果</label></nav>
+<div class="row" style="margin:12px 0"><span class="caption">已知案例</span><button data-day="2014-01-23">2014 底部异动</button><button data-day="2019-01-23">2019 多次回踩</button><button data-day="2019-03-28">缩量破位</button><button data-day="2021-03-23">2021 相似反例</button><button data-day="2025-07-30">2025 早期回调</button><button data-day="2025-10-24">2025 放量分歧</button><select id="wave" aria-label="事后主段定位" hidden></select></div>
+<div class="grid"><section class="chart"><div id="data"></div><canvas id="plot" aria-label="日线与成交量历史回放"></canvas><input type="range" id="slider" min="0" aria-label="交易日进度"><small>红涨绿跌按开收着色　·　金点为候选K，虚线为参照K高低　·　灰带为缺报或换尺度　·　点击K线定位</small></section>
+<aside><h2 id="date"></h2><div id="stage"></div><b>关键证据</b><p id="why"></p><b>下一步看什么</b><p id="watch"></p><b>失效条件</b><p id="fail"></p><b>量与位置</b><p id="relative"></p><button id="pin">固定当日为参照K</button> <button id="unpin">清除</button><p id="compare" class="caption"></p><div id="outcome" hidden></div></aside></div>
+<section><h2>我的复盘记录</h2><div class="row"><textarea id="feedback" rows="2" placeholder="记录争议、遗漏的关键K线或自己的判断"></textarea><button class="primary" id="save">追加记录</button><button id="export">导出反馈</button></div><small id="msg">仅保存在本机当前浏览器。移动文件或更换浏览器前请导出。反馈不自动修改规则。</small><div id="notes"></div></section>
+<footer>首次收跌按前收判断，阴阳按开收判断。候选阳线须收涨且成交量至少为前20日均量的1.5倍。向后跟踪10日，多锚以最近一根展示。可固定早期K线后向前逐日推进比较，跨尺度时请重新选择。S 仅表示回调后收在参照K高点以上，放量阴线仍须警惕。<br>页面只展示所选日以前及当日K线。内置历史数据，不能作为防泄漏隔离工具。H60 为未来峰值形态观察，未扣成本，不能当作成交收益。2025 年 10 月为已知案例。来源 V4 历史日线，后段全局 REBUILD_REQUIRED，严格 PIT 未认证。</footer>
+</main><script type="application/json" id="payload">%%DATA%%</script><script>/*JS*/</script></html>
