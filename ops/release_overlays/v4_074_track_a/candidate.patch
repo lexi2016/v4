@@ -1,0 +1,349 @@
+diff --git a/apps/web/src/App.vue b/apps/web/src/App.vue
+index f4f20da..365752e 100644
+--- a/apps/web/src/App.vue
++++ b/apps/web/src/App.vue
+@@ -781,6 +781,12 @@ const aEmptyStateDetails = computed(() => {
+               {{ collapsedPools[group.pool_id] ? "展开" : "收起" }}
+             </button>
+           </div>
++          <p v-if="group.status === 'BLOCKED_NON_R1'" class="preview-note">
++            BLOCKED_NON_R1 · 当前市场状态不满足 R1 条件，本期 0 只。
++          </p>
++          <p v-else-if="group.status === 'FROZEN_RESEARCH'" class="preview-note">
++            盘前研究冻结名单 · 历史可用时点未认证，仅供观察。
++          </p>
+           <a v-if="group.pool_id === 'a_all_pool_summary' && pool?.trade_date === selectedDate"
+              :href="'/?date='+selectedDate+'&amp;view=a-top200'">查看同日 9A · 独立于预选池</a>
+           <p v-if="group.pool_id === 'a_all_pool_summary'" class="preview-note">只要汇总池有股票即可进行阶段选股，无需所有子池齐全。</p>
+@@ -850,7 +856,7 @@ const aEmptyStateDetails = computed(() => {
+                   <td>{{ row.pool_rank ?? "-" }}</td><td>{{ poolRowCode(row) }}</td><td>{{ poolRowName(row) }}</td>
+                   <td :title="poolRowSourceLane(row)">{{ poolRowSource(row, group) }}</td><td>{{ poolRowSignalDate(row) }}</td><td>{{ formatFixed(row.pool_score, 4) }}</td>
+                 </tr>
+-                <tr v-if="!poolRows(group).length"><td colspan="6">该池当前无可确认行；保留原池边界，不与其他池合并。</td></tr>
++                <tr v-if="!poolRows(group).length && group.status !== 'BLOCKED_NON_R1'"><td colspan="6">该池当前无可确认行；保留原池边界，不与其他池合并。</td></tr>
+               </tbody>
+             </table>
+           </div>
+diff --git a/apps/web/src/app_shell/useAppShell.ts b/apps/web/src/app_shell/useAppShell.ts
+index 2284c91..0a336f1 100644
+--- a/apps/web/src/app_shell/useAppShell.ts
++++ b/apps/web/src/app_shell/useAppShell.ts
+@@ -290,6 +290,9 @@ const preselectionGroups = computed(() => {
+       returned_rows: pool.value?.a_all_pool_rows?.length ?? 0,
+       rows: pool.value?.a_all_pool_rows ?? [],
+     },
++    ...(["B1-60", "OLD28_R1"] as const)
++      .filter((id) => byId.has(id) || !!pool.value?.unavailable_pools?.[id])
++      .map((id) => group(id, id === "B1-60" ? "b160PreselectGroup" : "old28PreselectGroup", id)),
+     group("hkconnect_d1_top100", "hkPreselectGroup", "港股通 D-1 预选池"),
+     group("wechat_public_account_v3_preselect", "wechatPreselectGroup", "公众号股票池"),
+     group("a_d1_premarket_pool", "selectorPreselectGroup", "A股 D-1 主预选池"),
+diff --git a/r16_v4_core/tests/test_dualcore_intake.py b/r16_v4_core/tests/test_dualcore_intake.py
+new file mode 100644
+index 0000000..7a26b0e
+--- /dev/null
++++ b/r16_v4_core/tests/test_dualcore_intake.py
+@@ -0,0 +1,69 @@
++from hashlib import sha256
++from types import SimpleNamespace
++import json
++import pytest
++
++from v4_core.read_models.dualcore import SCHEMA, LEGS
++from v4_core.read_models.workflows import WorkflowReads, registered_optional_pool_display
++
++
++def put(p, data):
++    raw = data if isinstance(data, bytes) else json.dumps(data).encode()
++    p.write_bytes(raw)
++    return {"sha256": sha256(raw).hexdigest(), "bytes": len(raw)}
++
++
++def setup_owner(tmp_path):
++    day, prior = "2026-02-04", "2026-02-03"
++    folder = tmp_path / "data/preselection_pools/20260204/dualcore"
++    folder.mkdir(parents=True)
++    legs = {}
++    for i, role in enumerate(LEGS):
++        names = {} if i else {f"60000{n}.SH": f"测试{n}" for n in range(5)}
++        ref = put(folder / (role + ".csv"), ("ts_code\n" + "".join(c+"\n" for c in names)).encode())
++        receipt = dict(contract_id=role, market="A", market_regime="R2", target_trade_date=day, trade_date=day,
++                       signal_date=prior, owner="V4_W11_DUALCORE_RESEARCH", run_mode="RESEARCH_PRECOMPUTE",
++                       row_count=len(names), status="BLOCKED_NON_R1" if i else "FROZEN_RESEARCH",
++                       NO_CUTOVER_POLICY=True, RESEARCH_ONLY=True, FIT=0, production_allowed=False,
++                       buy_gate_updated=False, orders_sent=False, natural_slot=False, pit_certified=False,
++                       artifact_sha256=ref["sha256"], artifact_bytes=ref["bytes"], **ref,
++                       inputs_sha256="b"*64, config_sha256="c"*64)
++        legs[role] = dict(artifact=ref, names=names, receipt=put(folder/(role+".receipt.json"), receipt))
++    reg = dict(schema=SCHEMA, market="A", market_regime="R2", signal_date=prior, target_trade_date=day,
++               legs=legs, pit_certified=False, inputs_sha256="b"*64, config_sha256="c"*64,
++               source_sync_status={prior:"FAILED"})
++    scope = dict(day=day, signal_date=prior, **put(folder/"research.receipt.json", reg))
++    state = SimpleNamespace(d1_owner_display_scope={"dualcore":scope})
++    reads = object.__new__(WorkflowReads)
++    reads.snapshot = object()
++    reads.publication = SimpleNamespace(owned={},publication_id="1"*64)
++    reads.day, reads.compact, reads.metadata = day, "20260204", {"trade_date": "20260204"}
++    return reads, state, SimpleNamespace(root=tmp_path), folder
++
++
++@pytest.mark.parametrize("fault", ["ok","bad_bytes","bad_sha","missing","symlink","receipt","wrong_day","old_gone","bad_index"])
++def test_independent(tmp_path, fault):
++    reads,state,owner,folder=setup_owner(tmp_path)
++    code=folder/"B1-60.csv"
++    if fault=="bad_bytes": code.write_bytes(code.read_bytes()[:-1])
++    if fault=="bad_sha": code.write_bytes(code.read_bytes().replace(b"600001",b"600007"))
++    if fault=="missing": code.unlink()
++    if fault=="symlink":
++        orig=code.rename(tmp_path/"same")
++        code.symlink_to(orig)
++    if fault=="old_gone": (folder/"OLD28_R1.csv").unlink()
++    if fault=="receipt": (folder/"B1-60.receipt.json").write_text("{}")
++    if fault=="bad_index": (folder/"research.receipt.json").write_text("{}")
++    if fault=="wrong_day":
++        reads.day="2026-02-05"
++        assert registered_optional_pool_display(state,reads,owner) is None
++        return
++    display=registered_optional_pool_display(state,reads,owner)
++    response=reads.pools(limit=2,offset=0,page=1,owner_display=display)
++    assert response["market_totals"]=={"A":5 if fault in ("ok","old_gone") else 0,"HK":0}
++    if fault not in ("bad_index","old_gone"):
++        assert display["groups"]["OLD28_R1"]["status"]=="BLOCKED_NON_R1"
++    if fault in ("ok","old_gone"):
++        last=reads.pools(limit=2,offset=4,page=1,owner_display=display)
++        assert len(last["a_all_pool_rows"])==1 and not last["a_all_pool_rows"][0]["pit_certified"]
++        assert last["status"]=="PARTIAL_WITH_ROWS" and last["input_fingerprint"]==response["input_fingerprint"]
+diff --git a/r16_v4_core/v4_core/read_models/dualcore.py b/r16_v4_core/v4_core/read_models/dualcore.py
+new file mode 100644
+index 0000000..00b5bfe
+--- /dev/null
++++ b/r16_v4_core/v4_core/read_models/dualcore.py
+@@ -0,0 +1,98 @@
++"""Exact-day original research freezes. The launch manifest pins the intake receipt."""
++from datetime import date
++from hashlib import sha256
++import json
++import os
++from pathlib import Path
++import re
++import stat
++
++from v4_core.contracts.workflows import SAFE
++
++LEGS = ("B1-60", "OLD28_R1")
++SCHEMA = "v4.preselection.dualcore.research.v1"
++
++
++def _checked(root, rel, ref):
++    """Walk fixed components without following symlinks, then hash the bytes actually parsed."""
++    flags = os.O_RDONLY | os.O_NOFOLLOW
++    fd = os.open(root, flags | os.O_DIRECTORY)
++    try:
++        for part in rel.parts:
++            if part in ("", ".", "..", "/"):
++                raise ValueError("UNSAFE_COMPONENT")
++            child = os.open(part, flags | os.O_NONBLOCK, dir_fd=fd)
++            os.close(fd)
++            fd = child
++        st = os.fstat(fd)
++        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not 0 < st.st_size <= 16384
++                or st.st_size != ref["bytes"]):
++            raise ValueError("INVALID_SIZE_OR_FILE")
++        data = os.read(fd, st.st_size + 1)
++        if len(data) != st.st_size or sha256(data).hexdigest() != ref["sha256"]:
++            raise ValueError("INVALID_DIGEST")
++        return data
++    finally:
++        os.close(fd)
++
++
++def _leg(root, folder, reg, role):
++    ref = reg["legs"][role]
++    raw = _checked(root, folder / (role + ".csv"), ref["artifact"])
++    receipt = json.loads(_checked(root, folder / (role + ".receipt.json"), ref["receipt"]))
++    signal, target = reg["signal_date"], reg["target_trade_date"]
++    blocked = role == "OLD28_R1" and reg["market_regime"] != "R1"
++    status = "BLOCKED_NON_R1" if blocked else "FROZEN_RESEARCH"
++    expected = dict(contract_id=role, market="A", signal_date=signal, trade_date=target,
++                    target_trade_date=target, status=status, market_regime=reg["market_regime"],
++                    owner="V4_W11_DUALCORE_RESEARCH", run_mode="RESEARCH_PRECOMPUTE",
++                    inputs_sha256=reg["inputs_sha256"], config_sha256=reg["config_sha256"],
++                    row_count=0 if blocked else 5, FIT=0, pit_certified=False, natural_slot=False,
++                    NO_CUTOVER_POLICY=True, RESEARCH_ONLY=True, production_allowed=False,
++                    orders_sent=False, buy_gate_updated=False, **ref["artifact"])
++    expected.update(artifact_bytes=expected["bytes"], artifact_sha256=expected["sha256"])
++    if any(type(receipt.get(k)) is not type(v) or receipt[k] != v for k, v in expected.items()):
++        raise ValueError("RECEIPT_MISMATCH")
++    lines = raw.decode("ascii").splitlines()
++    codes = lines[1:]
++    if (lines[:1] != ["ts_code"] or len(codes) != expected["row_count"]
++            or len(set(codes)) != len(codes) or set(codes) != set(ref["names"])):
++        raise ValueError("ROW_SCOPE")
++    rows = []
++    for rank, code in enumerate(codes, 1):
++        name = ref["names"][code]
++        if not re.fullmatch(r"(?:[03][0-9]{5}\.SZ|6[0-9]{5}\.SH)", code) or not name.strip():
++            raise ValueError("UNVERIFIED_SECURITY")
++        rows.append(dict(symbol=code, name=name, stock_name=name, market="A", pool_rank=rank,
++                         trade_date=target, signal_date=signal, target_date=target, source_label=role,
++                         rank=rank, pool_id=role, pit_certified=False, stage_selection_eligible=False,
++                         source_sha256=expected["sha256"], recommendation_status="WATCH_ONLY", **SAFE))
++    return dict(market="A", rows=rows, status=status, data_origin=SCHEMA,
++                cannot_confirm=["PIT_NOT_CERTIFIED"], source_binding=dict(
++                    role=role, signal_date=signal, target_date=target, pit_certified=False,
++                    stage_selection_eligible=False, natural_slot=False, market_regime=reg["market_regime"],
++                    source_sha256=expected["inputs_sha256"], artifact_sha256=expected["sha256"],
++                    receipt_sha256=ref["receipt"]["sha256"], source_sync_status=reg["source_sync_status"]))
++
++
++def registered_freeze(root, day, scope):
++    if not isinstance(scope, dict) or scope.get("day") != day:
++        return None
++    caught = (OSError, ValueError, KeyError, TypeError, AttributeError)
++    try:
++        folder = Path("preselection_pools") / date.fromisoformat(day).strftime("%Y%m%d") / "dualcore"
++        data = _checked(root, folder / "research.receipt.json", scope)
++        reg = json.loads(data)
++        if (reg["schema"] != SCHEMA or reg["market"] != "A" or reg["target_trade_date"] != day
++                or reg["signal_date"] != scope["signal_date"] or date.fromisoformat(reg["signal_date"]) >= date.fromisoformat(day)
++                or reg["pit_certified"] is not False or reg["market_regime"] not in ("R1","R2","R3","R4","R5")):
++            raise ValueError("INTAKE_SCOPE")
++    except caught:
++        return {}, {role: "DUALCORE_INTAKE_UNVERIFIED" for role in LEGS}
++    groups, errors = {}, {}
++    for role in LEGS:
++        try:
++            groups[role] = _leg(root, folder, reg, role)
++        except caught:
++            errors[role] = "DUALCORE_SOURCE_UNVERIFIED"
++    return groups, errors
+diff --git a/r16_v4_core/v4_core/read_models/workflows.py b/r16_v4_core/v4_core/read_models/workflows.py
+index c17f3e0..669fd87 100644
+--- a/r16_v4_core/v4_core/read_models/workflows.py
++++ b/r16_v4_core/v4_core/read_models/workflows.py
+@@ -110,6 +110,22 @@ def _owner_display_group(root, registry, pool, expected_sha, day, signal):
+ 
+ 
+ def registered_optional_pool_display(state, reads, owner):
++    from .dualcore import registered_freeze
++
++    scope = getattr(state, "d1_owner_display_scope", None)
++    base = _registered_optional_pool_display(state, reads, owner)
++    if owner is None or not isinstance(scope, dict) or reads.snapshot is None:
++        return base
++    freeze = registered_freeze(owner.root / "data", reads.day, scope.get("dualcore"))
++    if freeze is None:
++        return base
++    parts, errors = freeze
++    merged = {**(base or {}).get("groups", {}), **parts}
++    key = json.dumps([base and base["sha256"], scope["dualcore"], sorted(parts), errors], sort_keys=True)
++    return {"groups": merged, "errors": errors, "sha256": sha256(key.encode()).hexdigest()}
++
++
++def _registered_optional_pool_display(state, reads, owner):
+     """Read only exact-day, release-pinned display artifacts from the existing owner."""
+     scope = getattr(state, "d1_owner_display_scope", None)
+     base = reads.publication.owned.get("pool", {}).get("d1")
+@@ -259,13 +275,14 @@ class WorkflowReads:
+     def pools(self, *, limit: int, offset: int, page: int, owner_display=None) -> dict | None:
+         owned_pools = self.publication.owned.get("pool", {})
+         record = owned_pools.get("d1")
+-        if not record:
++        if not record and not owner_display:
+             return self.unavailable_pools(limit=limit, offset=offset, page=page) if self.snapshot else None
+-        payload = record["payload"]
++        payload = record["payload"] if record else {
++            "pools": {}, "cannot_confirm": ["NATIVE_D1_PRESELECTION_UNAVAILABLE"]}
+         groups = payload["pools"]
+         rejected, gaps = dict(payload.get("rejected_pools", {})), list(payload["cannot_confirm"])
+         supplement = owned_pools.get("d1_stage7")
+-        attached = stage7_supplement(record, supplement)
++        attached = stage7_supplement(record, supplement) if record else None
+         if attached:
+             groups = {**groups, STAGE7_POOL: attached}
+             rejected = {key: value for key, value in rejected.items() if key != STAGE7_POOL}
+@@ -273,7 +290,7 @@ class WorkflowReads:
+             gaps.extend(f"{STAGE7_POOL}:{gap}" for gap in attached["cannot_confirm"])
+         shared = payload.get("shared_display")
+         shared_groups = shared["groups"] if shared and shared["target_date"] == self.day else {}
+-        research_display = owned_pools.get("d1_research_display")
++        research_display = owned_pools.get("d1_research_display") if record else None
+         research_lane = "a_share_research_recommendation_pool"
+         if research_display:
+             transfer = research_display["payload"]
+@@ -306,6 +323,8 @@ class WorkflowReads:
+                 groups[research_lane] = shared_groups[research_lane]
+         display_groups = {}
+         if owner_display:
++            rejected.update({k: v for k, v in owner_display.get("errors", {}).items()
++                             if not (groups.get(k) or {}).get("rows")})
+             display_groups = {lane: group for lane, group in owner_display["groups"].items()
+                               if not (groups.get(lane) or {}).get("rows")}
+             groups = {**groups, **display_groups}
+@@ -333,19 +352,20 @@ class WorkflowReads:
+                 continue
+             lineage = (research_display if research_display and lane == research_lane
+                        else supplement if attached and lane == STAGE7_POOL else record)
+-            launch = {"input_sha256": lineage["input_sha256"], "publication_id": lineage["publication_id"]}
+             if lane in display_groups:
+                 binding = data["source_binding"]
+                 launch = {"input_sha256": binding["source_sha256"], "publication_id": None,
+                           "source_owner": data["data_origin"],
+                           "artifact_sha256": binding["artifact_sha256"], "receipt_sha256": binding["receipt_sha256"],
+                           "source_role": binding["role"], "display_projection_sha256": owner_display["sha256"]}
++            else:
++                launch = {"input_sha256": lineage["input_sha256"], "publication_id": lineage["publication_id"]}
+             items = []
+             for selected, code in zip(data["rows"], codes, strict=True):
+                 row = {**selected, "symbol": code, "market": market, "canonical_symbol": code,
+                        "display_name": selected["name"], "pool_name": lane,
+                        "status": status if lane in display_groups else "READY", "source_launch": launch}
+-                if shared_groups and market == "A":
++                if shared_groups and market == "A" and lane not in ("B1-60", "OLD28_R1"):
+                     name = display_name_binding["names"].get(code) if display_name_binding else None
+                     if isinstance(name, str) and re.search(r"[\u3400-\u9fff]", name):
+                         official_a_names.add(code)
+@@ -387,7 +407,7 @@ class WorkflowReads:
+                           "data_origin": data.get("data_origin"), "cannot_confirm": data.get("cannot_confirm", []),
+                           "source_binding": data.get("source_binding"),
+                           **({"publication_id": lineage["publication_id"], "execution_mode": lineage["execution_mode"],
+-                              "base_publication_id": record["publication_id"]} if lineage is supplement else {}),
++                              "base_publication_id": record["publication_id"]} if supplement is not None and lineage is supplement else {}),
+                           "pool_size": len(items), "page_offset": start, "page_limit": limit,
+                           **pagination, "rows": items[start:start + limit]})
+         for lane, (label, default_gap) in _OPTIONAL_D1_EMPTY_SOURCES.items():
+@@ -449,11 +469,16 @@ class WorkflowReads:
+             (lane, lane, "A", reason)
+             for lane, (_, reason) in _OPTIONAL_D1_EMPTY_SOURCES.items()
+         )
++        if owner_display:
++            canonical_subpools += tuple(
++                (role, role, "A", "DUALCORE_SOURCE_UNVERIFIED") for role in ("B1-60", "OLD28_R1")
++                if role in display_groups or role in rejected)
+         if shared_groups:
+             registered = {lane for lane, _, _, _ in canonical_subpools}
+             canonical_subpools += tuple(
+                 (lane, lane, data["market"], "D1_SHARED_DISPLAY_SOURCE_UNCONFIRMED")
+                 for lane, data in groups.items() if lane not in registered)
++        base_fingerprint = record["publication_id"] if record else self.publication.publication_id
+         pool_group_map = {item["pool_id"]: item for item in pools}
+         subpool_coverage_summary = {}
+         for lane, ui_alias, mkt, default_gap in canonical_subpools:
+@@ -488,12 +513,13 @@ class WorkflowReads:
+             "pagination": {**root_page, "arrays": {"unified_rows": root_page,
+                            "a_all_pool_rows": a_page, "a_source_only_rows": a_page}, "pools": pool_pages},
+             "source_mode": "NATIVE_D1_PRESELECTION",
+-            "input_fingerprint": (sha256(f'{record["publication_id"]}:{owner_display["sha256"]}'.encode()).hexdigest()
+-                                  if display_groups else record["publication_id"]),
++            "input_fingerprint": (sha256(f'{base_fingerprint}:{owner_display["sha256"]}'.encode()).hexdigest()
++                                  if display_groups else (base_fingerprint if record else None)),
+             **({"owner_display_projection_sha256": owner_display["sha256"]} if display_groups else {}),
+             "cannot_confirm": gaps,
+-            "execution_mode": record["execution_mode"],
+-            "prepared_evidence_asof": record["payload"].get("prepared_evidence_asof"),
++            "execution_mode": record["execution_mode"] if record else "RESEARCH_PRECOMPUTE",
++            "prepared_evidence_asof": payload.get("prepared_evidence_asof"),
++            **({"pit_certified": False, "natural_slot": False} if not record else {}),
+             "rejected_pools": rejected, "unavailable_pools": unavailable_pools,
+             "subpool_coverage_summary": subpool_coverage_summary,
+             **({"shared_d1_display": {"manifest_sha256": shared["manifest_sha256"],

@@ -1,0 +1,11 @@
+--- a/backend/native/workflow_owner.py
++++ b/review/carry-pre-chain.py
+@@ -2127,7 +2127,7 @@
+ def _require_stage7_a(source):
+     groups, evidence = source.get("markets"), source.get("upstream_evidence")
+     if not isinstance(groups, dict) or not isinstance(groups.get("A"), dict):
+-        raise ValueError("D1_STAGE7_A_MARKET_MISSING")
++        raise ValueError("D1_STAGE7_EXACT_A_MINUTE_SOURCE_UNAVAILABLE")
+     if not isinstance(evidence, dict):
+         raise ValueError("D1_STAGE7_SHARED_A_ORIGINAL_PROOF_UNBOUND")
+     return groups["A"], evidence

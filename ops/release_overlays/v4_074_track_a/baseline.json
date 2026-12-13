@@ -1,0 +1,125 @@
+{
+  "web_base": "277ba415aa9b20c42467f9f91facb35d0cc9e5f6",
+  "web_commit": "9d04a7edf764093237b8bf8d8d1a0704515181b3",
+  "web": [
+    {
+      "path": "apps/web/src/App.vue",
+      "before": "d7385caae4cc44b2eb54005a512f70dabd44c169637a21c7a11a3e3e522270a0",
+      "after": "5d7c1f4cd8469f8d8ef0aeb1fc14bcef660a131e50b4ea4aeadba0677b67e450",
+      "bytes": 60122
+    },
+    {
+      "path": "apps/web/src/app_shell/useAppShell.ts",
+      "before": "adb1d8f862dd96eb1fa8a28b8734a30f2a526c4d0cab29143fc5a1260c5ae85f",
+      "after": "27b52a5777d1413521e774778a28d7ad45a1ca49120e8ecac25308b230eed1e5",
+      "bytes": 56243
+    },
+    {
+      "path": "r16_v4_core/tests/test_dualcore_intake.py",
+      "before": null,
+      "after": "43e24f32e5a577f25ad1727313f68e4121d6a531d38c450815e812f05f2bab11",
+      "bytes": 3871
+    },
+    {
+      "path": "r16_v4_core/v4_core/read_models/dualcore.py",
+      "before": null,
+      "after": "85b35f9766ceb5c43fbc6574256bdd5613a8fb8119520e6373e527398a94e74f",
+      "bytes": 5102
+    },
+    {
+      "path": "r16_v4_core/v4_core/read_models/workflows.py",
+      "before": "3d76cca1844cbeb7e3a8e2b8edc712ae33b3c4349e7c3a369454af0f2ccb0ef1",
+      "after": "a278adc730f0ac8ac99cebe0cbec8abc213a9499c4e1d8c67d5d081243d50241",
+      "bytes": 58797
+    }
+  ],
+  "web_patch_sha256": "19f96d8e959e5cbf2fa33ebf9edf529cae7bc4d006c5a948bc11788b6f562102",
+  "backend_candidates_only": [
+    {
+      "path": "main/ops/dualcore_freeze.py",
+      "before": "ac9e92f39889e6860a4f9df58cf6fb3c1447ab8e80884e761f793e80c46fb54b",
+      "after": "fe78ef68ce13fd29e3d0523bf368dcb8d6d001204df1f3cf90587a044252ad15",
+      "bytes": 18909
+    },
+    {
+      "path": "main/ops/research_panel_adjustment_inputs.py",
+      "before": "1ae16cc880957ce8807fd4cd18c8b16730975b93dc55896bfcc19055a15b6fa1",
+      "after": "fff88178da5f4284d9c4f194df2cc93ac535c2522043b68fb0f47d575bb40575",
+      "bytes": 46468
+    },
+    {
+      "path": "main/ops/research_panel_delta.py",
+      "before": "a8c3c87117c5113ee71d6e88ca69b41add626f4392d3e975c350bb4570966d6e",
+      "after": "0d96211320a7813114dc428a054837589af6a683305a2765085fd1efe93c71d0",
+      "bytes": 83430
+    },
+    {
+      "path": "native/plan_native_owner.py",
+      "before": "0cd98a2206128115e53fceebe934d740bcd6215d25040edd365eeebc8290cef1",
+      "after": "53823ea65f91950acde769dd313516610255dfb8431e0a8c78611dc9e84319ec",
+      "bytes": 102574
+    },
+    {
+      "path": "native/workflow_owner.py",
+      "before": "f742e8bb7e8414bce04d32cf4eb046508a641e5dd65ced98554d6ce535aae6b7",
+      "after": "294fe85bd9c0b8c32345edbb575dc03fd99ff044836209894d14920cdfa37763",
+      "bytes": 139666
+    },
+    {
+      "path": "precapture/infrastructure/a_auction_final.py",
+      "before": "b7862622af20f8f2ce2dba21f7df82cfa668391c7270b4df66acf6e29c88e072",
+      "after": "853a993fbc95e61aae037ba6881a87323d7071ac76bde84987c446cea27ae16f",
+      "bytes": 32731
+    },
+    {
+      "path": "precapture/ops/_run_stage_center_nodes_parts/node_entry.py",
+      "before": "add892838e2816f437b676cfa3e389daf0ed268d3d53e87b372852186d7767ac",
+      "after": "0256639fb0418e65bba22492c1ae7a2f59bbd453902735ebf7a8dd9308cd7bc1",
+      "bytes": 53250
+    },
+    {
+      "path": "precapture/stage_center/_live_collectors_parts/collector_registry.py",
+      "before": "bc575887e80f25b08549cce11d8aeaf8fafaf64f6516a367a5533a74f3399d21",
+      "after": "37a19360d8432c33d51774fe837c41c533a4bfb897b66fe329addcbcd9939010",
+      "bytes": 3273
+    },
+    {
+      "path": "precapture/stage_center/_live_collectors_parts/selection_builder_registry.py",
+      "before": "2b15091366e2acf68bc83c99dac5ca13e6046ed7b2515cf18928c0d2a0dc3223",
+      "after": "46c6b1d64d93cb678513b043fe20adede9837748417bdf58f2309c8e0d599e9d",
+      "bytes": 27796
+    },
+    {
+      "path": "stage/infrastructure/a_auction_final.py",
+      "before": "b7862622af20f8f2ce2dba21f7df82cfa668391c7270b4df66acf6e29c88e072",
+      "after": "853a993fbc95e61aae037ba6881a87323d7071ac76bde84987c446cea27ae16f",
+      "bytes": 32731
+    },
+    {
+      "path": "stage/ops/_run_stage_center_nodes_parts/node_entry.py",
+      "before": "e7682d40ad493d730f1ff0bd6a8e68d266ab6a04d252d1ee9516f7aab43b51c2",
+      "after": "9b1818dfef3d50b97c1a454fb7c362a66a5fdf03b819236a79962de5940a8553",
+      "bytes": 60113
+    },
+    {
+      "path": "stage/stage_center/hk_stage8/rtdata.py",
+      "before": "688917a16d16ac5f908aa5dcfe002eedd9614493c04947d559371600e2c903e8",
+      "after": "03def3e64cca1baa79198518972e46777446e89449a117a90ab68c693bc80e02",
+      "bytes": 51585
+    },
+    {
+      "path": "stage/stage_center/hk_stage8/watchdog.py",
+      "before": null,
+      "after": "d0e66e31ead07d7de8b2f25f17e360bd88135ce18e457b9478805ed0b9fbb9a9",
+      "bytes": 3280
+    },
+    {
+      "path": "supervisor/stage7_slot_supervisor.py",
+      "before": "88e4232d2c885cf751667da6d9c791691ef3bf53725e4995c99edc626e9083d3",
+      "after": "ec466509603b363e55bb4512e7882497d585dfe7b35d7f349361c2f57db0ef70",
+      "bytes": 13523
+    }
+  ],
+  "backend_patch_sha256": "99d0dcd634446459045d557b198ae0f0ce1037e2079ae97c5053f221803fd640",
+  "pre_chain_sha256": "30dae889da3c2b687ec06f63f17a29e32d1637625a79e4eebf1528297bdb2ba5"
+}
