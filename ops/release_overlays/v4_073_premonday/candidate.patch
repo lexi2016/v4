@@ -1,0 +1,358 @@
+diff --git a/apps/web/public/research-panel/workbench-host/dot/shell/workbench.local.mjs b/apps/web/public/research-panel/workbench-host/dot/shell/workbench.local.mjs
+index ef7c38c..c7703b0 100644
+--- a/apps/web/public/research-panel/workbench-host/dot/shell/workbench.local.mjs
++++ b/apps/web/public/research-panel/workbench-host/dot/shell/workbench.local.mjs
+@@ -265,6 +265,7 @@ function setRulePresentation(day){const skill=day?.ruleset_id==='ZGE_SKILL_DAILY
+  setReviewBadge(day);
+ }
+ let day=null,chartSet=null,charts=new Map,names={},selected=null,group='all',page=0,loadToken=0,stockToken=0,filtered=[];const pageSize=40;
++let useTop200WhenReady=false;
+ let pendingView=null;
+ let top200Rows=[],top200State='NOT_LOADED',top200Reason='本日 Top200 待读取';
+ function top200FilterLabel(){if(top200State==='READY')return `Top200 ${top200Rows.length}`;if(top200State==='PARTIAL')return `Top200 ${top200Rows.length}/200 · 部分`;if(top200State==='EMPTY')return 'Top200 尚未物化';if(top200State==='CANNOT_CONFIRM')return 'Top200 待核';return 'Top200 读取中';}
+@@ -432,7 +433,7 @@ function renderFilters(){
+   b.disabled=key==='perfect-pattern'?!perfectPattern:key!=='top200'&&
+    (formulaEvidence?formulaEvidence.status==='CANNOT_CONFIRM':day.formula_groups?.status==='CANNOT_CONFIRM_NOT_MATERIALIZED');
+   b.classList.toggle('active',key===group);b.setAttribute('aria-pressed',String(key===group));
+-  if(!reuseButtons){b.type='button';b.dataset.group=key;b.onclick=()=>{group=group===key?'all':key;page=0;renderFilters();renderList(true)};host.append(b);}
++  if(!reuseButtons){b.type='button';b.dataset.group=key;b.onclick=()=>{useTop200WhenReady=false;group=group===key?'all':key;page=0;renderFilters();renderList(true)};host.append(b);}
+  }
+  $('classificationQuery').disabled=['top200','perfect-pattern'].includes(group);for(const checkbox of document.querySelectorAll('[data-classification-label]'))checkbox.disabled=['top200','perfect-pattern'].includes(group);
+  let modelNote=$('v192GroupStatus');if(!modelNote){modelNote=node('p','');modelNote.id='v192GroupStatus';modelNote.className='field-note';$('groupFilters').after(modelNote)}modelNote.hidden=group!=='v192';modelNote.textContent=v192Summary(day.v192_group)}
+@@ -459,8 +460,10 @@ function renderTop200List(selectFirst=false,preferredSymbol){
+   b.title=JSON.stringify({rank:r.rank,symbol:r.symbol,source_date:r.source_date,close:r.close,change_pct:r.change_pct,amount_cny:r.amount_cny,daily_gain_rank_eligibility:r.daily_gain_rank_eligibility,historical_pit_eligibility:r.historical_pit_eligibility,history_basis:r.history_basis,visual_review_status:r.visual_review_status});
+   b.onclick=()=>selectCurrentStock(r);list.append(b);
+  }
+- const overlap=filtered.filter(r=>day.rows.some(item=>item.eligible_candidate&&item.symbol===r.symbol)).length;
+- $('listCount').textContent=`Top200 ${top200State==='PARTIAL'?`${top200Rows.length}/200 · 部分`:`${top200Rows.length}只`} · 本日192/PB2交付行重合 ${overlap}/${filtered.length} · 收盘描述性排名，历史PIT未认证\n筛选后 ${filtered.length}只 · 本页 ${pageRows.length}只（${page*pageSize+1}–${page*pageSize+pageRows.length}）`;
++ const overlap=day.formula_groups?.status==='CANNOT_CONFIRM_NOT_MATERIALIZED'
++  ?'待核（192/PB2 尚未物化）'
++  :filtered.filter(r=>day.rows.some(item=>item.eligible_candidate&&item.symbol===r.symbol)).length+'/'+filtered.length;
++ $('listCount').textContent=`Top200 ${top200State==='PARTIAL'?`${top200Rows.length}/200 · 部分`:`${top200Rows.length}只`} · 本日192/PB2交付行重合 ${overlap} · 收盘描述性排名，历史PIT未认证\n筛选后 ${filtered.length}只 · 本页 ${pageRows.length}只（${page*pageSize+1}–${page*pageSize+pageRows.length}）`;
+  $('listPage').textContent=`第 ${page+1} 页 / 共 ${Math.ceil(filtered.length/pageSize)} 页 · 每页 ${pageSize}只`;
+  $('prevList').disabled=page===0;$('nextList').disabled=(page+1)*pageSize>=filtered.length;updateSortHeaders();
+  if(preferredSymbol||selectFirst||!selected||!filtered.some(r=>r.symbol===selected.symbol))selectTop200Stock(filtered.find(row=>row.symbol===preferredSymbol)??pageRows[0]);
+@@ -493,13 +496,23 @@ function renderList(selectFirst=false,requestedSelection=null){
+ }
+ function updateSortHeaders(){for(const b of document.querySelectorAll('[data-stock-sort]')){const key=b.dataset.stockSort,mode=$('stockSort').value,active=mode.startsWith(key+'_');b.disabled=['top200','perfect-pattern'].includes(group)||Boolean(day?.formula_groups&&['d2','d5'].includes(key));b.classList.toggle('active',active);b.textContent=({name:'股票名称',price:'股价',percent_change:'涨幅',amount:'成交额',d2:'D+2',d5:'D+5'})[key]+(active?(mode.endsWith('_asc')?' ↑':' ↓'):'');b.setAttribute?.('aria-label',b.textContent+'，点击切换排序');}}
+ function applyStockSort(mode){if(['top200','perfect-pattern'].includes(group))return;$('stockSort').value=mode;page=0;$('observationSummary').textContent=observationHeader(observationSnapshot)+(mode.startsWith('cumulative')?' '+volumeCoverage(observationSnapshot):'');renderList(false);}
+-function selectTop200Stock(r){
++// The list and the detail refresh can select the same pending chart twice.
++let pendingTopChart=null;
++function selectTop200Stock(r,{refresh=false}={}){
+  const member=day?.rows.find(row=>row.symbol===r.symbol);
+  if(member){selectStock({...member,top200_rank:r.rank});return;}
+  const stock={...r,top200_only:true,top200_rank:r.rank};
++ const pending=pendingTopChart;
++ const reuse=refresh&&pending&&pending.token===stockToken&&selected?.top200_only&&
++  pending.symbol===r.symbol&&sameResearchVersion(day,pending.day)&&
++  day.observation_date===pending.day.observation_date&&day.revision===pending.day.revision&&
++  day.formula_groups?.artifact?.sha256===pending.day.formula_groups?.artifact?.sha256&&
++  day.d35c_coverage?.formula_group_sha256===pending.day.d35c_coverage?.formula_group_sha256&&
++  projectionAbort&&!projectionAbort.signal.aborted;
+  selected=stock;
+- const token=++stockToken;
+- clearInteractive();f10Cards.cancel();window.StockPanelHost.clearCompany();
++ const token=reuse?stockToken:++stockToken;
++ if(!reuse)clearInteractive();
++ f10Cards.cancel();window.StockPanelHost.clearCompany();
+  $('content').hidden=false;$('loadingState').textContent='';$('stockName').textContent=r.name;$('stockCode').textContent=r.symbol;
+  $('selectedGroup').textContent=`Top200 第 ${r.rank} 名 · 独立收盘名单`;$('dates').textContent=`源数据 ${day.source_date} · 收盘描述性排名 · 非实时行情`;
+  $('selectedPrice').textContent=priceLabel({currency:'CNY',price:r.close})+' 元';$('selectedAmount').textContent='收盘成交额 '+amountLabel({currency:'CNY',amount_source:r.amount_cny});
+@@ -512,7 +525,12 @@ function selectTop200Stock(r){
+  $('openOriginal').hidden=true;$('chartCaption').textContent='';$('chartDetails').textContent='';
+  $('companySummary').replaceChildren(node('p','该代码未进入本日公式逐股资料范围，公司材料暂不可用。'));$('companyMetrics').replaceChildren();$('companyEvidence').replaceChildren();$('kbSingleResearch').hidden=true;
+  renderList(false);
+- void loadInteractive(stock,token,{chartOnly:true});
++ if(reuse)return;
++ const task={day,symbol:r.symbol,token};
++ pendingTopChart=task;
++ void loadInteractive(stock,token,{chartOnly:true}).finally(()=>{
++  if(pendingTopChart===task)pendingTopChart=null;
++ });
+ }
+ function selectExactStock(selection){
+  const row=selection.row??{symbol:selection.symbol,group_states:{},enriched_display_name:day.stock_detail_names?.[selection.symbol]};
+@@ -695,6 +713,7 @@ async function renderDailyPlan(date,pin,token,observationDate){
+  }
+ }
+ async function loadDay(onListBound,retainedView,archiveDay){
++ useTop200WhenReady=false;
+  const routeSelection=requestedSelectionFromSearch(location.search),bound=entryBinding?.entry;
+  window.StockPanelHost.unbindDay();
+  observationLoading=false;
+@@ -748,6 +767,8 @@ async function loadDay(onListBound,retainedView,archiveDay){
+    pendingView=retainedView;
+   }
+   configureDayGroups(day);
++  useTop200WhenReady=!preview&&!retainedView&&routeSelection.status==='ABSENT'&&group==='all'&&
++   day.formula_groups?.status==='CANNOT_CONFIRM_NOT_MATERIALIZED'&&day.rows.length===0;
+   window.StockPanelHost.bindDay(day);renderFilters();renderSecondary();
+   const initial=renderList(!pendingView,pendingView?null:routeSelection);
+   if(day.formula_groups&&!preview)void refreshPerfectGroup(day,token);
+@@ -787,7 +808,13 @@ async function init(onListBound){
+ 
+ function railTab(which){$('schedulePanel').hidden=which!=='schedule';$('evidencePanel').hidden=which!=='evidence';for(const [id,value]of [['showSchedule','schedule'],['showEvidence','evidence']]){$(id).classList.toggle('active',which===value);$(id).setAttribute?.('aria-pressed',String(which===value));}}$('showSchedule').onclick=()=>railTab('schedule');$('showEvidence').onclick=()=>railTab('evidence');$('openWorkflow').onclick=()=>{railTab('schedule');document.querySelector('.timetable-group.current')?.scrollIntoView({block:'nearest'});};$('closeWorkflow').onclick=()=>railTab('schedule');for(const button of document.querySelectorAll('[data-stage]'))button.onclick=()=>{railTab('schedule');document.getElementById('schedule-stage-'+button.dataset.stage)?.scrollIntoView({block:'nearest'});};$('refreshObservations').onclick=refreshObservationData;$('stockSort').onchange=()=>applyStockSort($('stockSort').value);for(const b of document.querySelectorAll('[data-stock-sort]'))b.onclick=()=>{const k=b.dataset.stockSort,current=$('stockSort').value;applyStockSort(current===k+'_asc'?k+'_desc':current===k+'_desc'?k+'_asc':k+(k==='name'?'_asc':'_desc'));};
+ $('date').onchange=()=>{followLatestResearchDay=false;const entry=researchCalendarDays.find(item=>catalogKey(item)===$('date').value);entryIntent={mode:'source',source_date:entry?.source_date??selection().date,observation_date:entry?.observation_date??null};setResolvedEntry(resolveEntry(entryIntent));return loadDay();};for(const id of ['query','scope'])$(id).addEventListener('input',()=>{page=0;renderFilters();renderList(true)});$('prevList').onclick=()=>{page--;renderList()};$('nextList').onclick=()=>{page++;renderList()};function move(n){const i=filtered.findIndex(r=>r.symbol===selected?.symbol),r=filtered[i+n];if(r){page=Math.floor((i+n)/pageSize);selectCurrentStock(r)}}$('prevStock').onclick=()=>move(-1);$('nextStock').onclick=()=>move(1);$('focusChart').onclick=()=>{$('chartShell').classList.remove('original');$('chartShell').classList.add('focus')};$('fitChart').onclick=()=>{$('chartShell').classList.remove('original','focus')};$('nativeChart').onclick=()=>{$('chartShell').classList.remove('focus');$('chartShell').classList.add('original')};
+-window.addEventListener('v4-workbench-top200-loaded',event=>{const result=event.detail;if(!sameResearchVersion(result?.identity,day)||!isTop200ForSelection(result,selection().date))return;top200State=result.status;top200Rows=Array.isArray(result.rows)?result.rows:[];top200Reason=result.reason??'';renderFilters();if(group==='top200'){const refreshed=top200Rows.find(row=>row.symbol===selected?.symbol);if(!refreshed)renderList(false);else if(selected?.top200_only)selectTop200Stock(refreshed);else{selected={...selected,top200_rank:refreshed.rank};$('selectedGroup').textContent=`Top200 第 ${refreshed.rank} 名 · ${groupLabels(selected).join(' / ')||'当前公式交付行'}`;const chip=$('groupChips').querySelector('[data-top200-rank="true"]');if(chip)chip.textContent=`Top200 第 ${refreshed.rank} 名`;renderList(false);}}});
++window.addEventListener('v4-workbench-top200-loaded',event=>{const result=event.detail;if(!sameResearchVersion(result?.identity,day)||!isTop200ForSelection(result,selection().date))return;top200State=result.status;top200Rows=Array.isArray(result.rows)?result.rows:[];top200Reason=result.reason??'';
++ if(useTop200WhenReady&&group==='all'&&top200Rows.length){
++  useTop200WhenReady=false;
++  group='top200';
++  page=0;
++ }
++ renderFilters();if(group==='top200'){const refreshed=top200Rows.find(row=>row.symbol===selected?.symbol);if(!refreshed)renderList(false);else if(selected?.top200_only)selectTop200Stock(refreshed,{refresh:true});else{selected={...selected,top200_rank:refreshed.rank};$('selectedGroup').textContent=`Top200 第 ${refreshed.rank} 名 · ${groupLabels(selected).join(' / ')||'当前公式交付行'}`;const chip=$('groupChips').querySelector('[data-top200-rank="true"]');if(chip)chip.textContent=`Top200 第 ${refreshed.rank} 名`;renderList(false);}}});
+ const initialListReady=new Promise(resolve=>{void init(resolve);});
+ 
+ function renderClassification(r){window.StockPanelHost.paintClassification(r,day);}
+@@ -797,7 +824,7 @@ function refreshSelectedProjection(prior,refreshInteractive=false){
+  if(group==='perfect-pattern')return;
+  if(group==='top200'){
+   const row=top200Rows.find(r=>r.symbol===prior.symbol);
+-  if(row)selectTop200Stock(row);
++  if(row)selectTop200Stock(row,{refresh:true});
+   return;
+  }
+  const refreshed=(group==='v192'?day.v192_group?.rows??[]:day.rows).find(r=>r.symbol===prior.symbol);
+diff --git a/r16_v4_core/launch/watchdog.py b/r16_v4_core/launch/watchdog.py
+new file mode 100644
+index 0000000..4b836f0
+--- /dev/null
++++ b/r16_v4_core/launch/watchdog.py
+@@ -0,0 +1,129 @@
++"""One read-only local check of the 18874 owner. No restarts or state changes."""
++import argparse
++from datetime import datetime
++from http.client import HTTPConnection, HTTPException
++import json
++import re
++import subprocess
++import sys
++from zoneinfo import ZoneInfo
++
++PORT = 18874
++HISTORY = "/api/v4/runtime/history-status"
++ZONE = ZoneInfo("Asia/Shanghai")
++
++
++class Rejected(ValueError):
++    """Fixed local reason codes only, without response data."""
++
++
++def required(condition, reason):
++    if not condition:
++        raise Rejected(reason)
++
++
++def get(path):
++    link = HTTPConnection("127.0.0.1", PORT, timeout=5)
++    try:
++        link.request("GET", path, headers={"Accept": "application/json"})
++        response = link.getresponse()
++        required(response.status == 200, f"HTTP_{response.status}")
++        body = response.read(2_097_153)
++        required(len(body) <= 2_097_152, "OVERSIZE")
++        doc = json.loads(body)
++        required(type(doc) is dict, "BAD_BODY")
++        return doc
++    finally:
++        link.close()
++
++
++def memory(pid):
++    raw = subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "rss="],
++                                  timeout=3, text=True, stderr=subprocess.DEVNULL)
++    return int(raw.strip()) * 1024
++
++
++def check(day, pid, read=get, rss=memory, mark=lambda phase: None):
++    mark("arguments")
++    required(isinstance(day, str) and re.fullmatch(r"[0-9]{8}", day), "INVALID_DAY")
++    try:
++        parsed = datetime.strptime(day, "%Y%m%d")
++    except ValueError as exc:
++        raise Rejected("INVALID_DAY") from exc
++    required(parsed.strftime("%Y%m%d") == day, "INVALID_DAY")
++    required(type(pid) is int and pid > 1, "INVALID_PID")
++    def identity():
++        data = read(HISTORY)
++        required(type(data.get("pid")) is int and data["pid"] == pid, "PID_CHANGED")
++        required(data.get("read_only") is True and
++                 type(data.get("protected_open_denials")) is int and
++                 data["protected_open_denials"] == 0, "OWNER_OR_ACCESS")
++        peak = data.get("rss_peak_bytes")
++        required(type(peak) is int and peak > 0, "INVALID_PEAK")
++        return peak
++
++    mark("owner_before")
++    first = identity()
++    mark("health")
++    health = read("/healthz")
++    required(health.get("status") == "ok" and health.get("port") == PORT
++             and health.get("mode") == "v4_core_single_root", "HEALTH")
++    mark("openapi")
++    required(bool(read("/openapi.json").get("paths")), "OPENAPI")
++    mark("preselection")
++    pool = read(f"/api/v4/preselection-pools?date={day}&limit=1&offset=0")
++    mark("stage_0925")
++    stage = read(f"/api/v4/workbench/stage?date={day}&stage=STAGE_0925&limit=10")
++    mark("review")
++    review = read(f"/api/v4/review?date={day}")
++    mark("response_contract")
++    for value in (pool, stage, review):
++        required(value.get("trade_date") == day and value.get("RESEARCH_ONLY") is True and
++                 all(value.get(k) is False for k in ("production_allowed", "write_performed",
++                                                     "buy_gate_updated", "orders_sent")), "SCOPE")
++    required(pool.get("requested_date") == pool.get("selected_date") == day and
++             stage.get("stage_id") == "STAGE_0925", "DAY_OR_STAGE")
++    count = pool.get("row_count")
++    required(type(count) is int and count >= 0, "INVALID_COUNT")
++    mark("rss")
++    steady = rss(pid)
++    mark("owner_after")
++    last = identity()
++    required(type(steady) is int and steady > 0 and last >= first, "INVALID_RSS")
++    observation = {"schema": "v4.watchdog.readonly.v1", "pid": pid, "trade_date": day,
++                   "at": datetime.now(ZONE).isoformat(), "rss_bytes": steady,
++                   "peak_bytes": last, "pool_rows": count, "pool_status": pool.get("status"),
++                   "stage_0925": stage.get("status"), "review": review.get("status"),
++                   "RESEARCH_ONLY": True, "orders_sent": False, "production_allowed": False,
++                   "buy_gate_updated": False, "write_performed": False}
++    healthy = steady <= 220 * 2**20 and last <= 250 * 2**20
++    observation["health"] = "PASS" if healthy else "RSS_LIMIT"
++    observation["premarket"] = ("ROWS_OBSERVED" if count and pool.get("status") in
++                                ("READY", "PARTIAL_WITH_ROWS") else "CANNOT_CONFIRM")
++    return observation, 0 if healthy and observation["premarket"] == "ROWS_OBSERVED" else 2
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--date", required=True)
++    parser.add_argument("--pid", type=int, required=True)
++    args = parser.parse_args()
++    phase = "arguments"
++
++    def mark(name):
++        nonlocal phase
++        phase = name
++
++    try:
++        result, code = check(args.date, args.pid, mark=mark)
++    except (ValueError, OSError, HTTPException, subprocess.SubprocessError, RuntimeError, OverflowError) as exc:
++        reason = str(exc) if isinstance(exc, Rejected) else type(exc).__name__
++        result = {"status": "CANNOT_CONFIRM", "phase": phase, "reason": reason,
++                  "error": type(exc).__name__, "write_performed": False}
++        code = 2
++    print(json.dumps(result, sort_keys=True))
++    return code
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/r16_v4_core/tests/test_watchdog_18874.py b/r16_v4_core/tests/test_watchdog_18874.py
+new file mode 100644
+index 0000000..cece59a
+--- /dev/null
++++ b/r16_v4_core/tests/test_watchdog_18874.py
+@@ -0,0 +1,101 @@
++import runpy
++from pathlib import Path
++import pytest
++
++check = runpy.run_path(str(Path(__file__).parents[1] / "launch/watchdog.py"))["check"]
++DAY = "20300103"
++PID = 120
++MIB = 1024**2
++
++
++def run(change=None, memory=180):
++    flags = dict(trade_date=DAY, RESEARCH_ONLY=True, orders_sent=False,
++                 write_performed=False, buy_gate_updated=False, production_allowed=False)
++    replies = [
++        dict(read_only=True, pid=PID, protected_open_denials=0, rss_peak_bytes=210*MIB),
++        dict(status="ok", port=18874, mode="v4_core_single_root"),
++        dict(paths={"/": {}}),
++        dict(**flags, status="PARTIAL_WITH_ROWS", selected_date=DAY, requested_date=DAY, row_count=12),
++        dict(**flags, status="CANNOT_CONFIRM", stage_id="STAGE_0925"),
++        dict(**flags, status="CANNOT_CONFIRM"),
++    ]
++    replies.append(replies[0].copy())
++    if change:
++        replies[change[0]].update(change[1])
++    seen = []
++    def read(path):
++        seen.append(path)
++        return replies.pop(0)
++    result = check(DAY, PID, read, lambda p: memory*MIB if p == PID else -1)
++    assert not replies and seen[0] == seen[-1]
++    assert all(DAY in x for x in seen[3:6])
++    return result
++
++
++def test_observation_is_not_authorization():
++    data, code = run()
++    assert code == 0 and data["premarket"] == "ROWS_OBSERVED"
++    assert data["stage_0925"] == "CANNOT_CONFIRM"
++    assert not any(data[k] for k in ("write_performed","production_allowed","orders_sent","buy_gate_updated"))
++
++
++@pytest.mark.parametrize("change", [(0, {"pid": 121}), (6, {"pid": 121}),
++    (6, {"rss_peak_bytes": 1024}), (6, {"protected_open_denials": 1}), (2, {"paths": {}}),
++    (3, {"selected_date": "20300102"}), (3, {"row_count": True}), (4, {"stage_id": "OTHER"}),
++    (4, {"RESEARCH_ONLY": 1}), (5, {"orders_sent": True}), (1, {"mode": "wrong"})])
++def test_invalid_identity_or_contract(change):
++    with pytest.raises(ValueError):
++        run(change)
++
++
++def test_fail_closed():
++    data, code = run((3, {"row_count": 0, "status": "CANNOT_CONFIRM"}))
++    assert data["health"] == "PASS" and code == 2
++    assert run((6, {"rss_peak_bytes": 251*MIB}))[1] == 2
++    assert run(memory=221)[1] == 2
++    with pytest.raises(ValueError):
++        check("20300231", PID, lambda _: pytest.fail("network"))
++
++
++@pytest.mark.parametrize("fault,phase,reason", [
++    ("pid", "owner_before", "PID_CHANGED"),
++    ("http", "health", "HTTP_503"),
++    ("transport", "health", "TimeoutError"),
++])
++def test_cli_failure_phase_and_safe_reason(fault, phase, reason, monkeypatch, capsys):
++    import json
++    import sys
++    scope = check.__globals__
++
++    def read(path):
++        if path == scope["HISTORY"]:
++            return dict(pid=PID + (fault == "pid"), read_only=True,
++                        protected_open_denials=0, rss_peak_bytes=180*MIB)
++        if fault == "http":
++            scope["required"](False, "HTTP_503")
++        raise TimeoutError("not for receipts")
++
++    def fake(day, pid, mark):
++        return check(day, pid, read=read, mark=mark)
++
++    monkeypatch.setitem(scope, "check", fake)
++    monkeypatch.setattr(sys, "argv", ["watchdog", "--date", DAY, "--pid", str(PID)])
++    assert scope["main"]() == 2
++    line = capsys.readouterr().out
++    assert "not for receipts" not in line
++    data = json.loads(line)
++    assert data["phase"] == phase and data["reason"] == reason
++    assert data["status"] == "CANNOT_CONFIRM" and data["write_performed"] is False
++
++
++@pytest.mark.parametrize("bad_day", ["20300231", "20301301", "bad", "00000000"])
++def test_cli_rejects_bad_day_before_network(bad_day, monkeypatch, capsys):
++    import json
++    import sys
++    scope = check.__globals__
++    monkeypatch.setitem(scope, "HTTPConnection", lambda *a, **k: pytest.fail("network"))
++    monkeypatch.setattr(sys, "argv", ["watchdog", "--date", bad_day, "--pid", str(PID)])
++    assert scope["main"]() == 2
++    assert json.loads(capsys.readouterr().out) == {
++        "status": "CANNOT_CONFIRM", "phase": "arguments", "error": "Rejected",
++        "reason": "INVALID_DAY", "write_performed": False}
