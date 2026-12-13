@@ -1,0 +1,342 @@
+diff --git a/r16_v4_core/tests/test_stage7_display_only.py b/r16_v4_core/tests/test_stage7_display_only.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e8e499c67a161127e227f86e8b4344ca1a57be0
+--- /dev/null
++++ b/r16_v4_core/tests/test_stage7_display_only.py
+@@ -0,0 +1,52 @@
++from types import SimpleNamespace
++
++import pytest
++
++from v4_core.read_models import stage7_display as reader
++
++
++@pytest.mark.parametrize("fault", [None, "snapshot", "future", "dispatch", "digest", "receipt", "owner",
++                                  "late", "duplicate", "cutoff", "bad_price", "unsafe", "count"])
++def test_partial_display_never_admits_or_crosses_scope(monkeypatch, tmp_path, fault):
++    signal = "2026-10-08"
++    claim = dict(raw_artifact_sha256="1"*64, dispatch_sha256="2"*64, status="PARTIAL_WITH_ROWS",
++                 shared_raw_rows=1, shared_requested_rows=2, raw_run_id="test",
++                 manifest_sha256=reader._canonical_sha({}), raw_receipt_sha256=reader._canonical_sha({}))
++    prior = dict(execution_mode="NATURAL", trade_date=signal, publication_id="3"*64,
++                 payload={"shared_a_source": claim})
++    reads = SimpleNamespace(snapshot=object(), day="2026-10-09", read_product=lambda *args: prior)
++    owner = {"selection_artifacts":{"A_SHARE":{"raw_artifact_sha256":"1"*64}}}
++    dispatch = SimpleNamespace(sha256="2"*64)
++    monkeypatch.setattr(reader, "observe_stage_receipt", lambda *args: (dispatch, owner))
++    row = dict(code="SZ.000001", temporal_cutoff_safe="True", window_start=signal+" 14:46:00",
++               window_end=signal+" 14:59:00", update_time=signal+" 14:59:00",
++               bar_time="14:59:00", bar_count="14", last_price="10.1")
++    raw = [row]
++    ref = {"path":"test", "sha256":"a"*64}
++    source = dict(source_id="pytdx_hq", status="PARTIAL_WITH_ROWS", run_id="test", cutoff_at="15:00:00",
++                  row_count=1, requested_rows=2, receipt=ref, manifest=ref, role="A_SHARE_1MIN_STAGE_1445_1500")
++    monkeypatch.setattr(reader, "_read_raw", lambda *args: (raw, source))
++    monkeypatch.setattr(reader, "_read", lambda *args: SimpleNamespace(json=lambda: {}))
++    if fault == "snapshot": reads.snapshot = None
++    if fault == "future": reads.day = signal
++    if fault == "dispatch": dispatch.sha256 = "0"*64
++    if fault == "digest": claim["raw_artifact_sha256"] = "f"*64
++    if fault == "receipt": claim["raw_receipt_sha256"] = "e"*64
++    if fault == "owner": prior["execution_mode"] = "BACKFILL"
++    if fault == "late": row["update_time"] = signal+" 15:01:00"
++    if fault == "duplicate":
++        raw.append(row)
++        source["row_count"] = claim["shared_raw_rows"] = 2
++    if fault == "cutoff": source["cutoff_at"] = "15:01:00"
++    if fault == "bad_price": row["last_price"] = "nan"
++    if fault == "unsafe": row["temporal_cutoff_safe"] = "False"
++    if fault == "count": source["row_count"] = 2
++    group = reader.prior_stage7_display(reads, tmp_path, signal)
++    if fault:
++        assert group is None
++    else:
++        assert group["status"] == "PARTIAL_WITH_ROWS"
++        stock, = group["rows"]
++        assert stock["symbol"] == "000001.SZ" and stock["source_bar_count"] == 14
++        assert stock["source_merge_role"] == "SOURCE_ONLY"
++        assert not any(stock[key] for key in ("stage_selection_eligible", "formal_eligible", "orders_sent"))
+diff --git a/r16_v4_core/tests/test_v4_act032p_stage_contract.py b/r16_v4_core/tests/test_v4_act032p_stage_contract.py
+index d38b8e96205d7b18db17615c9b9b93a214078be3..e53f7d286c41a2051dc403078ed994ea89bfb92b 100644
+--- a/r16_v4_core/tests/test_v4_act032p_stage_contract.py
++++ b/r16_v4_core/tests/test_v4_act032p_stage_contract.py
+@@ -53,8 +53,8 @@ def read_client(tmp_path, monkeypatch):
+                                  observed_at=f"{DAY}T13:15:00+08:00", mode="NATURAL", run_id="stage-contract")
+     resolve = index.resolve
+ 
+-    def resolve_with_corrupt_slot(day, *, publication_id=None):
+-        publication = resolve(day, publication_id=publication_id)
++    def resolve_with_corrupt_slot(day, *, publication_id=None, **options):
++        publication = resolve(day, publication_id=publication_id, **options)
+         # Exercise corruption after shared manifest resolution, within one slot's projection.
+         return replace(publication, source_index={
+             key: value for key, value in publication.source_index.items() if key != f"A/{BAD}"
+@@ -153,3 +153,37 @@ function response(body) {
+         input=json.dumps({"date": COMPACT, "stages": stages, "batch": batch, "details": details}),
+     )
+     assert result.returncode == 0, result.stderr
++
++
++@pytest.mark.parametrize("market", [None, "HK", "HK_CONNECT", "A"])
++def test_stagecenter_watch_roster_keeps_snapshot_separate(tmp_path, monkeypatch, market):
++    from types import SimpleNamespace
++    from v4_core.read_models.workflows import WorkflowReads
++    from v4_core.runner import main_windows
++
++    idx = PublicationIndex(tmp_path / "data", tmp_path / "logs")
++    idx.verified_stage_root = tmp_path
++    idx.native.publish(DAY, "stage", FULL, {"markets": {"HK": _group("HK", 2, "PARTIAL")}},
++                       input_sha256="a"*64, observed_at=f"{DAY}T13:15:00+08:00", mode="NATURAL", run_id="stage-read")
++    reads = WorkflowReads(idx, DAY)
++    monkeypatch.setattr(main_windows, "observe_stage_receipt",
++                        lambda *a: (SimpleNamespace(sha256="c"*64), {"runner": "stage_center"}))
++
++    def material(root, day, stage, key, owner):
++        if key != "HK":
++            raise ValueError("A not available")
++        return {"owner_rows": list(reversed(_group("HK", 2, "PARTIAL")["rows"])), "status": "PARTIAL",
++                "source": {"row_count": 75}, "cannot_confirm": ["STAGE_RAW_TEMPORAL_CUTOFF_UNVERIFIED"],
++                "owner_selection": {"cannot_confirm": [], "manifest_canonical_sha256": "a"*64,
++                                    "receipt_canonical_sha256": "b"*64, "artifact": {"sha256": "d"*64}}}
++
++    monkeypatch.setattr(main_windows, "_materialize_market", material)
++    view = reads.stage(FULL, market)
++    if market == "A":
++        assert not view["markets"]["HK"]["rows"] and "hk_snapshot_comparison" not in view
++        return
++    assert view["markets"]["HK"]["rows"][0]["symbol"] == "01001.HK"
++    assert view["hk_snapshot_comparison"]["rows"][0]["symbol"] == "01000.HK"
++    assert view["markets"]["HK"]["source_rows"] == 75
++    assert all(not row["formal_eligible"] for row in view["rows"])
++    assert "hk_snapshot_comparison" not in reads.stage(FULL, market, allow_natural=False)
+diff --git a/r16_v4_core/v4_core/read_models/natural_selection.py b/r16_v4_core/v4_core/read_models/natural_selection.py
+index 2f57c320d3d8e959ac87419c8ff4b8e5914aff88..25b390d3d08f855fd3cbc36041679650e3641795 100644
+--- a/r16_v4_core/v4_core/read_models/natural_selection.py
++++ b/r16_v4_core/v4_core/read_models/natural_selection.py
+@@ -1,4 +1,4 @@
+-"""A-share selection display only. No ranking, publication writes or prior-day fallback."""
++"""StageCenter selection display only. No ranking, publication writes or prior-day fallback."""
+ from dataclasses import replace
+ from datetime import datetime
+ import re
+@@ -8,46 +8,67 @@ def display(reads, root, stage, market, limit, *, publication=None):
+     from .live_owner_view import _STAGE_STARTS, ZONE
+     from .vertical import VerticalReads
+     from v4_core.runner.main_windows import _materialize_market, observe_stage_receipt
+-    if (market not in (None, "A", "A_SHARE") or stage not in _STAGE_STARTS
+-            or stage in {"STAGE_0925", "STAGE_1545_1555"}):
++    if stage not in _STAGE_STARTS or stage == "STAGE_0925":
+         return None
+     day, pub, snap = reads.day, publication or reads.publication, reads.snapshot
++    use_a = market in (None, "A", "A_SHARE") and stage != "STAGE_1545_1555"
++    use_hk = market in (None, "HK", "HK_CONNECT")
++    if not (use_a or use_hk):
++        return None
+     groups = dict(pub.owned_stages.get(stage, {}))
+-    groups.pop("A", None)
+     index = dict(pub.source_index)
+-    key = f"A/{stage}"
+-    index.pop(key, None)
+-    reason = "NATURAL_SELECTION_UNVERIFIED"
++    if use_a:
++        groups.pop("A", None)
++        index.pop(f"A/{stage}", None)
++    bound = {}
+     try:
+         hour, minute = _STAGE_STARTS[stage]
+         start = datetime.fromisoformat(day).replace(tzinfo=ZONE, hour=hour, minute=minute)
+         if snap is None or reads.index.native.manifests.active().publication_id != snap.publication_id:
+             raise ValueError("unbound head")
+         receipt, owner = observe_stage_receipt(root, start, stage, datetime.now(ZONE))
+-        material = _materialize_market(root, day, stage, "A", owner)
+-        selected = material["owner_selection"]
+-        raw = material["source"]
+-        rows = material["owner_rows"]
+-        if not rows or material["status"] not in ("READY", "PARTIAL"):
+-            raise ValueError("no selection")
+-        gaps = list(dict.fromkeys(material["cannot_confirm"] + selected["cannot_confirm"]))
+-        index[key] = dict(execution_mode="OWNER_NATURAL_READ_ONLY",
+-                          cutoff_at=None if "STAGE_RAW_TEMPORAL_CUTOFF_UNVERIFIED" in gaps else raw["cutoff_at"],
+-                          source_rows=raw["row_count"], manifest_sha256=selected["manifest_canonical_sha256"],
+-                          artifact_sha256=selected["artifact"]["sha256"],
+-                          receipt_sha256=selected["receipt_canonical_sha256"])
+-        groups["A"] = dict(rows=rows, data_completeness=material["status"], gaps=gaps)
+     except (ValueError, OSError, KeyError, TypeError, AttributeError):
+-        pass
++        owner = None
++    for key, wanted in (("A", use_a), ("HK", use_hk)):
++        if not wanted or owner is None:
++            continue
++        try:
++            material = _materialize_market(root, day, stage, key, owner)
++            selected, raw = material["owner_selection"], material["source"]
++            rows = material["owner_rows"]
++            if not rows or material["status"] not in ("READY", "PARTIAL"):
++                continue
++            gaps = list(dict.fromkeys(material["cannot_confirm"] + selected["cannot_confirm"]))
++            entry = dict(execution_mode="OWNER_NATURAL_READ_ONLY",
++                         cutoff_at=None if "STAGE_RAW_TEMPORAL_CUTOFF_UNVERIFIED" in gaps else raw["cutoff_at"],
++                         source_rows=raw["row_count"], manifest_sha256=selected["manifest_canonical_sha256"],
++                         artifact_sha256=selected["artifact"]["sha256"],
++                         receipt_sha256=selected["receipt_canonical_sha256"])
++        except (ValueError, OSError, KeyError, TypeError, AttributeError):
++            continue
++        bound[key] = entry
++        index[f"{key}/{stage}"] = entry
++        groups[key] = dict(rows=rows, data_completeness=material["status"], gaps=gaps)
++    if not use_a and not bound:
++        return None
+     view = replace(pub, owned_stages={**pub.owned_stages, stage: groups}, source_index=index)
+     result = VerticalReads(view, stage).stage(market, limit)
+-    result["natural_selection_scope"] = "A"
++    if use_a:
++        result["natural_selection_scope"] = "A"
++    for key, entry in bound.items():
++        result["markets"][key]["source_evidence"].extend([
++            f"natural receipt sha256={receipt.sha256}",
++            "selection artifact sha256=" + entry["artifact_sha256"]])
++    if "HK" in bound:
++        result["hk_selection_source"] = "STAGECENTER_OWNER_WATCH_ONLY"
++        if pub.owned_stages.get(stage, {}).get("HK"):
++            result["hk_snapshot_comparison"] = VerticalReads(pub, stage).stage("HK", limit)["markets"]["HK"]
++    if not use_a:
++        return result
+     group = result["markets"]["A"]
+-    if "A" not in groups:
+-        group["cannot_confirm"] = [reason]
++    if "A" not in bound:
++        group["cannot_confirm"] = ["NATURAL_SELECTION_UNVERIFIED"]
+         return result
+-    group["source_evidence"].extend([f"natural receipt sha256={receipt.sha256}",
+-                                    "selection artifact sha256=" + index[key]["artifact_sha256"]])
+     dates = (k.split("/", 1)[0] for k in snap.references if k.endswith("/workbench/daily"))
+     source = max((d for d in dates if d < day), default=None)
+     try:
+diff --git a/r16_v4_core/v4_core/read_models/stage7_display.py b/r16_v4_core/v4_core/read_models/stage7_display.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b841ae664b3eb1e3f89227dc886f0aabdf0ad839
+--- /dev/null
++++ b/r16_v4_core/v4_core/read_models/stage7_display.py
+@@ -0,0 +1,65 @@
++"""Read prior-session StageCenter coverage for display, never as a formal carry."""
++from datetime import datetime
++from math import isfinite
++
++from v4_core.contracts.workflows import SAFE, ZONE
++from v4_core.runner.main_windows import _canonical_sha, _read, _read_raw, _stage_symbol, observe_stage_receipt
++from v4_core.runner.native_d1 import STAGE7_POOL
++
++_STAGE = "STAGE_1445_1500"
++
++
++def prior_stage7_display(reads, root, signal):
++    # Both the target D-1 input and the prior natural stage must belong to the same snapshot.
++    if reads.snapshot is None or signal >= reads.day:
++        return None
++    prior = reads.read_product(signal, "stage", _STAGE)
++    if not prior or prior["execution_mode"] != "NATURAL" or prior["trade_date"] != signal:
++        return None
++    claim = prior["payload"]["shared_a_source"]
++    start = datetime.fromisoformat(signal).replace(tzinfo=ZONE, hour=15)
++    dispatch, owner = observe_stage_receipt(root, start, _STAGE, datetime.now(ZONE))
++    digest = claim["raw_artifact_sha256"]
++    if (dispatch.sha256 != claim["dispatch_sha256"] or claim["status"] != "PARTIAL_WITH_ROWS"
++            or owner["selection_artifacts"]["A_SHARE"]["raw_artifact_sha256"] != digest):
++        return None
++    raw, source = _read_raw(root, signal, _STAGE, "A", digest)
++    if (source["source_id"] != "pytdx_hq" or source["status"] != "PARTIAL_WITH_ROWS"
++            or source["run_id"] != claim["raw_run_id"] or source["cutoff_at"] != "15:00:00"
++            or source["row_count"] != claim["shared_raw_rows"]
++            or source["requested_rows"] != claim["shared_requested_rows"]
++            or not 0 < len(raw) <= source["requested_rows"] <= 2500):
++        return None
++    for part, pin in (("manifest", "manifest_sha256"), ("receipt", "raw_receipt_sha256")):
++        ref = source[part]
++        member = _read(root / "raw", ref["path"], ref["sha256"])
++        if _canonical_sha(member.json()) != claim[pin]:
++            return None
++    rows, seen = [], set()
++    for item in raw:
++        code = _stage_symbol(item["code"], "A")
++        if code in seen:
++            return None
++        seen.add(code)
++        end = item["window_end"]
++        if (item["temporal_cutoff_safe"] != "True" or item["window_start"] != f"{signal} 14:46:00"
++                or end != item["update_time"] or item["bar_time"] != end[-8:]
++                or (end, item["bar_count"]) not in {(f"{signal} 14:59:00", "14"), (f"{signal} 15:00:00", "15")}
++                or not isfinite(float(item["last_price"])) or float(item["last_price"]) <= 0):
++            continue
++        rows.append({"market": "A", "symbol": code, "name": code, "signal_date": signal,
++                     "trade_date": reads.day, "target_date": reads.day, "pool_rank": len(rows)+1,
++                     "rank": len(rows)+1, "source_merge_role": "SOURCE_ONLY", "source_bar_count": int(item["bar_count"]),
++                     "source_last_bar_time": end, "stage_selection_eligible": False, "formal_eligible": False,
++                     "recommendation_status": "WATCH_ONLY", **SAFE})
++    if not rows:
++        return None
++    return {"market": "A", "rows": rows, "status": "PARTIAL_WITH_ROWS",
++            "data_origin": "STAGECENTER_PARTIAL_DISPLAY_ONLY",
++            "cannot_confirm": ["STAGE7_PARTIAL_DISPLAY_ONLY", "D1_STAGE7_INDEPENDENT_CARRY_UNBOUND"],
++            "source_binding": {"role": source["role"], "pool_id": STAGE7_POOL,
++                               "signal_date": signal, "target_date": reads.day, "source_sha256": dispatch.sha256,
++                               "artifact_sha256": digest, "receipt_sha256": source["receipt"]["sha256"],
++                               "manifest_sha256": source["manifest"]["sha256"], "stage_selection_eligible": False,
++                               "source_rows": len(raw), "display_rows": len(rows),
++                               "prior_publication_id": prior["publication_id"]}}
+diff --git a/r16_v4_core/v4_core/read_models/workflows.py b/r16_v4_core/v4_core/read_models/workflows.py
+index d259ddaa433b57ca6302afed7e40cb144de7e5d6..c17f3e02643b6c03b74ed7c923c684819e45c71d 100644
+--- a/r16_v4_core/v4_core/read_models/workflows.py
++++ b/r16_v4_core/v4_core/read_models/workflows.py
+@@ -127,14 +127,24 @@ def registered_optional_pool_display(state, reads, owner):
+     try:
+         registry, registry_sha = read_json_file(root, Path("preselection_pools") / reads.compact / "manifest.json")
+     except (PublicationUnavailable, OSError, ValueError):
+-        return None
++        registry, registry_sha = {}, None
+     groups = {}
+-    for pool, digest in pins.items():
++    for pool, digest in pins.items() if registry_sha else ():
+         try:
+             lane, group = _owner_display_group(root, registry, pool, digest, reads.day, signal)
+         except (PublicationUnavailable, OSError, ValueError, TypeError, KeyError, AttributeError):
+             continue
+         groups[lane] = group
++    if STAGE7_POOL in pins and STAGE7_POOL not in groups:
++        from .stage7_display import prior_stage7_display
++        try:
++            stage_root = reads.index.verified_stage_root
++            if stage_root == owner.root / "stage" and stage_root.resolve(strict=True) == stage_root:
++                if partial := prior_stage7_display(reads, stage_root, signal):
++                    groups[STAGE7_POOL] = partial
++        except (OSError, ValueError, KeyError, AttributeError, TypeError):
++            # Optional coverage cannot invalidate other independently bound pools.
++            pass
+     if not groups:
+         return None
+     authority = {"manifest_sha256": registry_sha, "sources": {lane: g["source_binding"] for lane, g in groups.items()}}
+@@ -327,14 +337,14 @@ class WorkflowReads:
+             if lane in display_groups:
+                 binding = data["source_binding"]
+                 launch = {"input_sha256": binding["source_sha256"], "publication_id": None,
+-                          "source_owner": "VERIFIED_SHARED_PRESELECTION_DISPLAY",
++                          "source_owner": data["data_origin"],
+                           "artifact_sha256": binding["artifact_sha256"], "receipt_sha256": binding["receipt_sha256"],
+                           "source_role": binding["role"], "display_projection_sha256": owner_display["sha256"]}
+             items = []
+             for selected, code in zip(data["rows"], codes, strict=True):
+                 row = {**selected, "symbol": code, "market": market, "canonical_symbol": code,
+                        "display_name": selected["name"], "pool_name": lane,
+-                       "status": "READY", "source_launch": launch}
++                       "status": status if lane in display_groups else "READY", "source_launch": launch}
+                 if shared_groups and market == "A":
+                     name = display_name_binding["names"].get(code) if display_name_binding else None
+                     if isinstance(name, str) and re.search(r"[\u3400-\u9fff]", name):
+@@ -394,7 +404,7 @@ class WorkflowReads:
+                 "trade_date": self.compact, "pool_size": 0,
+                 "page_offset": start, "page_limit": limit, **pagination, "rows": [],
+             })
+-            gaps.append(f"{lane}:{reason}")
++            # Synthetic optional placeholders retain local reasons, not owner-level failures.
+         aa = [row for (market, _), row in effective_rows.items() if market == "A"]
+         unified = []
+         for row in memberships[start:start + limit]:

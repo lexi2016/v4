@@ -1,0 +1,31 @@
+{
+  "base": "4afb4fb48c78c615c9d08fc6dd8046dfc2b89136",
+  "commit": "4245caa49bcd0dc54c3b34b3638ec1ddb436f9f0",
+  "items": [
+    {
+      "path": "r16_v4_core/tests/test_stage7_display_only.py",
+      "after": "831a3dfa754f8f4a8fa45ee165a11a85774a42a1b2560589c40260c0bb6d99e1",
+      "before": null
+    },
+    {
+      "path": "r16_v4_core/tests/test_v4_act032p_stage_contract.py",
+      "after": "28813dd1f532a189dad7864703ef95d9daae83bb32a58e6ef1cff0ff1137c8e4",
+      "before": "20879c2f76572526b18fcdae88b262fa27455a2f85b7d9502b52fabcccf0e25e"
+    },
+    {
+      "path": "r16_v4_core/v4_core/read_models/natural_selection.py",
+      "after": "198bcf10665a786299e212a93dcc600d916013112367a83e13c553473eca7352",
+      "before": "471ee1671b64737d3c5959df1f06718d47cf97156dc3b6cc7e5bdd4f97664093"
+    },
+    {
+      "path": "r16_v4_core/v4_core/read_models/stage7_display.py",
+      "after": "8eea6dd56e9142d2a9bf1ea7c7bd7c2bd51bd6a7ea61843b21cf8002ace50077",
+      "before": null
+    },
+    {
+      "path": "r16_v4_core/v4_core/read_models/workflows.py",
+      "after": "3d76cca1844cbeb7e3a8e2b8edc712ae33b3c4349e7c3a369454af0f2ccb0ef1",
+      "before": "3d0c0c8ff8407a7fd578ac5f675172c8d54099fe3c88a0472a0087b54a218dae"
+    }
+  ]
+}
