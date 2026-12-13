@@ -1,0 +1,437 @@
+diff --git a/apps/web/src/views/V45ReadView.spec.ts b/apps/web/src/views/V45ReadView.spec.ts
+index d2dce3c99c08389296f7d987d4fa9d736f57a612..3a9b02d172ee5d6632b5579e53f03b44e1309503 100644
+--- a/apps/web/src/views/V45ReadView.spec.ts
++++ b/apps/web/src/views/V45ReadView.spec.ts
+@@ -113,3 +113,23 @@ describe("V4.5 dedicated read surfaces", () => {
+     }
+   });
+ });
++
++describe("v45 immutable review bookmarks", () => {
++  afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
++  it.each([
++    ["", true, true], ["&filter=ALL", true, true],
++    ["&view=a-review", true, false], ["&view=hk-review", false, true],
++    ["&view=review&filter=A", true, false], ["&view=review&filter=HK", false, true],
++    ["&view=a-review&market=HK", false, true], ["&filter=invalid", false, false],
++  ])("binds visible evidence to %s", async (suffix, a, hk) => {
++    setUrl("/v45/review?date=20261211" + suffix);
++    const fetcher = vi.fn(async () => readReply({ trade_date: "20261211",
++      market_reviews: { A: { headline: "only-A" }, HK: { headline: "only-HK" } } }));
++    vi.stubGlobal("fetch", fetcher);
++    render(V45ReadView, { props: { surface: "review" } });
++    await screen.findByText(a ? "only-A" : hk ? "only-HK" : /当前入口没有/);
++    expect(Boolean(screen.queryByText("only-A"))).toBe(a);
++    expect(Boolean(screen.queryByText("only-HK"))).toBe(hk);
++    expect(fetcher.mock.calls.length).toBe(a || hk ? 1 : 0);
++  });
++});
+diff --git a/apps/web/src/views/V45ReadView.vue b/apps/web/src/views/V45ReadView.vue
+index 666b7b403d0f7550cfea533b1645dc4499ffed6b..836e23f34309b7c03a690a481b7de0a5ca769013 100644
+--- a/apps/web/src/views/V45ReadView.vue
++++ b/apps/web/src/views/V45ReadView.vue
+@@ -21,6 +21,15 @@ type Review = { trade_date: string; market_reviews?: { A?: MarketReview; HK?: Ma
+ const props = defineProps<{ surface: Surface }>();
+ const titles = { selection: "V4.5 今日选股", stock: "V4.5 个股研究", review: "V4.5 分市场复盘验证" };
+ const params = new URLSearchParams(window.location.search);
++const view = (params.get("view") || "").trim().toLowerCase();
++const market = (params.get("filter") || params.get("market") || "").trim().toUpperCase();
++const requestedMarket = market || (view === "a-review" ? "A" : view === "hk-review" ? "HK" : "ALL");
++const marketScope = ["A", "A_SHARE", "A股"].includes(requestedMarket) ? "A"
++  : ["HK", "HK_CONNECT", "港股", "港股通"].includes(requestedMarket) ? "HK"
++  : ["ALL", "全市场"].includes(requestedMarket) ? "ALL" : "";
++const f10Only = props.surface === "stock" && (view === "f10" || market === "F10");
++const unsupported = props.surface === "review" ? !marketScope
++  : marketScope === "HK" || (!marketScope && !(f10Only && market === "F10"));
+ const datePattern = /^(\d{4})-?(\d{2})-?(\d{2})$/;
+ const canonicalDate = (value: string) => {
+   if (!/^(?:\d{8}|\d{4}-\d{2}-\d{2})$/.test(value)) return "";
+@@ -71,9 +80,9 @@ const score = computed(() => {
+     ? bound.kb_hold_score : null;
+ });
+ const marketCards = computed(() => [
+-  { label: "A 股", item: review.value?.market_reviews?.A },
+-  { label: "港股通", item: review.value?.market_reviews?.HK },
+-]);
++  { market: "A", label: "A 股", item: review.value?.market_reviews?.A },
++  { market: "HK", label: "港股通", item: review.value?.market_reviews?.HK },
++].filter(card => marketScope === "ALL" || card.market === marketScope));
+ const knownStates = new Set(["READY", "READY_EMPTY", "MATERIALIZED"]);
+ 
+ async function read<T>(path: string, signal: AbortSignal): Promise<T> {
+@@ -110,6 +119,7 @@ async function load(initial = false) {
+     if (symbol) error.value = "请输入交易所后缀和六位 A 股代码，如 600004.SH。";
+     return;
+   }
++  if (unsupported) return;
+   const controller = new AbortController();
+   inFlight = controller;
+   loading.value = true;
+@@ -182,7 +192,8 @@ onBeforeUnmount(() => inFlight?.abort());
+     <p v-if="loading" role="status">读取中…</p>
+     <p v-if="error" role="alert">{{ error }}</p>
+     <p v-if="day">来源 {{ day.source_date }} · 观察 {{ day.observation_date }}</p>
+-    <template v-if="surface === 'selection'">
++    <p v-if="unsupported" role="status">当前入口没有所选市场的已绑定资料。</p>
++    <template v-else-if="surface === 'selection'">
+       <section>
+         <h2>原公式 · 已发布分组</h2>
+         <ul v-if="compare.length">
+@@ -202,8 +213,10 @@ onBeforeUnmount(() => inFlight?.abort());
+       <h2>{{ research?.name ?? f10?.display_name ?? (selectedSymbol || "选择证券") }}</h2>
+       <p v-if="selectedSymbol">{{ selectedSymbol }}</p>
+       <dl v-if="selectedSymbol">
++        <template v-if="!f10Only">
+         <dt>五分评分</dt><dd>{{ score == null ? evidenceGap : `${score}/5` }}</dd>
+         <dt>单股研究</dt><dd>{{ research?.status ?? evidenceGap }}</dd>
++        </template>
+         <dt>通达信 F10</dt><dd>{{ f10?.status ?? evidenceGap }}</dd>
+       </dl>
+     </section>
+diff --git a/r16_v4_core/tests/test_lane_response.py b/r16_v4_core/tests/test_lane_response.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8253af758139523c50968e464cb483e238d454e3
+--- /dev/null
++++ b/r16_v4_core/tests/test_lane_response.py
+@@ -0,0 +1,139 @@
++import asyncio
++import gzip
++import json
++import pytest
++from starlette.middleware.gzip import GZipMiddleware
++from v4_core.api.default_ui import IncrementalJSONResponse, ResearchLaneResponse
++
++
++def collect(response, compressed=False):
++    events = []
++
++    async def send(event):
++        events.append(event)
++
++    app = GZipMiddleware(response) if compressed else response
++    asyncio.run(app({"type": "http", "headers": [(b"accept-encoding", b"gzip")]}, None, send))
++    headers = dict(events[0]["headers"])
++    assert headers[b"content-type"] == b"application/json"
++    body = b"".join(event["body"] for event in events[1:])
++    if compressed:
++        return gzip.decompress(body)
++    assert len(body) == int(headers[b"content-length"])
++    assert max(len(event["body"]) for event in events[1:]) <= 65536
++    return body
++
++
++@pytest.mark.parametrize("size", [0, 1, 32, 33, 64, 65, 1025])
++def test_exact_wire_bytes(size):
++    rows = [{"市场": "港股通", "n": i, "text": 'a"\n\\' * 32, "v": 0.00000012} for i in range(size)]
++    data = {"rows": rows, "nested": {"items": list(rows)}, "extra": [False, None], "x": "字" * 26000}
++    expected = IncrementalJSONResponse(data).body
++    response = ResearchLaneResponse(data)
++    assert collect(response) == expected == collect(response, True)
++    if size > 32:
++        assert sum(map(len, {id(b): b for b in response.parts}.values())) < len(expected)
++
++
++def test_filter_and_isolation():
++    assert ResearchLaneResponse({"data": [{"_sa_private": True}] * 40}).needs_filter
++    assert not ResearchLaneResponse({"normal": "ok"}).needs_filter
++    with pytest.raises(TypeError):
++        ResearchLaneResponse({"rows": [None] * 40 + [object()]})
++    with pytest.raises(ValueError):
++        ResearchLaneResponse({"rows": [float("nan")]})
++    old = ResearchLaneResponse({"date": "20261211"})
++    new = ResearchLaneResponse({"date": "20261214"})
++    assert json.loads(collect(old)) != json.loads(collect(new))
++
++
++def test_flights_isolate_generation_date_and_failures(monkeypatch):
++    from concurrent.futures import ThreadPoolExecutor, Future
++    from threading import Event
++    from v4_core.api.default_ui import HistoricalLaneFlights
++
++    flights = HistoricalLaneFlights()
++    key = ("head", None, "2026-12-11")
++    entered, joined = Event(), Event()
++    old_result = Future.result
++
++    def observe(self, *args, **kwargs):
++        if self is flights.inflight.get(key):
++            joined.set()
++        return old_result(self, *args, **kwargs)
++
++    monkeypatch.setattr(Future, "result", observe)
++
++    def build():
++        entered.set()
++        assert joined.wait(5)
++        return ResearchLaneResponse({"items": list(range(64))})
++
++    with ThreadPoolExecutor(2) as pool:
++        first = pool.submit(flights.read, key, build)
++        assert entered.wait(5)
++        for other in [("other", None, key[2]), ("head", "head", key[2]), ("head", None, "2026-12-10")]:
++            assert collect(flights.read(other, lambda: ResearchLaneResponse({}))) == b"{}"
++        second = pool.submit(flights.read, key, lambda: pytest.fail("duplicate"))
++        a, b = first.result(5), second.result(5)
++        assert a is not b and a.parts is b.parts and a.raw_headers is not b.raw_headers
++        assert collect(a) == collect(b)
++    with pytest.raises(ValueError):
++        flights.read(key, lambda: int("invalid"))
++    assert collect(flights.read(key, lambda: ResearchLaneResponse({}))) == b"{}" and not flights.inflight
++
++
++@pytest.mark.parametrize("failure", [False, True, "private", "date"])
++def test_late_arrival_at_flight_completion(monkeypatch, failure):
++    from concurrent.futures import Future, ThreadPoolExecutor
++    from threading import Event
++    from v4_core.api.default_ui import HistoricalLaneFlights
++
++    flights = HistoricalLaneFlights()
++    key = ("same", None, "2026-12-11")
++    boundary, waiter = Event(), Event()
++    method = "set_exception" if failure is True else "set_result"
++    finish, get = getattr(Future, method), Future.result
++    seen = []
++
++    def pause(self, value):
++        if not seen:
++            seen.append(self)
++            boundary.set()
++            assert waiter.wait(3)
++        return finish(self, value)
++
++    def observe(self, *args, **kwargs):
++        if seen and self is seen[0]:
++            waiter.set()
++        return get(self, *args, **kwargs)
++
++    monkeypatch.setattr(Future, method, pause)
++    monkeypatch.setattr(Future, "result", observe)
++
++    def build():
++        if failure is True:
++            raise ValueError("bad generation")
++        from datetime import date
++        if failure == "private":
++            return ResearchLaneResponse.for_payload({"items": [{"_sa_hidden": 4, "value": 2}] * 64})
++        if failure == "date":
++            return ResearchLaneResponse.for_payload({"day": date(2026, 12, 11)})
++        return ResearchLaneResponse({"value": 1})
++
++    with ThreadPoolExecutor(2) as pool:
++        first = pool.submit(flights.read, key, build)
++        assert boundary.wait(3)
++        late = pool.submit(flights.read, key, lambda: pytest.fail("second leader"))
++        if failure is True:
++            for f in (first, late):
++                with pytest.raises(ValueError, match="bad generation"):
++                    f.result(6)
++        else:
++            leader, follower = first.result(6), late.result(6)
++            assert leader.parts is follower.parts
++            if failure == "private":
++                assert json.loads(collect(follower)) == {"items": [{"value": 2}] * 64}
++            if failure == "date":
++                assert json.loads(collect(follower)) == {"day": "2026-12-11"}
++    assert not flights.inflight
+diff --git a/r16_v4_core/v4_core/api/default_ui.py b/r16_v4_core/v4_core/api/default_ui.py
+index e4b369e926b450ba14ee6dbf2d3ce656a647d465..1dbf9fa07968352e288952feae3539c50d8f8f23 100644
+--- a/r16_v4_core/v4_core/api/default_ui.py
++++ b/r16_v4_core/v4_core/api/default_ui.py
+@@ -1,10 +1,12 @@
+ """Pool identifiers expected by the immutable default V4 frontend."""
+ 
++from concurrent.futures import Future
++from threading import Lock
+ from io import BytesIO
+ import json
+ from typing import Any
+ 
+-from starlette.responses import JSONResponse
++from starlette.responses import JSONResponse, Response
+ 
+ from v4_core.contracts.workflows import SAFE
+ 
+@@ -31,6 +33,117 @@ class IncrementalJSONResponse(JSONResponse):
+             return body.getvalue()
+ 
+ 
++
++class HistoricalLaneFlights:
++    """Coalesce overlapping builds, never retain a completed archive response."""
++
++    def __init__(self):
++        self.lock = Lock()
++        self.inflight = {}
++
++    def read(self, key, build):
++        with self.lock:
++            future = self.inflight.get(key)
++            leader = future is None
++            if leader:
++                future = self.inflight[key] = Future()
++        if not leader:
++            return ResearchLaneResponse.from_parts(future.result())
++        try:
++            result = build()
++            if not isinstance(result, ResearchLaneResponse):
++                raise TypeError("Expected an encoded lane response")
++        except BaseException as exc:
++            future.set_exception(exc)
++            raise
++        else:
++            future.set_result(result.parts)
++            return result
++        finally:
++            # Publish before eviction so arrivals at the completion boundary join.
++            with self.lock:
++                del self.inflight[key]
++
++
++class ResearchLaneResponse(Response):
++    """Preflight exact JSON before headers, sharing equal batches only within this response."""
++
++    media_type = "application/json"
++
++    @classmethod
++    def for_payload(cls, payload):
++        # FastAPI applies jsonable_encoder to non-Response endpoint results.
++        # Finish that transformation once before notifying overlapping readers.
++        from fastapi.encoders import jsonable_encoder
++
++        try:
++            response = cls(payload)
++        except TypeError:
++            pass
++        else:
++            if not response.needs_filter:
++                return response
++            del response
++        return cls(jsonable_encoder(payload))
++
++    def __init__(self, payload: dict):
++        encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
++        batches: dict[bytes, bytes] = {}
++
++        def encode(value):
++            return encoder.encode(value).encode("utf-8")
++
++        def parts(mapping, depth):
++            yield b"{"
++            for i, (key, value) in enumerate(mapping.items()):
++                if not isinstance(key, str):
++                    raise TypeError("Non-string lane key requires framework encoding")
++                yield (b"," if i else b"") + encode(key) + b":"
++                if isinstance(value, list) and len(value) > 32:
++                    yield b"["
++                    for offset in range(0, len(value), 32):
++                        block = encode(value[offset:offset + 32])[1:-1]
++                        if offset:
++                            yield b","
++                        yield batches.setdefault(block, block)
++                    yield b"]"
++                elif isinstance(value, dict) and depth == 0:
++                    yield from parts(value, depth + 1)
++                else:
++                    yield encode(value)
++            yield b"}"
++
++        # Keep delimiters in the wire order. Never join the complete document.
++        self._bind(tuple(parts(payload, 0)))
++
++    @classmethod
++    def from_parts(cls, parts):
++        response = cls.__new__(cls)
++        response._bind(parts)
++        return response
++
++    def _bind(self, parts):
++        self.parts = parts
++        self.needs_filter = any(b'"_sa' in part for part in self.parts)
++        super().__init__(headers={"content-length": str(sum(map(len, self.parts)))})
++
++    async def __call__(self, scope, receive, send):
++        await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
++        pending = bytearray()
++        for part in self.parts:
++            if len(pending) + len(part) > 65536:
++                if pending:
++                    await send({"type": "http.response.body", "body": bytes(pending), "more_body": True})
++                    pending.clear()
++                for offset in range(0, len(part), 65536):
++                    await send({"type": "http.response.body", "body": part[offset:offset + 65536], "more_body": True})
++            else:
++                pending.extend(part)
++        await send({"type": "http.response.body", "body": bytes(pending)})
++        if self.background is not None:
++            await self.background()
++
++
+ _ORIGINAL_POOL_IDS = {
+     "a_share_main_pool": "a_d1_premarket_pool",
+     "a_share_fupan_observation_pool": "a_d1_fupan_watchlist_pool",
+diff --git a/r16_v4_core/v4_core/api/routes_research.py b/r16_v4_core/v4_core/api/routes_research.py
+index a4560019ce9b6ac74706695cd9fa47294fa4ad8f..46564a0fb8798f9066d6c0c97b199bf547ca3477 100644
+--- a/r16_v4_core/v4_core/api/routes_research.py
++++ b/r16_v4_core/v4_core/api/routes_research.py
+@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
+ from fastapi import APIRouter, Body, HTTPException, Query
+ from starlette.responses import JSONResponse, Response
+ 
+-from v4_core.api.default_ui import IncrementalJSONResponse
++from v4_core.api.default_ui import HistoricalLaneFlights, IncrementalJSONResponse, ResearchLaneResponse
+ 
+ from v4_core.api.manager_saved import (
+     archived_manager_response, latest_native_manager_day, select_archived_manager,
+@@ -359,6 +359,8 @@ def build_research_router(
+                 "items": [], "count": None, "cannot_confirm": [reason],
+                 "RESEARCH_ONLY": True, "write_policy": "read_only", **_NO_SIDE_EFFECTS, **view}
+ 
++    historical_lanes = HistoricalLaneFlights()
++
+     def native_research_lane(reads, endpoint_mode, *, owner_view=None, owner_inputs=None):
+         payload = reads.research(endpoint_mode, same_source_replay=same_source_replay)
+         if reads.compact == "20261204" and owner_access is not None and same_source_replay is None:
+@@ -378,14 +380,7 @@ def build_research_router(
+             pdf_summary = read_pdf_partial_enqueue_summary(native_data, reads.day)
+             if pdf_summary is not None:
+                 payload = {**payload, "pdf_partial_enqueue": pdf_summary}
+-        try:
+-            response = IncrementalJSONResponse(payload)
+-        except TypeError:
+-            return payload
+-        # Preserve FastAPI's SQLAlchemy-key filtering for imported metadata.
+-        if b'"_sa' in response.body:
+-            return payload
+-        return response
++        return ResearchLaneResponse.for_payload(payload)
+ 
+     def wechat_record_missing(snapshot, record_id, artifact_id=None):
+         if not SHA256.fullmatch(record_id):
+@@ -1426,8 +1421,25 @@ def build_research_router(
+                             "recommendation_status": "RESEARCH_ONLY"}
+                 return native_research_lane(workflow_reads(publication_index, dates[0], snapshot.publication_id),
+                                             endpoint_mode)
+-            reads = exact_research(research_date or date, publication_id,
+-                                   kinds=frozenset({"research", "preopen", "stage", "pool", "stocks"}))
++            requested = research_date or date
++            kinds = frozenset({"research", "preopen", "stage", "pool", "stocks"})
++            if endpoint_mode == "EXACT" and owner_access is not None and not owner_live:
++                from v4_core.contracts.publication import trade_date
++
++                try:
++                    day = trade_date(requested)
++                except ValueError as exc:
++                    raise HTTPException(422, str(exc)) from exc
++                if day < shanghai_request_date(publication_index.clock()).isoformat():
++                    snapshot = snapshot_for_read(publication_id)
++
++                    def materialize():
++                        reads = workflow_reads(publication_index, day, publication_id,
++                                               kinds=kinds, snapshot=snapshot)
++                        return native_research_lane(reads, endpoint_mode)
++
++                    return historical_lanes.read((snapshot.publication_id, publication_id, day), materialize)
++            reads = exact_research(requested, publication_id, kinds=kinds)
+             owner_view = LiveOwnerView.open(publication_index, owner_access, reads.snapshot,
+                                             reads.day, publication_id, owner_live)
+             return native_research_lane(reads, endpoint_mode, owner_view=owner_view)
