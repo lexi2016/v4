@@ -1,0 +1,154 @@
+diff --git a/apps/web/public/research-panel/legacy-daily.mjs b/apps/web/public/research-panel/legacy-daily.mjs
+index 94ec4048bd598eca4cb4b17f8dcd1429d6af3905..8e18b6f0abd371eefec1c5e66537dc0e4e4abccb 100644
+--- a/apps/web/public/research-panel/legacy-daily.mjs
++++ b/apps/web/public/research-panel/legacy-daily.mjs
+@@ -1,7 +1,16 @@
+ const el = id => document.getElementById(id);
+ const query = new URLSearchParams(location.search);
+-const requestedDates = query.getAll('date');
+-const sourceDate = requestedDates.length === 1 ? requestedDates[0] : '';
++const sourceDates = query.getAll('source_date');
++const legacyDates = query.getAll('date');
++function archiveDay(raw) {
++  const value = raw.replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3');
++  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return '';
++  const parsed = new Date(value + 'T00:00:00Z');
++  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value ? value : '';
++}
++const dates = [...sourceDates, ...legacyDates].map(archiveDay);
++const sourceDate = sourceDates.length <= 1 && legacyDates.length <= 1 && new Set(dates).size === 1
++  ? dates[0] : '';
+ const requestedRevisions = query.getAll('revision');
+ const requestedObservations = query.getAll('observation_date');
+ const requestedSymbols = query.getAll('symbol');
+diff --git a/apps/web/src/app_shell/publication.view.spec.ts b/apps/web/src/app_shell/publication.view.spec.ts
+index ae412a54e6f46371303d3f984486bfd9f4cd95d5..6bb5bba47d16ebfaf111d5ddd3cd5c6cb0260148 100644
+--- a/apps/web/src/app_shell/publication.view.spec.ts
++++ b/apps/web/src/app_shell/publication.view.spec.ts
+@@ -37,6 +37,7 @@ function batch(pin: string, ids: string[]) {
+ const Harness = defineComponent({
+   setup: useAppShell,
+   template: `<div>
++    <button @click="openTaskStatus">任务</button><output data-testid="tasks">{{ taskStatusActive }}</output>
+     <button @click="goToday">当前版本</button><button @click="loadCloseReview('A')">收盘复盘</button>
+     <output data-testid="chosen">{{ selectedDate }}</output><output data-testid="pin">{{ viewPublicationId }}</output>
+     <output data-testid="pool">{{ pool?.rows[0]?.name || loadError }}</output>
+@@ -159,3 +160,19 @@ it.each(["stage=STAGE_0930_0935", "view=a-top200", "view=a-review", "view=tasks"
+     if (isBusiness(request)) expect(request.searchParams.get("date")).toBe("20261214");
+   }
+ });
++
++it("opens task links, preserves their date and restores stage on history navigation", async () => {
++  window.history.replaceState({}, "", "/?date=20261201&view=tasks");
++  vi.stubGlobal("fetch", vi.fn(async (url: string) => url.includes("date-list") ? json(catalog(a)) : missing));
++  render(Harness);
++  await waitFor(() => expect(text("tasks")).toBe("true"));
++  expect(text("chosen")).toBe(date);
++  window.history.replaceState({}, "", "/?date=20261201&view=stage&stage=STAGE_0930_0935");
++  const pushed = vi.spyOn(window.history, "pushState");
++  window.dispatchEvent(new PopStateEvent("popstate"));
++  await waitFor(() => expect(text("tasks")).toBe("false"));
++  expect(pushed).not.toHaveBeenCalled();
++  await fireEvent.click(screen.getByText("任务"));
++  expect(new URL(location.href).searchParams.get("view")).toBe("tasks");
++  expect(new URL(location.href).searchParams.has("stage")).toBe(false);
++});
+diff --git a/apps/web/src/app_shell/useAppShell.ts b/apps/web/src/app_shell/useAppShell.ts
+index 75289ad875da4c34a3f8e7b4ebf5bee72f3a5320..0d7dfbda6458ca3b89549552f58c0e782ecd3f53 100644
+--- a/apps/web/src/app_shell/useAppShell.ts
++++ b/apps/web/src/app_shell/useAppShell.ts
+@@ -480,8 +480,10 @@ function openSop() {
+   bindSelectedDate(tradingDate, { view: "sop", stage: null });
+ }
+ function openTaskStatus() {
+-  const tradingDate = resolveTradingEntryDate();
+-  if (tradingDate) selectedDate.value = tradingDate;
++  bindSelectedDate(resolveTradingEntryDate(), { view: "tasks", stage: null });
++  showTaskStatus();
++}
++function showTaskStatus() {
+   sopActive.value = false;
+   taskStatusActive.value = true;
+   researchActive.value = false;
+@@ -864,7 +866,7 @@ async function ensureStage(force = false) {
+   }
+ }
+ 
+-async function onDateChange() {
++async function onDateChange(syncStageUrl = true) {
+   if (aTop200Active.value) return;
+   const requestedDate = selectedDate.value;
+   abortStageRequests();
+@@ -883,7 +885,7 @@ async function onDateChange() {
+   } else if (closeReviewActive.value) {
+     await Promise.all([loadPool(requestedDate), loadCloseReview()]);
+   } else {
+-    await Promise.all([loadPool(requestedDate), loadStage()]);
++    await Promise.all([loadPool(requestedDate), loadStage(undefined, false, syncStageUrl)]);
+   }
+ }
+ 
+@@ -893,6 +895,13 @@ async function applyNavigationFromUrl() {
+   fixedDate.value = /^\d{8}$/.test(requestedDate);
+   const requestedView = params.get("view") || "";
+   const requestedStage = params.get("stage") || "";
++  if (requestedView === "tasks") {
++    selectedDate.value = resolveTradingDate(requestedDate || defaultTradingDate.value);
++    showTaskStatus();
++    return;
++  }
++  const leavingTasks = taskStatusActive.value;
++  taskStatusActive.value = false;
+   if (requestedView === "sop") {
+     selectedDate.value = resolveTradingDate(requestedDate || defaultTradingDate.value);
+     openSop();
+@@ -960,13 +969,13 @@ async function applyNavigationFromUrl() {
+   selectedDate.value = explicitTradingDate || resolveTradingDate("");
+   const stageChanged = previousStage !== validStage;
+   const dateChanged = previousDate !== selectedDate.value;
+-  const modeChanged = previousMode !== "stage";
++  const modeChanged = leavingTasks || previousMode !== "stage";
+   if (stageChanged || dateChanged || modeChanged) {
+     taskStatusActive.value = false;
+     researchActive.value = false;
+     closeReviewActive.value = false;
+     navigationStatus.value = "";
+-    await onDateChange();
++    await onDateChange(false);
+   }
+ }
+ 
+@@ -1078,8 +1087,9 @@ onMounted(async () => {
+     if (!userSelectedStage && requestedStage && stageDefinitions.some((stage) => stage.id === requestedStage)) {
+       selectedStage.value = requestedStage;
+     }
+-    if (taskStatusActive.value) {
++    if (taskStatusActive.value || (requestedView === "tasks" && !userSelectedStage)) {
+       selectedDate.value = userSelectedDate || resolveTradingDate(requestedDate || defaultTradingDate.value);
++      showTaskStatus();
+     } else if (requestedView === "sop") {
+       selectedDate.value = userSelectedDate || resolveTradingDate(requestedDate || defaultTradingDate.value);
+       openSop();
+diff --git a/apps/web/tests/workbench_legacy_archive.test.cjs b/apps/web/tests/workbench_legacy_archive.test.cjs
+index f425c61cf663f1467031cced5d9c06d14aead9ad..9659158769b67dab548cb77f9d8e14ff8f8425d7 100644
+--- a/apps/web/tests/workbench_legacy_archive.test.cjs
++++ b/apps/web/tests/workbench_legacy_archive.test.cjs
+@@ -74,3 +74,18 @@ test('malformed or multiple date pins fail before any request', async t => {
+   assert.equal(urls.length, 0);
+   assert.match(get('archiveStatus').textContent, /CANNOT_CONFIRM/);
+ });
++
++test('explicit source and compact legacy dates resolve the same saved archive', async t => {
++  for (const q of ['source_date=' + source, 'date=20261120', 'date=20261120&source_date=' + source]) {
++    const { urls } = await visit(t, q);
++    assert.equal(urls.length, 2);
++    assert.ok(urls[0].url.pathname.endsWith('/days/' + source));
++  }
++});
++
++test('conflicting, duplicate and impossible source days make zero requests', async t => {
++  for (const q of ['source_date=20261120&date=20261123', 'source_date=20260231',
++    'source_date=20261120&source_date=20261120', 'date=2026-02-31']) {
++    assert.equal((await visit(t, q)).urls.length, 0);
++  }
++});

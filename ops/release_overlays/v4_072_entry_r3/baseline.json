@@ -1,0 +1,26 @@
+{
+  "base": "4245caa49bcd0dc54c3b34b3638ec1ddb436f9f0",
+  "commit": "5e37ab2e6f63298f9d460f651977766998d31ddf",
+  "items": [
+    {
+      "path": "apps/web/public/research-panel/legacy-daily.mjs",
+      "after": "592d6920c6b2c338f47f607fdc8aa72989dbee772ef35304748f042de05f9552",
+      "before": "12c4bd86f2b02e72fd413a87049ae43293899e3f920f243ddae7b3e84942ceed"
+    },
+    {
+      "path": "apps/web/src/app_shell/publication.view.spec.ts",
+      "after": "388d2f30843c60e4800fe3b26c24abb173668358e2372ce0cac77f394eba0eb5",
+      "before": "8ce9a16c911bbd4f1532e9dbc08b90255307892ae5742ece2d6bf60475dc2421"
+    },
+    {
+      "path": "apps/web/src/app_shell/useAppShell.ts",
+      "after": "0220a3ff321bde8995bf0e6e46929fd372158c2da6f9e147e465425f048247b4",
+      "before": "480e5a1f7c9618918a682c9765201252518357acaa372c559ed2a4ddc152ea08"
+    },
+    {
+      "path": "apps/web/tests/workbench_legacy_archive.test.cjs",
+      "after": "603d45836c6124933a9fa7f41e8054758ef4a90cd6c79ebeee0452bc8489a6d8",
+      "before": "6f61807b7443977d76db8740052d34bf3124656c9bc93f8a90c3549b7faf5106"
+    }
+  ]
+}
