@@ -1,0 +1,121 @@
+{
+  "status": "OFFLINE_ONLY",
+  "production_allowed": false,
+  "orders_sent": false,
+  "buy_gate_updated": false,
+  "items": [
+    {
+      "target": "hub/hub_e1_sources.py",
+      "bytes_before": 8944,
+      "before": "31694d2dd8a50374dfe5284b06236165b1c0075851bfcc0f29d2848aa58d0816",
+      "after": "a0bb4e0cc87a2dede606152fc09548d77097bac1d725a5fb7aa64ad4213e6654",
+      "bytes_after": 8939
+    },
+    {
+      "target": "hub/w6_contract.py",
+      "bytes_before": 6450,
+      "before": "2ac80151aa855e63f180ef3286278eb32c4685259c8b346ff63413b124af404c",
+      "after": "39c15865bd410bb6b1e3b8fc2dc3874e2b498231c88e8c1aac3e7d08b53c567c",
+      "bytes_after": 6446
+    },
+    {
+      "target": "hub/w6_control.py",
+      "bytes_before": 18646,
+      "before": "165eba9f952ef707d771139dce3f3d3eb68a37b3ced30c27cec01522d8bc4d01",
+      "after": "eda721302090c89686a24e0d8b948c7eca6608bf3fbc151c502c34850d2ee818",
+      "bytes_after": 21328
+    },
+    {
+      "target": "hub/w6_v4_readers.json",
+      "bytes_before": 323,
+      "before": "7a2b32cbbb7462e8c8a8d1f506c81fa15f98dd6ffa333c2f6c0fb7f7c3f7016a",
+      "after": "222fdbdb1ca62df1bed202ac5c6393eecaee8753dbfa61600d4031da88a84742",
+      "bytes_after": 324
+    },
+    {
+      "target": "main/ops/dualcore_freeze.py",
+      "bytes_before": 9887,
+      "before": "ac9e92f39889e6860a4f9df58cf6fb3c1447ab8e80884e761f793e80c46fb54b",
+      "after": "28448270b5a702d150f6b54cba78dd7962fc14ccc3227bf637465d321001e355",
+      "bytes_after": 13791
+    },
+    {
+      "target": "main/ops/research_panel_adjustment_inputs.py",
+      "bytes_before": 43471,
+      "before": "1ae16cc880957ce8807fd4cd18c8b16730975b93dc55896bfcc19055a15b6fa1",
+      "after": "fff88178da5f4284d9c4f194df2cc93ac535c2522043b68fb0f47d575bb40575",
+      "bytes_after": 46468
+    },
+    {
+      "target": "main/ops/research_panel_delta.py",
+      "bytes_before": 81218,
+      "before": "a8c3c87117c5113ee71d6e88ca69b41add626f4392d3e975c350bb4570966d6e",
+      "after": "0d96211320a7813114dc428a054837589af6a683305a2765085fd1efe93c71d0",
+      "bytes_after": 83430
+    },
+    {
+      "target": "precapture/infrastructure/a_auction_final.py",
+      "bytes_before": 31491,
+      "before": "b7862622af20f8f2ce2dba21f7df82cfa668391c7270b4df66acf6e29c88e072",
+      "after": "853a993fbc95e61aae037ba6881a87323d7071ac76bde84987c446cea27ae16f",
+      "bytes_after": 32731
+    },
+    {
+      "target": "precapture/ops/_run_stage_center_nodes_parts/node_entry.py",
+      "bytes_before": 53398,
+      "before": "add892838e2816f437b676cfa3e389daf0ed268d3d53e87b372852186d7767ac",
+      "after": "0256639fb0418e65bba22492c1ae7a2f59bbd453902735ebf7a8dd9308cd7bc1",
+      "bytes_after": 53250
+    },
+    {
+      "target": "precapture/stage_center/_live_collectors_parts/collector_registry.py",
+      "bytes_before": 3063,
+      "before": "bc575887e80f25b08549cce11d8aeaf8fafaf64f6516a367a5533a74f3399d21",
+      "after": "37a19360d8432c33d51774fe837c41c533a4bfb897b66fe329addcbcd9939010",
+      "bytes_after": 3273
+    },
+    {
+      "target": "precapture/stage_center/_live_collectors_parts/selection_builder_registry.py",
+      "bytes_before": 27604,
+      "before": "2b15091366e2acf68bc83c99dac5ca13e6046ed7b2515cf18928c0d2a0dc3223",
+      "after": "46c6b1d64d93cb678513b043fe20adede9837748417bdf58f2309c8e0d599e9d",
+      "bytes_after": 27796
+    },
+    {
+      "target": "stage/infrastructure/a_auction_final.py",
+      "bytes_before": 31491,
+      "before": "b7862622af20f8f2ce2dba21f7df82cfa668391c7270b4df66acf6e29c88e072",
+      "after": "853a993fbc95e61aae037ba6881a87323d7071ac76bde84987c446cea27ae16f",
+      "bytes_after": 32731
+    },
+    {
+      "target": "stage/ops/_run_stage_center_nodes_parts/node_entry.py",
+      "bytes_before": 60261,
+      "before": "e7682d40ad493d730f1ff0bd6a8e68d266ab6a04d252d1ee9516f7aab43b51c2",
+      "after": "9b1818dfef3d50b97c1a454fb7c362a66a5fdf03b819236a79962de5940a8553",
+      "bytes_after": 60113
+    },
+    {
+      "target": "stage/stage_center/hk_stage8/rtdata.py",
+      "bytes_before": 51338,
+      "before": "688917a16d16ac5f908aa5dcfe002eedd9614493c04947d559371600e2c903e8",
+      "after": "03def3e64cca1baa79198518972e46777446e89449a117a90ab68c693bc80e02",
+      "bytes_after": 51585
+    },
+    {
+      "target": "stage/stage_center/hk_stage8/watchdog.py",
+      "bytes_before": null,
+      "before": null,
+      "after": "d0e66e31ead07d7de8b2f25f17e360bd88135ce18e457b9478805ed0b9fbb9a9",
+      "bytes_after": 3280
+    },
+    {
+      "target": "supervisor/stage7_slot_supervisor.py",
+      "bytes_before": 11487,
+      "before": "88e4232d2c885cf751667da6d9c791691ef3bf53725e4995c99edc626e9083d3",
+      "after": "ec466509603b363e55bb4512e7882497d585dfe7b35d7f349361c2f57db0ef70",
+      "bytes_after": 13523
+    }
+  ],
+  "patch_sha256": "beacce7e4d3a6f1431c19a4ab2c56cc10e38edcca14568e2d12bb6d357e318f1"
+}

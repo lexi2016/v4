@@ -1,0 +1,758 @@
+diff --git a/hub/hub_e1_sources.py b/hub/hub_e1_sources.py
+--- a/hub/hub_e1_sources.py
++++ b/hub/hub_e1_sources.py
+@@ -17,7 +17,7 @@
+ DATA = V4 / "state/data"
+ OWNER = DATA / "stage_inputs"
+ # Release anchor covers both reader paths and their expected byte digests.
+-READER_PIN = "7a2b32cbbb7462e8c8a8d1f506c81fa15f98dd6ffa333c2f6c0fb7f7c3f7016a"
++READER_PIN = "222fdbdb1ca62df1bed202ac5c6393eecaee8753dbfa61600d4031da88a84742"
+ READERS = load(HUB / "w6_v4_readers.json", READER_PIN)
+ APP, STAGE = (V4 / p for p in READERS["roots"])
+ BRIDGE_SHA = READERS["bridge_sha256"]
+@@ -64,7 +64,7 @@
+     require(verified["status"] == contract.READY and verified["batch_id"] == verified["batch_sha256"]
+             and verified["market"] == "A_SHARE" and verified["trade_date"] == candidate.trade_date,
+             "unbound V4 admission")
+-    require(0<len(candidate.codes)<=400 and len(set(candidate.codes))==len(candidate.codes),"V4_REQUEST_COUNT")
++    require(0<len(candidate.codes) and len(set(candidate.codes))==len(candidate.codes),"V4_REQUEST_COUNT")
+     require(kit.cst_instant(verified["v4_committed_at"])<=kit.cst_instant(day+"T09:25:18+08:00")
+             and kit.cst_instant(verified["hub_observed_at"])<=kit.cst_instant(day+"T09:25:30+08:00"),"V4_OR_HUB_LATE")
+     by_code = kit.keyed(verified["rows"], "ts_code", pilot.strict_code)
+diff --git a/hub/w6_contract.py b/hub/w6_contract.py
+--- a/hub/w6_contract.py
++++ b/hub/w6_contract.py
+@@ -133,7 +133,7 @@
+         if values is None:continue
+         values=list(values)
+         codes=set(strict_code(c) for c in values)
+-        require(len(codes)==len(values) and len(codes)<=400,"REQUEST_COUNT")
++        require(len(codes)==len(values) and bool(codes),"REQUEST_COUNT")
+         result[key]=sorted(L-codes)
+         if key=="missing_request":result["requested_n"]=len(codes)
+     if final is not None:require(set(final)==set(requested),"REQUEST_BATCH_CHANGED")
+diff --git a/hub/w6_control.py b/hub/w6_control.py
+--- a/hub/w6_control.py
++++ b/hub/w6_control.py
+@@ -314,7 +314,57 @@
+                        cards=None,coverage=doc["coverage"],execution="NOT_RUN"))
+     return publish(root,"DECISION",plan,decision_view(root,plan))
+ 
++def discover_v4(day):
++    """Inspect the two exact V4 pointers. This diagnostic never mints or approves a plan."""
++    from datetime import date
++    import hub_e1_sources as src
++    import hub_trust as trust
++    from sweep_policy import unique_fields
++
++    parsed = date.fromisoformat(day)
++    require(day == parsed.isoformat(), "not a calendar date")
++    stamp = parsed.strftime("%Y%m%d")
++    _, reader = src.v4_reader()
++    result = dict(trade_date=day,market="A",status="CANNOT_CONFIRM",inspection_only=True,
++                  registry=False,current=None,dualcore=None,depth=None,errors=[])
++    try:
++        trust.registry()
++        result["registry"] = True
++    except (OSError,KeyError,TypeError,ValueError):
++        result["errors"].append("NO_APPROVED_REGISTRY")
++    try:
++        c = reader.read_candidate_input(src.DATA,stamp)
++        require(c.trade_date==stamp and c.strict_schema=="v3" and c.codes
++                and c.current_bytes_sha256==c.current_sha256 and len(c.codes)==len(set(c.codes))
++                and all(code.startswith("A.") for code in c.codes), "V4_CURRENT_UNBOUND")
++        result["current"]=dict(count=len(c.codes),sha256=c.current_bytes_sha256)
++    except (OSError,KeyError,TypeError,ValueError,RuntimeError,reader.CandidateInputError):
++        result["errors"].append("V4_CURRENT_UNAVAILABLE")
++    try:
++        path=src.DATA/"preselection_pools"/stamp/(day+".v2_sources.json")
++        require(path.is_absolute() and path.resolve()==path and path.is_file() and
++                0<path.stat().st_size<=65536, "V4_DUALCORE_POINTER")
++        raw=path.read_bytes()
++        data=json.loads(raw,object_pairs_hook=unique_fields)
++        require(data["market"]=="A" and data["target_trade_date"]==day and data["owner"]=="V4_MAIN_0800"
++                and data["orders_sent"] is False and data["production_allowed"] is False
++                and data["buy_gate_updated"] is False and data["RESEARCH_ONLY"] is True
++                and date.fromisoformat(data["signal_date"])<parsed
++                and set(data["frozen_sources"]["pools"])=={"B1-60","OLD28_R1"}, "dualcore pointer")
++        result["dualcore"]=dict(index_sha256=sha(raw),status="POINTER_ONLY_NOT_SIGNATURE_VERIFIED")
++    except (OSError,KeyError,TypeError,ValueError):
++        result["errors"].append("DUALCORE_INDEX_UNAVAILABLE")
++    # Never substitute a loose depth.json or a snapshot for the approved and signed session feed.
++    result["errors"].append("DEPTH_REQUIRES_SIGNED_CLOSE_FEED")
++    return result
++
++
+ def main(argv=None):
++    args = sys.argv[1:] if argv is None else argv
++    if len(args) == 2 and args[0] == "--inspect-v4":
++        print(json.dumps(discover_v4(args[1]), sort_keys=True))
++        return 2
++
+     p=argparse.ArgumentParser()
+     p.add_argument("phase",choices=["issue","lock","commit","read","close"])
+     p.add_argument("--root",type=Path,required=True)
+diff --git a/hub/w6_v4_readers.json b/hub/w6_v4_readers.json
+--- a/hub/w6_v4_readers.json
++++ b/hub/w6_v4_readers.json
+@@ -1,8 +1,8 @@
+ {
+-  "bridge_sha256": "b7862622af20f8f2ce2dba21f7df82cfa668391c7270b4df66acf6e29c88e072",
++  "bridge_sha256": "853a993fbc95e61aae037ba6881a87323d7071ac76bde84987c446cea27ae16f",
+   "candidate_sha256": "096c7662fd0852856edf9355a4acb689d4d278501b59bdcdd013cb14c1981f27",
+   "roots": [
+     "candidates/v4-034-a-auction-two-hosts-20261208/app",
+     "candidates/v4-056-stage8-verified-batch-quota-20261210-r3/app"
+   ]
+-}
+\ No newline at end of file
++}
+diff --git a/main/ops/dualcore_freeze.py b/main/ops/dualcore_freeze.py
+--- a/main/ops/dualcore_freeze.py
++++ b/main/ops/dualcore_freeze.py
+@@ -45,7 +45,12 @@
+     config = json.loads(checked("premarket_config.json", CONFIG).read_bytes())
+     def resolve(ref):
+         return checked(ref["path"], ref["sha256"])
+-    calendar = json.loads(resolve(config["calendars"][str(day.year)]).read_bytes())
++    pin = config["calendars"][str(day.year)]["sha256"]
++    path = Path(__file__).resolve().parents[1] / "contracts" / f"market_calendar_{day.year}.json"
++    raw_calendar = checked(path, pin).read_bytes()
++    if sha256(raw_calendar).hexdigest() != pin:
++        raise ValueError("NATIVE_CALENDAR_DRIFT")
++    calendar = json.loads(raw_calendar)
+     def session(d):
+         if d.year != calendar["year"]:
+             raise ValueError("CALENDAR_UNKNOWN")
+@@ -107,6 +112,62 @@
+ 
+ def now():
+     return datetime.now(ZONE)
++
++
++def readonly_d1_trend(day):
++    """Project the exact A-only frozen input. No signals or history are re-computed."""
++    info = inputs(day)
++    base = dict(**FLAGS, target_trade_date=day.isoformat(), asof_trade_date=info.get("signal_date"),
++                rows=[], pit_certified=False, market_regime_r1_r5=None, data_available_at=None,
++                source_data_available_at=None, provider_available_at=None, clock_scope="CANNOT_CONFIRM")
++    if info["status"] != "BOUND":
++        return dict(base, status="CANNOT_CONFIRM", reason=info["status"],
++                    missing_signed_increments=info.get("missing_signed_increments", []))
++    last = info["bound"]["increments"][-1]
++    pool = last["files"]["pool"]
++    body = Path(pool["path"]).read_bytes()
++    if sha256(body).hexdigest() != pool["sha256"] or last["date"] != info["signal_date"]:
++        raise ValueError("D1_POOL_DRIFT")
++    return _project_trend(base, body, info, last)
++
++
++def _project_trend(base, body, info, last):
++    rows, seen = [], set()
++    source = csv.DictReader(io.StringIO(body.decode("utf-8-sig")))
++    if not source.fieldnames or len(set(source.fieldnames)) != len(source.fieldnames):
++        raise ValueError("D1_SCHEMA")
++    for row in source:
++        code = row["ts_code"]
++        signal = info["signal_date"]
++        dates = [row[key] for key in ("trade_date", "asof_trade_date", "signal_date") if key in row]
++        if (not re.fullmatch(r"[0-9]{6}[.](SH|SZ|BJ)",code) or code in seen or not dates
++                or set(dates) != {signal} or row.get("market","A") not in ("A","A_SHARE") or None in row):
++            raise ValueError("D1_MEMBERSHIP_OR_DAY")
++        seen.add(code)
++        line = dict(ts_code=code, asof_trade_date=signal, market_regime_r1_r5=info["regime"],
++                    data_available_at=None, source_data_available_at=None, provider_available_at=None,
++                    clock_scope="CANNOT_CONFIRM")
++        for field in ("white_line","yellow_line","yellow_line_slope_5d","yellow_line_lag5","ma20","ma60","amount_cny"):
++            value = row.get(field)
++            line[field] = None if value in (None, "", "UNKNOWN", "CANNOT_CONFIRM") else float(value)
++            if line[field] is not None and not math.isfinite(line[field]):
++                raise ValueError("D1_NONFINITE")
++        if row.get("data_available_at"):
++            stamp = datetime.fromisoformat(row["data_available_at"])
++            if (not stamp.tzinfo or stamp.astimezone(ZONE).date().isoformat() < signal
++                    or stamp > min(now(), datetime.fromisoformat(base["target_trade_date"]+"T08:30:00+08:00"))):
++                raise ValueError("D1_CLOCK")
++            line["source_data_available_at"] = row["data_available_at"]
++        gaps = [k for k,v in line.items() if v is None and k not in ("yellow_line_slope_5d","yellow_line_lag5","source_data_available_at","provider_available_at")]
++        if line["yellow_line_slope_5d"] is None and line["yellow_line_lag5"] is None:
++            gaps.append("yellow_line_slope_5d_or_lag5")
++        rows.append(dict(line, missing=gaps, status="CANNOT_CONFIRM" if gaps else "OBSERVED"))
++    times = [r["source_data_available_at"] for r in rows]
++    return {**base, "rows":rows, "market_regime_r1_r5":info["regime"],
++            "data_available_at":None, "provider_available_at":None, "clock_scope":"CANNOT_CONFIRM",
++            "source_data_available_at":max(times,key=datetime.fromisoformat) if times and all(times) else None,
++            "source_sha256":{k:v["sha256"] for k,v in last["files"].items()},
++            "status":"OBSERVED" if rows and all(not r["missing"] for r in rows) else "CANNOT_CONFIRM"}
+ 
+ 
+ def issue(data_root, business_date):
+diff --git a/main/ops/research_panel_adjustment_inputs.py b/main/ops/research_panel_adjustment_inputs.py
+--- a/main/ops/research_panel_adjustment_inputs.py
++++ b/main/ops/research_panel_adjustment_inputs.py
+@@ -111,6 +111,52 @@
+         finished_at=original.get("finished_at"), completed_at=original.get("completed_at", original.get("finished_at")))
+     _json(destination, output)
+     return output
++
++
++def _bind_increment_clock(merged, code, digest, target, lineage):
++    """Record only V4's first verified local observation, never a vendor or adjusted PIT clock."""
++    from infrastructure.owned_io import SafeRoot
++
++    store = SafeRoot(merged.parent)
++    name = merged.with_suffix(".receipt.json").name
++    if merged.name != f"{code}.{digest}.day" or not CODE.fullmatch(code):
++        raise QfqGateError("NATIVE_INCREMENT_IDENTITY")
++    # Historical receipts are immutable, including those with no clock.
++    try:
++        raw = store.read_bytes(name, max_bytes=1024 * 1024)
++    except FileNotFoundError:
++        body = store.read_bytes(merged.name, max_bytes=16 * 1024 * 1024)
++        if (len(body) < 32 or len(body) % 32 or hashlib.sha256(body).hexdigest() != digest
++                or sha(Path(lineage["current_native"]["path"])) != lineage["current_native"]["sha256"]):
++            raise QfqGateError("NATIVE_INCREMENT_DRIFT")
++        now = datetime.now(ZoneInfo("Asia/Shanghai"))
++        visible = (target in lineage["added_dates"] and struct.unpack_from("<I", body, len(body)-32)[0] == target
++                   and int(now.strftime("%Y%m%d")) == target and now.weekday() < 5 and now.hour >= 15)
++        evidence = dict(lineage, ts_code=code, asof_date=target, native_sha256=digest,
++                        data_available_at=now.isoformat() if visible else None,
++                        clock_scope="V4_NATIVE_BYTES_VERIFIED" if visible else "CANNOT_CONFIRM",
++                        provider_available_at=None, pit_certified=False)
++        raw = (json.dumps(evidence, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False)+"\n").encode()
++        store.write_bytes(name, raw, require_absent=True)
++        if store.read_bytes(name, max_bytes=1024 * 1024) != raw:
++            raise QfqGateError("NATIVE_INCREMENT_RECEIPT_DRIFT")
++    proof = json.loads(raw)
++    if not isinstance(proof, dict) or any(proof.get(k) != v for k, v in lineage.items()):
++        raise QfqGateError("NATIVE_INCREMENT_LINEAGE_DRIFT")
++    if "data_available_at" in proof:
++        at = proof["data_available_at"]
++        if (proof.get("ts_code") != code or proof.get("native_sha256") != digest
++                or proof.get("pit_certified") is not False or proof.get("provider_available_at") is not None
++                or proof.get("clock_scope") != ("V4_NATIVE_BYTES_VERIFIED" if at else "CANNOT_CONFIRM")):
++            raise QfqGateError("NATIVE_INCREMENT_CLOCK_DRIFT")
++        if at is not None:
++            dt = datetime.fromisoformat(at)
++            if (dt.tzinfo is None or dt.astimezone(ZoneInfo("Asia/Shanghai")).isoformat() != at
++                    or int(dt.strftime("%Y%m%d")) != proof["asof_date"] or dt.hour < 15 or dt.weekday() >= 5
++                    or proof["asof_date"] not in lineage["added_dates"]
++                    or dt > datetime.now(ZoneInfo("Asia/Shanghai"))):
++                raise QfqGateError("NATIVE_INCREMENT_CLOCK_UNBOUND")
++    return proof, hashlib.sha256(raw).hexdigest()
+ 
+ 
+ def history_raw_bindings(config: dict, binding_file: Path, driver, target: int, *, current_tdx_root: Path | None = None,
+@@ -205,11 +251,10 @@
+                         lineage = dict(policy="FROZEN_NATIVE_WHOLE_ROW_THEN_DAILY_MISSING_KEYS_V1",
+                                        frozen_native=previous, current_native=live_ref, added_dates=sorted(new_dates))
+                         manifest = merged.with_suffix(".receipt.json")
+-                        if not manifest.exists():
+-                            _json(manifest, lineage)
++                        lineage, receipt_sha = _bind_increment_clock(merged, code, digest, target, lineage)
+                         refs = [ref for ref in refs if ref["source_role"] != "native"] + [dict(
+                             path=str(merged), sha256=digest, source_role="native", original_ref=lineage,
+-                            native_update_receipt=dict(path=str(manifest), sha256=sha(manifest)))]
++                            native_update_receipt=dict(path=str(manifest), sha256=receipt_sha))]
+                         all_dates.update(date for date in rows if date <= target)
+             if not all_dates:
+                 raise QfqGateError(f"HISTORY_SOURCE_WINDOW_EMPTY:{code}")
+diff --git a/main/ops/research_panel_delta.py b/main/ops/research_panel_delta.py
+--- a/main/ops/research_panel_delta.py
++++ b/main/ops/research_panel_delta.py
+@@ -462,6 +462,37 @@
+         frames[role] = {code: table.take(pa.array(rows, type=pa.int64()))
+                         for code, rows in positions.items()}
+     return frames, time.perf_counter() - started
++
++
++def _increment_clocks(q, snapshot, target, codes):
++    """Join only newly observed per-symbol receipt hashes to the existing generation manifest."""
++    result = {}
++    for code in sorted(codes):
++        refs = [r for r in snapshot["symbols"][code]["raw_files"] if r.get("source_role") == "native"]
++        ref = refs[0].get("native_update_receipt") if len(refs) == 1 else None
++        item = dict(data_available_at=None, status="CANNOT_CONFIRM", pit_certified=False)
++        if ref:
++            raw = q["_source"](ref, owner="increment clock " + code).read_bytes()
++            proof = json.loads(raw)
++            if (hashlib.sha256(raw).hexdigest() != ref["sha256"] or proof != refs[0]["original_ref"]
++                    or ref["path"] != str(Path(refs[0]["path"]).with_suffix(".receipt.json"))):
++                raise QfqGateError("NATIVE_CLOCK_RECEIPT_UNBOUND")
++            item["native_update_receipt_sha256"] = ref["sha256"]
++            if proof.get("asof_date") == target and proof.get("data_available_at") is not None:
++                clock = proof["data_available_at"]
++                from datetime import datetime
++                from zoneinfo import ZoneInfo
++                when = datetime.fromisoformat(clock)
++                if (proof["ts_code"] != code or proof["native_sha256"] != refs[0]["sha256"]
++                        or proof["clock_scope"] != "V4_NATIVE_BYTES_VERIFIED" or proof["pit_certified"] is not False
++                        or target not in proof["added_dates"] or when.tzinfo is None
++                        or when.astimezone(ZoneInfo("Asia/Shanghai")).isoformat() != clock
++                        or int(when.strftime("%Y%m%d")) != target or when.hour < 15 or when.weekday() >= 5
++                        or when > datetime.now(ZoneInfo("Asia/Shanghai"))):
++                    raise QfqGateError("NATIVE_CLOCK_INVALID")
++                item.update(data_available_at=clock, status=proof["clock_scope"])
++        result[code] = item
++    return dict(scope="A_NATIVE_INCREMENT_ONLY", source_date=target, symbols=result, pit_certified=False)
+ 
+ 
+ def _run_delta(q, c, stock_failures):
+@@ -718,6 +749,8 @@
+         reused_delta_file_bytes=reused_bytes, **meta)
+     if snapshot.get('daily_symbol_coverage') is not None:
+         receipt['daily_symbol_coverage'] = snapshot['daily_symbol_coverage']
++    receipt['native_increment_clocks'] = _increment_clocks(
++        q, snapshot, target, expected & set().union(*current_symbols.values()))
+     q['_json'](run / 'candidate_receipt.json', receipt)
+     if c['publish']:
+         q['verify_release_gate'](c['snapshot_file'].parent,c['candidates']['selector'],c['identity'],target,snapshot['convention'])
+diff --git a/precapture/infrastructure/a_auction_final.py b/precapture/infrastructure/a_auction_final.py
+--- a/precapture/infrastructure/a_auction_final.py
++++ b/precapture/infrastructure/a_auction_final.py
+@@ -170,7 +170,7 @@
+ 
+ def _scope(candidate, trade_date):
+     codes = tuple(candidate.codes)
+-    if (candidate.trade_date != trade_date or not codes or len(codes) > 400 or len(set(codes)) != len(codes)
++    if (candidate.trade_date != trade_date or not codes or len(set(codes)) != len(codes)
+             or any(re.fullmatch(r"A\.\d{6}", code) is None for code in codes)
+             or re.fullmatch(r"[a-f0-9]{64}", candidate.current_sha256) is None
+             or not isinstance(candidate.run_id, str) or not candidate.run_id):
+@@ -192,12 +192,14 @@
+             or not isinstance(batch.get("provider_batch_id"), str) or not batch["provider_batch_id"].strip()
+             or not isinstance(batch.get("rows"), list)):
+         raise ValueError("AUCTION_FINAL_PROVIDER_BINDING_INVALID")
++    requested = set(scope["requested_codes"])
+     seen = set()
+     for row in batch["rows"]:
+-        if (not isinstance(row, Mapping) or row.get("code") not in scope["requested_codes"]
++        if (not isinstance(row, Mapping) or row.get("code") not in requested
+                 or row["code"] in seen or row.get("trade_date") != scope["trade_date"]
+                 or row.get("market", "A_SHARE") != "A_SHARE"
+                 or row.get("is_final_auction_match") is not True
++                or row.get("is_virtual") is not False
+                 or _clock(row.get("market_event_time")) != edge
+                 or not edge <= _clock(row.get("data_available_at")) <= available):
+             raise ValueError("AUCTION_FINAL_ROW_IDENTITY_OR_CLOCK_INVALID")
+@@ -339,6 +341,8 @@
+         record.update(status=BLIND, reason=reason, provider_errors=errors)
+     if available < edge:
+         raise ValueError("AUCTION_REAL_CLOCK_BEFORE_EDGE")
++    if len(_canonical(record)) + 1 > 4 * 1024 * 1024:
++        raise ValueError("AUCTION_RECEIPT_TOO_LARGE")
+     if not _write_new(store, relative, record):
+         return dict(read_final_auction(root, candidate), write_performed=False)
+     if record["status"] == READY:
+@@ -543,7 +547,7 @@
+             raise ValueError(self.unavailable)
+         edge = market_event_time
+         cutoff = min(deadline, edge + timedelta(seconds=5)) if self.name == "TDX" else deadline
+-        if not 1 <= len(codes) <= 400 or edge.weekday() >= 5:
++        if not codes or edge.weekday() >= 5:
+             raise ValueError("AUCTION_SCOPE_OR_CALENDAR")
+         rows, batch_ids = [], set()
+         for start in range(0, len(codes), 200):
+@@ -574,9 +578,20 @@
+                     raise ValueError("AUCTION_PROVIDER_CODE_MISMATCH")
+                 batch_ids.add(raw["provider_batch_id"])
+                 row = {key: raw.get(key) for key in ("ts_code", "market_event_time", "trade_date",
+-                       "is_final_auction_match", "auction_price_0925", "auction_volume_shares",
++                       "is_final_auction_match", "is_virtual", "auction_price_0925", "auction_volume_shares",
+                        "auction_amount_rmb", "preclose", "auction_open_gap_pct", "snapshot_ts_bjt")}
+-                rows.append(dict(row, code=code, data_available_at=observed.isoformat()))
++                if raw.get("provider", self.name) != self.name or (raw.get("source_conflict") is not None and raw["source_conflict"] is not False):
++                    raise ValueError("AUCTION_PROVIDER_CONFLICT")
++                observed_row = dict(row, code=code, data_available_at=observed.isoformat())
++                # Preserve only explicit, uniquely attributed terminal evidence for Hub admission.
++                if raw.get("provider") == self.name and raw.get("source_conflict") is False:
++                    packet = dict(row, provider=raw["provider"], provider_batch_id=raw["provider_batch_id"])
++                    observed_row.update(provider=raw["provider"], provider_batch_id=raw["provider_batch_id"],
++                                        source_row=packet, source_conflict=raw["source_conflict"],
++                                        source_fields={"is_virtual": "is_virtual",
++                                                       "is_final_auction_match": "is_final_auction_match"},
++                                        source_response_sha256=sha256(_canonical(packet) + b"\n").hexdigest())
++                rows.append(observed_row)
+         if len(batch_ids) != 1:
+             raise ValueError("AUCTION_BATCH_SPLIT")
+         return dict(rows=rows, provider=self.name, provider_batch_id=batch_ids.pop(), market="A_SHARE",
+diff --git a/precapture/ops/_run_stage_center_nodes_parts/node_entry.py b/precapture/ops/_run_stage_center_nodes_parts/node_entry.py
+--- a/precapture/ops/_run_stage_center_nodes_parts/node_entry.py
++++ b/precapture/ops/_run_stage_center_nodes_parts/node_entry.py
+@@ -187,12 +187,6 @@
+         return {**gate, "node_id": _v4_global(_v4_scope, 'PREP_NODE_ID')}
+     # Explicit source bindings must pass the materializer and its physical
+     # revalidation. A prior target pointer alone does not verify a new source.
+-    existing = None
+-    if "preselection_source_root" not in config:
+-        existing = _v4_global(_v4_scope, '_candidate_current_is_verified')(config, trade_date)
+-    if existing is not None:
+-        return {**existing, "node_id": _v4_global(_v4_scope, 'PREP_NODE_ID')}
+-
+     # Target owns the strict current; source owns the exact-date physical
+     # pool trios. Never infer a source from whichever directory has rows.
+     if materializer is None:
+@@ -202,20 +196,13 @@
+ 
+         materializer = materialize_stage_acquisition_universe
+     root = _v4_global(_v4_scope, 'Path')(_v4_global(_v4_scope, 'str')(config["candidate_acquisition_root"])).expanduser()
+-    if "preselection_source_root" not in config:
+-        # Preserve the legacy same-root normalization. With an explicit source,
+-        # leave the target lexical so resolve_source_root can reject symlinks
+-        # before any canonical path resolution.
+-        root = root.resolve()
+     try:
+-        if "preselection_source_root" in config:
+-            from infrastructure.stage_source_roots import resolve_source_root
+-            if config["preselection_source_root"] is None:
+-                raise ValueError("explicit preselection source root must not be null")
+-            source = resolve_source_root(root, config["preselection_source_root"])
+-            output = materializer(root, trade_date, preselection_source_root=source)
+-        else:
+-            output = materializer(root, trade_date)
++        from infrastructure.stage_source_roots import resolve_source_root
++        from stage_center.candidate_input import read_candidate_input
++        # The V4 acquisition owner consumes its own physical A pools only.
++        # Never resolve the legacy shared/HK source on this branch.
++        source = resolve_source_root(root, root)
++        output = materializer(root, trade_date, preselection_source_root=source)
+         if not _v4_global(_v4_scope, 'isinstance')(output, _v4_global(_v4_scope, 'Mapping')):
+             raise _v4_global(_v4_scope, 'ValueError')("canonical candidate materializer returned a non-object")
+         if output.get("trade_date") not in (None, trade_date):
+@@ -224,6 +211,13 @@
+             raise _v4_global(_v4_scope, 'ValueError')(
+                 f"canonical candidate materializer status is {output.get('status')!r}"
+             )
++        digest = output.get("current_bytes_sha256")
++        if not digest or output.get("trade_date") != trade_date:
++            raise ValueError("PREP_UNBOUND_CURRENT")
++        check = read_candidate_input(root, trade_date, expected_current_bytes_sha256=digest)
++        if (check.current_bytes_sha256 != digest or check.run_id != output.get("run_id")
++                or check.original_row_count != output.get("row_count") or not check.codes):
++            raise ValueError("PREP_READBACK_MISMATCH")
+         result = {"node_id": _v4_global(_v4_scope, 'PREP_NODE_ID'), **_v4_global(_v4_scope, 'dict')(output), **_v4_global(_v4_scope, '_safe_flags')()}
+         result.setdefault("status", "PREP_READY")
+         return result
+diff --git a/precapture/stage_center/_live_collectors_parts/collector_registry.py b/precapture/stage_center/_live_collectors_parts/collector_registry.py
+--- a/precapture/stage_center/_live_collectors_parts/collector_registry.py
++++ b/precapture/stage_center/_live_collectors_parts/collector_registry.py
+@@ -10,14 +10,18 @@
+     yields rows; no minute collector is substituted for the auction contract.
+     """
+     if plan.stage_id == "STAGE_0925":
++        from infrastructure.a_auction_final import collect_stage_final
++
++        def collect_a_0925(stage_plan, _market):
++            if stage_plan.historical_backfill:
++                return _v4_global(_v4_scope, 'collect_a_share_auction')(
++                    stage_plan, codes=stage_plan.codes_for("A_SHARE"),
++                    python_path=python_path, shared_root=shared_root, auction_root=a_auction_root,
++                )
++            return collect_stage_final(a_auction_root, stage_plan)
++
+         return {
+-            "A_SHARE": lambda stage_plan, _market: _v4_global(_v4_scope, 'collect_a_share_auction')(
+-                stage_plan,
+-                codes=stage_plan.codes_for("A_SHARE"),
+-                python_path=python_path,
+-                shared_root=shared_root,
+-                auction_root=a_auction_root,
+-            ),
++            "A_SHARE": collect_a_0925,
+             "HK_CONNECT": lambda stage_plan, _market: _v4_global(_v4_scope, 'collect_hk_auction')(
+                 stage_plan,
+                 codes=stage_plan.codes_for("HK_CONNECT"),
+diff --git a/precapture/stage_center/_live_collectors_parts/selection_builder_registry.py b/precapture/stage_center/_live_collectors_parts/selection_builder_registry.py
+--- a/precapture/stage_center/_live_collectors_parts/selection_builder_registry.py
++++ b/precapture/stage_center/_live_collectors_parts/selection_builder_registry.py
+@@ -188,10 +188,12 @@
+                     "next_validation_time": raw.get("cutoff_at"),
+                     "trade_date": plan.trade_date,
+                     **({key: row.get(key) for key in (
+-                        "prev_close_price", "bid_vol", "ask_vol", "is_open_call_auction_match",
++                        "prev_close_price", "volume", "bid_vol", "ask_vol", "is_open_call_auction_match",
+                         "native_quote_snapshot", "native_snapshot_sha256", "native_capture_started_at",
+                         "native_captured_at", "native_source_update_time", "native_market_cutoff_at", "source_time_semantics", "source_method",
+-                    )} if row.get("native_quote_snapshot") is True else {}),
++                    )} if row.get("native_quote_snapshot") is True else
++                       {key: row.get(key) for key in ("prev_close_price", "volume", "bid_vol", "ask_vol")}
++                       if source.source_id == "a_share_final_auction" else {}),
+                 }
+                 for row in source.rows
+             ]
+diff --git a/stage/infrastructure/a_auction_final.py b/stage/infrastructure/a_auction_final.py
+--- a/stage/infrastructure/a_auction_final.py
++++ b/stage/infrastructure/a_auction_final.py
+@@ -170,7 +170,7 @@
+ 
+ def _scope(candidate, trade_date):
+     codes = tuple(candidate.codes)
+-    if (candidate.trade_date != trade_date or not codes or len(codes) > 400 or len(set(codes)) != len(codes)
++    if (candidate.trade_date != trade_date or not codes or len(set(codes)) != len(codes)
+             or any(re.fullmatch(r"A\.\d{6}", code) is None for code in codes)
+             or re.fullmatch(r"[a-f0-9]{64}", candidate.current_sha256) is None
+             or not isinstance(candidate.run_id, str) or not candidate.run_id):
+@@ -192,12 +192,14 @@
+             or not isinstance(batch.get("provider_batch_id"), str) or not batch["provider_batch_id"].strip()
+             or not isinstance(batch.get("rows"), list)):
+         raise ValueError("AUCTION_FINAL_PROVIDER_BINDING_INVALID")
++    requested = set(scope["requested_codes"])
+     seen = set()
+     for row in batch["rows"]:
+-        if (not isinstance(row, Mapping) or row.get("code") not in scope["requested_codes"]
++        if (not isinstance(row, Mapping) or row.get("code") not in requested
+                 or row["code"] in seen or row.get("trade_date") != scope["trade_date"]
+                 or row.get("market", "A_SHARE") != "A_SHARE"
+                 or row.get("is_final_auction_match") is not True
++                or row.get("is_virtual") is not False
+                 or _clock(row.get("market_event_time")) != edge
+                 or not edge <= _clock(row.get("data_available_at")) <= available):
+             raise ValueError("AUCTION_FINAL_ROW_IDENTITY_OR_CLOCK_INVALID")
+@@ -339,6 +341,8 @@
+         record.update(status=BLIND, reason=reason, provider_errors=errors)
+     if available < edge:
+         raise ValueError("AUCTION_REAL_CLOCK_BEFORE_EDGE")
++    if len(_canonical(record)) + 1 > 4 * 1024 * 1024:
++        raise ValueError("AUCTION_RECEIPT_TOO_LARGE")
+     if not _write_new(store, relative, record):
+         return dict(read_final_auction(root, candidate), write_performed=False)
+     if record["status"] == READY:
+@@ -543,7 +547,7 @@
+             raise ValueError(self.unavailable)
+         edge = market_event_time
+         cutoff = min(deadline, edge + timedelta(seconds=5)) if self.name == "TDX" else deadline
+-        if not 1 <= len(codes) <= 400 or edge.weekday() >= 5:
++        if not codes or edge.weekday() >= 5:
+             raise ValueError("AUCTION_SCOPE_OR_CALENDAR")
+         rows, batch_ids = [], set()
+         for start in range(0, len(codes), 200):
+@@ -574,9 +578,20 @@
+                     raise ValueError("AUCTION_PROVIDER_CODE_MISMATCH")
+                 batch_ids.add(raw["provider_batch_id"])
+                 row = {key: raw.get(key) for key in ("ts_code", "market_event_time", "trade_date",
+-                       "is_final_auction_match", "auction_price_0925", "auction_volume_shares",
++                       "is_final_auction_match", "is_virtual", "auction_price_0925", "auction_volume_shares",
+                        "auction_amount_rmb", "preclose", "auction_open_gap_pct", "snapshot_ts_bjt")}
+-                rows.append(dict(row, code=code, data_available_at=observed.isoformat()))
++                if raw.get("provider", self.name) != self.name or (raw.get("source_conflict") is not None and raw["source_conflict"] is not False):
++                    raise ValueError("AUCTION_PROVIDER_CONFLICT")
++                observed_row = dict(row, code=code, data_available_at=observed.isoformat())
++                # Preserve only explicit, uniquely attributed terminal evidence for Hub admission.
++                if raw.get("provider") == self.name and raw.get("source_conflict") is False:
++                    packet = dict(row, provider=raw["provider"], provider_batch_id=raw["provider_batch_id"])
++                    observed_row.update(provider=raw["provider"], provider_batch_id=raw["provider_batch_id"],
++                                        source_row=packet, source_conflict=raw["source_conflict"],
++                                        source_fields={"is_virtual": "is_virtual",
++                                                       "is_final_auction_match": "is_final_auction_match"},
++                                        source_response_sha256=sha256(_canonical(packet) + b"\n").hexdigest())
++                rows.append(observed_row)
+         if len(batch_ids) != 1:
+             raise ValueError("AUCTION_BATCH_SPLIT")
+         return dict(rows=rows, provider=self.name, provider_batch_id=batch_ids.pop(), market="A_SHARE",
+diff --git a/stage/ops/_run_stage_center_nodes_parts/node_entry.py b/stage/ops/_run_stage_center_nodes_parts/node_entry.py
+--- a/stage/ops/_run_stage_center_nodes_parts/node_entry.py
++++ b/stage/ops/_run_stage_center_nodes_parts/node_entry.py
+@@ -187,12 +187,6 @@
+         return {**gate, "node_id": _v4_global(_v4_scope, 'PREP_NODE_ID')}
+     # Explicit source bindings must pass the materializer and its physical
+     # revalidation. A prior target pointer alone does not verify a new source.
+-    existing = None
+-    if "preselection_source_root" not in config:
+-        existing = _v4_global(_v4_scope, '_candidate_current_is_verified')(config, trade_date)
+-    if existing is not None:
+-        return {**existing, "node_id": _v4_global(_v4_scope, 'PREP_NODE_ID')}
+-
+     # Target owns the strict current; source owns the exact-date physical
+     # pool trios. Never infer a source from whichever directory has rows.
+     if materializer is None:
+@@ -202,20 +196,13 @@
+ 
+         materializer = materialize_stage_acquisition_universe
+     root = _v4_global(_v4_scope, 'Path')(_v4_global(_v4_scope, 'str')(config["candidate_acquisition_root"])).expanduser()
+-    if "preselection_source_root" not in config:
+-        # Preserve the legacy same-root normalization. With an explicit source,
+-        # leave the target lexical so resolve_source_root can reject symlinks
+-        # before any canonical path resolution.
+-        root = root.resolve()
+     try:
+-        if "preselection_source_root" in config:
+-            from infrastructure.stage_source_roots import resolve_source_root
+-            if config["preselection_source_root"] is None:
+-                raise ValueError("explicit preselection source root must not be null")
+-            source = resolve_source_root(root, config["preselection_source_root"])
+-            output = materializer(root, trade_date, preselection_source_root=source)
+-        else:
+-            output = materializer(root, trade_date)
++        from infrastructure.stage_source_roots import resolve_source_root
++        from stage_center.candidate_input import read_candidate_input
++        # The V4 acquisition owner consumes its own physical A pools only.
++        # Never resolve the legacy shared/HK source on this branch.
++        source = resolve_source_root(root, root)
++        output = materializer(root, trade_date, preselection_source_root=source)
+         if not _v4_global(_v4_scope, 'isinstance')(output, _v4_global(_v4_scope, 'Mapping')):
+             raise _v4_global(_v4_scope, 'ValueError')("canonical candidate materializer returned a non-object")
+         if output.get("trade_date") not in (None, trade_date):
+@@ -224,6 +211,13 @@
+             raise _v4_global(_v4_scope, 'ValueError')(
+                 f"canonical candidate materializer status is {output.get('status')!r}"
+             )
++        digest = output.get("current_bytes_sha256")
++        if not digest or output.get("trade_date") != trade_date:
++            raise ValueError("PREP_UNBOUND_CURRENT")
++        check = read_candidate_input(root, trade_date, expected_current_bytes_sha256=digest)
++        if (check.current_bytes_sha256 != digest or check.run_id != output.get("run_id")
++                or check.original_row_count != output.get("row_count") or not check.codes):
++            raise ValueError("PREP_READBACK_MISMATCH")
+         result = {"node_id": _v4_global(_v4_scope, 'PREP_NODE_ID'), **_v4_global(_v4_scope, 'dict')(output), **_v4_global(_v4_scope, '_safe_flags')()}
+         result.setdefault("status", "PREP_READY")
+         return result
+diff --git a/stage/stage_center/hk_stage8/rtdata.py b/stage/stage_center/hk_stage8/rtdata.py
+--- a/stage/stage_center/hk_stage8/rtdata.py
++++ b/stage/stage_center/hk_stage8/rtdata.py
+@@ -255,6 +255,12 @@
+                                          clock, deadline, has_budget, diagnostics)
+             for attempt in range(2):
+                 if before is not None or not same_connection() or not has_budget(clock()):
++                    break
++                delay = 0.05 * (attempt + 1)
++                if not has_budget(clock() + delay):
++                    break
++                sleep(delay)
++                if not same_connection() or not has_budget(clock()):
+                     break
+                 before = _query_stage8_quota(context, subtype, ret_ok, scope, "cleanup_before_retry",
+                                              clock, deadline, has_budget, diagnostics)
+diff --git a/stage/stage_center/hk_stage8/watchdog.py b/stage/stage_center/hk_stage8/watchdog.py
+new file mode 100644
+--- /dev/null
++++ b/stage/stage_center/hk_stage8/watchdog.py
+@@ -0,0 +1,68 @@
++"""External read-only Stage8 observer. Run after owner exit, without opening OpenD."""
++import fcntl
++import hashlib
++import json
++import os
++import re
++import stat
++import sys
++from pathlib import Path
++
++from infrastructure.owned_io import SafeRoot
++from .rtdata import _snapshot_codes_sha
++
++
++def inspect_claim(root, day):
++    if not re.fullmatch(r"[0-9]{8}", day):
++        return "INVALID_DAY"
++    stage = "STAGE_1545_1555"
++    prefix = f".hk_stage8_rtdata_leases/{day}/{stage}"
++    def scoped(obj):
++        return (isinstance(obj, dict) and obj.get("trade_date") == day
++                and obj.get("stage_id") == stage and obj.get("market") == "HK_CONNECT")
++    try:
++        store = SafeRoot(Path(root))
++        with store.parent(prefix + "/.owner.lock", create=False) as (parent, name):
++            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
++            try:
++                info = os.fstat(fd)
++                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
++                    return "INVALID_LOCK"
++                try:
++                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
++                except BlockingIOError:
++                    return "OWNER_BUSY"
++                raw = store.read_bytes(prefix + "/claim.json", max_bytes=65536)
++                claim = json.loads(raw)
++                digest = hashlib.sha256(raw).hexdigest()
++                receipt = json.loads(store.read_bytes(f"{prefix}/{digest}.cleanup.json", max_bytes=524288))
++                sha = receipt["capture_sha256"]
++                if not re.fullmatch("[a-f0-9]{64}", sha):
++                    return "INVALID_CAPTURE"
++                capture = store.read_bytes(f".hk_stage8_rtdata_captures/{day}/{stage}/{sha}.json",
++                                           max_bytes=64*1024*1024)
++                data = json.loads(capture)
++                cleanup = receipt["cleanup"]
++                if (all(map(scoped, [claim, receipt, data]))
++                        and claim["schema_version"] == "stage_center.hk_stage8_lease_claim.v1"
++                        and receipt["schema_version"] == "stage_center.hk_stage8_lease_cleanup.v1"
++                        and data["schema_version"] == "stage_center.hk_stage8_rtdata_capture.v1"
++                        and receipt["claim_sha256"] == digest and hashlib.sha256(capture).hexdigest() == sha
++                        and claim["started_at"] == data["provider_started_at"]
++                        and claim["code_count"] == len(data["codes"]) > 0
++                        and claim["codes_sha256"] == _snapshot_codes_sha(data["codes"])
++                        and receipt["status"] == cleanup["status"] == "VERIFIED"
++                        and cleanup["context_closed"] is True and cleanup["cleanup_complete"] is True
++                        and cleanup["pending_reconciliation"] == []):
++                    return "CLEANUP_RECEIPT_VERIFIED"
++            finally:
++                os.close(fd)
++    except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError):
++        pass
++    return "PENDING_RECONCILIATION"
++
++
++if __name__ == "__main__":
++    state = inspect_claim(*sys.argv[1:])
++    print(json.dumps(dict(status=state, read_only=True)))
++    sys.exit(0 if state == "CLEANUP_RECEIPT_VERIFIED" else 2)
+diff --git a/supervisor/stage7_slot_supervisor.py b/supervisor/stage7_slot_supervisor.py
+--- a/supervisor/stage7_slot_supervisor.py
++++ b/supervisor/stage7_slot_supervisor.py
+@@ -133,6 +133,8 @@
+     receipt_root = Path(validated_config["receipt_root"])
+     if not receipt_root.is_absolute() or receipt_root.resolve() != receipt_root or not receipt_root.is_dir():
+         raise ValueError("STAGE7_SLOT_RECEIPT_ROOT_UNBOUND")
++    if validated_config.get("raw_root") != str(receipt_root.parent / "raw"):
++        raise ValueError("STAGE8_RAW_ROOT_UNBOUND")
+     command = [sys.executable, "-B", str(app / runner), "--config", str(app / config)]
+     return command, receipt_root
+ 
+@@ -199,6 +201,39 @@
+     return receipt_root / relative, sha256(encoded).hexdigest()
+ 
+ 
++def stage8_after_owner(command, env, receipt_root, started):
++    """Run the existing due worker once and observe only its bound lease. Never force release."""
++    app = Path(env["V4_APP_ROOT"])
++    raw_root = receipt_root.parent / "raw"
++    day = started.strftime("%Y%m%d")
++    sys.path.insert(0, str(app))
++    try:
++        from stage_center.hk_stage8.watchdog import inspect_claim
++
++        def report(status, code, observation):
++            item = {**SAFE, "status": status, "trade_date": day, "stage_id": "STAGE_1545_1555",
++                    "schema": "v4.stage8.cleanup_observer.v1", "owner_exit": code,
++                    "stage_release_manifest_sha256": env["V4_RELEASE_MANIFEST_SHA256"],
++                    "observed_at": datetime.now(ZONE).isoformat(), "observation": observation}
++            path, digest = _publish(receipt_root, item)
++            print(json.dumps({**item, "path": str(path), "sha256": digest}), file=sys.stderr, flush=True)
++        cutoff = started.replace(hour=15, minute=56, second=0, microsecond=0)
++        with subprocess.Popen(command, cwd=app, env=env) as child:
++            try:
++                code = child.wait(timeout=max(0, (cutoff - datetime.now(ZONE)).total_seconds()))
++            except subprocess.TimeoutExpired:
++                # The deadline is for reporting only. Never terminate an owner with live subscriptions.
++                report("OWNER_RUNNING_AT_CUTOFF", None, inspect_claim(raw_root, day))
++                code = child.wait()
++        status = inspect_claim(raw_root, day)
++        report(status, code, "AFTER_OWNER_EXIT")
++        if code:
++            return code if code > 0 else 128 - code
++        return 0 if status == "CLEANUP_RECEIPT_VERIFIED" else 2
++    finally:
++        sys.path.pop(0)
++
++
+ def main():
+     if sys.argv[1:] not in ([], ["--inspect"]):
+         return 2
+@@ -211,6 +246,8 @@
+         return 0
+     now = datetime.now(ZONE)
+     natural_supervisor = os.getppid() == 1 and env.get("XPC_SERVICE_NAME") == LABEL
++    if natural_supervisor and (now.hour, now.minute) == (15, 55) and now.weekday() < 5:
++        return stage8_after_owner(command, env, receipt_root, now)
+     node_id = observed_stage_node(now)
+     if not natural_supervisor or node_id is None:
+         os.execve(sys.executable, command, env)

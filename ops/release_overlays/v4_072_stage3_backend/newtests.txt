@@ -1,0 +1,62 @@
+
+
+@pytest.mark.parametrize("fault", ["complete","unknown_conflict","conflict","unknown_provider","other_provider","changed","batch"])
+def test_terminal_evidence(harness,fault):
+    from hub_e1_sources import terminal_evidence,BRIDGE_SHA
+    from hashlib import sha256
+    h = harness
+    assert BRIDGE_SHA==sha256(Path(h.contract.__file__).read_bytes()).hexdigest()
+    h.candidate.codes = tuple(f"A.{600000+i}" for i in range(514))
+    replies={r["code"]:r for r in h.batch("FUTU")["rows"]}
+    def snapshot(chunk,**kwargs):
+        data=[dict(replies[c],code="SH."+c[2:],provider="FUTU",provider_batch_id="batch",source_conflict=False) for c in chunk]
+        if fault=="unknown_conflict": data[-1].pop("source_conflict")
+        if fault=="unknown_provider": data[-1].pop("provider")
+        if fault=="conflict": data[-1]["source_conflict"]=True
+        if fault=="other_provider": data[-1]["provider"]="TDX"
+        h.clock[0]=h.edge+timedelta(seconds=2)
+        return dict(raw_rows=data,source="FUTU_OPEND_READ_ONLY_SNAPSHOT")
+    provider=h.contract.FinalQuoteAdapter("FUTU",SimpleNamespace(snapshot=snapshot),lambda:h.clock[0])
+    got=h.capture([("FUTU",provider)])
+    if fault in ("conflict","other_provider"):
+        assert got["status"]==h.contract.BLIND
+        return
+    assert got["status"]==h.contract.READY
+    rows=got["batch"]["rows"]
+    if fault=="changed": rows[-1]["source_row"]["auction_price_0925"]=0
+    if fault=="batch": rows[-1]["provider_batch_id"]="other"
+    if fault=="complete":
+        assert len(terminal_evidence(rows))==514
+    else:
+        with pytest.raises(Exception,match="BLOCKED_AUTHENTIC_PROVIDER"): terminal_evidence(rows)
+
+
+@pytest.mark.parametrize("why",["NOOP_ALREADY_VERIFIED","NOOP_WRONG_COUNT","NOOP_EMPTY"])
+def test_prep_noop(tmp_path,monkeypatch,why):
+    from ops._run_stage_center_nodes_parts import node_entry as node
+    from stage_center import candidate_input
+    scope=dict(Path=Path,Mapping=dict,_safe_flags=lambda:{},PREP_NODE_ID='prep',
+               _calendar_gate=lambda *a,**k:dict(status='ELIGIBLE'))
+    pin='5'*64
+    def materialize(root,day,*,preselection_source_root):
+        assert preselection_source_root==root==tmp_path
+        return dict(trade_date=day,status='NOOP_ALREADY_VERIFIED',run_id='x',row_count=1,current_bytes_sha256=pin)
+    def read(root,day,expected_current_bytes_sha256):
+        assert expected_current_bytes_sha256==pin and day=='20261214' and root==tmp_path
+        return SimpleNamespace(current_bytes_sha256=pin,run_id='x',original_row_count=2 if why=='NOOP_WRONG_COUNT' else 1,
+                               codes=[] if why=='NOOP_EMPTY' else ['A.600000'])
+    monkeypatch.setattr(candidate_input,'read_candidate_input',read)
+    result=node._materialize_candidate_body(scope,dict(candidate_acquisition_root=str(tmp_path)),
+                                              '20261214',materializer=materialize)
+    assert result['status']==('NOOP_ALREADY_VERIFIED' if why=='NOOP_ALREADY_VERIFIED' else 'CANNOT_CONFIRM')
+
+
+@pytest.mark.parametrize("name",["FUTU","TDX"])
+def test_ordinary_snapshot_must_stay_blind(harness,name):
+    h=harness
+    def snapshot(chunk,**kwargs):
+        h.clock[0]=h.edge+timedelta(seconds=1)
+        return dict(raw_rows=[dict(code="SH."+c[2:],last_price=10,volume=400) for c in chunk],
+                    source="FUTU_OPEND_READ_ONLY_SNAPSHOT" if name=="FUTU" else "PYTDX_HQ_READ_ONLY_QUOTES")
+    adapter=h.contract.FinalQuoteAdapter(name,SimpleNamespace(snapshot=snapshot),lambda:h.clock[0])
+    assert h.capture([(name,adapter)])["status"]==h.contract.BLIND
