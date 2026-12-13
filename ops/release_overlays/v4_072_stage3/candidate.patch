@@ -1,0 +1,280 @@
+diff --git a/apps/web/src/App.spec.ts b/apps/web/src/App.spec.ts
+index 7737b5aaba4376fcb6b9f82793e37024652ea465..b83d6ae61e5fb9cf64ff014f1e5419ad19d41c60 100644
+--- a/apps/web/src/App.spec.ts
++++ b/apps/web/src/App.spec.ts
+@@ -400,7 +400,10 @@ describe("V4 legacy-compatible stage workbench", () => {
+ 
+     const entry = await screen.findByRole("button", { name: "研究复盘" });
+     expect(entry.classList.contains("entry-nav-link")).toBe(true);
+-    expect(screen.queryByRole("link", { name: /8910/ })).toBeNull();
++    const external = screen.getByRole("link", { name: /8910/ });
++    expect(external.getAttribute("href")).toBe("http://127.0.0.1:8910/a-share/review");
++    expect(external.getAttribute("rel")).toContain("noopener");
++    expect(external.getAttribute("target")).toBe("_blank");
+   });
+ 
+   it("binds the HK100 card to the selected publication even across same-day refreshes", async () => {
+@@ -2288,7 +2291,10 @@ describe("exact navigation day and review focus", () => {
+     await waitFor(() => expect((screen.getByLabelText("交易日（日历选择）") as HTMLInputElement).value).toBe("2026-09-15"));
+     expect(screen.getByRole("heading", {level: 1}).textContent).toBe("V4 阶段选股");
+     expect(document.body.textContent).not.toContain("8872");
+-    expect(screen.queryByRole("link", { name: /8910/ })).toBeNull();
++    const external = screen.getByRole("link", { name: /8910/ });
++    expect(external.getAttribute("href")).toBe("http://127.0.0.1:8910/a-share/review");
++    expect(external.getAttribute("rel")).toContain("noopener");
++    expect(external.getAttribute("target")).toBe("_blank");
+     expect(vi.mocked(fetch).mock.calls.every(([url]) => !String(url).includes(":8910"))).toBe(true);
+   });
+ 
+diff --git a/apps/web/src/App.vue b/apps/web/src/App.vue
+index 73a718072a6e761edb55297353932668a4c33a27..f4f20dacb976747984d55d1200be4fa0681f323f 100644
+--- a/apps/web/src/App.vue
++++ b/apps/web/src/App.vue
+@@ -383,6 +383,8 @@ const aEmptyStateDetails = computed(() => {
+     </p>
+ 
+     <nav class="entry-nav" aria-label="功能入口">
++      <a class="entry-nav-link research-panel-entry" href="http://127.0.0.1:8910/a-share/review"
++         target="_blank" rel="noopener noreferrer">原版 Vibe · 8910</a>
+       <button :class="{ active: !sopActive && !taskStatusActive && !researchActive && !closeReviewActive && !aTop200Active }" type="button" @click="loadStageFromUser()">阶段选股</button>
+       <button type="button" @click="scrollToPool()">D-1 预选池</button>
+       <button :class="{ active: researchActive }" type="button" @click="openResearch()">研报决策台</button>
+@@ -429,7 +431,7 @@ const aEmptyStateDetails = computed(() => {
+     <HubReadOnly v-if="!closeReviewActive && selectedDate" compact :date="selectedDate"
+       :pool-a="sameDayTotals?.A" :pool-h-k="sameDayTotals?.HK"
+       :stage="sameDayStage ? currentStageDefinition.label + ' · A股 ' + aMarketStateText + ' / 港股 ' + hkMarketStateText : undefined"
+-      :risk="stageError || loadError ? '请求异常，请查看明细' : sameDayStage?.cannot_confirm?.length ? '阶段证据不完整' : sameDayStage?.status"
++      :risk="selectedDate > todayDate && (stageError || loadError) ? '目标日资料尚未确认' : stageError || loadError ? '请求异常，请查看明细' : sameDayStage?.cannot_confirm?.length ? '阶段证据不完整' : sameDayStage?.status"
+       @open="loadAShareTop200" />
+     <a v-if="closeReviewActive && reviewFocus==='A'" :href="'/?date='+selectedDate+'&amp;view=a-top200'">9A · 同日收盘榜与策略结果</a>
+ 
+diff --git a/apps/web/src/app_shell/publication.view.spec.ts b/apps/web/src/app_shell/publication.view.spec.ts
+index 6bb5bba47d16ebfaf111d5ddd3cd5c6cb0260148..6b5d1c85f8a5753a08a93966c25fa55cc082a2f9 100644
+--- a/apps/web/src/app_shell/publication.view.spec.ts
++++ b/apps/web/src/app_shell/publication.view.spec.ts
+@@ -176,3 +176,21 @@ it("opens task links, preserves their date and restores stage on history navigat
+   expect(new URL(location.href).searchParams.get("view")).toBe("tasks");
+   expect(new URL(location.href).searchParams.has("stage")).toBe(false);
+ });
++
++it("reports missing future sources separately and does not request absent committed references", async () => {
++  const future = "20261202";
++  window.history.replaceState({}, "", "/?date=" + future + "&view=stage");
++  const calls: URL[] = [];
++  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
++    const request = new URL(url, window.location.origin);
++    calls.push(request);
++    return request.pathname.endsWith("/date-list")
++      ? json({ ...catalog(a), next_pool_check_date: future, pool_calendar_sha256: b, committed_stage_dates: [date] })
++      : missing;
++  }));
++  render(Harness);
++  await waitFor(() => expect(text("stage")).toContain("盘中阶段尚未发布"));
++  expect(text("pool")).toContain("预选池尚未发布");
++  expect(text("chosen")).toBe(future);
++  expect(calls.filter(isBusiness)).toEqual([]);
++});
+diff --git a/apps/web/src/app_shell/types.ts b/apps/web/src/app_shell/types.ts
+index 271420c96dbef9fc6b82d7715b0434cce76d2365..b6fa87b3d6337358149846334be52be9b354fd77 100644
+--- a/apps/web/src/app_shell/types.ts
++++ b/apps/web/src/app_shell/types.ts
+@@ -10,6 +10,7 @@ import type {
+ export type StageDefinition = { id: string; label: string; timeline: string };
+ 
+ export type DateResponse = {
++  next_pool_check_date?: string; pool_calendar_sha256?: string; committed_stage_dates?: string[];
+   display_generation?: string; calendar_generation?: string;
+   publication_id?: string; source_scope?: string;
+   default_date: string; stage_dates: string[]; review_dates?: string[]; research_dates?: string[]; future_target_dates: string[];
+diff --git a/apps/web/src/app_shell/useAppShell.ts b/apps/web/src/app_shell/useAppShell.ts
+index 0d7dfbda6458ca3b89549552f58c0e782ecd3f53..2284c9102221fe1a690ed910157ba98bd45bd1f1 100644
+--- a/apps/web/src/app_shell/useAppShell.ts
++++ b/apps/web/src/app_shell/useAppShell.ts
+@@ -182,8 +182,19 @@ const nextFutureTargetDate = computed(() => {
+     .filter((date): date is string => /^\d{8}$/.test(date))
+     .sort();
+   const anchor = dateData.value.navigation_date || dateData.value.default_date;
+-  return targets.find((date) => !anchor || date > anchor) ?? "";
++  const published = targets.find((date) => !anchor || date > anchor);
++  if (published) return published;
++  const check = dateData.value.next_pool_check_date;
++  if (viewPublicationId.value && check && exactRequestedDay(check) && check > anchor
++      && /^[a-f0-9]{64}$/.test(dateData.value.pool_calendar_sha256 ?? "")) return check;
++  return "";
+ });
++function missingFuturePublication(day: string, lane: "pool" | "stage") {
++  const catalog = dateData.value;
++  const days = lane === "pool" ? catalog.future_target_dates : catalog.committed_stage_dates;
++  return Boolean(viewPublicationId.value && catalog.source_scope === "COMMITTED_PUBLICATION_REFERENCES"
++    && catalog.system_date && day > catalog.system_date && Array.isArray(days) && !days.includes(day));
++}
+ const nextHkTargetDate = computed(() => {
+   const targets = [...new Set(dateData.value.hk_observation_only_dates ?? [])]
+     .filter((date): date is string => /^\d{8}$/.test(date))
+@@ -203,6 +214,7 @@ const selectedDateContext = computed(() => {
+       : "未来目标日预选池准备（未开盘）";
+     return `当前查看目标日：${formattedDate} · ${targetLabel}`;
+   }
++  if (missingFuturePublication(selectedDate.value, "pool")) return `目标日：${formattedDate} · 预选池尚未发布`;
+   return `查看历史：${formattedDate}`;
+ });
+ const isHkObservationOnlyDate = computed(() =>
+@@ -543,6 +555,10 @@ async function loadPool(date = selectedDate.value, offset?: number) {
+   pool.value = null;
+   loadError.value = "";
+   try {
++    if (missingFuturePublication(requestedDate, "pool")) {
++      loadError.value = formatDateInput(requestedDate) + " 的 D-1 预选池尚未发布。请在发布后刷新，当前不沿用其他日期的名单。";
++      return;
++    }
+     let payload = await loadPoolSnapshot(requestedDate, requestedOffset, controller.signal, pin);
+     if (!current()) return;
+     let settledOffset = requestedOffset;
+@@ -681,10 +697,9 @@ async function openNextFutureTargetPool() {
+   fixedDate.value = true;
+   const targetDate = nextFutureTargetDate.value;
+   if (!targetDate) return;
+-  const needsReload = targetDate !== selectedDate.value
+-    || researchActive.value
+-    || closeReviewActive.value
+-    || taskStatusActive.value;
++  const needsReload = targetDate !== selectedDate.value || sopActive.value || aTop200Active.value
++    || researchActive.value || closeReviewActive.value || taskStatusActive.value;
++  sopActive.value = false;
+   taskStatusActive.value = false;
+   researchActive.value = false;
+   researchArchiveEntry.value = false;
+@@ -759,6 +774,12 @@ async function loadStage(stage = selectedStage.value, preserveRunStatus = false,
+       .catch(() => {});
+   }
+   try {
++    if (missingFuturePublication(requestedDate, "stage")) {
++      stageError.value = formatDateInput(requestedDate) + " 的盘中阶段尚未发布。";
++      stageSnapshots.value = Object.fromEntries(stageDefinitions.map(({ id }) =>
++        [id, { date: requestedDate, loading: false, error: stageError.value }]));
++      return;
++    }
+     const payload = await loadStageSnapshot(requestedDate, stage, controller.signal, pin, ownerLiveToday.value);
+     if (version === stageRequestVersion && requestedDate === selectedDate.value && pin === viewPublicationId.value) {
+       stageWorkbench.value = payload;
+diff --git a/apps/web/src/views/V45ReadView.spec.ts b/apps/web/src/views/V45ReadView.spec.ts
+index 3a9b02d172ee5d6632b5579e53f03b44e1309503..2a1d1a1d4e2dab3661d7989e490259b3b6c12655 100644
+--- a/apps/web/src/views/V45ReadView.spec.ts
++++ b/apps/web/src/views/V45ReadView.spec.ts
+@@ -133,3 +133,15 @@ describe("v45 immutable review bookmarks", () => {
+     expect(fetcher.mock.calls.length).toBe(a || hk ? 1 : 0);
+   });
+ });
++
++it("distinguishes a verified D-1 date from a published single-stock workbench", async () => {
++  setUrl("/v45/research/?date=20261207&symbol=688203.SH");
++  const fetcher = vi.fn(async () => readReply({ ...identity, native_evidence: { kind: "pool", slot: "d1" } }));
++  vi.stubGlobal("fetch", fetcher);
++  try {
++    render(V45ReadView, { props: { surface: "stock" } });
++    await screen.findByText(/本日仅绑定预选池/);
++    expect(fetcher).toHaveBeenCalledTimes(1);
++    expect(screen.getAllByText(/688203.SH/).length).toBeGreaterThan(0);
++  } finally { cleanup(); vi.unstubAllGlobals(); setUrl("/"); }
++});
+diff --git a/apps/web/src/views/V45ReadView.vue b/apps/web/src/views/V45ReadView.vue
+index fd5cea9ab4902aa4f8f4aa5c809ecd2f3fe7e2de..afadb9ea42ebf60efc57a8a5d7cddc29160b1884 100644
+--- a/apps/web/src/views/V45ReadView.vue
++++ b/apps/web/src/views/V45ReadView.vue
+@@ -5,6 +5,7 @@ import { reviewGapLabel } from "../components/review/reviewGapLabel";
+ type Surface = "selection" | "stock" | "review";
+ type Identity = { source_date: string; observation_date: string; revision: string; generation: string; input_sha256: string };
+ type Workbench = Identity & {
++  native_evidence?: { kind?: string; slot?: string };
+   formula_groups?: {
+     group_counts?: Record<string, number | null>; labels?: Record<string, string>;
+     group_evidence?: Record<string, { status?: string }>;
+@@ -145,6 +146,10 @@ async function load(initial = false) {
+     }
+     day.value = found;
+     date.value = found.source_date;
++    if (found.native_evidence?.kind === "pool" && found.native_evidence.slot === "d1") {
++      if (props.surface === "stock") selectedSymbol.value = symbol;
++      return;
++    }
+     const endpoint = (child: string) => `${base}/${found.source_date}/${child}?revision=${found.revision}`;
+     if (props.surface === "selection") {
+       const result = await read<Method>(endpoint("v192"), controller.signal);
+@@ -192,6 +197,9 @@ onBeforeUnmount(() => inFlight?.abort());
+     <p v-if="loading" role="status">读取中…</p>
+     <p v-if="error" role="alert">{{ error }}</p>
+     <p v-if="day">来源 {{ day.source_date }} · 观察 {{ day.observation_date }}</p>
++    <p v-if="day?.native_evidence?.kind === 'pool' && day.native_evidence.slot === 'd1'" role="status">
++      本日仅绑定预选池，缺少同日工作台日归档。公式分组、单股研究和 F10 暂无法确认。
++    </p>
+     <p v-if="unsupported" role="status">当前入口没有所选市场的已绑定资料。</p>
+     <template v-else-if="surface === 'selection'">
+       <section>
+diff --git a/docs/SOP.md b/docs/SOP.md
+index d89100857001c3d524e5adf5e4d5d904efa83984..7460a29d82d0f7594d4f003487602c7ff6b815f5 100644
+--- a/docs/SOP.md
++++ b/docs/SOP.md
+@@ -1,6 +1,6 @@
+ # V4 SOP 入口
+ 
+-用户研究入口：http://127.0.0.1:8873/ 。源码项目：/Users/lexi/Desktop/学习/v4_app。
++研究入口为本站首页。查看下一交易日时，选择“查看次日预选池”。该入口按 A 股交易日历计算，资料是否就绪以同日发布回执为准。原版 Vibe 由导航中的 8910 独立入口打开。
+ 
+ - [阶段选股运行、故障修复与快照补采](operations/STAGE_SELECTION_SOP.md)
+ - [2026-10-28—29 阶段选股修复全过程与实际结果](operations/records/2026-10-28_29-stage-selection-repair.md)
+@@ -10,3 +10,15 @@
+ ## 日常阶段补选完成标准
+ 
+ 已有合法快照后，必须继续原引擎评分、排序、Top10、产物与API/页面核回；不以观察列表收尾。先复用已保存输入和匹配缓存，不重复采集或把日常补选升级为整套服务发布。详见阶段SOP第1.1节；默认自动链是否已激活以实际运行回执为准。
++
++## 日更硬要求：先基础面板，再选股
++
++每个交易日先核对基础面板和配对底表。当前指针、清单、最大交易日与当天记录须属于同一代，核对来源日和复权后再从该版运行原公式。分别记录观察日、行情日和候选来源日。若基础资料未齐，保留缺件，不能把旧名单配上新行情当作当日选股。
++
++原始名单、四组去重、v1.9.2、全池和各阶段 Top200 分开记分母。先交可核对的清单、表现与研究提示，再核发布件、接口、页面及增量字节。按 CPU、内存压力、吞吐与前台响应设置有界并发。降载时停止派发并保留断点，从原任务续跑，不改变公式、网络限额或验源要求。
++
++## 每日研究交付与会话接续
++
++按来源交易日和下一观察交易日续接，A 股和港股分别查交易日历。富途分组按观察日月日识别，未授权时不得改组。先核调度回执和实际完成时刻，区分面板、日线、原图、评分及榜单。A 股 17:00 是交付目标，港股 17:20 是盘后计划节点。晚间补充和外部研究结果单独登记，计划时间不能证明完成。
++
++交接记录应写明来源、当日版本、已完成步骤、失败原因和剩余项目。外部回包先验来源与日期，再经原有负责人接入同一面板。接续会话先读交接记录和机器回执，核对现役身份与新日期，不重复采集、公式计算、上传、发起研究或富途写入。区分未知、过期、未运行和未导入，以发布后的实际页面为准。
+diff --git a/r16_v4_core/v4_core/api/routes_review.py b/r16_v4_core/v4_core/api/routes_review.py
+index 81108f9f73b9c3fc22d766c75d461c39d6ced63c..37b1ed3e02f1b9af656a72f359aea55db83416ef 100644
+--- a/r16_v4_core/v4_core/api/routes_review.py
++++ b/r16_v4_core/v4_core/api/routes_review.py
+@@ -28,7 +28,7 @@ from v4_core.read_models.review_evidence import hk_close_cache_evidence, read_hk
+ from v4_core.runner.live_research_owner import owner_read
+ from v4_core.read_models.workflows import read_sop, schedule_registrations, snapshot_for_manager_run
+ from v4_core.api.vertical import publication_reads, request_day
+-from v4_core.api.routes_workbench import SIX_SLOT_CONTRACT
++from v4_core.api.routes_workbench import SIX_SLOT_CONTRACT, _workbench_session_calendar
+ from v4_core.api.plan_status import (
+     plan_readback, read_isolated_owner_plan_source, read_latest_completed_plan, read_plan_status,
+ )
+@@ -291,6 +291,18 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
+         default_date = latest.replace("-", "") if latest else max((day for day in evidence_days if day <= today), default="")
+         if manager_owner and not date and publication_id is None:
+             default_date = latest_native_manager_day(snapshot, today) or today
++        # A scheduled check date is not evidence of a materialized pool.
++        navigation = {}
++        if snapshot is not None:
++            navigation["committed_stage_dates"] = sorted(days["stage"])
++            try:
++                calendar = _workbench_session_calendar()
++                target = calendar.next_session("A", request_day(today))
++            except (OSError, ValueError):
++                navigation["pool_calendar_status"] = "CANNOT_CONFIRM"
++            else:
++                navigation.update(next_pool_check_date=target.date.replace("-", ""),
++                                  pool_calendar_sha256=calendar.sha256)
+         calendar_generation = None
+         if snapshot is not None:
+             # The verified same-day A fallback can change the calendar independently of the composite head.
+@@ -315,6 +327,7 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
+             "stage_navigation_dates": sorted(trading_days, reverse=True),
+             "stage_dates": stage_dates,
+             "future_target_dates": sorted(day for day in days["pool"] if day > today),
++            **navigation,
+             "review_dates": sorted(days["review"]),
+             "research_dates": sorted(days["research"]),
+             **({"publication_id": snapshot.publication_id, "source_scope": "COMMITTED_PUBLICATION_REFERENCES",

@@ -1,0 +1,51 @@
+{
+  "base": "5e37ab2e6f63298f9d460f651977766998d31ddf",
+  "commit": "8e8456b8475274bdb84707b2b3a6b38e8440481c",
+  "items": [
+    {
+      "path": "apps/web/src/App.spec.ts",
+      "after": "a9a697fd40caa61947638a4a6e4addf29c109789b951770d219c1772a2a3686e",
+      "before": "eab95b43befd872bb18438dd8ba1302bbd9b42b0b0e93a227a8259c5767a17ef"
+    },
+    {
+      "path": "apps/web/src/App.vue",
+      "after": "d7385caae4cc44b2eb54005a512f70dabd44c169637a21c7a11a3e3e522270a0",
+      "before": "2ad14dd83505929fbaec9f2478ff7e1952acfe2cefebdbe4dfaa19a6ef523ee0"
+    },
+    {
+      "path": "apps/web/src/app_shell/publication.view.spec.ts",
+      "after": "ea904d8d5716c92c0b5acacd28cd26c933412916b90632fffdfa863cd5bf260b",
+      "before": "388d2f30843c60e4800fe3b26c24abb173668358e2372ce0cac77f394eba0eb5"
+    },
+    {
+      "path": "apps/web/src/app_shell/types.ts",
+      "after": "83335041d5f1a0dcff0607702e7eadaedbe1a095353de11d570f1e13d85538af",
+      "before": "66f0846e01e5bb6589a1472b3d1cb8a185c1baee58440c3ad6bf549f2b95d53f"
+    },
+    {
+      "path": "apps/web/src/app_shell/useAppShell.ts",
+      "after": "adb1d8f862dd96eb1fa8a28b8734a30f2a526c4d0cab29143fc5a1260c5ae85f",
+      "before": "0220a3ff321bde8995bf0e6e46929fd372158c2da6f9e147e465425f048247b4"
+    },
+    {
+      "path": "apps/web/src/views/V45ReadView.spec.ts",
+      "after": "51cdb1457d9f26df081d9cbdeda3099d72324225151effe5250d30891240efd9",
+      "before": "d9926f992ac7cfb95d8356ad7a3c4d4582029269bf18a5bcc791f40b4cef737c"
+    },
+    {
+      "path": "apps/web/src/views/V45ReadView.vue",
+      "after": "703ea03929f8e266838bc1e1c8fa24a1a35b80aacaf46917c7d504a3c04d8d68",
+      "before": "548ca44465b74908319c5056fae0bcc5927af2dbf315d4c84688a26e12f9e14e"
+    },
+    {
+      "path": "docs/SOP.md",
+      "after": "3fdfb0a2ef3be1f89b29d5220f9779c3ec0da97120694f6d3d0639bad14ce3ab",
+      "before": "e70b9f8e50d021aaf9740f66d941bdb78379bf18c29e27cda4c451325b63f0ce"
+    },
+    {
+      "path": "r16_v4_core/v4_core/api/routes_review.py",
+      "after": "8211f6e87a4373ea48400bbf1992817c998e55a8a549a2d8a597e8b0fdd56c87",
+      "before": "26586ce4a1bc7851519c8af5892a3688134b040d4152564572987e93279abeb1"
+    }
+  ]
+}
