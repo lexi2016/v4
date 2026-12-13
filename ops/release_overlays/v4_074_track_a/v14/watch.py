@@ -256,14 +256,38 @@ def opening():
             if item:emit("attempt",item.get("invoked_at"),item.get("finished_at"),item.get("authorizes_selection"))
         if len(files)>8:emit("additional_attempts",len(files)-8)
 
-def log():
-    raw,_,_,at=snapshot(N/"logs/schedule-natural.stdout.jsonl","raw",True)
-    for row in raw.splitlines()[1:]:
-        if not row.startswith(b"{"):continue
-        msg=json.loads(row)
-        for k,v in msg.get("events",{}).items():
-            if k.startswith(DAY+"/") and any(w in k for w in ("carry","close","stage7","overnight","auction","preopen",":0700:",":0800:",":1535:",":1630:")):
-                emit(k,len(row),sha256(row).hexdigest(),v.get("execution_mode"),v.get("status"),str(v.get("reason"))[:85],msg.get("history_calls"))
+def plan(slot):
+    # The polling stream can stop at WAITING_INPUT. Only the plan ledger
+    # records expiry even when no child was ever started.
+    path=N/"logs/plan_ledger"/DAY/"plan.json"
+    doc,h=read("native_plan",path)
+    if not doc or doc.get("origin")!="NATURAL_ADMITTED_OWNER" or doc.get("execution_date")!=DAY:
+        raise ValueError("PLAN_SCOPE")
+    windows={"check":("00:00","08:00"),"0730":("00:00","07:30"),"0800":("07:00","08:00"),
+             "0845":("08:00","08:45"),"0914":("08:45","09:31"),"1030":("09:30","10:30"),
+             "1130":("10:30","11:30"),"1400":("11:30","14:00"),"1502":("14:00","15:02"),
+             "1535":("15:00","15:35"),"1630":("15:35","16:30")}
+    begin,end=map(stamp,windows[slot])
+    rows=[]
+    for key,v in doc["events"].items():
+        spec=v["spec"]
+        start=datetime.fromisoformat(spec["scheduled_for"])
+        close=datetime.fromisoformat(spec["claim_before"])
+        if not begin<=start<=end:continue
+        if start>=close or start.astimezone(ZONE).date().isoformat()!=DAY:
+            raise ValueError("PLAN_WINDOW")
+        changes=v["transitions"] if "transitions" in v else v["history"]
+        latest=changes[-1]
+        if latest["state"]!=v["state"]:raise ValueError("PLAN_STATE")
+        at=datetime.fromisoformat(latest["at"])
+        if at>now():raise ValueError("PLAN_CLOCK")
+        why=next((x.get("reason") for x in reversed(changes) if x["state"]=="WAITING_INPUT"),None)
+        timing=("NOT_DUE" if now()<start else "WINDOW_CLOSED" if now()>=close else "WINDOW_OPEN")
+        rows.append((key,v["state"],len(v["attempts"]),timing,start.strftime("%H%M%S"),close.strftime("%H%M%S"),
+                     at.astimezone(ZONE).strftime("%H%M%S"),str(latest.get("reason"))[:100],str(why)[:85]))
+    if snapshot(path)[1]!=h:raise ValueError("PLAN_CHANGED")
+    emit("native_events",len(rows),"state_attempts_window_open_close_last_reason_wait")
+    for row in rows:emit("plan",*row)
 
 def inspect(fn,*args):
     try:fn(*args)
@@ -276,10 +300,10 @@ def run(slot):
     if slot not in "0730 0800 0845 0914 1030 1130 1400 1502 1535 1630 check".split():raise SystemExit("SCOPE")
     if slot!="check" and now()<stamp(slot[:2]+":"+slot[2:]):raise SystemExit("NOT_DUE")
     inspect(service)
+    inspect(plan,slot)
     if slot in ("0730","check"):
         states,_=read("admission",HERE/"evidence/admission.json")
         emit("gate",states)
-        inspect(log)
     if slot in ("0800","check"):
         inspect(dual)
         if now()>=stamp("08:00"):inspect(dispatch,"0800")
@@ -297,7 +321,6 @@ def run(slot):
             inspect(hourly,f"{hour:02d}00")
     if slot in ("1502","1535","1630","check"):
         inspect(pointer,D/"stage7_store",NEXT if slot!="check" else YMD,"D1_STAGE7_REPLAY_POOL_V1")
-        if slot!="check":inspect(log)
     if slot=="1630":emit("native_workflow_1630","DEFERRED_USER","do_not_run")
     if slot in ("1535","1630"):
         inspect(pointer,D/"fupan_store",NEXT,"D1_FUPAN_REVIEW_POOL_V1")
