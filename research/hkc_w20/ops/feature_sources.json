@@ -1,0 +1,57 @@
+{
+  "quote_precision.py": {
+    "sha256": "bbe5a2c29a7c5ad36248bb0d48882b454e4dd75472311b91753ed5d8e7c764ee",
+    "symbols": [
+      "decode",
+      "normalize_bars",
+      "arithmetic_tol",
+      "ge",
+      "le",
+      "giveback_gates"
+    ]
+  },
+  "build_casebook.py": {
+    "sha256": "f9c5f28f37bd6a95a2d9517bd14802d9ea71257ab0fe3cfc32c016c1e6d74271",
+    "symbols": [
+      "valid_trade_mask",
+      "classify_pre_pattern"
+    ]
+  },
+  "case_features_v29.py": {
+    "sha256": "da2930562a32c89024b65cf677d7612ec726b65de69d46a9ca2223549439af92",
+    "symbols": [
+      "PATTERNS",
+      "valid_sequence"
+    ]
+  },
+  "r2_market.py": {
+    "sha256": "f54de40dac309ee9cdfe01a4ff63d3952d416d6baaedb2a50b1552f3ff96e220",
+    "symbols": [
+      "edge_witness",
+      "tape_genes"
+    ]
+  },
+  "prototype_market.py": {
+    "sha256": "74fed0a297b280da3321464c72705a486caf73d7c3c2c15686a5e897b678e50a",
+    "symbols": [
+      "TICK_UPPER",
+      "TICK_SIZE"
+    ]
+  },
+  "radar_data.py": {
+    "sha256": "fcc65b67e719d8a5d8866f4959c498fd41ee5c74d141c6781075232a12ad1839",
+    "symbols": [
+      "RULES",
+      "RAW",
+      "deny_from_notices",
+      "tick",
+      "normalize",
+      "pool_masks",
+      "roll",
+      "event_memory",
+      "market_climate",
+      "asset_features",
+      "build"
+    ]
+  }
+}

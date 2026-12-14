@@ -1,0 +1,9 @@
+# HKC W20 R01
+
+Research only. WATCH_ONLY / NO_GO. No training, order, buy-gate or HK065-R3 changes.
+
+* `ops` contains the HK-only V5 page validator and a standalone HK032 inference job. The latter uses frozen LightGBM 4.6.0 weights whose hashes are in model.json. The local HK057 contract reads an exclusive file in its existing outbox. No scheduled test calls and no manual date override. The supported calendar ends on 2026-12-31. The installation helper only stages a new release and a plist. It does not load, enable, stop or replace a scheduler.
+* `card` binds the 20261214 frozen 100-code HK pool, the 20261211 close and the 08:30 HKT news cutoff. Run within the separate card workspace with the R08 source/news helpers, R09 card_rules, HK048 rules, HK P1 clock and V5 source paths bound. A 180-bar HK projection is used. Identity responses are observational. The seven S1 tests are operational proxies. No QGQM V3 parity certification. A provider preflight returned an extra 2025-12-31 row, discarded before screening. Do not certify global zero out-of-window bytes.
+* `dev` consumes only pinned R07 DEV source, R08A PIT and R09 controls. Its runner calls the original macOS Seatbelt sandbox using PANEL_PYTHON. Use the same source and artifact pins and isolated variables as the registered runs, canary then full. Scripts pdfs.py and audit_losses.py consume only the hash-bound filters.csv and targeted 26 original HKEX documents in a separate audit folder. market.py is unchanged. M=3, FIT=0. No variant passes the return and drawdown targets. RESTATEMENT_UNVERIFIED.
+
+Tests use PANEL_PYTHON with bytecode disabled. test_pages.py uses synthetic pages. test_radar.py uses private offline HK-only fixtures plus a temporary outbox. Source data, protected inputs, binary weights, quotes, production settings and user-specific paths are excluded from version control.

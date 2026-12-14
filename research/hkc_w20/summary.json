@@ -1,0 +1,94 @@
+{
+  "scope": "2018-2021",
+  "M": 3,
+  "FIT": 0,
+  "strategies_passed": 0,
+  "card": "180_bar_research_only",
+  "production_allowed": false,
+  "orders_sent": false,
+  "master": [
+    {
+      "tag": "A",
+      "ticks": "5",
+      "total": "-0.44039092999999996",
+      "mdd": "0.4672970876128617"
+    },
+    {
+      "tag": "B",
+      "ticks": "5",
+      "total": "-0.41943196000000005",
+      "mdd": "0.4418485979786272"
+    },
+    {
+      "tag": "BM0",
+      "ticks": "5",
+      "total": "0.01729416000000006",
+      "mdd": "0.20947355502789256"
+    },
+    {
+      "tag": "C",
+      "ticks": "5",
+      "total": "0.02638329000000006",
+      "mdd": "0.3451754061015978"
+    },
+    {
+      "tag": "F1",
+      "ticks": "5",
+      "total": "0.03979156000000006",
+      "mdd": "0.33979806259195033"
+    },
+    {
+      "tag": "A",
+      "ticks": "1",
+      "total": "-0.20210711999999997",
+      "mdd": "0.2640049308406748"
+    },
+    {
+      "tag": "B",
+      "ticks": "1",
+      "total": "-0.15733591000000002",
+      "mdd": "0.27597257147860443"
+    },
+    {
+      "tag": "BM0",
+      "ticks": "1",
+      "total": "0.049409480000000006",
+      "mdd": "0.20419472292892082"
+    },
+    {
+      "tag": "C",
+      "ticks": "1",
+      "total": "0.29370677999999995",
+      "mdd": "0.29290698887750355"
+    },
+    {
+      "tag": "F1",
+      "ticks": "1",
+      "total": "0.18334395000000003",
+      "mdd": "0.334536200366351"
+    }
+  ],
+  "holm": [
+    {
+      "tag": "A",
+      "joint_p": "0.9696",
+      "holm": "1.0",
+      "both_target": "False"
+    },
+    {
+      "tag": "B",
+      "joint_p": "0.9567",
+      "holm": "1.0",
+      "both_target": "False"
+    },
+    {
+      "tag": "C",
+      "joint_p": "0.5338",
+      "holm": "1.0",
+      "both_target": "False"
+    }
+  ],
+  "preregistration_sha256": "b35a0b87badfbfc202aa97c67f7720e35cf157e2a6400d28efa68559aeba3e20",
+  "preflight_out_of_window_rows": 1,
+  "restatement": "RESTATEMENT_UNVERIFIED"
+}
