@@ -1,0 +1,161 @@
+diff --git a/apps/web/src/App.vue b/apps/web/src/App.vue
+index 634eefe..547c46f 100644
+--- a/apps/web/src/App.vue
++++ b/apps/web/src/App.vue
+@@ -14,6 +14,7 @@ import AShareTop200Panel from "./components/research/AShareTop200Panel.vue";
+ import ReviewView from "./views/ReviewView.vue";
+ import ResearchView from "./views/ResearchView.vue";
+ import GlobalIndustryMap from "./components/research/GlobalIndustryMap.vue";
++import FiveObservation from "./components/research/FiveObservation.vue";
+ import WechatReturn from "./components/research/WechatReturn.vue";
+ import WechatMentionPool from "./components/research/WechatMentionPool.vue";
+ import { useAppShell } from "./app_shell/useAppShell";
+@@ -744,8 +745,9 @@ const stockGroups=computed(()=>preselectionGroups.value.filter(g=>poolTab.value!
+       <p v-if="!loading && !loadError && sameDayTotals && pool?.publication_id" class="scope-note" data-testid="d1-source">
+         所有来源汇总 · {{ formatDateInput(selectedDate) }} · A 股 {{sameDayTotals.A ?? '待核'}} 只 · 港股通 {{sameDayTotals.HK ?? '待核'}} 只 · 正式发布 {{pool.publication_id.slice(0,12)}}
+       </p>
+-      <nav class="q-tabs" aria-label="预选来源"><button v-for="tab in ['所有来源','双核预选','Top200 选股卡']" :key="tab" :aria-pressed="poolTab===tab" @click="poolTab=tab">{{tab}}</button></nav>
+-      <OpeningCard v-if="poolTab==='Top200 选股卡'" :date="selectedDate" @stock="quick=$event"/>
++      <nav class="q-tabs" aria-label="预选来源"><button v-for="tab in ['所有来源','双核预选','A 股模型观察','Top200 选股卡']" :key="tab" :aria-pressed="poolTab===tab" @click="poolTab=tab">{{tab}}</button></nav>
++      <FiveObservation v-if="poolTab==='A 股模型观察'" :target="selectedDate" />
++      <OpeningCard v-else-if="poolTab==='Top200 选股卡'" :date="selectedDate" @stock="quick=$event"/>
+       <template v-else>
+       <p class="pool-date-context">各行信号日按原始入池记录展示。</p>
+       <p v-if="closeHk100" class="pool-date-context">
+diff --git a/apps/web/src/components/research/FiveObservation.vue b/apps/web/src/components/research/FiveObservation.vue
+new file mode 100644
+index 0000000..c91c714
+--- /dev/null
++++ b/apps/web/src/components/research/FiveObservation.vue
+@@ -0,0 +1,58 @@
++<script setup lang="ts">
++import {ref,watch} from "vue";
++type Stock={ts_code:string;name:string;position:number;basis:string;warning:string;st:boolean|null};
++type Group={status:string;count:number|null;rows:Stock[];original_hits:number|null;reason:string;missing?:string;
++            regime?:string;above?:number;valid?:number;active?:boolean;strict?:string[];screened?:number;
++            ordering?:string;source_sha256?:string;evaluated?:number};
++type Result={target_date:string;signal_date:string;generation:string;coverage:number;missing:number;
++  groups:Record<string,Group>;observation_count:number;no_st_count:number};
++const props=defineProps<{target:string}>();
++const list=['B1-60','OLD28_R1','真193','航天发展A','航天发展B'];
++const result=ref<Result>(),busy=ref(false);
++watch(()=>props.target,async(target,_,cleanup)=>{
++ const ctrl=new AbortController();cleanup(()=>ctrl.abort());result.value=undefined;busy.value=true;
++ try {
++  const r=await fetch('/api/v4/readonly/a-model-observation?date='+encodeURIComponent(target),{cache:'no-store',signal:ctrl.signal,redirect:'error'});
++  const v=await r.json();
++  if(!ctrl.signal.aborted&&r.ok&&v.available===true&&v.market==='A'&&v.target_date===target&&v.stage_selection_eligible===false&&
++     v.mode==='OFFLINE_REPLAY'&&list.every(name=>Array.isArray(v.groups?.[name]?.rows)))result.value=v;
++ } catch { /* date-scoped gap */ } finally {if(!ctrl.signal.aborted)busy.value=false;}
++},{immediate:true});
++</script>
++<template>
++<section class="five" data-testid="five-pools" aria-label="A 股模型观察">
++ <h3>A 股模型观察</h3>
++ <template v-if="result && result.target_date===target">
++  <div class="scope">
++   <b>离线研究预览 · {{result.signal_date}} 收盘 → {{target}} 观察</b>
++   <p>行情与复权配对 {{result.coverage}} 只，缺口 {{result.missing}} 只。已核观察去重 {{result.observation_count}} 只，剔除风险警示及状态不明后 {{result.no_st_count}} 只。</p>
++   <p>不进入正式池、阶段选股或买点。重复来源不代表独立确认。S1 未核股票全部隔离。</p>
++   <details><summary>输入代次 {{result.generation.slice(0,12)}}</summary><code>{{result.generation}}</code></details>
++  </div>
++  <article v-for="name in list" :key="name">
++   <template v-for="g in [result.groups[name]]" :key="name">
++    <h4>{{name==='OLD28_R1'?'OLD28':name}} · {{g.count===null?'未计算':('观察 '+g.count+' 只')}}</h4>
++    <p v-if="g.regime">实际市况 {{g.regime}} · 站上 MA60 {{g.above}} / {{g.valid}} · R1 {{g.active?'已激活':'未激活'}}</p>
++    <p v-if="g.strict">首次触发按原表顺序 · 严格 XG 命中 {{g.strict.length}} 只 {{g.strict.join('、')}}</p>
++    <p v-if="g.screened!==undefined">初筛 {{g.screened}} 只，冻结 {{g.count}} 只</p>
++    <p>{{g.reason}} {{g.missing}}</p>
++    <p v-if="g.original_hits!==null">原规则命中 {{g.original_hits}} 只 · {{g.ordering}}</p>
++    <details v-if="g.source_sha256"><summary>来源 SHA-256</summary><code>{{g.source_sha256}}</code></details>
++    <ol v-if="g.rows.length">
++     <li v-for="row in g.rows" :key="row.ts_code" :class="{risk:row.st!==false}">
++      <b>{{row.name}} · {{row.ts_code}}</b><span>{{row.basis}}</span><small>{{row.warning}}</small>
++     </li>
++    </ol>
++   </template>
++  </article>
++ </template>
++ <p v-else>{{busy?'正在验签…':'所选交易日无可核验的模型观察回执，数量待核。'}}</p>
++</section>
++</template>
++<style scoped>
++.five{color:#1c3547;overflow-wrap:anywhere}.scope{background:#fff5db;border-left:4px solid #bb8422;padding:14px 16px}
++.five article{padding:14px 0;border-bottom:1px solid #d8e1e7}.five h4{font-size:17px;margin:5px 0}
++.five p,.five details{margin:6px 0;line-height:1.6}.five summary{cursor:pointer;color:#396074}
++.five ol{padding-left:25px}.five li{padding:9px 6px;line-height:1.6}.five span,.five small{display:block}.five small{color:#804622}
++.five .risk{background:#ffe4dc;color:#80261d}.five code{white-space:normal}
++</style>
+diff --git a/r16_v4_core/v4_core/api/app.py b/r16_v4_core/v4_core/api/app.py
+index 6ed8fbb..791074e 100644
+--- a/r16_v4_core/v4_core/api/app.py
++++ b/r16_v4_core/v4_core/api/app.py
+@@ -79,6 +79,10 @@ class _ArchiveReadBudget:
+                     await send(message)
+ 
+             path = scope["path"]
++            if path == "/api/v4/readonly/a-model-observation":
++                from .five_observation import handle
++                async with self.budget:
++                    return await handle(scope, receive, archive_send)
+             if path == "/api/v4/readonly/wechat-research":
+                 from .wechat_observation import handle
+                 async with self.budget:
+diff --git a/r16_v4_core/v4_core/api/five_observation.py b/r16_v4_core/v4_core/api/five_observation.py
+new file mode 100644
+index 0000000..6d31658
+--- /dev/null
++++ b/r16_v4_core/v4_core/api/five_observation.py
+@@ -0,0 +1,52 @@
++"""Read an admitted observation receipt by exact day. No conversion into preselection rows."""
++import asyncio
++import json
++from pathlib import Path
++import re
++from starlette.responses import JSONResponse
++from .verified_reader import read, require
++from .cross_line_board import strict_object
++
++IDS = ('B1-60', 'OLD28_R1', '真193', '航天发展A', '航天发展B')
++
++
++def validate(raw, target):
++    doc = json.loads(raw, object_pairs_hook=strict_object)
++    require(doc["target_date"] == target and doc["market"] == "A" and doc["signal_date"] < target
++            and re.fullmatch("[0-9]{8}", doc["signal_date"]) and re.fullmatch("[a-f0-9]{64}",doc["generation"])
++            and doc["mode"] == "OFFLINE_REPLAY" and doc["panel_status"] in ("PARTIAL","READY")
++            and doc["RESEARCH_ONLY"] is True and doc["NO_GO"] is True and doc["FIT"] == 0
++            and all(doc[k] is False for k in ("production_allowed","orders_sent","buy_gate_updated","stage_selection_eligible"))
++            and set(doc["groups"]) == set(IDS))
++    codes=set()
++    for name in IDS:
++        group=doc["groups"][name]
++        rows=group["rows"]
++        require((group["count"] is None and not rows and group["status"] in ("NOT_RUN","ISOLATED"))
++                or (type(group["count"]) is int and group["count"] == len(rows)
++                    and group["status"] == ("PREVIEW" if rows else "VERIFIED_EMPTY")))
++        require(len(rows)==len({r["ts_code"] for r in rows}))
++        for n,item in enumerate(rows,1):
++            require(item["market"]=="A" and item["position"]==n and item["s1"]=="UNKNOWN"
++                    and item["stage_selection_eligible"] is False and item["trade_signal"] is False
++                    and re.fullmatch(r"(?:(?:60[0-9]|68[89])[0-9]{3}\.SH|(?:00[0-9]|30[01])[0-9]{3}\.SZ|(?:920|[48][0-9]{2})[0-9]{3}\.BJ)",item["ts_code"]))
++            codes.add(item["ts_code"])
++    require(len(codes)==doc["observation_count"])
++    # Only the observation data is displayed. No projection of a stale official roster.
++    return {k:doc[k] for k in ("market","target_date","signal_date","generation","mode","panel_status",
++            "coverage","missing","groups","stage_selection_eligible","observation_count","no_st_count","five_complete")}
++
++
++async def handle(scope,receive,send):
++    match=re.fullmatch(rb"date=([0-9]{8})",scope["query_string"])
++    try:
++        require(match)
++        target=match[1].decode("ascii")
++        # A test adapter can supply an exact authenticated replay. No default location or scanning.
++        reader=getattr(scope["app"].state,"read_a_observation",None)
++        require(callable(reader))
++        raw=await asyncio.to_thread(reader,target)
++        result=dict(available=True,**validate(raw,target))
++    except (ValueError,OSError,TypeError,KeyError,AttributeError,RecursionError,OverflowError):
++        result=dict(available=False,reason="NO_VERIFIED_OBSERVATION")
++    await JSONResponse(result,headers={"Cache-Control":"no-store"})(scope,receive,send)
