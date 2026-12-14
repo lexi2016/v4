@@ -1,0 +1,1989 @@
+diff --git a/apps/web/index.html b/apps/web/index.html
+index e195c130185311b13ebba0a07b756b82cf78fc01..a42a97188d47b62044762f8c708b34ded313269a 100644
+--- a/apps/web/index.html
++++ b/apps/web/index.html
+@@ -5,7 +5,7 @@
+     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23172237'/%3E%3Ctext x='32' y='43' text-anchor='middle' font-size='32' fill='white'%3EV%3C/text%3E%3C/svg%3E" />
+     <title>V4</title>
+-  </head>
++  <script defer src="/research-panel/display-terms.js"></script></head>
+   <body>
+     <div id="app"></div>
+     <script type="module" src="/src/main.ts"></script>
+diff --git a/apps/web/manager-selection/index.html b/apps/web/manager-selection/index.html
+index bcd41c61db9a19401710702dca4c8f4cd0508191..4125c280339de22fb7cbb881787d560287c9f8cc 100644
+--- a/apps/web/manager-selection/index.html
++++ b/apps/web/manager-selection/index.html
+@@ -5,7 +5,7 @@
+     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+     <meta name="theme-color" content="#102033" />
+     <title>经理工作台 · V4</title>
+-  </head>
++  <script defer src="/research-panel/display-terms.js"></script></head>
+   <body>
+     <div id="manager-selection"></div>
+     <script type="module" src="/src/manager-selection/main.ts"></script>
+diff --git a/apps/web/public/preview/research-lane.html b/apps/web/public/preview/research-lane.html
+index f61b07abc34830f9ad43db367b6e45679813e4b3..b3095445b31ff2a3a59c0c1c4190acfc9c121fd4 100644
+--- a/apps/web/public/preview/research-lane.html
++++ b/apps/web/public/preview/research-lane.html
+@@ -5,7 +5,7 @@
+   <meta name="viewport" content="width=device-width, initial-scale=1">
+   <title>V4 研报决策台预览</title>
+   <link rel="stylesheet" href="research-lane.css">
+-</head>
++<script defer src="/research-panel/display-terms.js"></script></head>
+ <body>
+   <header>
+     <h1>V4 研报决策台预览</h1>
+diff --git a/apps/web/public/research-panel/display-terms.js b/apps/web/public/research-panel/display-terms.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9b7d85a7144e6a91da324a8d3eb7f01a7138c48
+--- /dev/null
++++ b/apps/web/public/research-panel/display-terms.js
+@@ -0,0 +1,76 @@
++// Compatibility layer for the separate legacy HTML readers and asynchronous status cells.
++// Only known system labels are mapped. Inputs, option values, prices and editorial content stay untouched.
++(() => {
++  "use strict";
++  const terms = {
++    "HK_STAGE8_RTDATA_QUOTA_EXHAUSTED":"港股收盘实时行情额度已用尽",
++    "HK_STAGE8_RTDATA_ROWS_MISSING":"港股收盘实时行情缺行",
++    "STAGE_RAW_TEMPORAL_CUTOFF_UNVERIFIED":"阶段截止时点未核实",
++    "STAGE_RAW_COVERAGE_OR_SELECTION_COUNTS_UNVERIFIED":"阶段覆盖或入选计数待核",
++    "STAGE_OWNER_INPUT_OR_SELECTION_PARTIAL":"阶段输入或选股结果不完整",
++    "RESEARCH_STAGE_EVIDENCE_MISSING":"缺少阶段研究证据",
++    "ZSXQ_SOURCE_PARTIAL_INCOMPLETE":"知识星球来源不完整",
++    "STOCK_MENTIONS_CANDIDATE_REGISTRY_INCOMPLETE":"个股提及名单登记不全",
++    "STOCK_MENTIONS_CANDIDATE_REGISTRY_MISSING":"缺少个股提及名单登记",
++    "RESEARCH_ITEM_QUALITY_SCORE_MISSING":"研究质量评分缺失",
++    "MORNING_NEWS_SCORE_MISSING":"早间资讯评分缺失",
++    "HK_STAGE_ORDERBOOK_INCOMPLETE":"港股盘口资料不齐",
++    "PARTIAL_WITH_ROWS":"部分资料可用","CANNOT_CONFIRM":"暂无法确认","INPUT_MISSING":"缺少输入",
++    "EXACT_DATE_REVIEW":"指定日期复盘","A_SHARE_REVIEW":"A 股复盘","WATCH_ONLY":"仅供观察",
++    "HK_PREFIX_RESEARCH_NOT_IN_RESPONSE":"缺少港股历史研究资料","HISTORICAL_PREFIX_RESEARCH":"历史时点研究",
++    "DAILY_RESEARCH_REVIEW":"每日研究复盘","PARTIAL_STAGE_EVIDENCE":"阶段证据不完整",
++    "US_MAPPING_EXACT_DATE_BINDING_MISSING":"美股映射缺少当日依据","US_MAPPING":"美股映射",
++    "WORKBENCH_D35C_HISTORY_UNAVAILABLE":"历史行情暂不可用","CURRENT_DAY_NOT_MATERIALIZED":"当日资料尚未生成",
++    "SCHEDULER_PROCESS_AND_REGISTRATION_UNVERIFIED":"调度进程与登记状态未核实",
++    "STAGE_SELECTION_SOP":"阶段选股操作指南","LIVE_HOURLY":"小时资料","NOT_MATERIALIZED":"尚未生成",
++    "NATIVE_MANAGER_PUBLICATION_UNAVAILABLE":"经理工作台缺少已发布资料",
++    "LEGACY_SOURCE_CANNOT_CONFIRM_COUNT":"旧来源待核数量","REPORT_ROLE_EVIDENCE_EXCLUDED":"已排除报告署名",
++    "RESEARCH_ONLY":"仅供研究","RUNNING":"运行中","READY":"已就绪","MATERIALIZED":"已生成",
++    "A_MEMBERSHIP_IDENTITIES_UNKNOWN":"A 股成员身份未核实","DECLARED_ONLY":"仅有登记",
++    "READY_EMPTY":"已核实为空","PARTIAL":"部分完成","FAILED":"失败","PENDING":"等待中",
++    "MISSED":"已错过","NOT_RUN":"未运行","UNKNOWN":"待核","COMPLETED":"已完成","MISSING":"资料缺失"
++  };
++  const details=document.createElement('details'), summary=document.createElement('summary'),raw=document.createElement('pre');
++  summary.textContent='技术诊断 · 状态原值';details.append(summary,raw);
++  details.style.cssText="margin:12px 20px;max-width:100%;cursor:pointer;font-size:13px";
++  raw.style.cssText="white-space:pre-wrap;overflow-wrap:anywhere";
++  const values=new Set();
++  let context=location.href;
++  const eligible="script,style,textarea,input,option,select,pre,code,details:not([open]),[contenteditable],.q-report,.q-card,.q-drawer,.research-feed-card,.article-body,.news-body";
++  function change(node) {
++    const parent=node.parentElement;
++    if(!parent||parent.closest(eligible)||details.contains(node))return;
++    const original=node.data;
++    if(!/[A-Z]{3}|[0-9a-f]{32}/.test(original))return;
++    const converted=original.replace(/RESEARCH_ONLY=true\s*\/\s*production_allowed=false/g,"仅供研究，不允许生产使用")
++      .replace(/\b[A-Z][A-Z0-9_]{2,}\b/g,k=>terms[k]||k)
++      .replace(/\b[0-9a-f]{32}(?:[0-9a-f]{8}|[0-9a-f]{32})?\b/g,"版本标识见技术诊断");
++    if(original===converted)return;
++    for (const key of original.match(/\b[A-Z][A-Z0-9_]{2,}\b|\b[0-9a-f]{32,64}\b/g)||[]){
++      if(terms[key]||/^[0-9a-f]+$/.test(key))values.add(key);
++    }
++    node.data=converted;
++  }
++  function translate(root){
++    if(root.nodeType===3){change(root);return}
++    if(root.nodeType!==1||details.contains(root))return;
++    const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
++    while(walker.nextNode())change(walker.currentNode);
++  }
++  let previous="";
++  function refresh(){
++    const next=Array.from(values).map(k=>terms[k]?terms[k]+" · "+k:k).join("\n");
++    if(previous===next)return;
++    previous=next;raw.textContent=next;
++    if(!details.isConnected)document.body.append(details);
++  }
++  translate(document.body);refresh();
++  new MutationObserver(records=>{
++    if(context!==location.href){context=location.href;values.clear();raw.textContent="";previous="";details.remove()}
++    for(const record of records){
++      if(record.type==="characterData")change(record.target);
++      else for(const child of record.addedNodes)translate(child);
++    }
++    refresh()
++  }).observe(document.body,{subtree:true,childList:true,characterData:true});
++})();
+diff --git a/apps/web/public/research-panel/legacy-daily.html b/apps/web/public/research-panel/legacy-daily.html
+index a817851376fab85eb9849b641d28d8b513c40c39..d50194c9334c70912db280299e0966aee5bb80ed 100644
+--- a/apps/web/public/research-panel/legacy-daily.html
++++ b/apps/web/public/research-panel/legacy-daily.html
+@@ -13,7 +13,7 @@
+     #archiveIdentity { overflow-wrap: anywhere; font-size: .88rem }
+   </style>
+   <script type="module" src="./legacy-daily.mjs?v=workbench-archive-binding-v1"></script>
+-</head>
++<script defer src="/research-panel/display-terms.js"></script></head>
+ <body>
+   <main>
+     <a id="archiveReturn" href="./workbench.html">返回研究看板</a>
+diff --git a/apps/web/public/research-panel/workbench.html b/apps/web/public/research-panel/workbench.html
+index 5450d694679fd164ea024d0496816436952c0e4a..fb32f2e582212a8f903f319756855cccb2eb9030 100644
+--- a/apps/web/public/research-panel/workbench.html
++++ b/apps/web/public/research-panel/workbench.html
+@@ -5,7 +5,7 @@
+   block-size: 100dvh;
+   overflow-y: auto;
+ }
+-</style></head><body>
++</style><script defer src="/research-panel/display-terms.js"></script></head><body>
+ <div id="workbenchScrollViewport" role="region" aria-label="研究看板内容" tabindex="0">
+ <header class="mast"><div class="brand">跨市场观察工作台<small>原公式研究 · 原图优先</small></div><nav><a id="macLegacyStockPage" href="legacy-daily.html">旧版单股归档</a><span class="subtle">原式个股模块已接入</span><span class="subtle">更新入口由可信宿主提供</span><span class="private-badge">Mac本地 · 同源只读</span><span id="previewBadge" hidden>本地预览</span></nav></header>
+ <section class="stage-strip" aria-label="日期与计划阶段"><div class="stage-date"><label for="researchCalendar">观察日期（日历）</label><input id="researchCalendar" type="date" aria-label="观察日期"><button id="researchLatest" type="button">最新已物化</button><select id="date" aria-label="研究来源与版本" hidden></select><small id="researchDateStatus" role="status"></small><small id="phaseNow">计划时段待核</small></div><nav id="stageTimeline" class="stage-timeline" aria-label="研究计划阶段"><button data-stage="0"><small>01</small><strong>夜间研究</strong><span>材料 / 产业 / 原图</span></button><button data-stage="1"><small>02</small><strong>海外验证</strong><span>来源时点分开</span></button><button data-stage="2"><small>03</small><strong>盘前交付</strong><span>交付节点由宿主配置</span></button><button data-stage="3"><small>04</small><strong>盘中观察</strong><span>观测节奏由宿主配置</span></button><button data-stage="4"><small>05</small><strong>收盘复盘</strong><span>复盘节点由宿主配置</span></button></nav></section>
+diff --git a/apps/web/src/App.vue b/apps/web/src/App.vue
+index 365752eba00424227fab3f6595e20c8b19eae277..2fd6a3dd260ff7c1885b5799cdce5b36bd723ba4 100644
+--- a/apps/web/src/App.vue
++++ b/apps/web/src/App.vue
+@@ -311,6 +311,43 @@ const aEmptyStateDetails = computed(() => {
+     ...(lane.cannot_confirm ?? []),
+   ].join(" · ");
+ });
++import {zh} from "./app_shell/chinese";
++import OpeningCard from "./components/OpeningCard.vue";
++import QuickChart from "./components/QuickChart.vue";
++import ReportPages from "./components/ReportPages.vue";
++import type {QuickStock} from "./app_shell/riskCard";
++import "./styles/researchHome.css";
++const desk=ref<"stage"|"pool"|"board">("stage"),poolTab=ref("所有来源");
++const quick=ref<QuickStock>(),more=ref<HTMLDetailsElement>();
++const inMain=computed(()=>!sopActive.value&&!taskStatusActive.value&&!researchActive.value&&!closeReviewActive.value&&!aTop200Active.value);
++const inPool=computed(()=>inMain.value&&desk.value==="pool");
++function resetDrawer(){quick.value=undefined;if(more.value)more.value.open=false}
++watch([selectedDate,selectedStage,viewPublicationId,desk,inMain,poolTab],resetDrawer);
++function showQuick(raw:unknown,code:string,name:string,source:string,signal=""){
++  const row=raw as Record<string,unknown>;
++  const known=(field:string)=>typeof row[field]==="number"&&Number.isFinite(row[field])?row[field] as number:undefined;
++  const bound=row.price_basis==="QFQ_ASOF" && /^\d{6}\.(SH|BJ|SZ)$/.test(code);
++  quick.value={date:selectedDate.value,code,name,source,signal,
++    ...(bound?{white:known("zge_white_line"),yellow:known("zge_yellow_line"),j:known("J"),close:known("close_qfq"),
++      deviation:known("deviation_yellow_pct"),s1:String(row.S1_status),basis:"信号日可用前复权"}:{})};
++}
++async function goPool(){desk.value="pool";resetDrawer();await scrollToPool()}
++function goStage(){desk.value="stage";resetDrawer();loadStageFromUser()}
++function goBoard(){desk.value="board";resetDrawer();loadAShareTop200()}
++function link(path:string){return path+"?date="+encodeURIComponent(selectedDate.value)}
++function originText(item:unknown){
++  const src=item as {natural_slot?:boolean;execution_origin?:string}|null;
++  if(src?.natural_slot===false)return "非自然运行";
++  if(src?.natural_slot===true || src?.execution_origin==="NATURAL")return "自然运行";
++  return "自然槽未确认";
++}
++const dualBinding=computed(()=>{
++  if(pool.value?.trade_date!==selectedDate.value)return null;
++  const pairs=preselectionGroups.value.filter(g=>["B1-60","OLD28_R1"].includes(g.pool_id))
++   .map(g=>(g as {source_binding?:{pit_certified?:boolean;natural_slot?:boolean}}).source_binding);
++  return pairs.length===2 && pairs.every(b=>b && b.natural_slot===pairs[0]?.natural_slot && b.pit_certified===pairs[0]?.pit_certified)?pairs[0]:null;
++});
++const stockGroups=computed(()=>preselectionGroups.value.filter(g=>poolTab.value!=="双核预选" || ["B1-60","OLD28_R1"].includes(g.pool_id)));
+ </script>
+ 
+ <template>
+@@ -323,15 +360,35 @@ const aEmptyStateDetails = computed(() => {
+     }"
+     :tabindex="closeReviewActive ? 0 : undefined"
+   >
++    <nav class="q-nav" aria-label="功能入口" @keydown.esc="resetDrawer">
++      <button :aria-current="inMain && !inPool" @click="goStage">阶段选股</button>
++      <button :aria-current="inPool" @click="goPool">D-1 预选池</button>
++      <button :aria-current="researchActive" @click="resetDrawer();openResearch()">研报决策台</button>
++      <button :aria-current="aTop200Active||closeReviewActive" @click="goBoard">研究看板</button>
++      <details ref="more"><summary>更多功能 ▾</summary><div @click="resetDrawer">
++        <button @click="openTaskStatus()">任务状态</button><button @click="openSop()">操作指南</button>
++        <a href="http://127.0.0.1:8910/a-share/review" target="_blank" rel="noopener noreferrer">原版 Vibe · 8910</a>
++      </div></details>
++    </nav>
++    <nav v-if="selectedDate && !sopActive && !taskStatusActive" class="q-sub" aria-label="栏目">
++      <template v-if="researchActive"><a :href="link('/daily-research-command/')">全天研究指挥台</a><button @click="loadCloseReview('research')">研究复盘</button></template>
++      <template v-else-if="aTop200Active || closeReviewActive">
++        <a href="/research-panel/workbench.html?mode=current">研究数据</a><button @click="goBoard">Top200 历史</button>
++        <a :href="link('/v45/review/')">复盘验证</a><a :href="link('/v45/research/')">个股深度看图</a>
++        <button @click="loadCloseReview('A')">A股复盘</button><button @click="loadCloseReview('research')">研究复盘</button>
++      </template>
++      <template v-else-if="!inPool"><a :href="link('/v45/selection/')">今日选股</a><a :href="link('/manager-selection/')">经理选股工作台</a></template>
++    </nav>
++    <QuickChart v-if="quick" :stock="quick" @close="quick=undefined"/>
+     <header class="page-header">
+       <div>
+-        <h1>{{ researchActive ? "V4 研报决策台" : closeReviewActive ? reviewTitle : taskStatusActive ? "V4 任务状态" : sopActive ? "V4 运行规程" : aTop200Active ? "A股收盘 Top200" : "V4 阶段选股" }}</h1>
++        <h1>{{ researchActive ? "V4 研报决策台" : closeReviewActive ? reviewTitle : taskStatusActive ? "V4 任务状态" : sopActive ? "V4 运行规程" : aTop200Active ? "研究看板 · 收盘回看" : inPool ? "D-1 预选池" : "阶段选股" }}</h1>
+         <p v-if="researchActive">按所选自然日读取已核验的研报、线索与情报。</p>
+         <p v-else-if="closeReviewActive">按所选交易日读取复盘证据。</p>
+-        <p v-else-if="!taskStatusActive && !sopActive && !aTop200Active">按所选交易日与阶段读取 A 股和港股通结果。只读观察，不打开 BUY gate。</p>
++        <p v-else-if="!taskStatusActive && !sopActive && !aTop200Active">按所选交易日与阶段读取 A 股和港股通结果。仅供研究，不改变交易权限。</p>
+       </div>
+-      <span v-if="frontendIdentity.status !== 'CANNOT_CONFIRM'" class="runtime-badge" role="status" :title="frontendIdentity.manifestSha || undefined" data-testid="frontend-release">
+-        {{ frontendIdentity.message }}
++      <span v-if="frontendIdentity.status !== 'CANNOT_CONFIRM'" class="runtime-badge" role="status"  data-testid="frontend-release">
++        {{frontendIdentity.status==="VERIFIED"?"当前版本已核验":frontendIdentity.status==="MISMATCH"?"页面版本已变化，请刷新":"版本待核验"}}
+         <button v-if="frontendIdentity.status === 'MISMATCH'" type="button" @click="refreshFrontend">刷新前端</button>
+       </span>
+     </header>
+@@ -369,43 +426,26 @@ const aEmptyStateDetails = computed(() => {
+         data-testid="next-hk-observation-target-pool"
+         @click="openNextHkTargetPool"
+       >查看下一港股开市日预选池：{{ formatDateInput(nextHkTargetDate) }}</button>
+-      <label>阶段
++      <label v-if="inMain && !inPool">阶段
+         <select v-model="selectedStage" aria-label="阶段" @change="loadStageFromUser()">
+           <option v-for="stage in stageDefinitions" :key="stage.id" :value="stage.id">{{ stage.label }}</option>
+         </select>
+       </label>
+       <button type="button" data-testid="refresh-snapshot" :disabled="stageLoading || closeReviewLoading" @click="loadClosingStatus(); closeReviewActive ? loadCloseReview(reviewFocus, true) : loadStageFromUser()">刷新快照</button>
+-      <span class="runtime-state">{{ researchActive ? "研究入口按自然日导航；阶段入口按A股或港股开市日导航" : "V4 · A/HK按各自市场日历导航；回执不代表进程存活，运行状态见任务页" }}</span>
++      <span class="runtime-state">{{ researchActive ? "研究入口按自然日导航；阶段入口按A股或港股开市日导航" : "V4 · A 股与港股使用各自交易日历，运行状态见任务页" }}</span>
+     </section>
+     <small v-if="selectedDate" class="selected-date-context" data-testid="selected-date-context">{{ selectedDateContext }}</small>
+     <p v-if="isHkObservationOnlyDate" class="navigation-status hk-observation-status" role="status">
+-      港股开市 · 港股通/南向暂停，仅作研究观察。若使用最近有效且可追溯的既有标的池，会保留其原始目标日、信号日与 SHA；无有效池则 CANNOT_CONFIRM。A 股仍按 A 股日历独立处理，BUY gate 不变。
++      港股开市 · 港股通/南向暂停，仅作研究观察。若使用最近有效且可追溯的既有标的池，会保留其原始目标日、信号日与 SHA；无有效池则待核。A 股仍按 A 股日历独立处理，交易权限不变。
+     </p>
+ 
+-    <nav class="entry-nav" aria-label="功能入口">
+-      <a class="entry-nav-link research-panel-entry" href="http://127.0.0.1:8910/a-share/review"
+-         target="_blank" rel="noopener noreferrer">原版 Vibe · 8910</a>
+-      <button :class="{ active: !sopActive && !taskStatusActive && !researchActive && !closeReviewActive && !aTop200Active }" type="button" @click="loadStageFromUser()">阶段选股</button>
+-      <button type="button" @click="scrollToPool()">D-1 预选池</button>
+-      <button :class="{ active: researchActive }" type="button" @click="openResearch()">研报决策台</button>
+-      <a class="entry-nav-link research-panel-entry" href="/research-panel/workbench.html?mode=current">研究看板</a>
+-      <a v-if="selectedDate" class="entry-nav-link research-panel-entry" :href="'/manager-selection/?date='+selectedDate">经理选股工作台</a>
+-      <a v-if="selectedDate" class="entry-nav-link research-panel-entry" :href="'/daily-research-command/?date='+selectedDate">全天研究指挥台</a>
+-      <a v-if="selectedDate" class="entry-nav-link research-panel-entry" :href="'/v45/selection/?date='+selectedDate">今日选股</a>
+-      <a v-if="selectedDate" class="entry-nav-link research-panel-entry" :href="'/v45/research/?date='+selectedDate">个股研究</a>
+-      <a v-if="selectedDate" class="entry-nav-link research-panel-entry" :href="'/v45/review/?date='+selectedDate">复盘验证</a>
+-      <button :class="{ active: sopActive }" type="button" @click="openSop()">SOP</button>
+-      <button :class="{ active: taskStatusActive }" type="button" @click="openTaskStatus()">任务状态</button>
+-      <button :class="{ active: closeReviewActive && reviewFocus === 'A' }" :aria-pressed="closeReviewActive && reviewFocus === 'A'" type="button" @click="loadCloseReview('A')">A股复盘</button>
+-      <button class="entry-nav-link" :class="{ active: closeReviewActive && reviewFocus === 'research' }" :aria-pressed="closeReviewActive && reviewFocus === 'research'" type="button" @click="loadCloseReview('research')">研究复盘</button>
+-    </nav>
+     <p v-if="navigationStatus" class="navigation-status" role="status">{{ navigationStatus }}</p>
+ 
+     <section v-if="sopActive" class="panel" aria-label="SOP 运行规程" data-sop-view>
+-      <h2>SOP · 运行规程与修复记录</h2>
++      <h2>运行规程与修复记录</h2>
+       <nav aria-label="SOP 文档"><button v-for="item in sopChoices" :key="item.id" type="button" @click="loadSop(item.id)">{{ item.title }}</button><button type="button" @click="loadSop(sopDocument?.id || 'overview')">刷新文档</button></nav>
+       <p v-if="sopLoading" role="status">正在读取规程。</p><p v-if="sopError" role="alert">{{ sopError }}</p>
+-      <article v-if="sopDocument"><h3>{{ sopDocument.title }}</h3><p>文件更新时间：{{ sopDocument.updated_at }} · {{ sopDocument.relative_path }}</p><p>SHA256 <code>{{ sopDocument.sha256 }}</code></p><pre style="white-space: pre-wrap; overflow-wrap: anywhere; font-family: inherit; line-height: 1.7" v-text="sopDocument.content"></pre></article>
++      <article v-if="sopDocument"><h3>{{ sopDocument.title }}</h3><p>文件更新时间：{{ sopDocument.updated_at }}</p><p>下方保留原始操作文档与目录索引。</p><details><summary>查看原文、数据来源与核验详情</summary><code>{{ sopDocument.relative_path }} · {{ sopDocument.sha256 }}</code><pre style="white-space: pre-wrap; overflow-wrap: anywhere; font-family: inherit; line-height: 1.7" v-text="sopDocument.content"></pre></details></article>
+     </section>
+     <TaskStatusView
+       v-else-if="taskStatusActive"
+@@ -415,19 +455,21 @@ const aEmptyStateDetails = computed(() => {
+       :stage-summary="stageSummary"
+       :current-stage-id="selectedStage"
+     />
++    <ReportPages v-else-if="researchActive" :date="selectedDate" :pin="viewPublicationId" :owner-live="ownerLiveToday">
+     <ResearchView
+-      v-else-if="researchActive"
+       :archive-date="selectedDate"
+       :publication-id="viewPublicationId"
+       :follow-latest="researchDefaultLatest"
+       :owner-live="ownerLiveToday"
+       :initial-feed-filter="researchArchiveEntry ? 'wechat' : 'latest'"
+     />
++    </ReportPages>
+     <p v-else-if="aTop200Active && todayDate && selectedDate > todayDate" role="status">{{ selectedDate }} 尚未到收盘日，暂无当日收盘结果。</p>
+     <HubReadOnly v-else-if="aTop200Active" :date="selectedDate">
+       <AShareTop200Panel :date="selectedDate" :publication-id="viewPublicationId" @close="closeAShareTop200" @select-date="selectDate" />
+     </HubReadOnly>
+     <template v-else>
++    <template v-if="!inPool">
+     <HubReadOnly v-if="!closeReviewActive && selectedDate" compact :date="selectedDate"
+       :pool-a="sameDayTotals?.A" :pool-h-k="sameDayTotals?.HK"
+       :stage="sameDayStage ? currentStageDefinition.label + ' · A股 ' + aMarketStateText + ' / 港股 ' + hkMarketStateText : undefined"
+@@ -442,7 +484,7 @@ const aEmptyStateDetails = computed(() => {
+ 
+     <section v-if="!closeReviewActive" class="panel timeline-panel" aria-label="阶段上下文">
+       <div class="section-heading">
+-        <div><span class="eyebrow">阶段分组主视图</span><h2>阶段上下文 v2</h2></div>
++        <div><span class="eyebrow">按时段查看</span><h2>阶段进度</h2></div>
+         <p>{{ selectedDate }} · {{ currentStageDefinition.label }} · A股 {{ aMarketStateText }} / 港股 {{ hkMarketStateText }}</p>
+       </div>
+       <div class="timeline-grid">
+@@ -451,7 +493,7 @@ const aEmptyStateDetails = computed(() => {
+           :class="{ current: !closeReviewActive && selectedStage === stage.id }" @click="loadStageFromUser(stage.id)"
+         >
+           <b>{{ stage.timeline }}</b>
+-          <span>{{ timelineStageStatus(stage.id) }}</span>
++          <span>{{ zh(timelineStageStatus(stage.id)) }}</span>
+           <small>{{ timelineStageCounts(stage.id) }}</small>
+         </button>
+         <button v-if="closeHk100" type="button" class="timeline-bound" @click="loadCloseReview('HK')">
+@@ -467,103 +509,30 @@ const aEmptyStateDetails = computed(() => {
+           @click="node.node_id === 'hkconnect_model_selection_review' ? loadCloseReview('HK') : node.node_id === 'a_share_seven_stage_top200' ? loadAShareTop200() : showNavigationStatus(`${node.label} · ${node.state} · ${node.reason}`)"
+         >
+           <b>{{ node.label }}</b>
+-          <span>{{ node.node_id === 'a_share_seven_stage_top200' ? 'READ_ONLY' : node.state === 'CANNOT_CONFIRM' ? "同日回执未绑定" : node.state }}</span>
++          <span>{{ node.node_id === 'a_share_seven_stage_top200' ? '只读统计' : node.state === 'CANNOT_CONFIRM' ? "同日回执未绑定" : zh(node.state) }}</span>
+           <small v-if="node.node_id === 'a_share_seven_stage_top200'">{{ selectedDate }} · 点击加载只读统计</small>
+           <small v-else>{{ selectedDate }} · {{ node.reason }}</small>
+-          <small v-if="node.node_id === 'a_share_seven_stage_top200'">UI_ONLY · 无调度回执</small>
+-          <small v-else>{{ node.owner_id }} · run_id={{ node.run_id }} · binding={{ node.binding_status }}</small>
++          <small v-if="node.node_id === 'a_share_seven_stage_top200'">仅展示，无调度回执</small>
++
+         </button>
+       </div>
+     </section>
+ 
+ 
+     <section v-if="!closeReviewActive" class="panel stage-panel">
++      <p class="q-status">交易日 {{selectedDate}}　·　{{originText(sameDayStage)}}　·　历史时点待核　·　仅供研究</p>
+       <div class="section-heading">
+         <div><span class="eyebrow">当前阶段</span><h2>{{ currentStageDefinition.label }} 阶段</h2></div>
+-        <p v-if="stageWorkbench">{{ stageWorkbench.stage.status }} · {{ stageWorkbench.stage.window || currentStageDefinition.label }}</p>
++        <p v-if="stageWorkbench">{{ zh(stageWorkbench.stage.status) }} · {{ stageWorkbench.stage.window || currentStageDefinition.label }}</p>
+       </div>
+       <div class="stage-actions">
+         <ManualCollectionControls v-if="selectedStage === 'STAGE_1545_1555'" :date="selectedDate" target="HK_STAGE" :stage-id="selectedStage" @completed="selectedDate === $event.trade_date && selectedStage === $event.stage_id && loadStage(selectedStage, true)" />
+         <button type="button" :disabled="stageLoading || !selectedDate" @click="ensureStage(false)">运行 / 恢复当前阶段</button>
+         <button type="button" :disabled="stageLoading || !selectedDate" @click="ensureStage(true)">强制重新物化</button>
+-        <span v-if="referenceMode" class="reference-label">参考快照 · WATCH_ONLY</span>
+-        <span v-if="intradayQuoteFallback?.status === 'READY'" class="reference-label">非Futu回退行情 READY · {{ intradayQuoteFallback.fetched_count }}/{{ intradayQuoteFallback.requested_count }} ({{ intradayQuoteFallback.providers_used?.join('/') }} · 0 Futu)</span>
++        <span v-if="referenceMode" class="reference-label">参考快照 · 仅供观察</span>
++        <span v-if="intradayQuoteFallback?.status === 'READY'" class="reference-label">备用行情已就绪 · {{ intradayQuoteFallback.fetched_count }}/{{ intradayQuoteFallback.requested_count }} ({{ intradayQuoteFallback.providers_used?.join('/') }} · 未调用富途)</span>
+         <span v-if="stageRunStatus">最近运行：{{ stageRunStatus }}</span>
+       </div>
+-      <section class="stage-lineage-panel" aria-label="阶段运行血缘">
+-        <strong>阶段运行血缘</strong>
+-        <p v-if="stageWorkbench?.stage_lineage?.natural" class="evidence-gap">{{ stageWorkbench.stage_lineage.natural.label || "ORIGINAL_NATURAL_RUN" }} · status={{ stageWorkbench.stage_lineage.natural.status || "CANNOT_CONFIRM" }}</p>
+-        <p v-if="stageWorkbench?.stage_lineage?.recovery" class="evidence-gap">{{ stageWorkbench.stage_lineage.recovery.label || "CONTROLLED_RECOVERY" }} · status={{ stageWorkbench.stage_lineage.recovery.status || "CANNOT_CONFIRM" }}</p>
+-        <p v-if="!stageWorkbench?.stage_lineage && stageWorkbench?.execution_evidence?.cannot_confirm?.length" class="evidence-gap">{{ stageWorkbench.execution_evidence.cannot_confirm.join("、") }}</p>
+-        <p v-if="!stageWorkbench?.stage_lineage && !stageWorkbench?.execution_evidence" class="evidence-gap">CANNOT_CONFIRM：当前响应未提供可验证的 natural/recovery receipt 血缘。</p>
+-        <p v-if="!stageWorkbench?.stage_lineage && stageWorkbench?.execution_evidence && hasFourLaneFormalGap(stageWorkbench)" class="evidence-gap">
+-          四路策略输出属于研究观察；formal_eligible=false 表示正式资格未授予，不代表行情采集失败。
+-        </p>
+-        <details>
+-        <summary>展开运行血缘详情</summary>
+-        <div v-if="stageWorkbench?.stage_lineage" class="stage-lineage-grid">
+-          <article v-if="stageWorkbench.stage_lineage.natural" class="stage-lineage-card">
+-            <b>{{ stageWorkbench.stage_lineage.natural.label || "ORIGINAL_NATURAL_RUN" }}</b>
+-            <span>status={{ stageWorkbench.stage_lineage.natural.status || "CANNOT_CONFIRM" }}</span>
+-            <span>origin={{ stageWorkbench.stage_lineage.natural.origin || "ORIGINAL_NATURAL_RUN" }}</span>
+-            <span>receipt_sha256</span><code>{{ stageWorkbench.stage_lineage.natural.receipt_sha256 || "CANNOT_CONFIRM" }}</code>
+-            <span>write={{ stageWorkbench.stage_lineage.natural.write_performed === true ? "true" : "false" }}</span>
+-          </article>
+-          <article v-if="stageWorkbench.stage_lineage.recovery" class="stage-lineage-card">
+-            <b>{{ stageWorkbench.stage_lineage.recovery.label || "CONTROLLED_RECOVERY" }}</b>
+-            <span>status={{ stageWorkbench.stage_lineage.recovery.status || "CANNOT_CONFIRM" }}</span>
+-            <span>origin={{ stageWorkbench.stage_lineage.recovery.origin || "CONTROLLED_RECOVERY" }}</span>
+-            <span>receipt_sha256</span>
+-            <code v-if="stageWorkbench.stage_lineage.recovery.receipt_sha256">{{ stageWorkbench.stage_lineage.recovery.receipt_sha256 }}</code>
+-            <template v-else-if="stageWorkbench.stage_lineage.recovery.receipt_sha256_by_market">
+-              <code v-for="(sha, market) in stageWorkbench.stage_lineage.recovery.receipt_sha256_by_market" :key="market">{{ market }}={{ sha }}</code>
+-            </template>
+-            <code v-else>CANNOT_CONFIRM</code>
+-            <span>write={{ stageWorkbench.stage_lineage.recovery.write_performed === true ? "true" : "false" }}</span>
+-          </article>
+-        </div>
+-        <div v-else-if="stageWorkbench?.execution_evidence" class="stage-lineage-grid">
+-          <article class="stage-lineage-card">
+-            <b>本次运行记录</b>
+-            <span>运行声明：{{ stageWorkbench.execution_evidence.declared_attempt_mode || "未记录" }}</span>
+-            <span>原始调度标记：{{ stageWorkbench.execution_evidence.due_status || "未记录" }}</span>
+-            <template v-if="stageWorkbench.execution_evidence.schedule_observation?.evaluated_at">
+-              <span>调度时间：{{ stageWorkbench.execution_evidence.schedule_observation.evaluated_at }}</span>
+-              <span>实际启动：{{ stageWorkbench.execution_evidence.schedule_observation.observed_start_at }}</span>
+-              <span>距截止秒：{{ stageWorkbench.execution_evidence.schedule_observation.delay_seconds }} 秒</span>
+-              <span v-if="stageWorkbench.execution_evidence.schedule_observation.legacy_exact_second_misclassification">启动在计划分钟内；旧版精确到秒的判定误标迟到，原始记录保留。</span>
+-              <span v-else>时间核对：{{ stageWorkbench.execution_evidence.schedule_observation.status }}</span>
+-            </template>
+-            <span>回执留档：{{ stageWorkbench.execution_evidence.receipt_history_binding || "未记录" }}</span>
+-            <span>写入时钟：{{ stageWorkbench.execution_evidence.record_time_status || "未记录" }}</span>
+-          </article>
+-          <article class="stage-lineage-card">
+-            <b>证据绑定</b>
+-            <span v-for="(lane, market) in stageWorkbench.execution_evidence.markets" :key="market">{{ market }} 选股引用：{{ lane.selection_binding }}</span>
+-            <span v-for="(binding, market) in stageWorkbench.execution_evidence.selection_artifact_bindings" :key="market">{{ market }} 产物绑定：{{ binding.status }}</span>
+-            <span v-for="(fact, market) in operatingExecutionFacts(stageWorkbench)" :key="`operating-${market}`">
+-              {{ market }}独立运行事实：{{ fact.status || "CANNOT_CONFIRM" }}；核验范围：{{ fact.scope_markets?.join("、") || "未覆盖" }}
+-            </span>
+-            <template v-for="(fact, market) in operatingExecutionFacts(stageWorkbench)" :key="`operating-gap-${market}`">
+-              <span v-if="fact.cannot_confirm?.length">
+-                {{ market }}独立核验缺口：{{ fact.cannot_confirm.join("、") }}
+-              </span>
+-            </template>
+-            <span>执行验收：{{ stageWorkbench.execution_evidence.execution_verified === true ? "VERIFIED" : "CANNOT_CONFIRM" }}</span>
+-            <span>自然时段验收：{{ stageWorkbench.execution_evidence.natural_verified === true ? "VERIFIED" : "CANNOT_CONFIRM" }}</span>
+-            <span>当前回执 SHA256（读取观察值）</span><code>{{ stageWorkbench.execution_evidence.observed_sha256 || "未记录" }}</code>
+-          </article>
+-          <p class="evidence-gap">{{ stageWorkbench.execution_evidence.cannot_confirm?.join("、") }}</p>
+-          <p v-if="hasFourLaneFormalGap(stageWorkbench)" class="evidence-gap">
+-            四路策略输出属于研究观察；formal_eligible=false 表示正式资格未授予，不代表行情采集失败。
+-          </p>
+-        </div>
+-        <p v-else class="evidence-gap">CANNOT_CONFIRM：当前响应未提供可验证的 natural/recovery receipt 血缘。</p>
+-        </details>
+-        <p v-if="stageWorkbench?.stage_lineage?.cannot_confirm?.length" class="evidence-gap">
+-          {{ stageWorkbench.stage_lineage.cannot_confirm.join("、") }}
+-        </p>
+-      </section>
+       <div v-if="v11OpeningFilter" class="model-contract" aria-label="竞价二筛模型">
+         <strong>v1.1 竞价二筛</strong>
+         <span>v1.1 A股适配器，不是港股精确公式</span>
+@@ -579,10 +548,10 @@ const aEmptyStateDetails = computed(() => {
+       <p v-else-if="hasMissingStageReceipt" class="evidence-gap" role="alert">
+         {{ missingStageReceiptMessage }} · 未执行或回执缺失的候选数待确认，不按 0 条显示。
+       </p>
+-      <p v-else-if="stageWorkbench" class="stage-display-status">{{ stageWorkbench.stage.display_status }}</p>
++      <p v-else-if="stageWorkbench" class="stage-display-status">{{ zh(stageWorkbench.stage.display_status) }}</p>
+ 
+       <div v-if="snapshotObservation(stageWorkbench)" class="market-column" data-snapshot-recovery aria-label="当前快照降级观察">
+-        <h3>当前快照观察 · WATCH_ONLY</h3>
++        <h3>当前快照观察 · 仅供观察</h3>
+         <p>本阶段正式结果仍按原回执保留。以下为当前行情观察，不是原阶段选股、原 Top10 或自然时点结果；评分与研究上下文未补造。</p>
+         <p>真实采集：{{ snapshotObservation(stageWorkbench)?.captured_at }} · 原截止：{{ snapshotObservation(stageWorkbench)?.original_stage_cutoff_at }} · 晚于原截止：{{ snapshotObservation(stageWorkbench)?.after_original_cutoff ? "是" : "否" }}</p>
+         <p>观察 {{ snapshotObservation(stageWorkbench)?.observed_rows }} / 请求 {{ snapshotObservation(stageWorkbench)?.requested_rows }}；正式入选计数不增加。隔离/缺失：{{ snapshotObservation(stageWorkbench)?.missing_symbols?.join("、") || "无" }}</p>
+@@ -607,7 +576,7 @@ const aEmptyStateDetails = computed(() => {
+           </p>
+           <p v-if="stageWorkbench?.markets?.A?.cannot_confirm?.includes('BACKFILL_NAMESPACE_CONFLICT')" class="evidence-gap">BACKFILL_NAMESPACE_CONFLICT：多个回补批次的优先级无法确认。</p>
+           <details class="preview-note" aria-label="A股候选来源证据">
+-            <summary>来源证据 · {{ stageWorkbench?.markets?.A?.source_evidence?.length ? "已提供" : "CANNOT_CONFIRM" }}</summary>
++            <summary>来源证据 · {{ stageWorkbench?.markets?.A?.source_evidence?.length ? "已提供" : "待核" }}</summary>
+             <ul v-if="stageWorkbench?.markets?.A?.source_evidence?.length">
+               <li v-for="(item, index) in stageWorkbench.markets.A.source_evidence" :key="`a-source-${index}`">{{ item }}</li>
+             </ul>
+@@ -619,13 +588,13 @@ const aEmptyStateDetails = computed(() => {
+           <div v-if="!aRows.length && !snapshotReselectionActive" class="empty-card">
+             <strong>{{ hasMissingStageReceipt ? "阶段执行回执缺失" : aEmptyResultVerified ? "A股本阶段无入选" : "A股选股结果待确认" }}</strong>
+             <span v-if="hasMissingStageReceipt">{{ currentStageDefinition.label }} 阶段 · 行数待确认</span>
+-            <span v-else>{{ currentStageDefinition.label }} 阶段 · source rows {{ stageCountText(aSummary.source_rows) }} / requested {{ stageCountText(aSummary.requested_rows) }}</span>
+-            <p>{{ hasMissingStageReceipt ? missingStageReceiptMessage : aEmptyStateDetails }}</p>
++            <span v-else>{{ currentStageDefinition.label }} 阶段 · 来源 {{ stageCountText(aSummary.source_rows) }} / 请求 {{ stageCountText(aSummary.requested_rows) }}</span>
++            <p>{{ hasMissingStageReceipt ? missingStageReceiptMessage : zh(aEmptyStateDetails) }}</p>
+           </div>
+           <template v-if="!aRows.length && snapshotReselectionActive">
+-            <p class="evidence-note">事后快照补选 · {{ snapshotReselectionActive.scored_rows ?? "未记录" }}→{{ snapshotReselectionActive.selected_rows ?? "未记录" }} 条 · 采集 {{ snapshotReselectionActive.captured_at || "未记录" }} · 计算 {{ snapshotReselectionActive.scoring_evaluated_at || "未记录" }} · WATCH_ONLY · 原阶段正式结果仍待确认</p>
++            <p class="evidence-note">事后快照补选 · {{ snapshotReselectionActive.scored_rows ?? "未记录" }}→{{ snapshotReselectionActive.selected_rows ?? "未记录" }} 条 · 采集 {{ snapshotReselectionActive.captured_at || "未记录" }} · 计算 {{ snapshotReselectionActive.scoring_evaluated_at || "未记录" }} · 仅供观察 · 原阶段正式结果仍待确认</p>
+             <article v-for="row in snapshotReselectionCards" :key="rowCode(row)" class="candidate-card">
+-              <div class="candidate-head"><div><strong>{{ rowName(row) }}</strong><span>{{ rowCode(row) }} · 排名 {{ rowRank(row) }}</span></div><b>{{ row.action_level || row.trade_status || "WATCH_ONLY" }}</b></div>
++              <div class="candidate-head"><div><button class="q-stock" @click="showQuick(row,rowCode(row),rowName(row),'阶段选股')">{{ rowName(row) }}</button><span>{{ rowCode(row) }} · 排名 {{ rowRank(row) }}</span></div><b>{{ row.action_level || row.trade_status || "WATCH_ONLY" }}</b></div>
+               <dl>
+                 <div><dt>涨幅</dt><dd>{{ formatPercent(aShareChangePct(row)) }}</dd></div>
+                 <div><dt>阶段分</dt><dd>{{ rowScore(row) }}</dd></div>
+@@ -638,7 +607,7 @@ const aEmptyStateDetails = computed(() => {
+               </dl>
+               <p v-if="row.news_link" class="evidence-note">{{ row.news_missing_reason }}</p>
+             <details v-if="row.news_link?.articles?.length" class="evidence-note">
+-              <summary>盘前新闻来源 · 截至 {{ row.news_link.cutoff }} · 抓取PIT未验证</summary>
++              <summary>盘前新闻来源 · 截至 {{ row.news_link.cutoff }} · 采集时点未认证</summary>
+               <div v-for="article in row.news_link.articles" :key="`${article.source_url}:${article.source_title}`">
+                 <a v-if="article.source_url?.startsWith('https://')" :href="article.source_url" target="_blank" rel="noopener noreferrer">{{ article.source_title }}</a><span v-else>{{ article.source_title }}</span>
+                 <span> · {{ article.published_at }}</span><p>{{ article.logic_excerpt }}</p>
+@@ -650,7 +619,7 @@ const aEmptyStateDetails = computed(() => {
+           </template>
+           <article v-for="row in aRows" :key="rowCode(row)" class="candidate-card">
+             <a v-if="sameDayStage && strategyLink(rowCode(row))" :href="strategyLink(rowCode(row))">另看当日策略记录 · 不参与阶段排序</a>
+-            <div class="candidate-head"><div><strong>{{ rowName(row) }}</strong><span>{{ rowCode(row) }} · 排名 {{ rowRank(row) }}</span></div><b>{{ row.stage_display_decision || "观察" }}</b></div>
++            <div class="candidate-head"><div><button class="q-stock" @click="showQuick(row,rowCode(row),rowName(row),'阶段选股')">{{ rowName(row) }}</button><span>{{ rowCode(row) }} · 排名 {{ rowRank(row) }}</span></div><b>{{ row.stage_display_decision || "观察" }}</b></div>
+             <dl>
+               <div><dt>涨幅</dt><dd>{{ formatPercent(aShareChangePct(row)) }}</dd></div>
+               <div><dt>阶段分</dt><dd>{{ rowScore(row) }}</dd></div>
+@@ -663,7 +632,7 @@ const aEmptyStateDetails = computed(() => {
+             </dl>
+             <p v-if="row.news_link" class="evidence-note">{{ row.news_missing_reason }}</p>
+             <details v-if="row.news_link?.articles?.length" class="evidence-note">
+-              <summary>盘前新闻来源 · 截至 {{ row.news_link.cutoff }} · 抓取PIT未验证</summary>
++              <summary>盘前新闻来源 · 截至 {{ row.news_link.cutoff }} · 采集时点未认证</summary>
+               <div v-for="article in row.news_link.articles" :key="`${article.source_url}:${article.source_title}`">
+                 <a v-if="article.source_url?.startsWith('https://')" :href="article.source_url" target="_blank" rel="noopener noreferrer">{{ article.source_title }}</a><span v-else>{{ article.source_title }}</span>
+                 <span> · {{ article.published_at }}</span><p>{{ article.logic_excerpt }}</p>
+@@ -682,11 +651,11 @@ const aEmptyStateDetails = computed(() => {
+           </p>
+           <p v-if="stageWorkbench?.markets?.HK?.cannot_confirm?.includes('BACKFILL_NAMESPACE_CONFLICT')" class="evidence-gap">BACKFILL_NAMESPACE_CONFLICT：多个回补批次的优先级无法确认。</p>
+           <div v-if="stageWorkbench && !hkRows.length" class="empty-card">
+-            <strong>{{ stageWorkbench.markets?.HK?.display_mode === "CANNOT_CONFIRM" ? "待确认/缺少正式产物" : stageWorkbench.markets?.HK?.display_mode === "READY_EMPTY" ? "正式结果为空（READY_EMPTY）" : stageWorkbench.markets?.HK?.display_mode === "OBSERVATION_UNVERIFIED" ? "观察数据未验证" : "港股通该阶段无可确认候选" }}</strong><p>{{ stageWorkbench.markets?.HK?.display_mode === "CANNOT_CONFIRM" ? stageWorkbench.markets.HK.display_reasons?.join("、") || stageWorkbench.markets.HK.cannot_confirm?.join("、") || "缺少正式 SelectionStore 产物" : stageWorkbench?.stage.display_status || "该阶段数据尚未进入 V4。" }}</p>
++            <strong>{{ stageWorkbench.markets?.HK?.display_mode === "CANNOT_CONFIRM" ? "待确认/缺少正式产物" : stageWorkbench.markets?.HK?.display_mode === "READY_EMPTY" ? "正式结果为空" : stageWorkbench.markets?.HK?.display_mode === "OBSERVATION_UNVERIFIED" ? "观察数据未验证" : "港股通该阶段无可确认候选" }}</strong><p>{{ zh(stageWorkbench.markets?.HK?.display_mode === "CANNOT_CONFIRM" ? stageWorkbench.markets.HK.display_reasons?.join("、") || stageWorkbench.markets.HK.cannot_confirm?.join("、") || "缺少正式选股结果" : stageWorkbench?.stage.display_status || "该阶段数据尚未进入 V4。") }}</p>
+           </div>
+           <p v-if="isPreopenStage && hkRows.length" class="evidence-note">09:20阶段只做初筛；支撑/压力/失效位从09:30后阶段生成。</p>
+           <article v-for="row in hkRows" :key="rowCode(row)" class="candidate-card">
+-            <div class="candidate-head"><div><strong>{{ rowName(row) }}</strong><span>{{ rowCode(row) }} · 排名 {{ rowRank(row) }}</span></div><b>{{ ['CANNOT_CONFIRM', 'OBSERVATION_UNVERIFIED'].includes(stageWorkbench?.markets?.HK?.display_mode || '') ? "观察 · 未验证" : row.stage_display_decision || "观察" }}</b></div>
++            <div class="candidate-head"><div><button class="q-stock" @click="showQuick(row,rowCode(row),rowName(row),'阶段选股')">{{ rowName(row) }}</button><span>{{ rowCode(row) }} · 排名 {{ rowRank(row) }}</span></div><b>{{ ['CANNOT_CONFIRM', 'OBSERVATION_UNVERIFIED'].includes(stageWorkbench?.markets?.HK?.display_mode || '') ? "观察 · 未验证" : row.stage_display_decision || "观察" }}</b></div>
+             <dl>
+               <div><dt>{{ hkChangeLabel(row) }}</dt><dd>{{ hkChangeValue(row) }}</dd></div>
+               <div><dt>{{ hkScoreLabel(row) }}</dt><dd>{{ rowScore(row) }}</dd></div>
+@@ -748,16 +717,21 @@ const aEmptyStateDetails = computed(() => {
+       </template>
+     </section>
+ 
++    </template>
+     <section v-if="!closeReviewActive" id="unifiedPreselectPanel" class="panel pool-panel" aria-label="统一预选池" tabindex="-1">
+       <div class="section-heading">
+         <div><span class="eyebrow">目标交易日 {{ selectedDate }}</span><h2>D-1 预选池</h2></div>
+-        <p>{{ pool?.data_status || (loading ? "读取目标日预选池" : "目标日回执待核") }}</p>
++        <p>{{poolTab==="Top200 选股卡"?"按原件独立核验":zh(pool?.data_status || (loading ? "读取目标日预选池" : "目标日回执待核"))}}</p>
+       </div>
++      <p class="q-status">交易日 {{selectedDate}}　·　{{originText(poolTab==='双核预选'?dualBinding:null)}}　·　{{(poolTab==='双核预选'&&dualBinding?.pit_certified===false)||(poolTab==='Top200 选股卡'&&selectedDate==='20261214')?'历史时点未认证':'历史时点待核'}}　·　仅供研究</p>
++      <nav class="q-tabs" aria-label="预选来源"><button v-for="tab in ['所有来源','双核预选','Top200 选股卡']" :key="tab" :aria-pressed="poolTab===tab" @click="poolTab=tab">{{tab}}</button></nav>
++      <OpeningCard v-if="poolTab==='Top200 选股卡'" :date="selectedDate" @stock="quick=$event"/>
++      <template v-else>
+       <p class="pool-date-context">各行信号日按原始入池记录展示。</p>
+       <p v-if="closeHk100" class="pool-date-context">
+         港股通新信号 {{ closeHk100.signal_date }} 已核验 {{ closeHk100.row_count }} 行，目标交易日 {{ closeHk100.target_date }}。
+       </p>
+-      <div v-if="!loading && !loadError && poolExports.length" class="pool-exports" aria-label="D-1 预选池导出">
++      <div v-if="poolTab==='所有来源' && !loading && !loadError && poolExports.length" class="pool-exports" aria-label="D-1 预选池导出">
+         <a v-for="item in poolExports" :key="item.market" :href="item.href">
+           {{ item.market === "A" ? "导出 A 股 CSV" : "导出港股 CSV" }}
+         </a>
+@@ -773,7 +747,7 @@ const aEmptyStateDetails = computed(() => {
+       <p v-if="loading" role="status">正在读取 {{ selectedDate }} 的 D-1 预选池。</p>
+       <p v-else-if="loadError" role="alert">{{ loadError }}</p>
+       <div v-else id="preselectGroups" class="independent-pool-grid">
+-        <section v-for="group in preselectionGroups" :id="group.domId" :key="group.pool_id" class="market-column" :aria-label="group.display_name || group.pool_id">
++        <section v-for="group in stockGroups" :id="group.domId" :key="group.pool_id" class="market-column" :aria-label="group.display_name || group.pool_id">
+           <div class="market-title">
+             <h3>{{ group.display_name || group.pool_id }}</h3>
+             <span>{{ poolCountLabel(group) }}</span>
+@@ -782,7 +756,7 @@ const aEmptyStateDetails = computed(() => {
+             </button>
+           </div>
+           <p v-if="group.status === 'BLOCKED_NON_R1'" class="preview-note">
+-            BLOCKED_NON_R1 · 当前市场状态不满足 R1 条件，本期 0 只。
++            当前市场状态不满足指定条件，本期 0 只。
+           </p>
+           <p v-else-if="group.status === 'FROZEN_RESEARCH'" class="preview-note">
+             盘前研究冻结名单 · 历史可用时点未认证，仅供观察。
+@@ -807,14 +781,14 @@ const aEmptyStateDetails = computed(() => {
+               >下一页</button>
+             </div>
+           </template>
+-          <p v-if="group.status" class="preview-note"><strong>{{ group.status }}</strong><span v-if="poolEvidenceReason(group)"> · {{ poolEvidenceReason(group) }}</span></p>
++          <p v-if="group.status" class="preview-note"><strong>{{ zh(group.status) }}</strong><span v-if="poolEvidenceReason(group)"> · {{ zh(poolEvidenceReason(group)) }}</span></p>
+           <details v-if="group.cannot_confirm?.length || group.source_path" class="preview-note">
+             <summary>来源与更新缺口（不阻断其他有效池）</summary>
+             <p>所选目标日：{{ selectedDate }} · producer：{{ group.producer_id || "未确认" }}</p>
+             <p>来源路径：{{ group.source_path || "未提供可核验来源路径" }}</p>
+             <p v-for="(item, index) in poolEvidenceDetails(group)" :key="index">{{ typeof item === "string" ? item : item.reason || item.description || "CANNOT_CONFIRM" }}</p>
+-            <p v-if="['a_d1_fupan_watchlist_pool', 'a_d1_stage7_fenshi_review_pool'].includes(group.pool_id)">应消费前一交易日收盘/Stage原始证据，经既有17:30/18:00预选池链物化；缺输入不复制旧目标日行，也不手改status。恢复步骤见本机缺口清单。</p>
+-            <p v-if="group.pool_id === 'wechat_public_account_v3_preselect'">既有公众号同步计划09:01/20:01；须核对文章发布日、effective_date、原始输入与回执，空列表不代表已更新。</p>
++            <p v-if="['a_d1_fupan_watchlist_pool', 'a_d1_stage7_fenshi_review_pool'].includes(group.pool_id)">需使用前一交易日的收盘或阶段原件，由原有预选池流程在 17:30 和 18:00 生成。缺件时保留缺口。</p>
++            <p v-if="group.pool_id === 'wechat_public_account_v3_preselect'">既有公众号同步计划09:01/20:01；须核对文章发布日、生效日期、原始输入与回执，空列表不代表已更新。</p>
+             <p v-if="group.pool_id === 'a_share_baimao_research_map'">白毛池依赖已发布observations及精确日期映射；当前更新时刻未取证，不以latest名称代替日期验证。</p>
+           </details>
+           <p v-if="!collapsedPools[group.pool_id] && isWechatPool(group) && !poolRows(group).length" class="evidence-note">
+@@ -853,7 +827,7 @@ const aEmptyStateDetails = computed(() => {
+               <thead><tr><th>池内排名</th><th>代码</th><th>名称</th><th>来源/状态</th><th>信号日</th><th>池评分</th></tr></thead>
+               <tbody>
+                 <tr v-for="row in poolRows(group)" :key="`${group.pool_id}-${poolRowCode(row)}-${row.pool_rank ?? 0}`">
+-                  <td>{{ row.pool_rank ?? "-" }}</td><td>{{ poolRowCode(row) }}</td><td>{{ poolRowName(row) }}</td>
++                  <td>{{ row.pool_rank ?? "-" }}</td><td>{{ poolRowCode(row) }}</td><td><button class="q-stock" @click="showQuick(row,poolRowCode(row),poolRowName(row),group.display_name||group.pool_id,poolRowSignalDate(row))">{{ poolRowName(row) }}</button></td>
+                   <td :title="poolRowSourceLane(row)">{{ poolRowSource(row, group) }}</td><td>{{ poolRowSignalDate(row) }}</td><td>{{ formatFixed(row.pool_score, 4) }}</td>
+                 </tr>
+                 <tr v-if="!poolRows(group).length && group.status !== 'BLOCKED_NON_R1'"><td colspan="6">该池当前无可确认行；保留原池边界，不与其他池合并。</td></tr>
+@@ -861,10 +835,91 @@ const aEmptyStateDetails = computed(() => {
+             </table>
+           </div>
+         </section>
+-        <p v-if="!preselectionGroups.length">该交易日没有可确认的独立 D-1 池。</p>
++        <p v-if="!stockGroups.length">该交易日没有可确认的独立 D-1 池。</p>
+       </div>
++      </template>
+     </section>
+     </template>
++    <details v-if="inMain" class="q-details"><summary>数据来源与核验详情 / 技术诊断</summary>
++      <p v-for="node in closingTimeline" :key="node.node_id">{{node.owner_id}} · run_id={{node.run_id}} · binding={{node.binding_status}}</p>
++      <p v-for="g in stockGroups" :key="g.pool_id">{{g.pool_id}} · {{g.status}} · {{poolEvidenceReason(g)}}</p>
++      <p>{{stageWorkbench?.stage.display_status}} · {{aEmptyStateDetails}}</p>
++      <p>{{frontendIdentity.message}} · {{frontendIdentity.manifestSha}}</p>
++      <section class="stage-lineage-panel" aria-label="阶段运行血缘">
++        <strong>阶段运行血缘</strong>
++        <p v-if="stageWorkbench?.stage_lineage?.natural" class="evidence-gap">{{ stageWorkbench.stage_lineage.natural.label || "ORIGINAL_NATURAL_RUN" }} · status={{ stageWorkbench.stage_lineage.natural.status || "CANNOT_CONFIRM" }}</p>
++        <p v-if="stageWorkbench?.stage_lineage?.recovery" class="evidence-gap">{{ stageWorkbench.stage_lineage.recovery.label || "CONTROLLED_RECOVERY" }} · status={{ stageWorkbench.stage_lineage.recovery.status || "CANNOT_CONFIRM" }}</p>
++        <p v-if="!stageWorkbench?.stage_lineage && stageWorkbench?.execution_evidence?.cannot_confirm?.length" class="evidence-gap">{{ stageWorkbench.execution_evidence.cannot_confirm.join("、") }}</p>
++        <p v-if="!stageWorkbench?.stage_lineage && !stageWorkbench?.execution_evidence" class="evidence-gap">CANNOT_CONFIRM：当前响应未提供可验证的 natural/recovery receipt 血缘。</p>
++        <p v-if="!stageWorkbench?.stage_lineage && stageWorkbench?.execution_evidence && hasFourLaneFormalGap(stageWorkbench)" class="evidence-gap">
++          四路策略输出属于研究观察；formal_eligible=false 表示正式资格未授予，不代表行情采集失败。
++        </p>
++        <details>
++        <summary>展开运行血缘详情</summary>
++        <div v-if="stageWorkbench?.stage_lineage" class="stage-lineage-grid">
++          <article v-if="stageWorkbench.stage_lineage.natural" class="stage-lineage-card">
++            <b>{{ stageWorkbench.stage_lineage.natural.label || "ORIGINAL_NATURAL_RUN" }}</b>
++            <span>status={{ stageWorkbench.stage_lineage.natural.status || "CANNOT_CONFIRM" }}</span>
++            <span>origin={{ stageWorkbench.stage_lineage.natural.origin || "ORIGINAL_NATURAL_RUN" }}</span>
++            <span>receipt_sha256</span><code>{{ stageWorkbench.stage_lineage.natural.receipt_sha256 || "CANNOT_CONFIRM" }}</code>
++            <span>write={{ stageWorkbench.stage_lineage.natural.write_performed === true ? "true" : "false" }}</span>
++          </article>
++          <article v-if="stageWorkbench.stage_lineage.recovery" class="stage-lineage-card">
++            <b>{{ stageWorkbench.stage_lineage.recovery.label || "CONTROLLED_RECOVERY" }}</b>
++            <span>status={{ stageWorkbench.stage_lineage.recovery.status || "CANNOT_CONFIRM" }}</span>
++            <span>origin={{ stageWorkbench.stage_lineage.recovery.origin || "CONTROLLED_RECOVERY" }}</span>
++            <span>receipt_sha256</span>
++            <code v-if="stageWorkbench.stage_lineage.recovery.receipt_sha256">{{ stageWorkbench.stage_lineage.recovery.receipt_sha256 }}</code>
++            <template v-else-if="stageWorkbench.stage_lineage.recovery.receipt_sha256_by_market">
++              <code v-for="(sha, market) in stageWorkbench.stage_lineage.recovery.receipt_sha256_by_market" :key="market">{{ market }}={{ sha }}</code>
++            </template>
++            <code v-else>CANNOT_CONFIRM</code>
++            <span>write={{ stageWorkbench.stage_lineage.recovery.write_performed === true ? "true" : "false" }}</span>
++          </article>
++        </div>
++        <div v-else-if="stageWorkbench?.execution_evidence" class="stage-lineage-grid">
++          <article class="stage-lineage-card">
++            <b>本次运行记录</b>
++            <span>运行声明：{{ stageWorkbench.execution_evidence.declared_attempt_mode || "未记录" }}</span>
++            <span>原始调度标记：{{ stageWorkbench.execution_evidence.due_status || "未记录" }}</span>
++            <template v-if="stageWorkbench.execution_evidence.schedule_observation?.evaluated_at">
++              <span>调度时间：{{ stageWorkbench.execution_evidence.schedule_observation.evaluated_at }}</span>
++              <span>实际启动：{{ stageWorkbench.execution_evidence.schedule_observation.observed_start_at }}</span>
++              <span>距截止秒：{{ stageWorkbench.execution_evidence.schedule_observation.delay_seconds }} 秒</span>
++              <span v-if="stageWorkbench.execution_evidence.schedule_observation.legacy_exact_second_misclassification">启动在计划分钟内；旧版精确到秒的判定误标迟到，原始记录保留。</span>
++              <span v-else>时间核对：{{ stageWorkbench.execution_evidence.schedule_observation.status }}</span>
++            </template>
++            <span>回执留档：{{ stageWorkbench.execution_evidence.receipt_history_binding || "未记录" }}</span>
++            <span>写入时钟：{{ stageWorkbench.execution_evidence.record_time_status || "未记录" }}</span>
++          </article>
++          <article class="stage-lineage-card">
++            <b>证据绑定</b>
++            <span v-for="(lane, market) in stageWorkbench.execution_evidence.markets" :key="market">{{ market }} 选股引用：{{ lane.selection_binding }}</span>
++            <span v-for="(binding, market) in stageWorkbench.execution_evidence.selection_artifact_bindings" :key="market">{{ market }} 产物绑定：{{ binding.status }}</span>
++            <span v-for="(fact, market) in operatingExecutionFacts(stageWorkbench)" :key="`operating-${market}`">
++              {{ market }}独立运行事实：{{ fact.status || "CANNOT_CONFIRM" }}；核验范围：{{ fact.scope_markets?.join("、") || "未覆盖" }}
++            </span>
++            <template v-for="(fact, market) in operatingExecutionFacts(stageWorkbench)" :key="`operating-gap-${market}`">
++              <span v-if="fact.cannot_confirm?.length">
++                {{ market }}独立核验缺口：{{ fact.cannot_confirm.join("、") }}
++              </span>
++            </template>
++            <span>执行验收：{{ stageWorkbench.execution_evidence.execution_verified === true ? "VERIFIED" : "CANNOT_CONFIRM" }}</span>
++            <span>自然时段验收：{{ stageWorkbench.execution_evidence.natural_verified === true ? "VERIFIED" : "CANNOT_CONFIRM" }}</span>
++            <span>当前回执 SHA256（读取观察值）</span><code>{{ stageWorkbench.execution_evidence.observed_sha256 || "未记录" }}</code>
++          </article>
++          <p class="evidence-gap">{{ stageWorkbench.execution_evidence.cannot_confirm?.join("、") }}</p>
++          <p v-if="hasFourLaneFormalGap(stageWorkbench)" class="evidence-gap">
++            四路策略输出属于研究观察；formal_eligible=false 表示正式资格未授予，不代表行情采集失败。
++          </p>
++        </div>
++        <p v-else class="evidence-gap">CANNOT_CONFIRM：当前响应未提供可验证的 natural/recovery receipt 血缘。</p>
++        </details>
++        <p v-if="stageWorkbench?.stage_lineage?.cannot_confirm?.length" class="evidence-gap">
++          {{ stageWorkbench.stage_lineage.cannot_confirm.join("、") }}
++        </p>
++      </section>
++    </details>
+   </main>
+ </template>
+ 
+diff --git a/apps/web/src/app_shell/buildIdentity.ts b/apps/web/src/app_shell/buildIdentity.ts
+index 88dfbfb2dbd156fc0b9ff67ac3f61bd306f1ab04..1db590e64f9d9b2847662009de444d7604e55eca 100644
+--- a/apps/web/src/app_shell/buildIdentity.ts
++++ b/apps/web/src/app_shell/buildIdentity.ts
+@@ -13,7 +13,12 @@ export function frontendBuildIdentity(loadedScript: string, payload: unknown) {
+       || typeof source.api_release_id !== "string" || !/^[a-f0-9]{12}$/.test(source.api_release_id)
+       || (source.release_manifest_sha256 !== undefined && source.release_manifest_sha256 !== source.api_manifest_sha256)
+       || (source.candidate_commit_sha !== undefined && (typeof source.candidate_commit_sha !== "string"
+-        || !/^[a-f0-9]{40}$/.test(source.candidate_commit_sha) || !source.candidate_commit_sha.startsWith(source.api_release_id)))) {
++        || !/^[a-f0-9]{40}$/.test(source.candidate_commit_sha)
++        || (source.software_release_commit===undefined && !source.candidate_commit_sha.startsWith(source.api_release_id))))
++      || (source.software_release_commit!==undefined && (typeof source.software_release_commit!=="string"
++        || !/^[a-f0-9]{40}$/.test(source.software_release_commit)
++        || !source.software_release_commit.startsWith(source.api_release_id)
++        || typeof source.candidate_commit_sha!=="string"))) {
+     return { status: "CANNOT_CONFIRM", message: `前端发布身份待确认 · ${filename}`, manifestSha: null };
+   }
+   if (loadedScript !== source.script_path) {
+diff --git a/apps/web/src/app_shell/chinese.ts b/apps/web/src/app_shell/chinese.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd2745dbafc5db685ddb3933d16773711d09b9d8
+--- /dev/null
++++ b/apps/web/src/app_shell/chinese.ts
+@@ -0,0 +1,16 @@
++/** UI state descriptions. Keep machine values unchanged for all validation. */
++const words:Record<string,string>={
++ NOT_CONFIGURED:"尚未配置",NOT_INDEXED:"尚未登记",REPORT_ONLY:"仅有原报告",SOURCE_NAMED:"原文点名",DERIVED:"推导映射",
++ CANNOT_CONFIRM:"暂无法确认",UNKNOWN:"待核",PARTIAL_WITH_ROWS:"部分资料可用",READ_ONLY:"只读",
++ READY:"已就绪",COMPLETED:"已完成",OBSERVATION_UNVERIFIED:"观察数据待核",NOT_RUN:"未运行",PENDING:"待处理",
++ READY_EMPTY:"已核实为空",PARTIAL:"部分完成",MISSING:"资料缺失",FAILED:"运行失败",MISSED:"错过运行窗口",
++ NOT_MATERIALIZED:"尚未生成",MATERIALIZED:"已生成",WATCH_ONLY:"仅供观察",RESEARCH_ONLY:"仅供研究",
++ FROZEN_RESEARCH:"研究名单已冻结",PIT_NOT_CERTIFIED:"历史时点未认证",BLOCKED_NON_R1:"当前市场不符合条件",
++ SELECTION_ARTIFACT_UNAVAILABLE_OR_INVALID:"选股结果缺失或校验未通过",LIVE:"当前数据",SUCCESS:"成功",
++ WECHAT_V3_PRESELECT_UPSTREAM_MISSING:"公众号来源缺失",BAIMAO_RESEARCH_MAP_NOT_FOUND:"白毛研究资料缺失",
++ RUNNING:"运行中",BLOCKED:"已阻止",WAITING_INPUT:"等待资料",SKIPPED:"已跳过",OFFICIAL:"正式结果",
++ BACKFILL:"历史回补",NOT_APPLICABLE:"不适用",NO_DATA:"暂无资料",AVAILABLE:"可用",NOT_AVAILABLE:"暂不可用",
++};
++export function zh(value:unknown){
++ return String(value??"待核").replace(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b|\b[A-Z]{5,}\b/g,key=>words[key]??"状态待核");
++}
+diff --git a/apps/web/src/app_shell/riskCard.ts b/apps/web/src/app_shell/riskCard.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..872eb7cf033d3a0cd4ad5ac0415068aeecaa6b73
+--- /dev/null
++++ b/apps/web/src/app_shell/riskCard.ts
+@@ -0,0 +1,63 @@
++// Display contract only. Never merge these rows into an existing selection.
++export const cardDigest = "65e017651464a49fca273984f5deba431850a4b5695478a87080f0dc3fc35b07";
++type Raw = {ts_code:string; selected:boolean; reasons:string[]; risks:string[]};
++export type QuickStock = {
++  code:string; name:string; date:string; signal:string; source:string; group?:string;
++  close?:number; pct?:number; white?:number; yellow?:number; deviation?:number; j?:number;
++  s1?:string; veto?:boolean; unlock?:boolean; b1?:boolean; basis?:string;
++};
++function numeric(raw:string) {
++  if (["UNKNOWN","UNAVAILABLE",""].includes(raw)) return undefined;
++  if (!/^-?\d+(\.\d+)?$/.test(raw) || !Number.isFinite(Number(raw))) throw Error("指标格式待核");
++  return Number(raw);
++}
++export function warnings(s:QuickStock) {
++  const result:string[]=[];
++  if(s.pct!==undefined && s.pct>=4) result.push("前日涨幅高");
++  if(s.deviation!==undefined && s.deviation>15) result.push("偏离过大");
++  if(s.white!==undefined && s.yellow!==undefined && s.white<s.yellow) result.push("空头结构·禁低吸");
++  if(s.s1==="UNKNOWN") result.push("风控待核");
++  if(s.s1==="HIT") result.push("触发风控");
++  if(s.veto) result.push("已否决");
++  if(s.unlock) result.push("解禁风险");
++  return result;
++}
++function project(row:Raw):QuickStock {
++  const f:Record<string,string>=Object.create(null);
++  for(const pair of [...row.reasons,...row.risks]){
++    const i=pair.indexOf("=");
++    if(i<1) continue;
++    const key=pair.slice(0,i);
++    if(key in f) throw Error("字段冲突");
++    f[key]=pair.slice(i+1);
++  }
++  if(!/^\d{6}\.(SH|SZ|BJ)$/.test(row.ts_code) || row.selected!==false || f.pit_certified!=="false") throw Error("来源不匹配");
++  const s:QuickStock={code:row.ts_code,name:f.stock_name,date:"20261214",signal:"20261211",
++    source:"Top200 盘前选股卡",basis:f.price_basis==="QFQ_ASOF"?"信号日可用前复权":"口径待核",
++    pct:numeric(f.pct_chg),white:numeric(f.zge_white_line),yellow:numeric(f.zge_yellow_line),
++    close:numeric(f.close_qfq),j:numeric(f.J),deviation:numeric(f.deviation_yellow_pct),
++    s1:f.S1_status,unlock:f.UNLOCK_VETO==="true",group:"X",
++    veto:f.gate_states==="HARD_VETO"||f.ZGE_VETO==="true"||f.UNLOCK_VETO==="true"};
++  const qualified=s.s1==="CLEAR" && f.ZGE_VETO==="false" && f.UNLOCK_VETO==="false" && !s.veto &&
++    f.price_basis==="QFQ_ASOF" && [s.pct,s.deviation,s.white,s.yellow,s.j,s.close].every(Number.isFinite);
++  if(qualified && ["A","B"].includes(f.card_layer) && f.gate_states==="B1_RESEARCH" &&
++      f.B1_strict==="true" && (s.white as number) >= (s.yellow as number)) {s.group=f.card_layer;s.b1=true;}
++  if(qualified && f.card_layer==="C" && f.gate_states==="WAIT_B1") s.group="C";
++  return s;
++}
++export async function decodeCard(bytes:ArrayBuffer,date:string) {
++  if(date!=="20261214" || bytes.byteLength!==668963) throw Error("卡片日期或长度不符");
++  const hash=await crypto.subtle.digest("SHA-256",bytes);
++  if([...new Uint8Array(hash)].map(n=>n.toString(16).padStart(2,"0")).join("")!==cardDigest) throw Error("摘要不符");
++  const data=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
++  if(data.trade_date!=="2026-12-14" || data.entry_date!==data.trade_date || data.signal_date!=="2026-12-11" ||
++     data.market!=="A" || data.RESEARCH_ONLY!==true || data.FIT!==0 || data.orders_sent!==false ||
++     data.production_allowed!==false || data.buy_gate_updated!==false || data.today_picks.state!=="NOT_RUN" ||
++     data.today_picks.count!==null) throw Error("卡片合同不符");
++  const items:QuickStock[]=data.today_picks.rows.map(project);
++  if(items.length!==364 || new Set(items.map(s=>s.code)).size!==364 ||
++    ["A","B","C","X"].some((k,i)=>items.filter(s=>s.group===k).length!==[2,3,9,350][i]) ||
++    items.filter(s=>s.s1==="UNKNOWN").length!==15 || items.filter(s=>s.veto).length!==310 ||
++    items.filter(s=>s.s1==="UNKNOWN" && s.veto).length!==4) throw Error("分组核验不符");
++  return items;
++}
+diff --git a/apps/web/src/components/OpeningCard.vue b/apps/web/src/components/OpeningCard.vue
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3752a9e0e4170a9a9b435e1ad1abbdd37067beb
+--- /dev/null
++++ b/apps/web/src/components/OpeningCard.vue
+@@ -0,0 +1,60 @@
++<script setup lang="ts">
++import {computed,ref,watch} from "vue";
++import {decodeCard,cardDigest,warnings,type QuickStock} from "../app_shell/riskCard";
++const props=defineProps<{date:string}>();
++defineEmits<{stock:[s:QuickStock]}>();
++const items=ref<QuickStock[]>([]),error=ref(""),layer=ref("AB"),term=ref(""),byJ=ref(false);
++const filter=ref("全部"),page=ref(0);
++watch(()=>props.date,async(date,_,cleanup)=>{
++  const ctl=new AbortController();cleanup(()=>ctl.abort());
++  items.value=[];error.value="";filter.value="全部";page.value=0;layer.value="AB";term.value="";byJ.value=false;
++  if(date!=="20261214"){error.value="所选交易日暂无已核验的选股卡，不显示其他日期的结果。";return;}
++  try{
++    const r=await fetch("/api/v4/preselection-pools/top200-card?date="+date,{signal:ctl.signal,cache:"no-store"});
++    if(!r.ok)throw Error();
++    const rows=await decodeCard(await r.arrayBuffer(),date);
++    if(!ctl.signal.aborted)items.value=rows;
++  }catch{if(!ctl.signal.aborted)error.value="日期、来源或完整性未能确认，本卡暂不展示。";}
++},{immediate:true});
++const matches=(s:QuickStock)=>(s.name+s.code).toUpperCase().includes(term.value.trim().toUpperCase());
++const visible=computed(()=>{
++  const rows=items.value.filter(s=>s.group!=="X" && layer.value.includes(s.group!) && matches(s));
++  return byJ.value && layer.value!=="C"?rows.sort((a,b)=>a.j!-b.j!):rows;
++});
++const held=computed(()=>items.value.filter(s=>s.group==="X" && matches(s) && (filter.value==="全部" ||
++  (filter.value==="待核"?s.s1==="UNKNOWN":filter.value==="已否决"?s.veto:!s.veto && s.s1==="CLEAR"))));
++watch([term,filter],()=>page.value=0);
++function pct(n?:number){return n===undefined?"待核":n.toFixed(2)+"%"}
++</script>
++<template>
++<article class="q-card">
++  <h2>Top200 盘前选股卡 <small>独立分池 · A 股</small></h2>
++  <p v-if="!items.length" role="status">{{error||"正在核验原件…"}}</p>
++  <template v-else>
++    <div class="q-metrics"><span v-for="(n,k) in {'来源股票':364,'A / B 研究候选':5,'等待回调':9,'不参与排序':350}" :key="k">{{k}}<b>{{n}}</b></span></div>
++    <p>信号日 2026-12-11。解禁资料仍待核验。正式选股未运行，不并入双核预选或阶段排序。</p>
++    <div class="q-tabs">
++      <button v-for="(name,k) in {AB:'全部候选',A:'A 组',B:'B 组',C:'等待回调'}" :aria-pressed="layer===k" :key="k" @click="layer=k">{{name}}</button>
++      <input type="search" v-model="term" placeholder="股票名称或代码" aria-label="筛选股票"/>
++      <label v-if="layer!=='C'"><input type="checkbox" v-model="byJ"/> J 值升序</label>
++    </div>
++    <component v-for="locked in [false,true]" :key="String(locked)" :is="locked?'details':'section'" :class="locked?'q-held':'q-eligible'">
++      <summary v-if="locked">风控待核 / 已否决（暂不参与推荐排序） · 350 只</summary>
++      <template v-if="locked">
++        <p>15 只待核与 310 只已否决重叠 4 只，保留两项原因，合计只算一次。另有 29 只未达条件。</p>
++        <div class="q-tabs"><button v-for="k of ['全部','待核','已否决','未达条件']" :key="k" :aria-pressed="filter===k" @click="filter=k">{{k}}</button></div>
++      </template>
++      <div class="q-table"><table><thead><tr><th>股票</th><th>分组</th><th>前日涨幅</th><th>偏离黄线</th><th>J 值</th><th>提示</th></tr></thead>
++        <tbody><tr v-for="s of (locked?held.slice(page*10,page*10+10):visible)" :key="s.code">
++          <td><button @click="$emit('stock',s)">{{s.name}}<small>{{s.code}}</small></button></td>
++          <td>{{locked?(s.veto?'已否决':s.s1==='UNKNOWN'?'待核':'未达条件'):s.group==='C'?'观察':s.group+' 组'}}</td>
++          <td>{{pct(s.pct)}}</td><td>{{pct(s.deviation)}}</td><td>{{s.j?.toFixed(2)??'待核'}}</td>
++          <td class="q-flags"><span v-if="s.b1">B1 低吸</span><strong v-for="w of warnings(s)" :class="{orange:w==='前日涨幅高'}" :key="w">{{w}}</strong></td>
++        </tr></tbody></table></div>
++      <p v-if="!(locked?held:visible).length">本组没有匹配的股票。</p>
++      <div v-if="locked" class="q-tabs"><button :disabled="page===0" @click="page--">上一页</button>第 {{page+1}} 页 · {{held.length}} 只<button :disabled="(page+1)*10>=held.length" @click="page++">下一页</button></div>
++    </component>
++    <details class="q-details"><summary>数据来源与核验详情</summary>W7-R09 · 668,963 字节 · SHA-256 {{cardDigest}} · pit_certified=false · today_picks.state=NOT_RUN</details>
++  </template>
++</article>
++</template>
+diff --git a/apps/web/src/components/QuickChart.vue b/apps/web/src/components/QuickChart.vue
+new file mode 100644
+index 0000000000000000000000000000000000000000..88e9fd3439617b59e73af12d0175dad1c3ccd020
+--- /dev/null
++++ b/apps/web/src/components/QuickChart.vue
+@@ -0,0 +1,39 @@
++<script setup lang="ts">
++import {computed, onMounted,ref} from "vue";
++import {warnings,type QuickStock} from "../app_shell/riskCard";
++const props=defineProps<{stock:QuickStock}>();
++defineEmits<{close:[]}>();
++const panel=ref<HTMLDialogElement>();
++onMounted(()=>panel.value?.showModal());
++const points=computed(()=>[
++  {label:"白线",value:props.stock.white,color:"#526b88"},
++  {label:"黄线",value:props.stock.yellow,color:"#b77702"},
++  {label:"收盘",value:props.stock.close,color:"#007465"}
++]);
++function position(v:number) {
++  const a=points.value.flatMap(p=>p.value===undefined?[]:[p.value]);
++  const min=Math.min(...a),span=Math.max(...a)-min;
++  return (span ? 6+88*(v-min)/span : 50)+"%";
++}
++</script>
++<template>
++<dialog class="q-drawer" ref="panel" aria-label="快捷看图" @close="$emit('close')" @click.self="panel?.close()">
++  <section>
++    <button class="q-close" autofocus @click="panel?.close()">关闭 ×</button>
++    <small>{{ stock.source }} · 仅供研究</small>
++    <h2>{{ stock.name }} <small>{{ stock.code }}</small></h2>
++    <p>交易日 {{ stock.date }} · 信号日 {{ stock.signal || '待核' }}</p>
++    <div class="q-flags"><strong :class="{orange:w==='前日涨幅高'}" v-for="w of warnings(stock)" :key="w">{{ w }}</strong></div>
++    <h3>价格位置对照</h3><small>{{ stock.basis || "复权口径待核" }} · 单一时点</small>
++    <div v-for="p in points" :key="p.label" class="q-point">
++      {{p.label}}<div><i v-if="p.value!==undefined" :style="{left:position(p.value), background:p.color}"></i></div><b>{{p.value??'待核'}}</b>
++    </div>
++    <p>偏离黄线 {{stock.deviation===undefined?'待核':stock.deviation+'%'}} · J 值 {{stock.j??'待核'}}</p>
++    <p>风控（S1） {{stock.s1==='CLEAR'?'未触发':stock.s1==='HIT'?'已触发':'待核'}}</p>
++    <p>B1 低吸　{{stock.b1?'研究候选':stock.group==='C'?'等待回调':'无法确认'}}</p>
++    <p>B3 趋势中继　{{stock.group?'本卡未提供判定':'暂无同源判定'}}</p>
++    <p v-if="!stock.group">只展示当前行已有指标。缺少同源数据时不借用其他股票池。</p>
++    <a v-if="/^\d{6}\.(SH|SZ|BJ)$/.test(stock.code)" :href="'/v45/research/?date='+stock.date+'&symbol='+encodeURIComponent(stock.code)">查看个股研究 →</a>
++  </section>
++</dialog>
++</template>
+diff --git a/apps/web/src/components/ReportPages.vue b/apps/web/src/components/ReportPages.vue
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c13312b31b63886ca2238e87f3b28f5cd45be3f
+--- /dev/null
++++ b/apps/web/src/components/ReportPages.vue
+@@ -0,0 +1,53 @@
++<script setup lang="ts">
++import {onBeforeUnmount,ref,watch} from "vue";
++const props=defineProps<{date:string;pin?:string|null;ownerLive?:boolean}>();
++type Evidence={stock_code:string;stock_name:string;source_title:string;source_name:string;evidence_sentence:string;theme:string;catalyst:string;published_at?:string};
++type Page={date:string;publication_id:string;offset:number;sha256:string;items:Evidence[];total:number};
++const page=ref<Page>(),notice=ref(""),detail=ref<{item:Evidence;offset:number}>(),full=ref(false);
++let pending:AbortController|undefined;
++function reset(){pending?.abort();pending=new AbortController();detail.value=undefined;notice.value="";return pending.signal;}
++async function read(offset=0,open=false){
++  const signal=reset(),date=props.date,old=page.value;
++  if(!open)page.value=undefined;
++  if(!/^\d{8}$/.test(date)){notice.value="请选择研究日期。";return;}
++  if(props.ownerLive){notice.value="当日资料尚未生成固定摘要，可按需打开当日资料。";return;}
++  const q=new URLSearchParams({date,offset:String(offset)});
++  if(props.pin)q.set("publication_id",props.pin);
++  if(old)q.set("generation",old.sha256);
++  try{
++    const res=await fetch("/api/v4/research/lane/"+(open?"evidence":"summary")+"?"+q,{signal,cache:"no-store"});
++    if(!res.ok)throw Error();
++    const r=await res.json();
++    if(signal.aborted)return;
++    if(r.date!==date||r.offset!==offset||(old&&r.sha256!==old.sha256)||!r.sha256)throw Error();
++    if(open){if(!r.item)throw Error();detail.value=r;return;}
++    if((props.pin&&r.publication_id!==props.pin)||!Array.isArray(r.items))throw Error();
++    page.value=r;
++  }catch{if(!signal.aborted)notice.value="所选日期暂无可核验的摘要，未使用其他日期的资料。";}
++}
++watch(()=>[props.date,props.pin,props.ownerLive],()=>{page.value=undefined;full.value=false;void read()},{immediate:true});
++onBeforeUnmount(()=>pending?.abort());
++</script>
++<template>
++<section class="panel q-card" aria-label="研报摘要">
++  <h2>研报与催化摘要 <small>{{date}} · 仅供研究</small></h2>
++  <p v-if="notice">{{notice}}</p><p v-else-if="!page">正在核验本日摘要…</p>
++  <template v-if="page">
++    <p>小时资料共 {{page.total}} 条个股提及，按来源顺序展示。多次提及不代表多篇报告。</p>
++    <article v-for="(r,i) of page.items" :key="page.offset+i" class="q-report">
++      <small>{{r.source_name}} · {{r.stock_name}} {{r.stock_code}}</small>
++      <h3>{{r.source_title||"未提供标题"}}</h3><p>{{r.catalyst||r.evidence_sentence}}</p>
++      <button @click="read(page.offset+i,true)">查看原文证据</button>
++      <aside v-if="detail?.offset===page.offset+i">
++        <button @click="reset()">关闭</button>
++        <p>{{detail.item.evidence_sentence||"未提供原文片段"}}</p><small>{{detail.item.published_at}} · {{detail.item.theme}}</small>
++      </aside>
++    </article>
++    <div class="q-tabs"><button :disabled="!page.offset" @click="read(page.offset-20)">上一页</button>
++      第 {{page.offset/20+1}} 页 <button :disabled="page.offset+20>=page.total" @click="read(page.offset+20)">下一页</button></div>
++    <details class="q-details"><summary>数据来源与核验详情</summary>{{page.publication_id}} · {{page.sha256}}</details>
++  </template>
++  <button @click="full=!full">{{full?'收起完整资料':'按需打开完整研报决策台'}}</button>
++  <slot v-if="full"/>
++</section>
++</template>
+diff --git a/apps/web/src/components/daily-research-command/DailyResearchAlertPanel.vue b/apps/web/src/components/daily-research-command/DailyResearchAlertPanel.vue
+index 63888ce32aedb7db051c793b4b2514525720a39c..65e5da87259dede49a0cb5d60eab7d151ee989a5 100644
+--- a/apps/web/src/components/daily-research-command/DailyResearchAlertPanel.vue
++++ b/apps/web/src/components/daily-research-command/DailyResearchAlertPanel.vue
+@@ -44,23 +44,10 @@ const panelTone = computed(() => {
+     :class="`daily-research-command__alert-panel--${panelTone}`"
+     aria-live="polite"
+   >
+-    <div class="daily-research-command__alert-heading">
+-      <span class="daily-research-command__alert-kicker">CLOSEOUT GATES</span>
+-      <strong class="daily-research-command__alert-state">{{ state === "CANNOT_CONFIRM" ? "CANNOT_CONFIRM" : "read-only gate" }}</strong>
+-    </div>
+-    <div v-if="alerts.length" class="daily-research-command__alert-list">
+-      <article v-for="alert in alerts" :key="`${alert.code}-${alert.slot ?? 'day'}`" class="daily-research-command__alert-item">
+-        <strong class="daily-research-command__alert-code">{{ alert.severity ?? "SEV2" }} · {{ alert.code ?? "CANNOT_CONFIRM" }}</strong>
+-        <span class="daily-research-command__alert-message">{{ alert.message ?? "Declared evidence gap" }}</span>
+-      </article>
+-    </div>
+-    <div v-if="gaps.length" class="daily-research-command__gap-list">
+-      <span class="daily-research-command__gap-label">cannot_confirm</span>
+-      <span v-for="gap in gaps" :key="gap" class="daily-research-command__gap-value">{{ gap }}</span>
+-    </div>
+-    <p v-if="errorMessage" class="daily-research-command__error-message">{{ errorMessage }}</p>
+-    <p v-if="!alerts.length && !gaps.length && !errorMessage" class="daily-research-command__alert-empty">
+-      没有额外声明的 gap；仍以六层 lineage 和 exact-date contract 为准。
+-    </p>
++    <strong>资料完整性</strong>
++    <p v-for="alert in alerts" :key="alert.code">{{ alert.code==='REGISTRY_MISSING'?'缺少个股提及登记，暂时无法核验高优先级名单。':'来源存在异常，请展开技术诊断。' }}{{ alert.blocks_consumer?' 对应结果暂不可用。':'' }}</p>
++    <p v-for="gap in gaps" :key="gap">{{gap==='BOUND_RESEARCH_DAY_ARCHIVE_UNAVAILABLE'?'未找到所选日期的已核验全天归档。':'存在未核实的资料，具体原因见技术诊断。'}}</p>
++    <p v-if="errorMessage">读取或验证失败，当前结果不可用。</p>
++    <p v-else-if="!alerts.length && !gaps.length">仅展示本日可确认资料，不自动切换到其他日期。</p>
+   </section>
+ </template>
+diff --git a/apps/web/src/components/daily-research-command/DailyResearchHero.vue b/apps/web/src/components/daily-research-command/DailyResearchHero.vue
+index aec7f7fb3f41fca886e15a05d282839c7c267996..42a68d5556adaa0a917c3f895cdeefca69a7450c 100644
+--- a/apps/web/src/components/daily-research-command/DailyResearchHero.vue
++++ b/apps/web/src/components/daily-research-command/DailyResearchHero.vue
+@@ -36,47 +36,30 @@ function safetyValue(key: DailyResearchSafetyKey): unknown {
+   return props.safetyFlags?.[key] ?? props.payload?.[key];
+ }
+ 
+-function displayValue(value: unknown): string {
+-  if (value === undefined) return "CANNOT_CONFIRM";
+-  if (value === null) return "null";
+-  if (typeof value === "string" || typeof value === "boolean" || typeof value === "number") return String(value);
+-  try {
+-    return JSON.stringify(value);
+-  } catch {
+-    return "CANNOT_CONFIRM";
+-  }
+-}
+-
+ function safetyIsValid(key: DailyResearchSafetyKey): boolean {
+   const value = safetyValue(key);
+   return key === "RESEARCH_ONLY" ? value === true : value === false;
+ }
+ 
+-function safetyStyle(key: DailyResearchSafetyKey): Record<string, string> {
+-  if (safetyIsValid(key)) return {};
+-  return {
+-    borderColor: "rgba(163, 77, 54, 0.45)",
+-    color: "#a34d36",
+-    background: "#fbede8",
+-  };
+-}
+-
+ function onDateChange(event: Event) {
+   emit("date-change", (event.target as HTMLInputElement).value);
+ }
+ 
+-function statusLabel(state: DailyResearchCommandState) {
+-  return state;
+-}
++const labels: Record<DailyResearchCommandState,string>={
++ NO_DATE_SELECTED:"请选择日期",LOADING:"资料读取中",READY:"全天报告已生成",
++ READY_WITH_DECLARED_GAPS:"报告已生成，部分资料缺失",NOT_MATERIALIZED:"全天报告尚未生成",
++ CANNOT_CONFIRM:"全天报告暂时无法核实",STALE:"资料版本已变化，请刷新",
++ REJECTED:"资料未通过核验",ERROR:"读取失败"
++};
+ </script>
+ 
+ <template>
+   <header class="daily-research-command__hero">
+     <div class="daily-research-command__hero-copy">
+-      <p class="daily-research-command__eyebrow">V4 / RESEARCH AUTHORITY</p>
++      <p class="daily-research-command__eyebrow">研究中心 · 全天报告</p>
+       <h1 class="daily-research-command__title">全天研究指挥台</h1>
+       <p class="daily-research-command__subtitle">
+-        只读查看 exact-date 全天产品。小时槽位是血缘证据，不会被提升为全天权威。
++        只查看所选日期。小时资料可供参考，不能替代全天报告。
+       </p>
+     </div>
+ 
+@@ -90,49 +73,13 @@ function statusLabel(state: DailyResearchCommandState) {
+         aria-label="研究日期"
+         @input="onDateChange"
+       />
+-      <span class="daily-research-command__date-hint">Asia/Shanghai · YYYYMMDD</span>
+-    </div>
+-
+-    <div class="daily-research-command__authority-summary">
+-      <div class="daily-research-command__summary-item">
+-        <strong class="daily-research-command__summary-value">requested {{ requestedDate ?? "—" }}</strong>
+-      </div>
+-      <div class="daily-research-command__summary-item">
+-        <strong class="daily-research-command__summary-value">resolved {{ payload?.resolved_date ?? "CANNOT_CONFIRM" }}</strong>
+-      </div>
+-      <div class="daily-research-command__summary-item">
+-        <span class="daily-research-command__summary-label">timezone</span>
+-        <strong class="daily-research-command__summary-value">{{ payload?.timezone ?? "Asia/Shanghai" }}</strong>
+-      </div>
+-      <div class="daily-research-command__summary-item">
+-        <span class="daily-research-command__summary-label">date_mode</span>
+-        <strong class="daily-research-command__summary-value">{{ payload?.date_mode ?? "EXACT" }}</strong>
+-      </div>
+-      <div class="daily-research-command__summary-item daily-research-command__summary-item--status">
+-        <span class="daily-research-command__summary-label">status</span>
+-        <strong class="daily-research-command__summary-value">{{ statusLabel(state) }}</strong>
+-      </div>
+-      <div class="daily-research-command__summary-item">
+-        <span class="daily-research-command__summary-label">authoritative</span>
+-        <strong class="daily-research-command__summary-value">{{ payload?.authoritative === true ? "true" : "false" }}</strong>
+-      </div>
++      <span class="daily-research-command__date-hint">北京时间</span>
+     </div>
+ 
+-    <div class="daily-research-command__hero-footer">
+-      <div class="daily-research-command__origin-strip" aria-label="execution origin">
+-        <span class="daily-research-command__origin-label">execution_origin</span>
+-        <span class="daily-research-command__origin-tag">execution_origin={{ origin }}</span>
+-        <span v-if="payload?.source_execution_mode" class="daily-research-command__origin-tag">source_execution_mode={{ payload.source_execution_mode }}</span>
+-      </div>
+-      <div class="daily-research-command__safety-strip" aria-label="research safety flags">
+-        <span
+-          v-for="key in DAILY_RESEARCH_SAFETY_KEYS"
+-          :key="key"
+-          class="daily-research-command__safety-flag"
+-          :class="safetyIsValid(key as DailyResearchSafetyKey) ? 'daily-research-command__safety-flag--valid' : 'daily-research-command__safety-flag--gap'"
+-          :style="safetyStyle(key as DailyResearchSafetyKey)"
+-        >{{ key }}={{ displayValue(safetyValue(key as DailyResearchSafetyKey)) }}</span>
+-      </div>
++    <div style="grid-column:1/-1" role="status">
++      <strong>{{labels[state]||"状态待核"}}</strong>
++      <p>{{requestedDate||"日期待选"}} · {{origin==="NATURAL"?"自然运行":origin==="AUTO_RETRY"?"自动重试":origin==="MANUAL_RECOVERY"?"人工恢复":"运行来源待核"}} · 仅供研究</p>
++      <p v-if="payload && !DAILY_RESEARCH_SAFETY_KEYS.every(safetyIsValid)">研究权限标记未通过核验，不能据此使用结果。</p>
+     </div>
+   </header>
+ </template>
+diff --git a/apps/web/src/components/daily-research-command/DailyResearchMetrics.vue b/apps/web/src/components/daily-research-command/DailyResearchMetrics.vue
+index a17f7bec214888ab48f463d6b5c19981fbaf53ce..d54936ece5f77d269b3611c50dd91d5f92fcbc86 100644
+--- a/apps/web/src/components/daily-research-command/DailyResearchMetrics.vue
++++ b/apps/web/src/components/daily-research-command/DailyResearchMetrics.vue
+@@ -12,44 +12,44 @@ const count = (key: keyof DailyResearchDisplay["counts"]) =>
+   <section class="daily-research-command__section daily-research-command__metrics" aria-labelledby="daily-research-funnel-title">
+     <div class="daily-research-command__section-heading">
+       <div>
+-        <p class="daily-research-command__eyebrow">EXACT-DATE FUNNEL</p>
+-        <h2 id="daily-research-funnel-title" class="daily-research-command__section-title">从槽位证据到研究池</h2>
++        <p class="daily-research-command__eyebrow">本日统计</p>
++        <h2 id="daily-research-funnel-title" class="daily-research-command__section-title">从小时资料到研究池</h2>
+       </div>
+-      <span class="daily-research-command__section-note">不含 latest，不含跨日 fallback</span>
++      <span class="daily-research-command__section-note">仅统计当日</span>
+     </div>
+-    <div class="daily-research-command__funnel" aria-label="research count funnel">
++    <div class="daily-research-command__funnel" aria-label="当日资料数量">
+       <div class="daily-research-command__metric-card">
+-        <span class="daily-research-command__metric-label">raw rows</span>
++        <span class="daily-research-command__metric-label">原始记录</span>
+         <strong class="daily-research-command__metric-value">{{ count("raw_rows") }}</strong>
+-        <span class="daily-research-command__metric-detail">8 slots input</span>
++        <span class="daily-research-command__metric-detail">8 个时段</span>
+       </div>
+       <span class="daily-research-command__funnel-arrow" aria-hidden="true">→</span>
+       <div class="daily-research-command__metric-card">
+-        <span class="daily-research-command__metric-label">evidence rows</span>
++        <span class="daily-research-command__metric-label">有效证据</span>
+         <strong class="daily-research-command__metric-value">{{ count("evidence_rows") }}</strong>
+-        <span class="daily-research-command__metric-detail">exact date</span>
++        <span class="daily-research-command__metric-detail">当日记录</span>
+       </div>
+       <span class="daily-research-command__funnel-arrow" aria-hidden="true">→</span>
+       <div class="daily-research-command__metric-card">
+-        <span class="daily-research-command__metric-label">mention pairs</span>
+-        <strong class="daily-research-command__metric-value">{{ count("mention_pairs") }} pairs</strong>
+-        <span class="daily-research-command__metric-detail">stable URL + stock</span>
++        <span class="daily-research-command__metric-label">个股提及</span>
++        <strong class="daily-research-command__metric-value">{{ count("mention_pairs") }} 组</strong>
++        <span class="daily-research-command__metric-detail">按网址和股票去重</span>
+       </div>
+       <span class="daily-research-command__funnel-arrow" aria-hidden="true">→</span>
+       <div class="daily-research-command__metric-card">
+-        <span class="daily-research-command__metric-label">stock rollups</span>
++        <span class="daily-research-command__metric-label">个股汇总</span>
+         <strong class="daily-research-command__metric-value">{{ count("stock_rollups") }}</strong>
+-        <span class="daily-research-command__metric-detail">research pool</span>
++        <span class="daily-research-command__metric-detail">研究池</span>
+       </div>
+     </div>
+     <p v-if="['NOT_MATERIALIZED','CANNOT_CONFIRM'].includes(payload.status ?? '')" role="status">
+       全天归档未确认，无法判断实际条数。小时材料仅供核对。
+     </p>
+     <div v-else class="daily-research-command__metric-footnotes">
+-      <span class="daily-research-command__metric-footnote">{{ count("urls") }} URLs</span>
+-      <span class="daily-research-command__metric-footnote">{{ count("duplicate_pairs") }} duplicate pairs</span>
+-      <span class="daily-research-command__metric-footnote">excluded {{ count("excluded_rows") }} · date/PIT/invalid {{ props.payload.exclusions ? Object.values(props.payload.exclusions).join("/") : "—" }}</span>
+-      <span class="daily-research-command__metric-footnote">high_priority {{ count("high_priority") }} · {{ props.payload.high_priority_status?.status ?? "CANNOT_CONFIRM" }}</span>
++      <span class="daily-research-command__metric-footnote">{{ count("urls") }} 个网址</span>
++      <span class="daily-research-command__metric-footnote">{{ count("duplicate_pairs") }} 组重复提及</span>
++      <span class="daily-research-command__metric-footnote">排除 {{ count("excluded_rows") }} · 日期、历史时点或格式不符 {{ props.payload.exclusions ? Object.values(props.payload.exclusions).join("/") : "—" }}</span>
++      <span class="daily-research-command__metric-footnote">高优先级 {{ count("high_priority") }} · {{ props.payload.high_priority_status?.registry==="MISSING"?"登记缺失":"以已核记录为准" }}</span>
+     </div>
+   </section>
+ </template>
+diff --git a/apps/web/src/components/daily-research-command/DailyResearchPools.vue b/apps/web/src/components/daily-research-command/DailyResearchPools.vue
+index 7a952a0f0b0cee4a386ba015646c242d33f8ede6..18258ec7df63b8ac1b0e22fb11c61361366d43c6 100644
+--- a/apps/web/src/components/daily-research-command/DailyResearchPools.vue
++++ b/apps/web/src/components/daily-research-command/DailyResearchPools.vue
+@@ -12,64 +12,64 @@ function text(value: unknown, fallback = "—") {
+   <section class="daily-research-command__section daily-research-command__pools-section" aria-labelledby="daily-research-pools-title">
+     <div class="daily-research-command__section-heading">
+       <div>
+-        <p class="daily-research-command__eyebrow">RESEARCH POOLS</p>
++        <p class="daily-research-command__eyebrow">研究池</p>
+         <h2 id="daily-research-pools-title" class="daily-research-command__section-title">四层对象，各自有明确含义</h2>
+       </div>
+-      <span class="daily-research-command__section-note">只读；不重算 producer 规则</span>
++      <span class="daily-research-command__section-note">只读查看来源分组</span>
+     </div>
+ 
+     <div class="daily-research-command__pool-grid">
+       <article class="daily-research-command__pool-card" data-pool="evidence_rows">
+         <div class="daily-research-command__pool-heading">
+-          <div><span class="daily-research-command__pool-kicker">LAYER 1</span><h3>evidence_rows</h3></div>
+-          <strong>{{ props.payload.counts.evidence_rows }} rows</strong>
++          <div><span class="daily-research-command__pool-kicker">第 1</span><h3>有效证据</h3></div>
++          <strong>{{ props.payload.counts.evidence_rows }} 条</strong>
+         </div>
+-        <p class="daily-research-command__pool-description">exact-date source rows；保留 slot、source row ref 与证据等级。</p>
++        <p class="daily-research-command__pool-description">保留当日来源、时段及证据等级。</p>
+         <div class="daily-research-command__pool-list" :aria-rowcount="props.payload.evidence_rows.length">
+           <div v-for="row in props.payload.evidence_rows" :key="`${row.slot}-${row.source_row_ref}`" class="daily-research-command__pool-row">
+             <span>{{ text(row.slot) }} · {{ text(row.stock_code) }}</span>
+             <span>{{ text(row.url) }}</span>
+           </div>
+-          <span v-if="!props.payload.evidence_rows.length" class="daily-research-command__pool-empty">0 evidence rows</span>
++          <span v-if="!props.payload.evidence_rows.length" class="daily-research-command__pool-empty">暂无证据</span>
+         </div>
+       </article>
+ 
+       <article class="daily-research-command__pool-card" data-pool="mention_pairs">
+         <div class="daily-research-command__pool-heading">
+-          <div><span class="daily-research-command__pool-kicker">LAYER 2</span><h3>mention_pairs</h3></div>
++          <div><span class="daily-research-command__pool-kicker">第 2</span><h3>个股提及</h3></div>
+           <strong>{{ props.payload.counts.mention_pairs }}</strong>
+         </div>
+-        <p class="daily-research-command__pool-description">normalized(url) + stock_code；稳定跨槽去重，保留全部 source refs。</p>
++        <p class="daily-research-command__pool-description">同一网址提及同一股票只计一次。</p>
+         <div class="daily-research-command__pool-list" :aria-rowcount="props.payload.mention_pairs.length">
+           <div v-for="pair in props.payload.mention_pairs" :key="pair.pair_key" class="daily-research-command__pool-row daily-research-command__pool-row--stacked">
+-            <span><strong>{{ pair.stock_code }}</strong> · {{ pair.duplicate_reason }} · {{ pair.occurrence_count }} occurrences</span>
+-            <span>{{ pair.normalized_url }} · {{ pair.source_slots.join(" ↔ ") }} · {{ pair.variant_count }} variants</span>
++            <span><strong>{{ pair.stock_code }}</strong> · 跨时段核对 · {{ pair.occurrence_count }} 次</span>
++            <span>{{ pair.normalized_url }} · {{ pair.source_slots.join(" ↔ ") }} · {{ pair.variant_count }} 个版本</span>
+           </div>
+-          <span v-if="!props.payload.mention_pairs.length" class="daily-research-command__pool-empty">0 mention pairs</span>
++          <span v-if="!props.payload.mention_pairs.length" class="daily-research-command__pool-empty">暂无提及</span>
+         </div>
+       </article>
+ 
+       <article class="daily-research-command__pool-card" data-pool="stock_rollups">
+         <div class="daily-research-command__pool-heading">
+-          <div><span class="daily-research-command__pool-kicker">LAYER 3</span><h3>stock_rollups</h3></div>
+-          <strong>{{ props.payload.counts.stock_rollups }} stocks</strong>
++          <div><span class="daily-research-command__pool-kicker">第 3</span><h3>个股汇总</h3></div>
++          <strong>{{ props.payload.counts.stock_rollups }} 只</strong>
+         </div>
+-        <p class="daily-research-command__pool-description">mention_pairs 按 stock_code 汇总；不是 producer 的高优先级排序。</p>
++        <p class="daily-research-command__pool-description">按股票代码汇总，不代表优先级。</p>
+         <div class="daily-research-command__pool-list" :aria-rowcount="props.payload.stock_rollups.length">
+           <div v-for="stock in props.payload.stock_rollups" :key="stock.stock_code" class="daily-research-command__pool-row daily-research-command__pool-row--stacked">
+-            <span><strong>{{ stock.stock_code }}</strong> · {{ text(stock.stock_name) }} · {{ stock.mention_pair_count }} pairs</span>
+-            <span>{{ stock.urls.length }} URLs · slots {{ stock.source_slots.join(", ") }}</span>
++            <span><strong>{{ stock.stock_code }}</strong> · {{ text(stock.stock_name) }} · {{ stock.mention_pair_count }} 次提及</span>
++            <span>{{ stock.urls.length }} 个网址 · 时段 {{ stock.source_slots.join(", ") }}</span>
+           </div>
+-          <span v-if="!props.payload.stock_rollups.length" class="daily-research-command__pool-empty">0 stock rollups</span>
++          <span v-if="!props.payload.stock_rollups.length" class="daily-research-command__pool-empty">暂无个股</span>
+         </div>
+       </article>
+ 
+       <article class="daily-research-command__pool-card daily-research-command__pool-card--gap" data-pool="high_priority">
+         <div class="daily-research-command__pool-heading">
+-          <div><span class="daily-research-command__pool-kicker">LAYER 4</span><h3>high_priority</h3></div>
++          <div><span class="daily-research-command__pool-kicker">第 4</span><h3>高优先级</h3></div>
+           <strong>{{ props.payload.counts.high_priority }}</strong>
+         </div>
+-        <p class="daily-research-command__pool-description">仅接受 producer 冻结 rule_id / rank / reason；本页不自行打分。</p>
++        <p class="daily-research-command__pool-description">仅显示来源明确给出的顺序与原因。</p>
+         <div v-if="props.payload.high_priority.length" class="daily-research-command__pool-list" :aria-rowcount="props.payload.high_priority.length">
+           <div v-for="stock in props.payload.high_priority" :key="`${stock.rule_id}-${stock.stock_code}`" class="daily-research-command__pool-row">
+             <span><strong>#{{ stock.rank }} {{ stock.stock_code }}</strong></span>
+@@ -77,8 +77,8 @@ function text(value: unknown, fallback = "—") {
+           </div>
+         </div>
+         <div v-else class="daily-research-command__pool-gap">
+-          <strong>empty · CANNOT_CONFIRM</strong>
+-          <span>registry={{ props.payload.high_priority_status.registry }} · {{ props.payload.high_priority_status.cannot_confirm ?? "producer rule not declared" }}</span>
++          <strong>暂无可核实名单</strong>
++          <span>{{ props.payload.high_priority_status.registry==="MISSING"?"登记缺失":"优先级依据待核" }}</span>
+         </div>
+       </article>
+     </div>
+diff --git a/apps/web/src/components/daily-research-command/DailyResearchSlotMatrix.vue b/apps/web/src/components/daily-research-command/DailyResearchSlotMatrix.vue
+index 35d1b4fe5613181eb4f739d3df963d97aa6b3992..c0fe74d4e1147861f02ad4b5ed9bb8ea8a686814 100644
+--- a/apps/web/src/components/daily-research-command/DailyResearchSlotMatrix.vue
++++ b/apps/web/src/components/daily-research-command/DailyResearchSlotMatrix.vue
+@@ -22,38 +22,37 @@ const rows = computed<DailyResearchSlotRow[]>(() => {
+   <section class="daily-research-command__section daily-research-command__slot-section" aria-labelledby="daily-research-slots-title">
+     <div class="daily-research-command__section-heading">
+       <div>
+-        <p class="daily-research-command__eyebrow">SOURCE COVERAGE</p>
+-        <h2 id="daily-research-slots-title" class="daily-research-command__section-title">8 槽位矩阵</h2>
++        <p class="daily-research-command__eyebrow">来源覆盖</p>
++        <h2 id="daily-research-slots-title" class="daily-research-command__section-title">八个小时的资料进度</h2>
+       </div>
+-      <span class="daily-research-command__coverage-badge">{{ props.payload.coverage?.ready_slots ?? 0 }}/{{ props.payload.coverage?.expected_slots ?? 8 }} READY</span>
++      <span class="daily-research-command__coverage-badge">{{ props.payload.coverage?.ready_slots ?? 0 }}/{{ props.payload.coverage?.expected_slots ?? 8 }} 已就绪</span>
+     </div>
+     <div class="daily-research-command__table-wrap">
+       <table class="daily-research-command__slot-table" data-slot-matrix>
+         <thead>
+           <tr>
+-            <th scope="col">slot</th>
+-            <th scope="col">status</th>
+-            <th scope="col">raw</th>
+-            <th scope="col">exact</th>
+-            <th scope="col">excluded</th>
+-            <th scope="col">source / receipt</th>
++            <th scope="col">时段</th>
++            <th scope="col">状态</th>
++            <th scope="col">原始</th>
++            <th scope="col">当日</th>
++            <th scope="col">排除</th>
++            <th scope="col">原件和回执</th>
+           </tr>
+         </thead>
+         <tbody>
+           <tr v-for="row in rows" :key="row.slot" :data-slot="row.slot">
+             <th scope="row">{{ row.slot }}</th>
+-            <td><span class="daily-research-command__slot-status">{{ row.status }}</span></td>
++            <td><span class="daily-research-command__slot-status">{{ row.status==="READY"?"已就绪":row.status==="MISSING"?"缺失":"待核验" }}</span></td>
+             <td>{{ row.raw_rows }}</td>
+             <td>{{ row.exact_rows }}</td>
+             <td>{{ row.excluded_rows }}</td>
+             <td class="daily-research-command__slot-lineage">
+-              <span>{{ row.artifact_sha256 ? `artifact ${row.artifact_sha256.slice(0, 8)}…` : "artifact CANNOT_CONFIRM" }}</span>
+-              <span>{{ row.receipt_sha256 ? `receipt ${row.receipt_sha256.slice(0, 8)}…` : "receipt CANNOT_CONFIRM" }}</span>
++              <span>{{row.artifact_sha256 && row.receipt_sha256?"两项齐全":"待核验"}}</span>
+             </td>
+           </tr>
+         </tbody>
+       </table>
+     </div>
+-    <p class="daily-research-command__section-caption">每个 slot 保留 source artifact、input SHA 与 receipt 入口；缺一层即 CANNOT_CONFIRM。</p>
++    <p class="daily-research-command__section-caption">各时段的原件、输入摘要和回执均须核实，缺项时无法确认。</p>
+   </section>
+ </template>
+diff --git a/apps/web/src/components/research/WechatMentionPool.vue b/apps/web/src/components/research/WechatMentionPool.vue
+index 0ade5dd83084d2bea3c0a928eba5f141afd0661e..204b0dc0d044ae15fa8cdf0a76c45daf7695c615 100644
+--- a/apps/web/src/components/research/WechatMentionPool.vue
++++ b/apps/web/src/components/research/WechatMentionPool.vue
+@@ -1,4 +1,5 @@
+ <script setup lang="ts">
++import { zh } from '../../app_shell/chinese';
+ import { computed, onBeforeUnmount, ref, watch } from 'vue';
+ import {
+   loadWechatMentions,
+@@ -90,9 +91,9 @@ onBeforeUnmount(() => {
+   <section class="wechat-mention-pool" aria-label="公众号全文提及" data-testid="wechat-mention-pool">
+     <header class="mention-heading">
+       <div>
+-        <span class="mention-eyebrow">ARCHIVED ARTICLE MENTIONS · STAGE A READ ONLY</span>
++        <span class="mention-eyebrow">文章提及 · 只读归档</span>
+         <h4>公众号全文提及</h4>
+-        <p>文章日 {{ articleDate || '未选择' }} 的原始 mentions.csv；按市场和上市代码去重展示。</p>
++        <p>文章日 {{ articleDate || '未选择' }} 的原始提及记录，按市场和上市代码去重展示。</p>
+       </div>
+       <button type="button" class="mention-report-button" data-testid="wechat-mention-open-report" @click="emit('open-report')">
+         打开原报告
+@@ -100,8 +101,8 @@ onBeforeUnmount(() => {
+     </header>
+ 
+     <p class="mention-boundary">
+-      这是文章日归档事实，不是 PIT 阶段可用时间；全文提及包含券商 / 机构署名，不能当作推荐、评分、阶段候选或交易输入。
+-      发行人和证券代码未由独立主表复核，保留原始 mapping_status；安全边界：RESEARCH_ONLY · WATCH_ONLY · NO_BUY_GATE。
++      这是文章日归档事实，不能证明在该时点已可用；全文提及包含券商 / 机构署名，不能当作推荐、评分、阶段候选或交易输入。
++      发行人和证券代码未由独立主表复核，仅供研究观察，不影响交易权限。
+     </p>
+ 
+     <form class="mention-controls" @submit.prevent="search">
+@@ -111,16 +112,16 @@ onBeforeUnmount(() => {
+       <button type="submit" :disabled="loading">查询</button>
+     </form>
+ 
+-    <p v-if="loading" class="mention-message" role="status" data-testid="wechat-mention-loading">正在核对 mentions.csv 原字节并读取文章日归档。</p>
+-    <p v-else-if="error" class="mention-message mention-error" role="alert" data-testid="wechat-mention-error">{{ error }}</p>
++    <p v-if="loading" class="mention-message" role="status" data-testid="wechat-mention-loading">正在核对提及记录并读取当天归档。</p>
++    <p v-else-if="error" class="mention-message mention-error" role="alert" data-testid="wechat-mention-error">公众号提及资料暂不可用，请查看下方技术诊断。</p>
+     <template v-else-if="response">
+       <div class="mention-summary">
+         <span>当前页 {{ response.returned }} / 匹配 {{ response.total }} 个上市代码</span>
+-        <span v-if="counts">原始 {{ counts.rows }} 行 · {{ counts.issuers }} 个发行人 · source_named {{ counts.source_named_entities ?? counts.source_named_rows }} · supplemental {{ counts.supplemental_listing_rows }}</span>
+-        <span v-if="response.summary_status">结构状态：{{ response.summary_status }}</span>
++        <span v-if="counts">原始 {{ counts.rows }} 行 · {{ counts.issuers }} 个发行人 · 原文点名 {{ counts.source_named_entities ?? counts.source_named_rows }} · 补充上市代码 {{ counts.supplemental_listing_rows }}</span>
++        <span v-if="response.summary_status">结构状态：{{ zh(response.summary_status) }}</span>
+       </div>
+       <div v-if="response.cannot_confirm.length" class="mention-gaps" role="status">
+-        <strong>保留的证据边界：</strong>{{ response.cannot_confirm.join('、') }}
++        <strong>部分归档资料未绑定。</strong><details><summary>技术诊断</summary>{{ response.cannot_confirm.join('、') }}</details>
+       </div>
+ 
+       <nav class="mention-markets" aria-label="公众号提及市场分组">
+@@ -135,28 +136,24 @@ onBeforeUnmount(() => {
+         >{{ item.label }} <span>{{ marketCount(item.id) }}</span><small>（原始 {{ marketRows(item.id) }} 行）</small></button>
+       </nav>
+ 
+-      <p v-if="response.status === 'NOT_CONFIGURED'" class="mention-message" data-testid="wechat-mention-unconfigured">NOT_CONFIGURED：未配置公众号归档根目录，不代表没有文章。</p>
+-      <p v-else-if="response.status === 'NOT_INDEXED'" class="mention-message" data-testid="wechat-mention-not-indexed">NOT_INDEXED：该文章日没有已登记的 Stage A 归档。</p>
+-      <p v-else-if="response.status === 'MISSING'" class="mention-message" data-testid="wechat-mention-missing">REPORT_ONLY：当前版本缺少 mentions.csv；原报告仍可从上方入口阅读，未用旧版本补齐。</p>
++      <p v-if="response.status === 'NOT_CONFIGURED'" class="mention-message" data-testid="wechat-mention-unconfigured">公众号归档目录尚未配置，暂时无法确认文章数量。</p>
++      <p v-else-if="response.status === 'NOT_INDEXED'" class="mention-message" data-testid="wechat-mention-not-indexed">该文章日没有已登记的归档。</p>
++      <p v-else-if="response.status === 'MISSING'" class="mention-message" data-testid="wechat-mention-missing">当前版本缺少提及记录，仍可从上方阅读原报告。没有使用旧版数据。</p>
+       <template v-else>
+-        <div class="mention-provenance" v-for="item in response.provenance" :key="`${item.record_id}-${item.sha256}`">
+-          <span>原件 {{ item.filename }} · {{ item.status }} · {{ item.bytes }} bytes</span>
+-          <code>{{ item.sha256 }}</code>
+-        </div>
+         <div class="mention-table-wrap">
+           <table>
+             <thead>
+-              <tr><th>代码</th><th>名称</th><th>原始映射</th><th>出处类型</th><th>来源次数 / 图片数</th><th>source_index / context</th></tr>
++              <tr><th>代码</th><th>名称</th><th>原始映射</th><th>出处类型</th><th>来源次数 / 图片数</th><th>来源序号 / 上下文</th></tr>
+             </thead>
+             <tbody>
+               <tr v-for="item in rows" :key="`${item.market}-${item.code}`">
+-                <td><strong>{{ item.code }}</strong><br><small>{{ item.market }}</small></td>
++                <td><strong>{{ item.code }}</strong><br><small>{{ markets.find(m=>m.id===item.market)?.label || '市场待核' }}</small></td>
+                 <td>{{ item.name }}</td>
+-                <td :title="item.mapping_statuses.join('、')">
+-                  <span v-for="status in item.mapping_statuses" :key="status" class="mention-mapping-status">{{ status }}</span>
++                <td>
++                  <span v-for="status in item.mapping_statuses" :key="status" class="mention-mapping-status">{{ zh(status) }}</span>
+                 </td>
+                 <td>
+-                  <span>{{ item.source_named_or_derived }}</span>
++                  <span>{{ zh(item.source_named_or_derived) }}</span>
+                   <span v-if="item.listing_origin === 'SUPPLEMENTAL_LISTING'" class="mention-supplemental">补充上市线</span>
+                 </td>
+                 <td>{{ item.source_count }} / {{ item.source_index_count }}</td>
+@@ -179,6 +176,15 @@ onBeforeUnmount(() => {
+       </template>
+     </template>
+     <p v-else class="mention-message" role="status">请选择文章日。</p>
++    <details v-if="error || response" class="q-details">
++      <summary>数据来源与核验详情 / 技术诊断</summary>
++      <pre style="white-space:pre-wrap;overflow-wrap:anywhere">{{ {
++        error, status:response?.status, summary:response?.summary_status,
++        displayMode:response?.status==='MISSING'?'REPORT_ONLY':undefined,
++        sources:response?.provenance, gaps:response?.cannot_confirm,
++        mappings:rows.map(r=>[r.code,r.mapping_statuses,r.source_named_or_derived])
++      } }}</pre>
++    </details>
+   </section>
+ </template>
+ 
+diff --git a/apps/web/src/manager-workbench/Workbench.vue b/apps/web/src/manager-workbench/Workbench.vue
+index debad56f25c39b3b2db9eb0452c1444745597788..c472e92784e1b9e5c983316ddb3aa4abfd647365 100644
+--- a/apps/web/src/manager-workbench/Workbench.vue
++++ b/apps/web/src/manager-workbench/Workbench.vue
+@@ -319,7 +319,7 @@ function revisionAssessments(value: unknown): [string, unknown][] {
+   <main class="mwb-shell">
+     <header class="mwb-hero">
+       <div>
+-        <p class="mwb-eyebrow">V4 · HK CONNECT / RESEARCH ONLY</p>
++        <p class="mwb-eyebrow">V4 · 港股通 · 仅供研究</p>
+         <h1>经理研究工作台</h1>
+         <p class="mwb-subtitle">先看股票、依据与变化，再看执行、历史和复盘。A股维持原独立入口。</p>
+       </div>
+diff --git a/apps/web/src/styles/daily-research-command.css b/apps/web/src/styles/daily-research-command.css
+index e1c8a757e6bf38acf743991f7d098ae44af71737..0a19cf51538ccf2533d7b054156a5c6b0ebb604f 100644
+--- a/apps/web/src/styles/daily-research-command.css
++++ b/apps/web/src/styles/daily-research-command.css
+@@ -687,3 +687,8 @@ input {
+     text-align: left;
+   }
+ }
++.daily-research-command__content > *, .daily-research-command__section,.daily-research-command__table-wrap,.daily-research-command__pool-grid {min-width:0;max-width:100%;overflow-wrap:anywhere}
++.daily-research-command__table-wrap{overflow-x:auto}
++.daily-research-command__page > a,.daily-research-command__page > details {display:block;margin:16px 24px;color:#185853;overflow-wrap:anywhere}
++.daily-research-command__page > details summary{cursor:pointer}
++@media(max-width:720px){.daily-research-command__content,.daily-research-command__hero{grid-template-columns:minmax(0,1fr)}}
+diff --git a/apps/web/src/styles/researchHome.css b/apps/web/src/styles/researchHome.css
+new file mode 100644
+index 0000000000000000000000000000000000000000..3cab9b29c86ac34435a36c1ed743fbdff2836b40
+--- /dev/null
++++ b/apps/web/src/styles/researchHome.css
+@@ -0,0 +1,61 @@
++.q-nav,.q-tabs,.q-sub{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
++.q-nav{position:relative;background:white;border:1px solid #cfdfe5;padding:7px 10px;border-radius:12px;margin-bottom:8px;z-index:7}
++.q-nav button,.q-nav a,.q-nav summary,.q-sub a,.q-sub button,.q-tabs button,.q-card button,.q-drawer button,.q-stock{font:inherit;font-size:14px;color:#15475a;background:white;padding:9px 13px;border:1px solid transparent;border-radius:8px;cursor:pointer;text-decoration:none;line-height:1.4}
++.q-nav>button,.q-nav summary{font-weight:650;white-space:nowrap}
++.q-nav [aria-current=true],.q-tabs [aria-pressed=true]{color:white;background:#006b60}
++.q-nav>details{margin-left:auto;position:relative}
++.q-nav summary{list-style:none}.q-nav summary::-webkit-details-marker{display:none}
++.q-nav details div{position:absolute;top:100%;right:0;padding:6px;box-shadow:0 7px 22px #0e303825;background:white;border:1px solid #d5e1e4;border-radius:9px;min-width:166px}
++.q-nav details div>*{display:block;text-align:left;width:100%;box-sizing:border-box}
++.q-sub{margin:0 0 10px;background:transparent;gap:2px}.q-sub>*{padding:5px 9px!important;background:transparent!important}
++.q-nav button:hover,.q-nav a:hover,.q-tabs button:hover,.q-card button:hover,.q-sub a:hover,.q-sub button:hover{background:#e1efed!important;color:#005748}
++.q-tabs{padding:8px 0}.q-tabs button,.q-card button{border-color:#cddfdf}
++.q-tabs label{display:flex;align-items:center;font-size:14px;gap:5px}.q-tabs input[type=search]{padding:9px;border-radius:7px;border:1px solid #bfd0d4;max-width:100%}
++.q-status{background:#e6f4f0;color:#17574e;padding:10px 14px;border-radius:8px;font-size:14px;font-weight:550}
++.q-card{color:#18394a;padding:12px 0;min-width:0}.q-card.panel{padding:18px}
++.q-card h2{display:flex;align-items:center;justify-content:space-between}.q-card small,.q-drawer small{color:#56717c;font-size:13px;font-weight:500}
++.q-metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:14px 0}
++.q-metrics span{font-size:14px;padding:12px 16px;background:#f3f7f9;border-radius:10px;color:#4f6973}
++.q-metrics b{display:block;margin-top:4px;font-size:24px;color:#17394b}.q-metrics span:nth-child(2) b{color:#006b60}.q-metrics span:last-child b{color:#965500}
++.q-table{overflow:auto}.q-table table{width:100%;font-variant-numeric:tabular-nums}.q-table th,.q-table td{text-align:left;padding:7px;white-space:nowrap}
++.q-table td button,.q-stock{border:none;text-align:left;color:#005e65;padding:3px 0;font-weight:650;background:transparent}
++.q-table td button small{display:block;font-size:11px}
++.q-flags strong,.q-flags span{display:inline-block;font-size:12px;border-radius:4px;padding:3px 6px;margin:2px;font-weight:600;background:#ffefeb;color:#a3342a}
++.q-flags .orange{background:#fff1d6;color:#9c5000}.q-flags span{background:#e0f3ed;color:#006b60}
++.q-held,.q-details{padding:13px;margin:14px 0;border-radius:9px;border:1px solid #d5e1e4;overflow-wrap:anywhere}
++.q-held summary,.q-details summary{cursor:pointer;font-weight:600}.q-held summary{color:#984815}
++.q-drawer{box-sizing:border-box;border:none;margin:0 0 0 auto;height:100%;max-height:100%;width:min(460px,100%);max-width:100%;padding:0;color:#18394a;animation:drawer-in .16s ease-out}
++.q-drawer::backdrop{background:#132e3d55}.q-drawer section{padding:25px}.q-drawer h2{margin:19px 0 6px}.q-drawer .q-close{float:right;background:#ecf3f5}
++.q-point{display:grid;grid-template-columns:48px 1fr 85px;gap:8px;align-items:center;margin:23px 0}.q-point div{height:3px;background:#dfe7e9;position:relative}
++.q-point i{position:absolute;top:-5px;width:13px;height:13px;border-radius:50%}.q-point b{text-align:right}
++.q-report{padding:15px 0;border-top:1px solid #d9e4e9}.q-report h3{margin:7px 0}.q-report aside{padding:12px;background:#f5f8fa}
++@keyframes drawer-in{from{transform:translateX(70%)}}
++@media(max-width:640px){.q-nav{gap:3px;padding:5px}.q-nav>button,.q-nav summary{font-size:13px;padding:7px}.q-metrics{grid-template-columns:repeat(2,1fr)}.q-tabs{gap:4px}.q-card h2{flex-wrap:wrap}}
++@media(prefers-reduced-motion:reduce){.q-drawer{animation:none}}
++.dashboard-shell .runtime-badge{white-space:normal;overflow-wrap:anywhere;flex-shrink:0}
++.dashboard-shell .page-header{padding:14px 22px}.dashboard-shell .page-header h1{font-size:22px}
++.dashboard-shell .control-panel{padding:10px 16px;min-width:0}
++.dashboard-shell .control-panel>*{min-width:0;max-width:100%}
++.dashboard-shell .q-table{max-width:100%;min-width:0}
++.dashboard-shell .q-stock,.dashboard-shell .q-card,.dashboard-shell .pool-panel,.dashboard-shell .pool-panel>*{min-width:0;overflow-wrap:anywhere}
++@media(max-width:640px){
++ .dashboard-shell .page-header{flex-wrap:wrap;gap:6px;padding:12px}
++ .dashboard-shell .control-panel{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
++ .dashboard-shell .control-panel :is(button,select,input){min-width:0;max-width:100%;white-space:normal}
++ .dashboard-shell .control-panel label{min-width:0}
++ .dashboard-shell .q-nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr)) auto}
++ .dashboard-shell .q-nav details{grid-column:3;grid-row:1/3}
++ .dashboard-shell .q-nav>button{white-space:normal}
++ .dashboard-shell .timeline-grid,.dashboard-shell .market-columns,.dashboard-shell .independent-pool-grid{grid-template-columns:minmax(0,1fr)}
++}
++
++.dashboard-shell .control-panel{flex-wrap:wrap}
++@media(max-width:640px){
++ .dashboard-shell .control-panel label{grid-template-columns:minmax(0,1fr)}
++ .dashboard-shell.stage-selection-view .control-panel button[data-testid]{white-space:normal;overflow-wrap:anywhere}
++ .dashboard-shell .control-panel .runtime-state{grid-column:1 / -1}
++ .dashboard-shell .control-panel select,.dashboard-shell .control-panel input{width:100%;min-width:0}
++ .dashboard-shell .panel{max-width:calc(100% - 16px);margin-inline:8px}
++ .dashboard-shell .pool-panel{display:block}
++ .dashboard-shell .market-column{min-width:0}
++}
+diff --git a/apps/web/src/views/DailyResearchCommandView.vue b/apps/web/src/views/DailyResearchCommandView.vue
+index 5752b6a7816a573bf6b03a9654745f507b2e0814..12979cc03cbab7b91ffde66c00251497af04377c 100644
+--- a/apps/web/src/views/DailyResearchCommandView.vue
++++ b/apps/web/src/views/DailyResearchCommandView.vue
+@@ -296,6 +296,7 @@ onBeforeUnmount(() => {
+ 
+ <template>
+   <main class="daily-research-command__page" :data-state="state">
++    <a href="/">返回阶段选股</a>
+     <DailyResearchHero
+       :state="state"
+       :requested-date="requestedDate"
+@@ -308,19 +309,19 @@ onBeforeUnmount(() => {
+       <DailyResearchAlertPanel :state="state" :payload="payload" :error-message="errorMessage" />
+ 
+       <section v-if="state === 'NO_DATE_SELECTED'" class="daily-research-command__empty-state">
+-        <p class="daily-research-command__eyebrow">NO DATE SELECTED</p>
+-        <h2>请选择 exact research date</h2>
+-        <p>此页面不会读取 latest；选择日期后才会发起 strict day 请求。</p>
++        <p class="daily-research-command__eyebrow">未选择日期</p>
++        <h2>请选择研究日期</h2>
++        <p>选择日期后只查当天资料。</p>
+       </section>
+       <section v-else-if="state === 'LOADING'" class="daily-research-command__loading-state" aria-busy="true">
+         <span class="daily-research-command__loading-bar"></span>
+         <span class="daily-research-command__loading-bar daily-research-command__loading-bar--short"></span>
+-        <strong>LOADING exact day product…</strong>
++        <strong>正在核对当天资料…</strong>
+       </section>
+       <section v-else-if="state === 'ERROR' || state === 'REJECTED' || state === 'STALE'" class="daily-research-command__empty-state daily-research-command__empty-state--error">
+-        <p class="daily-research-command__eyebrow">FAIL CLOSED</p>
+-        <h2>FAIL CLOSED · {{ state }}</h2>
+-        <p>{{ errorMessage ?? "response was not promoted into the selected date" }}</p>
++        <p class="daily-research-command__eyebrow">资料未通过核验</p>
++        <h2>暂不展示本日结果</h2>
++        <p>请核对日期与资料版本，详细原因见下方技术诊断。</p>
+       </section>
+       <template v-else-if="payload">
+         <section v-if="payload.hourly_projection" role="status" data-testid="hourly-projection">
+@@ -330,16 +331,14 @@ onBeforeUnmount(() => {
+         <p v-else-if="payload.hourly_projection_status" role="status">小时来源未通过核验，暂不显示汇总。</p>
+         <DailyResearchMetrics :payload="payload.hourly_projection ?? payload" />
+         <DailyResearchSlotMatrix :payload="payload.hourly_projection ?? payload" />
+-        <DailyResearchLineage :payload="payload" />
+-        <DailyResearchHourlyDiagnostic :payload="payload" />
+         <DailyResearchPools :payload="payload.hourly_projection ?? payload" />
+       </template>
+     </div>
+ 
+-    <footer class="daily-research-command__footer">
+-      <span>contract_id=v3_5.research_day_product.v1</span>
+-      <span>workflow=V4_DAILY_RESEARCH_AUTHORITY_V1</span>
+-      <span>read_only / CANNOT_CONFIRM when the chain is incomplete</span>
+-    </footer>
++    <details class="q-details">
++      <summary>数据来源与核验详情 / 技术诊断</summary>
++      <pre style="white-space:pre-wrap">{{ {requestedDate,resolved:payload?.resolved_date,state,origin:payload?.execution_origin,dateMode:payload?.date_mode,status:payload?.status,highPriority:payload?.high_priority_status,displayAlert:payload?.high_priority_status?.registry==="MISSING"?"REGISTRY_MISSING":undefined,safetyFlags,errorMessage,alerts:payload?.alerts,gaps:payload?.cannot_confirm,slots:payload?.slot_matrix} }}</pre>
++      <template v-if="payload"><DailyResearchLineage :payload="payload"/><DailyResearchHourlyDiagnostic :payload="payload"/></template>
++    </details>
+   </main>
+ </template>
+diff --git a/apps/web/src/views/TaskStatusView.vue b/apps/web/src/views/TaskStatusView.vue
+index b42134530b192fcee81ddf57b3833fbfd0775a7d..aba56a425acbfe3a77322f65ef2f47b3dd2dc798 100644
+--- a/apps/web/src/views/TaskStatusView.vue
++++ b/apps/web/src/views/TaskStatusView.vue
+@@ -86,8 +86,8 @@ onBeforeUnmount(() => controller?.abort());
+ <template>
+   <section class="task-status-view" aria-label="任务状态">
+     <div class="section-heading">
+-      <div><span class="eyebrow">RUNTIME GOVERNANCE</span><h2>任务状态</h2></div>
+-      <p>{{ followToday ? payload?.business_date || "今日计划" : date }} · catalog 与同日 receipt</p>
++      <div><span class="eyebrow">运行记录</span><h2>任务状态</h2></div>
++      <p>{{ followToday ? payload?.business_date || "今日计划" : date }} · 任务目录与当日回执</p>
+     </div>
+     <StageSummaryPanel
+       :summary="stageSummary"
+@@ -129,9 +129,9 @@ onBeforeUnmount(() => controller?.abort());
+       </section>
+       <div class="task-counts">
+         <article><span>逻辑任务</span><strong>{{ payload.logical_workload_count }}</strong></article>
+-        <article><span>已配置 owner</span><strong>{{ payload.active_owner_count }}</strong></article>
++        <article><span>已配置负责人</span><strong>{{ payload.active_owner_count }}</strong></article>
+         <article><span>别名</span><strong>{{ payload.alias_count }}</strong></article>
+-        <article><span>退役 owner</span><strong>{{ payload.retired_owner_count }}</strong></article>
++        <article><span>已停用负责人</span><strong>{{ payload.retired_owner_count }}</strong></article>
+         <article><span>图谱待确认</span><strong>{{ payload.task_registration_count }}</strong></article>
+       </div>
+       <section class="task-evidence-warning" aria-label="实际调度证据">
+@@ -166,7 +166,7 @@ onBeforeUnmount(() => controller?.abort());
+             <div><dt>业务证据</dt><dd>{{ row.business_evidence_status || "CANNOT_CONFIRM" }}</dd></div>
+           </dl>
+           <p v-if="row.breakpoint" role="status">失败原因：{{ row.breakpoint }}</p>
+-          <details v-if="row.receipt_path"><summary>查看 receipt 身份（路径本身不是验证）</summary><p>{{ row.business_run_id || "无业务 run_id" }}</p><code>{{ row.receipt_path }}</code></details>
++          <details v-if="row.receipt_path"><summary>查看回执身份（路径本身不是验证）</summary><p>{{ row.business_run_id || "无业务 run_id" }}</p><code>{{ row.receipt_path }}</code></details>
+         </article>
+       </div>
+       <details v-if="payload.groups.registrations.length" class="task-registration-panel" aria-label="图谱待确认任务">
+@@ -185,7 +185,7 @@ onBeforeUnmount(() => controller?.abort());
+         <summary>身份映射与诊断</summary>
+         <section><h3>执行 owner</h3><p v-for="row in payload.groups.active_owners" :key="row.owner_id">{{ row.owner_id }} → {{ row.workload_id }}</p></section>
+         <section><h3>别名</h3><p>仅映射，不产生第二次执行</p><p v-for="row in payload.groups.aliases" :key="row.alias">{{ row.alias }} → {{ row.workload_id }}</p></section>
+-        <section><h3>退役 owner</h3><p v-for="row in payload.groups.retired" :key="row.owner_id">{{ row.owner_id }} → {{ row.replacement_workload_id }}</p></section>
++        <section><h3>已停用负责人</h3><p v-for="row in payload.groups.retired" :key="row.owner_id">{{ row.owner_id }} → {{ row.replacement_workload_id }}</p></section>
+       </details>
+       <p class="task-safety">研究边界：只读观察，不下单，不接交易接口。</p>
+     </template>
+diff --git a/apps/web/src/views/V45ReadView.vue b/apps/web/src/views/V45ReadView.vue
+index afadb9ea42ebf60efc57a8a5d7cddc29160b1884..1dd9835147346ff351e53f39bfebdf72ff106dcb 100644
+--- a/apps/web/src/views/V45ReadView.vue
++++ b/apps/web/src/views/V45ReadView.vue
+@@ -1,5 +1,6 @@
+ <script setup lang="ts">
+ import { computed, onBeforeUnmount, onMounted, ref } from "vue";
++import {zh} from "../app_shell/chinese";
+ import { reviewGapLabel } from "../components/review/reviewGapLabel";
+ 
+ type Surface = "selection" | "stock" | "review";
+@@ -51,7 +52,7 @@ const f10 = ref<Stock | null>(null);
+ const review = ref<Review | null>(null);
+ const loading = ref(false);
+ const error = ref("");
+-const evidenceGap = "CANNOT_CONFIRM · 原件未绑定";
++const evidenceGap = "原件未绑定，暂无法确认";
+ const unconfirmedReview = "CANNOT_CONFIRM";
+ const reviewEvidenceGap = `${reviewGapLabel(unconfirmedReview)} · 原件未绑定`;
+ let inFlight: AbortController | undefined;
+@@ -188,7 +189,7 @@ onBeforeUnmount(() => inFlight?.abort());
+       <a href="/">V4 首页</a>
+     </nav>
+     <h1>{{ titles[surface] }}</h1>
+-    <p>只读研究 · RESEARCH_ONLY</p>
++    <p>只读研究 · 不参与交易</p>
+     <form @submit.prevent="load()">
+       <label>{{ surface === "review" ? "复盘日" : "来源日" }} <input v-model="date" type="date"></label>
+       <label v-if="surface === 'stock'">证券代码 <input v-model="requestedSymbol" type="search" placeholder="600004.SH"></label>
+@@ -212,7 +213,7 @@ onBeforeUnmount(() => inFlight?.abort());
+       <section>
+         <h2>v1.9.2 · 对照候选</h2>
+         <p v-if="method && knownStates.has(method.status ?? '') && Number.isInteger(method.count)">
+-          {{ method.status }} · {{ method.count }} 只
++          {{ zh(method.status) }} · {{ method.count }} 只
+         </p>
+         <p v-else>{{ evidenceGap }}</p>
+       </section>
+@@ -225,9 +226,9 @@ onBeforeUnmount(() => inFlight?.abort());
+       <dl v-if="selectedSymbol">
+         <template v-if="!f10Only">
+         <dt>五分评分</dt><dd>{{ score == null ? evidenceGap : `${score}/5` }}</dd>
+-        <dt>单股研究</dt><dd>{{ research?.status ?? evidenceGap }}</dd>
++        <dt>单股研究</dt><dd>{{ zh(research?.status ?? evidenceGap) }}</dd>
+         </template>
+-        <dt>通达信 F10</dt><dd>{{ f10?.status ?? evidenceGap }}</dd>
++        <dt>通达信 F10</dt><dd>{{ zh(f10?.status ?? evidenceGap) }}</dd>
+       </dl>
+     </section>
+     <template v-else>
+diff --git a/r16_v4_core/launch/serve_act032_read_only.py b/r16_v4_core/launch/serve_act032_read_only.py
+index ba43f29b895804aaccb5b1856809f9276831534f..8473089f2c98f55fba577c2edbe0bc29ba3167ad 100644
+--- a/r16_v4_core/launch/serve_act032_read_only.py
++++ b/r16_v4_core/launch/serve_act032_read_only.py
+@@ -388,6 +388,17 @@ def build_app(manifest_path: Path, expected_sha: str | None = None):
+     # Only the verified release manifest can opt this isolated read-only instance in.
+     app.state.d1_owner_display_scope = d1_owner_display_scope
+     app.state.protected_open_denials = lambda: _PROTECTED_DENIALS
++    confirmed, wire = _read_manifest(manifest_path)
++    if hashlib.sha256(wire).hexdigest() != release_sha:
++        raise ValueError("ACT032_DISPLAY_IDENTITY_CHANGED")
++    display = confirmed["inputs"].get("display_archive")
++    if display:
++        software_id = confirmed["inputs"]["software_release_commit"]
++        if not re.fullmatch("[a-f0-9]{40}", software_id):
++            raise ValueError("DISPLAY_RELEASE_ID_INVALID")
++        runtime["software_release_commit"] = software_id
++        from v4_core.api.display_archive import DisplayArchive
++        app.state.display_archive = DisplayArchive(manifest_path.parent / "assets", display)
+     return app
+ 
+ 
+diff --git a/r16_v4_core/v4_core/api/app.py b/r16_v4_core/v4_core/api/app.py
+index 7148a051f1a5517ca6ffa48ac88b609ab1b82abc..19029ecf4d76aa273a99ab18ccdced224a5da289 100644
+--- a/r16_v4_core/v4_core/api/app.py
++++ b/r16_v4_core/v4_core/api/app.py
+@@ -79,6 +79,9 @@ class _ArchiveReadBudget:
+                     await send(message)
+ 
+             path = scope["path"]
++            display = getattr(scope["app"].state, "display_archive", None)
++            if display and await display.dispatch(scope, receive, archive_send, self.app, self.budget):
++                return
+             daily_detail = any(path.startswith(prefix) and "/" not in path[len(prefix):]
+                                for prefix in self._daily_routes)
+             if path in self._heavy_reads or daily_detail:
+@@ -176,7 +179,10 @@ def _frontend_build(dist, facts, navigation_bundle=None):
+         path = navigation_bundle.path
+         digest = navigation_bundle.sha256
+     identity = {"status": "VERIFIED", "script_path": path, "bundle_sha256": digest,
+-                "api_manifest_sha256": seal, "api_release_id": commit[:12]}
++                "api_manifest_sha256": seal, "api_release_id": facts.get("software_release_commit", commit)[:12]}
++    if "software_release_commit" in facts:
++        identity["software_release_commit"] = facts["software_release_commit"]
++        identity["candidate_commit_sha"] = commit
+     if facts.get("serving_role") in {"ISOLATED_READ_ONLY_ARCHIVE_18874", "LIVE_READONLY_18874"}:
+         identity.update({key: facts[key] for key in (
+             "serving_role", "process_status", "pid", "process_started_at", "candidate_commit_sha",
+diff --git a/r16_v4_core/v4_core/api/display_archive.py b/r16_v4_core/v4_core/api/display_archive.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2fb0394ad2d9fe4a60ba006310fd8e480f3b6309
+--- /dev/null
++++ b/r16_v4_core/v4_core/api/display_archive.py
+@@ -0,0 +1,252 @@
++"""Bounded read adapter for sealed, exact-date display archives only."""
++from __future__ import annotations
++
++import asyncio
++from datetime import datetime, timedelta, timezone
++from hashlib import sha256
++import gzip
++import json
++import os
++from pathlib import Path
++import re
++import stat
++import zlib
++from urllib.parse import parse_qsl
++
++from starlette.responses import Response, JSONResponse
++
++LANE = "/api/v4/research/lane"
++CARD = "TOP200_V2_BUYABLE_CATALYST_CARD_V5_ZGE_20261214.json"
++CARD_SHA = "65e017651464a49fca273984f5deba431850a4b5695478a87080f0dc3fc35b07"
++SUMMARY = LANE + "/summary"
++DETAIL = LANE + "/evidence"
++PICK = "/api/v4/preselection-pools/top200-card"
++CHUNK = 384 * 1024
++CST = timezone(timedelta(hours=8))
++
++
++def digest(data):
++    return sha256(data).hexdigest()
++
++
++def identity(path):
++    try:
++        item = os.stat(path, follow_symlinks=False)
++    except FileNotFoundError:
++        return None
++    return (item.st_dev, item.st_ino, item.st_mode, item.st_size, item.st_mtime_ns, item.st_ctime_ns)
++
++
++def verified(path, expected):
++    before = identity(path)
++    if not before or path.resolve(strict=True) != path or not stat.S_ISREG(before[2]) or before[3] > 8 * 1024**2:
++        raise ValueError("DISPLAY_FILE_INVALID")
++    data = path.read_bytes()
++    if digest(data) != expected or identity(path) != before:
++        raise ValueError("DISPLAY_FILE_CHANGED")
++    return data, before
++
++
++def accepts_gzip(headers):
++    for key, value in headers:
++        if key.lower() == b"accept-encoding":
++            for token in value.lower().split(b","):
++                encoding, _, options = token.strip().partition(b";")
++                if encoding.strip() == b"gzip":
++                    return not options or bool(re.fullmatch(rb"\s*q\s*=\s*(?:1(?:\.0{0,3})?|0\.(?!0{1,3}$)\d{1,3})", options))
++    return False
++
++
++class DisplayArchive:
++    """Check a sealed dependency set before serving any cached historical representation."""
++
++    def __init__(self, root, pins):
++        self.root = root
++        raw, self.seal = verified(root / "display.receipt.json", pins["receipt"])
++        self.meta = json.loads(raw)
++        self.day = self.meta["day"]
++        self.pin = self.meta["pin"]
++        self.bulk = asyncio.Semaphore(1)
++        self.memo = {}
++        self.files = {}
++        self.deps = []
++        for name in ("summary.gz", "research.json.gz", CARD):
++            ref = self.meta["files"][name]
++            if name == CARD and ref != {"bytes": 668963, "sha256": CARD_SHA}:
++                raise ValueError("CARD_NOT_PINNED")
++            data, self.files[name] = verified(root / name, ref["sha256"])
++            if len(data) != ref["bytes"]:
++                raise ValueError("DISPLAY_LENGTH_CHANGED")
++        offsets, self.files["offsets.json"] = verified(root / "offsets.json", pins["offsets"])
++        self.offsets = json.loads(offsets)
++        # Ancestor inode checks prevent a lexical prefix from being retargeted later.
++        parents = set()
++        v4 = Path.home() / "Library/Application Support/com.lexi.v4.local"
++        for name, old in self.meta["dependencies"].items():
++            path = Path(name)
++            if ".." in path.parts or not any(path.is_relative_to(v4 / key)
++                                             for key in ("state/stage","state/manager_workbench","state/data/security_master","state/data/preselection_pools","candidates")):
++                raise ValueError("DISPLAY_SCOPE")
++            self.deps.append((name, tuple(old) if old else None))
++            parents.update(path.parents)
++        self.parents = []
++        for path in sorted(parents, key=lambda p: len(p.parts)):
++            info = identity(path)
++            if info and not stat.S_ISDIR(info[2]):
++                raise ValueError("DISPLAY_LINK")
++            self.parents.append((str(path), info and info[:3]))
++        if len(self.offsets) != 5289 or len(self.meta["pages"]) != 265:
++            raise ValueError("DISPLAY_INDEX_INVALID")
++
++    def current(self, explicit=False):
++        try:
++            for path, expected in self.parents:
++                info = identity(path)
++                if (info and info[:3]) != expected:
++                    return False
++            # An explicit publication is independent of the moving current head.
++            # Every other dependency including the frozen composite is still checked.
++            return all(identity(path) == old for path, old in self.deps
++                       if not (explicit and path.endswith("/publications/composite/active.json")))
++        except OSError:
++            return False
++
++    def bound(self, name):
++        path = self.root / name
++        if (self.root.resolve(strict=True) != self.root or identity(self.root / "display.receipt.json") != self.seal
++                or identity(path) != self.files[name]):
++            raise ValueError("DISPLAY_BINDING_CHANGED")
++        return path
++
++    def page(self, offset):
++        start, length, check = self.meta["pages"][offset // 20]
++        with self.bound("summary.gz").open("rb") as f:
++            f.seek(start)
++            raw = f.read(length)
++        if digest(raw) != check:
++            raise ValueError("PAGE_DIGEST")
++        return gzip.decompress(raw)
++
++    def evidence(self, row):
++        self.bound("offsets.json")
++        start, size = self.offsets[row]
++        with gzip.open(self.bound("research.json.gz"), "rb") as f:
++            f.seek(start)
++            return json.loads(f.read(size))
++
++    async def stream(self, scope, send):
++        path = self.bound("research.json.gz")
++        encoded = accepts_gzip(scope["headers"])
++        size = self.files[path.name][3] if encoded else self.meta["full"]["bytes"]
++        headers = [(b"content-type", b"application/json"), (b"vary", b"Accept-Encoding"),
++                   (b"content-length", str(size).encode()), (b"cache-control", b"no-store")]
++        if encoded:
++            headers.append((b"content-encoding", b"gzip"))
++        with path.open("rb") as raw:
++            check = os.fstat(raw.fileno())
++            if (check.st_dev, check.st_ino, check.st_mode, check.st_size,
++                    check.st_mtime_ns, check.st_ctime_ns) != self.files[path.name]:
++                raise ValueError("ARCHIVE_DESCRIPTOR_CHANGED")
++            await send({"type": "http.response.start", "status": 200, "headers": headers})
++            decoder = None if encoded else zlib.decompressobj(31)
++            while block := raw.read(CHUNK if encoded else 65536):
++                while block:
++                    chunk = block if encoded else decoder.decompress(block, CHUNK)
++                    block = b"" if encoded else decoder.unconsumed_tail
++                    if chunk:
++                        await send({"type": "http.response.body", "body": chunk, "more_body": True})
++                        await asyncio.sleep(0)
++            if decoder is not None and not decoder.eof:
++                raise ValueError("ARCHIVE_TRUNCATED")
++            await send({"type": "http.response.body", "body": b""})
++
++    async def dispatch(self, scope, receive, send, original, budget):
++        path = scope["path"]
++        if scope["method"] != "GET":
++            return False
++        async def reply(r):
++            r.headers["Cache-Control"] = "no-store"
++            await r(scope, receive, send)
++            return True
++        async def gap(reason):
++            return await reply(JSONResponse({"available": False, "reason": reason}))
++        pairs = parse_qsl(scope.get("query_string", b"").decode("latin1"), keep_blank_values=True)
++        q = dict(pairs)
++        if path == PICK:
++            if pairs != [("date", "20261214")]:
++                return await gap("CARD_DATE_UNAVAILABLE")
++            try:
++                data, _ = await asyncio.to_thread(verified, self.bound(CARD), CARD_SHA)
++            except (OSError, ValueError):
++                return await gap("CARD_UNVERIFIED")
++            return await reply(Response(data, media_type="application/json"))
++        date = q.get("research_date") or q.get("date", "")
++        pin = q.get("publication_id")
++        if path in (SUMMARY, DETAIL):
++            if (len(q) != len(pairs) or set(q) - {"date", "offset", "publication_id", "generation"}
++                    or date != self.day or (pin is not None and pin != self.pin)
++                    or not re.fullmatch("[0-9]{1,6}", q.get("offset", "0"))):
++                return await gap("DATE_OR_PIN_UNAVAILABLE")
++            offset = int(q.get("offset", "0"))
++            if (offset >= len(self.offsets) or (path == SUMMARY and offset % 20)
++                    or ((offset or path == DETAIL or "generation" in q)
++                        and q.get("generation") != self.meta["full"]["sha256"])):
++                return await gap("PAGE_OR_GENERATION_INVALID")
++            if not await asyncio.to_thread(self.current, pin == self.pin):
++                return await gap("ARCHIVE_CHANGED")
++            try:
++                if path == SUMMARY:
++                    data = await asyncio.to_thread(self.page, offset)
++                    return await reply(Response(data, media_type="application/json"))
++                async with self.bulk:
++                    row = await asyncio.to_thread(self.evidence, offset)
++                return await reply(JSONResponse({"date": self.day, "offset": offset, "item": row,
++                                                 "sha256": self.meta["full"]["sha256"]}))
++            except (OSError, ValueError, IndexError):
++                return await gap("ARCHIVE_UNAVAILABLE")
++        if path == LANE:
++            if len(q) != len(pairs) or ("date" in q and "research_date" in q and q["date"] != q["research_date"]):
++                return await reply(JSONResponse({"detail": "AMBIGUOUS_DATE_OR_PIN"}, status_code=422))
++            async with self.bulk:
++                if (date in (self.day, datetime.strptime(self.day, "%Y%m%d").date().isoformat())
++                    and pin in (None, self.pin) and q.get("owner_live", "false") in ("false", "0")
++                    and set(q) <= {"date", "research_date", "publication_id", "owner_live"}):
++                    if not await asyncio.to_thread(self.current, pin == self.pin):
++                        # A new publication must go through the authoritative reader.
++                        # Never serve bytes from a previous head as the new generation.
++                        await original(scope, receive, send)
++                        return True
++                    try:
++                        self.bound("research.json.gz")
++                    except (ValueError, OSError):
++                        return await reply(JSONResponse({"detail": "ARCHIVE_UNAVAILABLE"}, status_code=409))
++                    await self.stream(scope, send)
++                else:
++                    await original(scope, receive, send)
++            return True
++        # Never cache current, inferred dates, alternate filters or unverified responses.
++        key = path + (("?" + scope["query_string"].decode("latin1")) if scope.get("query_string") else "")
++        expected = self.meta["archive"].get(key)
++        if not expected or self.day >= datetime.now(CST).strftime("%Y%m%d"):
++            return False
++        async with budget:
++            if not await asyncio.to_thread(self.current):
++                self.memo.clear()
++                await original(scope, receive, send)
++                return True
++            if key in self.memo:
++                return await reply(Response(self.memo[key], media_type="application/json",
++                                            headers={"Vary": "Accept-Encoding"}))
++            started_ok = False
++            async def collect(message):
++                nonlocal started_ok
++                if message["type"] == "http.response.start":
++                    started_ok = message["status"] == 200
++                body = message.get("body")
++                if (started_ok and message["type"] == "http.response.body" and body and not message.get("more_body")
++                        and len(body) <= 2 * 1024**2 and digest(body) == expected
++                        and sum(map(len, self.memo.values())) + len(body) <= 5 * 1024**2):
++                    self.memo[key] = body
++                await send(message)
++            await original(scope, receive, collect)
++        return True

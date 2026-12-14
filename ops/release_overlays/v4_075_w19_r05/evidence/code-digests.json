@@ -1,0 +1,258 @@
+{
+  "apps/web/index.html": {
+    "before": {
+      "bytes": 559,
+      "sha256": "dbb90f5fbbf8dc69d7b6d9c859a69e582c894c9551eb7a02f179e706b34b0e82"
+    },
+    "after": {
+      "bytes": 621,
+      "sha256": "a3dfa5e6a26aad06164f7680b117ee25bcfa02cfba75e771440029fae64a2a46"
+    }
+  },
+  "apps/web/manager-selection/index.html": {
+    "before": {
+      "bytes": 391,
+      "sha256": "1cfb59aebbc8747ca6f4696a9b13832fb16d75dadbe198cc85344c8965341274"
+    },
+    "after": {
+      "bytes": 453,
+      "sha256": "af26d151c7fac937f5af9e00d61f791a741759b36ff6a3e7d8e027d59354ca35"
+    }
+  },
+  "apps/web/public/preview/research-lane.html": {
+    "before": {
+      "bytes": 4691,
+      "sha256": "74fda94602249b9d08b77c5ae34a86ca1474ac7552bdf11bb5adbadf2cc085b2"
+    },
+    "after": {
+      "bytes": 4753,
+      "sha256": "da6f6b8f477d3795b191e6412c8e72e13e02ed5132b194b66a37f4be40e34fd7"
+    }
+  },
+  "apps/web/public/research-panel/display-terms.js": {
+    "before": null,
+    "after": {
+      "bytes": 4966,
+      "sha256": "1c39e6cf415079baf94623aa41a20a0350f10dc17cf876d838d22f3b39a16903"
+    }
+  },
+  "apps/web/public/research-panel/legacy-daily.html": {
+    "before": {
+      "bytes": 1557,
+      "sha256": "a8940715f5262c4e601e0145af393c56b7cbf29f5f4090a32efa89c63b04fa62"
+    },
+    "after": {
+      "bytes": 1619,
+      "sha256": "ba4aa8e855a91f57cb0fcec7f0a879eb2b900e7be6a6a4c3b31b55a4c1fc10c5"
+    }
+  },
+  "apps/web/public/research-panel/workbench.html": {
+    "before": {
+      "bytes": 19686,
+      "sha256": "698430ab7dc705b0e6e24d623907dfd297617253fb1864471e20c2857c210511"
+    },
+    "after": {
+      "bytes": 19748,
+      "sha256": "de1bff3f274d658906b7307719e3f113177d06756b74e8624113aba0578f62d1"
+    }
+  },
+  "apps/web/src/App.vue": {
+    "before": {
+      "bytes": 60122,
+      "sha256": "5d7c1f4cd8469f8d8ef0aeb1fc14bcef660a131e50b4ea4aeadba0677b67e450"
+    },
+    "after": {
+      "bytes": 64426,
+      "sha256": "a8284c901b18bd2a15f9413e12ac59e62627d6b0a07dc1dbafcaeb8770d06cc0"
+    }
+  },
+  "apps/web/src/app_shell/buildIdentity.ts": {
+    "before": {
+      "bytes": 1716,
+      "sha256": "0a989083122d539bf94fcaa682c44e03e2671198f635b03b4bee5ec756bf04c5"
+    },
+    "after": {
+      "bytes": 2080,
+      "sha256": "9b77fd9bf9b30c14ed3e440b51a36009b3b1a55733204c38a383d134a7dfefd2"
+    }
+  },
+  "apps/web/src/app_shell/chinese.ts": {
+    "before": null,
+    "after": {
+      "bytes": 1507,
+      "sha256": "8fdbdbb2b2d2ad59c86cf37e5c3b1bc809c548b1b632da89360ca863ee14ff79"
+    }
+  },
+  "apps/web/src/app_shell/riskCard.ts": {
+    "before": null,
+    "after": {
+      "bytes": 3994,
+      "sha256": "729dddc5479784df99a25f9731e5e8e2255ce6a231dc5bdbc0477321d9c58abf"
+    }
+  },
+  "apps/web/src/components/OpeningCard.vue": {
+    "before": null,
+    "after": {
+      "bytes": 4582,
+      "sha256": "ac12e1e9602216f738c580cccb2a969e4fd88783063b005050a4ed4c7edf2589"
+    }
+  },
+  "apps/web/src/components/QuickChart.vue": {
+    "before": null,
+    "after": {
+      "bytes": 2298,
+      "sha256": "20c6cf3c4f3ff6e7b4b4ce91b9fc8651fbfb09b61783c227efb1593d5c6d46a3"
+    }
+  },
+  "apps/web/src/components/ReportPages.vue": {
+    "before": null,
+    "after": {
+      "bytes": 3440,
+      "sha256": "37eea7adf835351aa45acbc7c80b2a2f5019a950ecb0c321629ad67bb3e81fc2"
+    }
+  },
+  "apps/web/src/components/daily-research-command/DailyResearchAlertPanel.vue": {
+    "before": {
+      "bytes": 2737,
+      "sha256": "f682b6cc37c9d2f7236c1a0c4b7ad3ba99fa81d4073efbb08afe07b9b41abf9c"
+    },
+    "after": {
+      "bytes": 2120,
+      "sha256": "964861a4567c60f96bb778a399f507e35257f90e397fb644888e1f3210b9cba5"
+    }
+  },
+  "apps/web/src/components/daily-research-command/DailyResearchHero.vue": {
+    "before": {
+      "bytes": 5525,
+      "sha256": "f5c4f45d65c1edd4d1df12dcf87e883a845f4b7ea1a4c5648697f2e37ebe3f99"
+    },
+    "after": {
+      "bytes": 3143,
+      "sha256": "fbe36946f6674bdf00a19d1513cfef6fdd2818e1c5cac01c2ab88c623978f3e9"
+    }
+  },
+  "apps/web/src/components/daily-research-command/DailyResearchMetrics.vue": {
+    "before": {
+      "bytes": 3448,
+      "sha256": "d4ff5abb6b2353fbbc741cf0919a89c4c83b301244d815e2b4dc18ac10ca9c09"
+    },
+    "after": {
+      "bytes": 3474,
+      "sha256": "c5350a79edceb9355202f35d06ca7204cb982c7f0ba0f4eb2ef7658fadba0c78"
+    }
+  },
+  "apps/web/src/components/daily-research-command/DailyResearchPools.vue": {
+    "before": {
+      "bytes": 5626,
+      "sha256": "c57c3c90d3a1a96884fd1b9cc06e9904ccfee5e11cc701710bf5c217bedfbb7a"
+    },
+    "after": {
+      "bytes": 5404,
+      "sha256": "a91a964f373409529e9b6e8b8e5fe01fb5a4627ffb56ccc4e34611b835763503"
+    }
+  },
+  "apps/web/src/components/daily-research-command/DailyResearchSlotMatrix.vue": {
+    "before": {
+      "bytes": 2576,
+      "sha256": "257d3496574585c077a3d1d5c8956e73090665bf4d7ac4140de32ab6f5297c06"
+    },
+    "after": {
+      "bytes": 2482,
+      "sha256": "54b55dc70130de32225f2c8cae09e6367e2f0315b66d258c998a3294e6aeac34"
+    }
+  },
+  "apps/web/src/components/research/WechatMentionPool.vue": {
+    "before": {
+      "bytes": 10857,
+      "sha256": "2d1f518b952c9f18bc08f0367a7d8483cc906d357a17c52d8637216ebd827a43"
+    },
+    "after": {
+      "bytes": 11171,
+      "sha256": "a8fbedc7acc6f2602b5f0b2247b6bace6538fdaaa9407e8dfa87fc533ced4577"
+    }
+  },
+  "apps/web/src/manager-workbench/Workbench.vue": {
+    "before": {
+      "bytes": 134871,
+      "sha256": "cb51bcbe5e38b93f87fc05fe83e3348d0d7d39a8b410ebbc1d33f1425aad0630"
+    },
+    "after": {
+      "bytes": 134870,
+      "sha256": "98cc853de3eabadedc6813416ad88b2e326fc3ed188c1418c996f3bcd2157c12"
+    }
+  },
+  "apps/web/src/styles/daily-research-command.css": {
+    "before": {
+      "bytes": 14614,
+      "sha256": "f49ca125c89c8420136260ebe2c911f897863247c3506f6813370c49e02374e7"
+    },
+    "after": {
+      "bytes": 15194,
+      "sha256": "7c444c354ad4ccdc0e71f8e7ba51f61a36719d9129d66410fcf8f03ff9cb6a0e"
+    }
+  },
+  "apps/web/src/styles/researchHome.css": {
+    "before": null,
+    "after": {
+      "bytes": 5924,
+      "sha256": "2e5a0da13d9bf6c3ad94cc536802ae538b71360b4d3b6d052f72818a33de9c63"
+    }
+  },
+  "apps/web/src/views/DailyResearchCommandView.vue": {
+    "before": {
+      "bytes": 14678,
+      "sha256": "173c9cc5fd6249972d68f95befbd13a3a7022510a48693c21cb12534a69654b5"
+    },
+    "after": {
+      "bytes": 14978,
+      "sha256": "b6db58a5cf0e8ea0b85994d5d2e34eb67e7aac4230f6c335fcd841cbd54ea31a"
+    }
+  },
+  "apps/web/src/views/TaskStatusView.vue": {
+    "before": {
+      "bytes": 10910,
+      "sha256": "83aba08a30ab6368eca20c3efe3d2337beed7bb4ada9bd19616b4291efd0eac2"
+    },
+    "after": {
+      "bytes": 10918,
+      "sha256": "5f930c340bd320d754c822b1e6e62bccba144c18f7db9d8a857064791676b7e2"
+    }
+  },
+  "apps/web/src/views/V45ReadView.vue": {
+    "before": {
+      "bytes": 12758,
+      "sha256": "703ea03929f8e266838bc1e1c8fa24a1a35b80aacaf46917c7d504a3c04d8d68"
+    },
+    "after": {
+      "bytes": 12813,
+      "sha256": "4ae1c93ee06dfee2fc8efa540a8f3d4387040ba8c54ed7d680b27f68c19458d4"
+    }
+  },
+  "r16_v4_core/launch/serve_act032_read_only.py": {
+    "before": {
+      "bytes": 20900,
+      "sha256": "8c481c36582605788f586d369817c203f98cff923fd8026861c903a6361a87fb"
+    },
+    "after": {
+      "bytes": 21540,
+      "sha256": "f36177edb87e55355e2f413a3b22d1b61fd1b23a2240df3b41a14313b993cb55"
+    }
+  },
+  "r16_v4_core/v4_core/api/app.py": {
+    "before": {
+      "bytes": 20619,
+      "sha256": "891abe6745ae9fd2bd9a6c4d6f5b3713bce8362be451743634811050ff9ee640"
+    },
+    "after": {
+      "bytes": 21031,
+      "sha256": "eef2ce222e7a4bbf00b0e4e8265af071ef3abbba54ce356014d98ef14a983e3a"
+    }
+  },
+  "r16_v4_core/v4_core/api/display_archive.py": {
+    "before": null,
+    "after": {
+      "bytes": 12240,
+      "sha256": "550f64debe258fdb5882e8809ca8f262d8e1584c5393ec6a99cbd3497f6c7ef4"
+    }
+  }
+}

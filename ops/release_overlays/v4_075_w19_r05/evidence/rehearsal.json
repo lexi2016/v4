@@ -1,0 +1,14 @@
+{
+  "backend_overlap": 0,
+  "backend_targets": 32,
+  "base": "9d04a7edf764093237b8bf8d8d1a0704515181b3",
+  "existing": 29,
+  "foreign_drift_rejected": true,
+  "head": "5f291df6cdf3d4830b53c9282ad7b6a0c8221e3a",
+  "plan": "48c0d8c918085e7d91d742d6cb8e77888f4df3be28c30745f3ddf66174ebfaff",
+  "prestatus": "abf5d84095cfc183adbc09584fad1e65bef08ab909ea8e7001157ac4671e815a",
+  "rehearsed_prefixes": 50,
+  "repeated_reverse": true,
+  "targets": 49,
+  "time": 1797222015.1639621
+}

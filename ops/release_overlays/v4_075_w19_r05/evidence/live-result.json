@@ -1,0 +1,37 @@
+{
+  "pid": 21243,
+  "requests": 4020,
+  "matrix": 134,
+  "cycles": 30,
+  "expected": {
+    "200": 103,
+    "307": 3,
+    "404": 28
+  },
+  "errors": 0,
+  "concurrency": 4,
+  "observations": 500,
+  "p99_ms": {
+    "/api/v4/research/lane?date=20261211": 69.086375,
+    "/api/v4/review?date=20261211": 4.986542,
+    "/api/v4/manager-workbench/days/20261211": 5.692667,
+    "/api/v4/workbench/stage-batch?date=20261211": 6.2285,
+    "/api/v4/preselection-pools?date=20261211&limit=200&offset=0": 7.959542
+  },
+  "core_ms": 7.355292,
+  "all_ms": 59.365667,
+  "peak": 181.984375,
+  "steady": 157.59375,
+  "byte_match": 500,
+  "summary_bytes": 11093,
+  "slow_read": {
+    "/api/v4/review?date=20261211": 3.582041710615158,
+    "/api/v4/manager-workbench/days/20261211": 3.3149579539895058,
+    "/api/v4/workbench/stage-batch?date=20261211": 3.268124535679817,
+    "/api/v4/preselection-pools?date=20261211&limit=200&offset=0": 4.083999432623386
+  },
+  "screens": 14,
+  "console_errors": 0,
+  "page_errors": 0,
+  "offline_requests": 0
+}

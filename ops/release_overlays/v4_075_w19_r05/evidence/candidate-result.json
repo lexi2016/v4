@@ -1,0 +1,41 @@
+{
+  "pid": 90914,
+  "requests": 4020,
+  "matrix": 134,
+  "cycles": 30,
+  "expected": {
+    "200": 103,
+    "307": 3,
+    "404": 28
+  },
+  "errors": 0,
+  "concurrency": 4,
+  "observations": 500,
+  "p99_ms": {
+    "/api/v4/research/lane?date=20261211": 299.410792,
+    "/api/v4/review?date=20261211": 10.20375,
+    "/api/v4/manager-workbench/days/20261211": 14.417166,
+    "/api/v4/workbench/stage-batch?date=20261211": 21.911042,
+    "/api/v4/preselection-pools?date=20261211&limit=200&offset=0": 23.136792
+  },
+  "core_ms": 21.862833,
+  "all_ms": 268.718458,
+  "peak": 182.1875,
+  "steady": 157.671875,
+  "byte_match": 500,
+  "summary_bytes": 11093,
+  "slow_read": {
+    "/api/v4/review?date=20261211": 6.0115838423371315,
+    "/api/v4/manager-workbench/days/20261211": 5.50204049795866,
+    "/api/v4/workbench/stage-batch?date=20261211": 10.01195888966322,
+    "/api/v4/preselection-pools?date=20261211&limit=200&offset=0": 9.977334178984165
+  },
+  "screens": 14,
+  "console_errors": 0,
+  "page_errors": 0,
+  "offline_requests": 0,
+  "route_scenarios": 115,
+  "raw_state_cases": 0,
+  "candidate": "5f291df6cdf3d4830b53c9282ad7b6a0c8221e3a",
+  "manifest": "92ed43b5e784566f2fb9a4932da02bd9626cda46152f483d42222bf5991b9d75"
+}

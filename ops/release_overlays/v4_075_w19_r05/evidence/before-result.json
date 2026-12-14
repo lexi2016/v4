@@ -1,0 +1,26 @@
+{
+  "pid": 92034,
+  "requests": 4020,
+  "matrix": 134,
+  "cycles": 30,
+  "expected": {
+    "200": 103,
+    "307": 3,
+    "404": 28
+  },
+  "errors": 0,
+  "concurrency": 4,
+  "observations": 500,
+  "p99_ms": {
+    "/api/v4/research/lane?date=20261211": 793.392208,
+    "/api/v4/review?date=20261211": 662.137625,
+    "/api/v4/manager-workbench/days/20261211": 534.140625,
+    "/api/v4/workbench/stage-batch?date=20261211": 1073.386042,
+    "/api/v4/preselection-pools?date=20261211&limit=200&offset=0": 1065.678458
+  },
+  "core_ms": 973.511167,
+  "all_ms": 843.448541,
+  "peak": 204.0625,
+  "steady": 188.140625,
+  "byte_match": 500
+}

@@ -1,0 +1,54 @@
+{
+  "mode": "synthetic only, no service change or power loss test",
+  "checkpoint_visible": [
+    "legacy",
+    "legacy",
+    "legacy",
+    "new",
+    "new"
+  ],
+  "reverse": 5,
+  "stale_denied": 2,
+  "time_edges": 9,
+  "example_soft": 90,
+  "example_hard": 120,
+  "bridge_cases": 54,
+  "allowed": [
+    [
+      "H0",
+      "R0",
+      399
+    ],
+    [
+      "H0",
+      "R0",
+      400
+    ],
+    [
+      "H1",
+      "R1",
+      399
+    ],
+    [
+      "H1",
+      "R1",
+      400
+    ],
+    [
+      "H1",
+      "R1",
+      401
+    ],
+    [
+      "H1",
+      "R1",
+      599
+    ],
+    [
+      "H1",
+      "R1",
+      600
+    ]
+  ],
+  "denied": 47
+}
