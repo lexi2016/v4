@@ -121,7 +121,7 @@ def account(q,p0,bm,ticks,stop,log):
         record('daily',t,date,cash,rec,mv,pocket,nav,carry,len(pos),residual)
         history.append(nav)
         sum_nav+=nav
-        scale=multiplier(history) if managed else 1.
+        scale=multiplier(history,q.tag) if managed else 1.
         remaining=sum(marks[j] for j,p in pos.items() if not p.sell)
         room=max(0,int(scale*nav)-remaining)
         if managed and t<stop:
@@ -133,8 +133,8 @@ def account(q,p0,bm,ticks,stop,log):
                 why='VOL_CAP'
                 if remaining>int(scale*nav):
                     retain=p.shares*int(scale*nav)//remaining//UNIT*UNIT
-                if q.tag=='CAP' and marks[j]*100>18*nav:
-                    cap=p.shares*15*nav//(100*marks[j])//UNIT*UNIT
+                if q.tag=='CAP20' and marks[j]*100>18*nav:
+                    cap=p.shares*18*nav//(100*marks[j])//UNIT*UNIT
                     if cap<retain:retain,why=cap,'NAME_CAP'
                 if retain<p.shares:sell_order(p,t,p.shares-retain,why)
         for j,p in pos.items():
@@ -162,12 +162,12 @@ def account(q,p0,bm,ticks,stop,log):
             slots=10-len(pos)-len(blocked)
             assert slots>=0
             budget=int(nav*scale)//(4 if managed else 10)
-            if q.tag=='CAP':budget=min(budget,nav*18//100)
+            if q.tag=='CAP20':budget=min(budget,nav*18//100)
             for s in q.orders.get(t,[]):
                 if not s.s:continue
                 j=q.index[s.code]
                 if not scale:why='OFF'
-                elif bm>=2 and p0[i,j] not in (0,1):why='P0'
+                elif bm>=2 and p0[q.si[q.original[t,s.code]] if q.tag=='DELAY' else i,j] not in (0,1):why='P0'
                 elif j in pos or j in blocked:why='BUSY'
                 elif not slots:why='SLOTS'
                 else:

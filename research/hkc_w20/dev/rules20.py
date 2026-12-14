@@ -2,7 +2,7 @@
 import numpy as np
 import pandas as pd
 
-ARMS=("COMBO","CAP","COOL")
+ARMS=("WIDE","DELAY","CAP20")
 
 def setup(q,choices,out):
     n=len(q.si)
@@ -15,32 +15,21 @@ def setup(q,choices,out):
     q.rs={s.signal:bool(ranks[s.t,q.index[s.code]]>=.8)
           for s in choices[(choices.tag=='F1')&(choices.decision=='PASS')].itertuples()}
     assert len(q.rs)==307
-    def oscillator(i,j):
-        k=d=50.
-        if q.streak[i,j]<9:return np.nan
-        for u in range(i-int(q.streak[i,j])+9,i+1):
-            low=q.l[u-8:u+1,j].min()
-            rsv=100*(q.c[u,j]-low)/max(.01,q.h[u-8:u+1,j].max()-low)
-            k=(2*k+rsv)/3
-            d=(2*d+k)/3
-        return 3*k-2*d
-    q.osc={key:oscillator(q.si[int(key.split('-')[0])],q.index[key.split('-')[1]])
-           for key,passed in q.rs.items() if passed}
-    assert len(q.osc)==69
-    pd.DataFrame(q.osc.items(),columns=['signal','J']).to_csv(out/'osc.csv',index=False)
+    assert sum(q.rs.values())==69
+    q.wide={key:bool(ranks[int(key.split('-')[0]),q.index[key.split('-')[1]]]>=.65) for key in q.rs}
     pd.DataFrame([(s,ranks[int(s.split('-')[0]),q.index[s.split('-')[1]]],v) for s,v in q.rs.items()],
                  columns=['signal','rank_pct','pass_rs']).to_csv(out/'rs.csv',index=False)
 
 def exit_reason(q,p,t,i,j,priced):
     if t-p.entry>=39:return 'H40'
-    if q.tag in ARMS and q.rank[t,j]<.5:return 'RS_EXIT'
+    if q.tag in ARMS and q.rank[t,j]<(.35 if q.tag=="WIDE" else .5):return 'RS_EXIT'
     return ''
 
-def multiplier(history):
+def multiplier(history,tag):
     if len(history)<21:return 1.
     a=np.array(history[-21:],float)
     vol=np.std(a[1:]/a[:-1]-1,ddof=1)*np.sqrt(252.)
-    return float(np.clip(.15/vol,.3,1.)) if vol>0 else 1.
+    return float(np.clip((.20 if tag=="CAP20" else .15)/vol,.3,1.)) if vol>0 else 1.
 
 def holm(out):
     d = pd.read_csv(out/'daily.csv')
