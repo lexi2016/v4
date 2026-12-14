@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 from market import gross, charges, holding_fee, slide, UNIT
 from data import OUT
-from rules20 import exit_reason, multiplier, ARMS
+from rules20 import exit_reason, multiplier, ARMS, month_end
 
 START=100_000_000
 CUSHION=10_000
@@ -38,7 +38,6 @@ def account(q,p0,bm,ticks,stop,log):
     cash=nav=START
     pos={}; due=defaultdict(int); pending={}; blocked={}
     managed=q.tag in ARMS
-    buys=traded=sum_nav=0
     completed=0
     history=[START]
     def record(k,*row):log[k].append((bm,ticks,*row))
@@ -56,11 +55,8 @@ def account(q,p0,bm,ticks,stop,log):
         cash+=due.pop(t,0)
         blocked={j:d for j,d in blocked.items() if d>t}
         def fill(j,n,px,side,issued,reason,ch):
-            nonlocal buys,traded
             assert issued<t and n>0 and n%UNIT==0
             v=gross(n,px); tax=charges(date,v,'HIST')
-            traded+=v
-            if side=='B':buys+=v
             net=(v if side=='S' else -v)-sum(tax)
             record('fills',t,q.codes[j],side,issued,t+2 if side=='S' else t,n,q.o[i,j],px,v,*tax,net,reason,ch)
             return net
@@ -120,22 +116,16 @@ def account(q,p0,bm,ticks,stop,log):
         assert not residual and not left and cash>=0 and nav>0
         record('daily',t,date,cash,rec,mv,pocket,nav,carry,len(pos),residual)
         history.append(nav)
-        sum_nav+=nav
         scale=multiplier(history,q.tag) if managed else 1.
         remaining=sum(marks[j] for j,p in pos.items() if not p.sell)
         room=max(0,int(scale*nav)-remaining)
-        if managed and t<stop:
-            allowance=sum_nav*18//2260
-            room=max(0,min(room,allowance-buys,(2*allowance-traded-mv)//2))
+        if managed and t<stop and (q.tag!='MONTH' or month_end(q,t)):
             for j,p in pos.items():
                 if p.sell:continue
                 retain=p.shares
                 why='VOL_CAP'
                 if remaining>int(scale*nav):
                     retain=p.shares*int(scale*nav)//remaining//UNIT*UNIT
-                if q.tag=='CAP20' and marks[j]*100>18*nav:
-                    cap=p.shares*18*nav//(100*marks[j])//UNIT*UNIT
-                    if cap<retain:retain,why=cap,'NAME_CAP'
                 if retain<p.shares:sell_order(p,t,p.shares-retain,why)
         for j,p in pos.items():
             record('marks',t,q.codes[j],p.shares,p.mark,p.frozen,-1,p.exit_at,p.sell)
@@ -162,12 +152,11 @@ def account(q,p0,bm,ticks,stop,log):
             slots=10-len(pos)-len(blocked)
             assert slots>=0
             budget=int(nav*scale)//(4 if managed else 10)
-            if q.tag=='CAP20':budget=min(budget,nav*18//100)
             for s in q.orders.get(t,[]):
                 if not s.s:continue
                 j=q.index[s.code]
                 if not scale:why='OFF'
-                elif bm>=2 and p0[q.si[q.original[t,s.code]] if q.tag=='DELAY' else i,j] not in (0,1):why='P0'
+                elif bm>=2 and p0[q.si[q.original[t,s.code]] if q.tag=='MONTH' else i,j] not in (0,1):why='P0'
                 elif j in pos or j in blocked:why='BUSY'
                 elif not slots:why='SLOTS'
                 else:

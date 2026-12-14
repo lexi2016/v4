@@ -9,6 +9,7 @@ from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 
+if not __debug__:raise RuntimeError('checks required')
 start = time.monotonic()
 root = Path(os.environ['B'])
 addon = Path(__file__).resolve().parent
@@ -19,7 +20,7 @@ from rebuild import rebuild
 from features import pre_event
 from signals import build, signed_overlap
 from clocks import compute, prefix
-from retrace import delay
+from rules20 import monthly
 from rules20 import setup, holm, ARMS
 from portfolio20 import account, HEAD
 import pandas as pd
@@ -55,8 +56,8 @@ def main(stage):
         checks.to_csv(out/'prefix.csv', index=False)
         account(q, arrays[2], 2, 5, 180, log)
         assert len(log['daily']) == 181 and log['fills']
-        q.tag='WIDE'
-        q.orders={t:[s for s in rows if s.s and q.wide.get(s.key)] for t,rows in q.orders.items()}
+        q.tag='H60'
+        q.orders={t:[s for s in rows if s.s and q.rs.get(s.key)] for t,rows in q.orders.items()}
         probe=defaultdict(list)
         account(q,arrays[2],2,5,240,probe)
         assert probe['fills'] and not any(row[-1] for row in probe['daily'])
@@ -70,13 +71,13 @@ def main(stage):
             if tag!='BM0':
                 passed = set(choices[(choices.tag == 'F1') & (choices.decision == 'PASS')].signal)
                 if tag in ARMS:
-                    valid=q.wide if tag=='WIDE' else q.rs
+                    valid=q.rs
                     passed={s for s in passed if valid[s]}
                 view.orders = {t: [s for s in block if s.s and s.key in passed]
                                for t, block in q.orders.items()}
                 assert sum(map(len, view.orders.values())) == len(passed)
-                if tag=='DELAY':
-                    view.orders=delay(q,view.orders,out)
+                if tag=='MONTH':
+                    view.orders=monthly(q,view.orders,out)
                     view.original=q.original
             for ticks in (5, 1):
                 block = defaultdict(list)

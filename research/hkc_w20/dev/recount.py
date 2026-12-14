@@ -43,12 +43,14 @@ def verify(root, OUT, s, choices,q):
                 if buy:
                     assert a.issued==t-1 and a.due==t
                     if b:
-                        orig=q.original[t-1,c] if tag=='DELAY' else t-1
+                        orig=q.original[t-1,c] if tag=='MONTH' else t-1
                         assert not qty[c] and ss[orig,c] in ('green','yellow')
                         assert ('F1',orig,c) in granted
-                        if tag=='DELAY':assert 1<=q.si[t-1]-q.si[orig]<=10
+                        if tag=='MONTH':
+                            assert orig<t and dates[orig].month==dates[t-1].month!=dates[t].month
+                            assert q.rank[t-1,q.index[c]]>=.8
                         if tag!='F1':
-                            assert q.rank[orig,q.index[c]]>=(.65 if tag=='WIDE' else .8)
+                            assert q.rank[orig,q.index[c]]>=.8
                     if not qty[c]:entry[c]=t
                     qty[c]+=a.shares;cash+=a.net
                 else:
@@ -68,23 +70,21 @@ def verify(root, OUT, s, choices,q):
                     start=entry[x.code]
                     j=q.index[x.code]
                     reason=None
-                    if t-start>=39:reason='H40'
-                    elif tag not in ('F1','BM0') and q.rank[t,j]<(.35 if tag=='WIDE' else .5):reason='RS_EXIT'
+                    limit={'F1':40,'H60':60,'H80':80}.get(tag)
+                    if limit and t-start+1>=limit:reason='H'+str(limit)
+                    elif tag not in ('F1','BM0') and q.rank[t,j]<.5 and (tag!='MONTH' or (t<902 and dates[t].month!=dates[t+1].month)):reason='RS_EXIT'
                     if reason:exits.setdefault(x.code,(t,reason,x.shares))
                     if tag=='F1':assert x.issued==(exits[x.code][0] if x.code in exits else -1)
             if tag not in ('F1','BM0'):
                 history=[100000000]+g.nav.iloc[:t+1].tolist()
                 sigma=pd.Series(history[-21:]).pct_change().std()*np.sqrt(252) if t>=19 else 0
-                scale=min(1.,max(.3,(.20 if tag=='CAP20' else .15)/sigma)) if sigma>0 else 1.
+                scale=min(1.,max(.3,.15/sigma)) if sigma>0 else 1.
                 previous=set(exits)
                 rest=sum(gross(x.shares,x.mark) for x in mm.get(t,[]) if x.code not in exits)
                 for x in mm.get(t,[]):
-                    if t<902 and rest>int(r.nav*scale) and x.code not in exits:
+                    if t<902 and (tag!='MONTH' or dates[t].month!=dates[t+1].month) and rest>int(r.nav*scale) and x.code not in exits:
                         retained=x.shares*int(r.nav*scale)//rest//100*100
                         exits[x.code]=(t,'VOL_CAP',x.shares-retained)
-                    if tag=='CAP20' and t<902 and gross(x.shares,x.mark)>.18*r.nav and x.code not in previous:
-                        trim=x.shares-100*int(x.shares*18*r.nav//(10000*gross(x.shares,x.mark)))
-                        if trim>exits.get(x.code,(0,'',0))[2]:exits[x.code]=(t,'NAME_CAP',trim)
                     assert x.issued==(exits[x.code][0] if x.code in exits else -1)
                     assert x.selling==(exits[x.code][2] if x.code in exits else 0)
             nights=(dates[t+1]-dates[t]).days if t<902 else 1
