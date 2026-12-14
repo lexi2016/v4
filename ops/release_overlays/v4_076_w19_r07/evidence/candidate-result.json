@@ -1,0 +1,47 @@
+{
+  "pid": 43791,
+  "requests": 4020,
+  "matrix": 134,
+  "cycles": 30,
+  "expected": {
+    "200": 103,
+    "307": 3,
+    "404": 28
+  },
+  "errors": 0,
+  "concurrency": 4,
+  "observations": 500,
+  "p99_ms": {
+    "/api/v4/research/lane?date=20261211": 300.430417,
+    "/api/v4/review?date=20261211": 12.276542,
+    "/api/v4/manager-workbench/days/20261211": 17.373917,
+    "/api/v4/workbench/stage-batch?date=20261211": 25.504208,
+    "/api/v4/preselection-pools?date=20261211&limit=200&offset=0": 25.619916
+  },
+  "core_ms": 24.668541,
+  "all_ms": 282.51575,
+  "peak": 202.5625,
+  "steady": 178.125,
+  "byte_match": 500,
+  "summary_bytes": 11093,
+  "slow_read": {
+    "/api/v4/review?date=20261211": 16.026124358177185,
+    "/api/v4/manager-workbench/days/20261211": 13.752750121057034,
+    "/api/v4/workbench/stage-batch?date=20261211": 16.568999737501144,
+    "/api/v4/preselection-pools?date=20261211&limit=200&offset=0": 19.48320772498846
+  },
+  "screens": 24,
+  "console_errors": 0,
+  "page_errors": 0,
+  "offline_requests": 0,
+  "search_p99": 33.78083277493715,
+  "search_n": 200,
+  "delta": -26.45312,
+  "semantic_delta": 0.0,
+  "route_scenarios": 115,
+  "raw_state_cases": 0,
+  "candidate": "65cc3c38b51160db5a22299760aa30f6afd171e9",
+  "writer": "fa9e56ef8c3796915991f147584238a33f4a03b9",
+  "manifest": "7a829a34fa02e821467f058326d547dd33a437908b3cc6761d50bfc22e08c51f",
+  "diff": "7bf1ed2a553db347d914cdb033b3f842111120e41729d9a8d06f6155709f4c45"
+}

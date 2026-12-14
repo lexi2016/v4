@@ -1,0 +1,37 @@
+{
+  "at": "2026-12-14T14:45:11.912231+08:00",
+  "pid": 48743,
+  "http": {
+    "/healthz": 200,
+    "/": 200,
+    "/daily-research-command/?date=20261214": 200,
+    "/api/v4/runtime-graph/frontend-build": 200,
+    "/api/v4/runtime/history-status": 200
+  },
+  "targets_matched": 14,
+  "api_release_id": "9d04a7edf764",
+  "candidate_commit_sha": "65cc3c38b51160db5a22299760aa30f6afd171e9",
+  "api_manifest_sha256": "48d8e3626db18011597d2d5c44b7a11edb0b1f208f7a8ea274170d7b026e5419",
+  "peak_MiB": 202.75,
+  "protected_open_denials": 0,
+  "market_readers": [
+    {
+      "pid": 48731,
+      "market": "A",
+      "socket": "A.sock",
+      "inode": 103784661,
+      "generation": "26d57ff68c6009770c02468a9d292f7a59356703a7fe3fac87d8ac917a933178",
+      "rss_KiB": 66304
+    },
+    {
+      "pid": 48733,
+      "market": "HK",
+      "socket": "HK.sock",
+      "inode": 103784662,
+      "generation": "3be38f66824ad273cadd818c3619527302d728cfcbc25e2fb5edc57eb2b71e39",
+      "rss_KiB": 37936
+    }
+  ],
+  "indices_rechecked": 10,
+  "alarm_modified_by_task": false
+}

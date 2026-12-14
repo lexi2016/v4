@@ -1,0 +1,41 @@
+{
+  "pid": 48743,
+  "requests": 4020,
+  "matrix": 134,
+  "cycles": 30,
+  "expected": {
+    "200": 103,
+    "307": 3,
+    "404": 28
+  },
+  "errors": 0,
+  "concurrency": 4,
+  "observations": 500,
+  "p99_ms": {
+    "/api/v4/research/lane?date=20261211": 82.121417,
+    "/api/v4/review?date=20261211": 7.257875,
+    "/api/v4/manager-workbench/days/20261211": 7.667458,
+    "/api/v4/workbench/stage-batch?date=20261211": 8.331083,
+    "/api/v4/preselection-pools?date=20261211&limit=200&offset=0": 10.854375
+  },
+  "core_ms": 9.367041,
+  "all_ms": 78.249625,
+  "peak": 202.75,
+  "steady": 178.328125,
+  "byte_match": 500,
+  "summary_bytes": 11093,
+  "slow_read": {
+    "/api/v4/review?date=20261211": 6.931084208190441,
+    "/api/v4/manager-workbench/days/20261211": 6.455332972109318,
+    "/api/v4/workbench/stage-batch?date=20261211": 8.702583611011505,
+    "/api/v4/preselection-pools?date=20261211&limit=200&offset=0": 7.200624793767929
+  },
+  "screens": 24,
+  "console_errors": 0,
+  "page_errors": 0,
+  "offline_requests": 0,
+  "search_p99": 40.72604142129421,
+  "search_n": 200,
+  "delta": -26.25,
+  "semantic_delta": 0.0
+}

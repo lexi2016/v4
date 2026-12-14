@@ -1,0 +1,45 @@
+{
+  "history": {
+    "opaque": 9,
+    "resolved_old": 0,
+    "new_checks": 2
+  },
+  "volumes": {
+    "distinct_devices": true,
+    "preflight": "EXDEV",
+    "kernel_race": "injected EXDEV",
+    "original_unchanged": true,
+    "no_cross_device_write": true
+  },
+  "lease": {
+    "contenders": 64,
+    "claimed": 1,
+    "stale_rejected": true
+  },
+  "restart": {
+    "soft": 90,
+    "cutoff": 120,
+    "accepted_before": "LATE",
+    "at_cutoff": "MISSED",
+    "process_reopens": 4
+  },
+  "generation": {
+    "mixed_rejected": true,
+    "cas_attempts": 64,
+    "cas_winners": 1
+  },
+  "idempotent_rollback": {
+    "commits": 1,
+    "duplicates_denied": 63,
+    "seq": [
+      1,
+      2,
+      3
+    ],
+    "value": [
+      "old",
+      "new",
+      "old"
+    ]
+  }
+}

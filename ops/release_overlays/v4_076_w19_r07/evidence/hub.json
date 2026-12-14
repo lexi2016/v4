@@ -1,0 +1,46 @@
+{
+  "generations": [
+    {
+      "limit": 400,
+      "verified": {
+        "reader": {
+          "bytes": 323,
+          "sha256": "7a2b32cbbb7462e8c8a8d1f506c81fa15f98dd6ffa333c2f6c0fb7f7c3f7016a"
+        },
+        "precapture": {
+          "bytes": 31491,
+          "sha256": "b7862622af20f8f2ce2dba21f7df82cfa668391c7270b4df66acf6e29c88e072"
+        },
+        "stage": {
+          "bytes": 31491,
+          "sha256": "b7862622af20f8f2ce2dba21f7df82cfa668391c7270b4df66acf6e29c88e072"
+        }
+      }
+    },
+    {
+      "limit": 600,
+      "verified": {
+        "reader": {
+          "bytes": 324,
+          "sha256": "222fdbdb1ca62df1bed202ac5c6393eecaee8753dbfa61600d4031da88a84742"
+        },
+        "precapture": {
+          "bytes": 32731,
+          "sha256": "853a993fbc95e61aae037ba6881a87323d7071ac76bde84987c446cea27ae16f"
+        },
+        "stage": {
+          "bytes": 32731,
+          "sha256": "853a993fbc95e61aae037ba6881a87323d7071ac76bde84987c446cea27ae16f"
+        },
+        "reader_v73": {
+          "bytes": 324,
+          "sha256": "222fdbdb1ca62df1bed202ac5c6393eecaee8753dbfa61600d4031da88a84742"
+        }
+      }
+    }
+  ],
+  "scope": "Hub reader 400 managed file and byte backups V4-074 v13 #5 #9, candidate W7 R09 + V4-073 and V4-074",
+  "live_four_labels_read": false,
+  "live_runtime_binding": "NOT_CHECKED",
+  "changed": false
+}

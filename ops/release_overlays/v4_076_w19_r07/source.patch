@@ -1,0 +1,1076 @@
+diff --git a/apps/web/src/components/ReportPages.vue b/apps/web/src/components/ReportPages.vue
+index 8c13312b31b63886ca2238e87f3b28f5cd45be3f..b58ca04879e7987056598694e95d85c8bab83230 100644
+--- a/apps/web/src/components/ReportPages.vue
++++ b/apps/web/src/components/ReportPages.vue
+@@ -1,6 +1,22 @@
+ <script setup lang="ts">
+-import {onBeforeUnmount,ref,watch} from "vue";
++import SemanticSearch from './SemanticSearch.vue';
++import {onBeforeUnmount,ref,watch,onMounted} from "vue";
+ const props=defineProps<{date:string;pin?:string|null;ownerLive?:boolean}>();
++const catalog=ref<{day:string;A:string;HK:string;pin:string}>();
++const market=ref<'A'|'HK'|'original'>('original');
++const catalogAbort=new AbortController();
++onMounted(async()=>{
++ try{
++  const r=await fetch('/api/v4/research/semantic/catalog',{signal:catalogAbort.signal,cache:'no-store'});
++  const c=await r.json();
++  if(r.ok&&/^\d{8}$/.test(c.day)&&[c.A,c.HK,c.pin].every(v=>/^[0-9a-f]{64}$/.test(v))){
++   catalog.value=c;
++   if(c.day===props.date&&!props.ownerLive){market.value='A';pending?.abort();page.value=undefined;}
++  }
++ }catch{catalog.value=undefined;}
++});
++onBeforeUnmount(()=>catalogAbort.abort());
++watch(()=>props.date,()=>{market.value=catalog.value?.day===props.date&&!props.ownerLive?'A':'original'});
+ type Evidence={stock_code:string;stock_name:string;source_title:string;source_name:string;evidence_sentence:string;theme:string;catalyst:string;published_at?:string};
+ type Page={date:string;publication_id:string;offset:number;sha256:string;items:Evidence[];total:number};
+ const page=ref<Page>(),notice=ref(""),detail=ref<{item:Evidence;offset:number}>(),full=ref(false);
+@@ -12,7 +28,8 @@ async function read(offset=0,open=false){
+   if(!/^\d{8}$/.test(date)){notice.value="请选择研究日期。";return;}
+   if(props.ownerLive){notice.value="当日资料尚未生成固定摘要，可按需打开当日资料。";return;}
+   const q=new URLSearchParams({date,offset:String(offset)});
+-  if(props.pin)q.set("publication_id",props.pin);
++  const pin=catalog.value?.day===date?catalog.value.pin:props.pin;
++  if(pin)q.set("publication_id",pin);
+   if(old)q.set("generation",old.sha256);
+   try{
+     const res=await fetch("/api/v4/research/lane/"+(open?"evidence":"summary")+"?"+q,{signal,cache:"no-store"});
+@@ -21,16 +38,26 @@ async function read(offset=0,open=false){
+     if(signal.aborted)return;
+     if(r.date!==date||r.offset!==offset||(old&&r.sha256!==old.sha256)||!r.sha256)throw Error();
+     if(open){if(!r.item)throw Error();detail.value=r;return;}
+-    if((props.pin&&r.publication_id!==props.pin)||!Array.isArray(r.items))throw Error();
++    if((pin&&r.publication_id!==pin)||!Array.isArray(r.items))throw Error();
+     page.value=r;
+   }catch{if(!signal.aborted)notice.value="所选日期暂无可核验的摘要，未使用其他日期的资料。";}
+ }
+-watch(()=>[props.date,props.pin,props.ownerLive],()=>{page.value=undefined;full.value=false;void read()},{immediate:true});
++watch(()=>[props.date,props.pin,props.ownerLive,market.value],()=>{reset();page.value=undefined;full.value=false;if(market.value==='original')void read()},{immediate:true});
+ onBeforeUnmount(()=>pending?.abort());
+ </script>
+ <template>
+ <section class="panel q-card" aria-label="研报摘要">
+   <h2>研报与催化摘要 <small>{{date}} · 仅供研究</small></h2>
++  <template v-if="catalog && catalog.day===date && !ownerLive">
++    <nav class="q-tabs" aria-label="研报市场">
++      <button :aria-pressed="market==='A'" @click="market='A'">A 股研报</button>
++      <button :aria-pressed="market==='HK'" @click="market='HK'">港股研报</button>
++      <button :aria-pressed="market==='original'" @click="market='original'">固定批次原文</button>
++    </nav>
++    <SemanticSearch v-if="market!=='original'" :key="market+date" :market="market" :day="date" :generation="catalog[market]" />
++  </template>
++  <p v-else-if="catalog">所选日期暂未建立语义索引。<a :href="'/?view=research&date='+catalog.day">打开 {{catalog.day}} 固定研报检索</a></p>
++  <template v-if="market==='original' || !catalog || catalog.day!==date || ownerLive">
+   <p v-if="notice">{{notice}}</p><p v-else-if="!page">正在核验本日摘要…</p>
+   <template v-if="page">
+     <p>小时资料共 {{page.total}} 条个股提及，按来源顺序展示。多次提及不代表多篇报告。</p>
+@@ -49,5 +76,6 @@ onBeforeUnmount(()=>pending?.abort());
+   </template>
+   <button @click="full=!full">{{full?'收起完整资料':'按需打开完整研报决策台'}}</button>
+   <slot v-if="full"/>
++  </template>
+ </section>
+ </template>
+diff --git a/apps/web/src/components/SemanticSearch.vue b/apps/web/src/components/SemanticSearch.vue
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ecfe0f8813f3eb044cbd2e77ebfd53333f70fe2
+--- /dev/null
++++ b/apps/web/src/components/SemanticSearch.vue
+@@ -0,0 +1,80 @@
++<script setup lang="ts">
++import {onBeforeUnmount,ref,watch} from 'vue';
++type Mode='unique'|'topics'|'members'|'near'|'search'|'sources';
++type Item={part:number;text:string;theme:string;sources:number;members:number;near:number;source:string;code:string;name:string;time:string;role:string;offset:number;sha:string;id:string};
++type Result={available:boolean;day:string;market:string;generation:string;items:Item[];method:string;total:number;parts:number;topics:number;rows:number};
++type Step={mode:Mode;offset:number;part:number;query:string};
++const props=defineProps<{day:string;market:'A'|'HK';generation:string}>();
++const data=ref<Result>(),term=ref(''),notice=ref(''),busy=ref(false);
++const stack=ref<Step[]>([]);
++const page=ref<Step>({mode:'unique',offset:0,part:0,query:''});
++const tabs=[['unique','原文去重'],['topics','题材聚类']] as const;
++const headings={unique:'去重后的原文',topics:'题材与代表段',members:'本组全部原文',near:'相近段落',sources:'原始出处',search:'检索结果'};
++let pending:AbortController|undefined;
++async function load(s:Step){
++ pending?.abort();pending=new AbortController();const signal=pending.signal;
++ data.value=undefined;page.value=s;notice.value='';busy.value=true;
++ const q=new URLSearchParams({date:props.day,mode:s.mode,offset:String(s.offset),part:String(s.part),generation:props.generation,query:s.query});
++ try{
++  const r=await fetch('/api/v4/research/semantic/'+props.market+'?'+q,{signal,cache:'no-store',referrerPolicy:'no-referrer'});
++  const v=await r.json();
++  if(signal.aborted)return;
++  if(v.reason==='BUSY'){notice.value='检索正在处理其他请求，请稍后再试。';return;}
++  if(!r.ok||!v.available||v.day!==props.day||v.market!==props.market||v.generation!==props.generation||!Array.isArray(v.items)||v.items.length>20)throw Error();
++  data.value=v;
++  if(v.method==='keyword')notice.value='语义检索暂不可用，仅显示同日同市场的关键词匹配。';
++ }catch{if(!signal.aborted)notice.value='无法核验当天资料，已停止展示。请稍后重试。'}
++ finally{if(!signal.aborted)busy.value=false;}
++}
++function show(mode:Mode,part=0,nested=false){
++ if(nested)stack.value.push(page.value);else stack.value=[];
++ void load({mode,part,offset:0,query:mode==='search'?term.value.trim():''});
++}
++function back(){const s=stack.value.pop();if(s)void load(s);}
++watch(()=>[props.day,props.market,props.generation],()=>{term.value='';show('unique')},{immediate:true});
++onBeforeUnmount(()=>pending?.abort());
++</script>
++<template>
++<section class="sem" aria-label="研报文本检索">
++ <div class="sem-meta"><b>{{market==='A'?'A 股':'港股'}} · {{day}} 固定证据</b><span>仅供研究 · 历史时点未认证</span></div>
++ <form @submit.prevent="term.trim()&&show('search')">
++  <input v-model="term" type="search" maxlength="120" aria-label="搜索研报" :placeholder="market==='A'?'搜索研报，例如光模块扩产的主要原因':'搜索港股研报，例如电影预售票房'">
++  <button :disabled="!term.trim()||busy">语义搜索</button>
++ </form>
++ <div class="sem-tabs">
++  <button v-for="[m,label] of tabs" :key="m" :aria-pressed="page.mode===m" @click="show(m)">{{label}}</button>
++  <button v-if="stack.length" @click="back">返回上层</button>
++ </div>
++ <p v-if="busy" role="status">语义检索准备中…</p><p v-if="notice" role="status">{{notice}}</p>
++ <template v-if="data">
++  <div class="sem-info">{{data.rows.toLocaleString('zh-CN')}} 条证据 · {{data.parts}} 段不同原文 · {{data.topics}} 组题材</div>
++  <h3>{{headings[page.mode]}} <small v-if="page.mode==='search'">“{{page.query}}” · 最多 20 段</small></h3>
++  <p class="sem-hint">相似内容只作阅读参考。提及可能来自报告署名，请核对主体、日期和原文。</p>
++  <p v-if="!data.items.length">没有匹配的段落。</p>
++  <article v-for="item in data.items" :key="item.id??item.part">
++   <template v-if="page.mode==='sources'">
++    <b>{{item.name}} · {{item.code}}</b><p>{{item.source}} · {{item.time}}</p>
++    <small>{{item.role==='REPORT_PUBLISHER'?'报告署名，不代表研究标的':'原文提及'}} · 原始记录第 {{item.offset+1}} 条</small>
++    <details><summary>来源核验</summary><code>{{item.id}}<br>{{item.sha}}<br>{{item.role}}</code></details>
++   </template>
++   <template v-else>
++    <b>{{item.theme}}</b><p>{{item.text}}</p>
++    <div class="sem-tabs">
++     <button v-if="page.mode==='topics'" @click="show('members',item.part,true)">查看本组 {{item.members}} 段</button>
++     <button @click="show('sources',item.part,true)">查看 {{item.sources}} 条出处</button>
++     <button v-if="item.near&&page.mode!=='near'" @click="show('near',item.part,true)">展开 {{item.near}} 段相近内容</button>
++    </div>
++   </template>
++  </article>
++  <div class="sem-tabs" v-if="data.total>20">
++   <button :disabled="page.offset===0" @click="load({...page,offset:page.offset-20})">上一页</button>
++   第 {{page.offset/20+1}} 页，共 {{Math.ceil(data.total/20)}} 页
++   <button :disabled="page.offset+20>=data.total" @click="load({...page,offset:page.offset+20})">下一页</button>
++  </div>
++  <details><summary>数据来源与核验详情</summary>固定索引版本 <code>{{data.generation}}</code></details>
++ </template>
++</section>
++</template>
++<style scoped>
++.sem{margin-top:16px;overflow-wrap:anywhere;color:#19334a}.sem-meta,.sem-tabs,form{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.sem-meta{justify-content:space-between;color:#155f5b}.sem-meta span,.sem-hint,small{color:#526a7a;font-size:13px}form{margin:18px 0}input{flex:1;min-width:140px;padding:11px;border:1px solid #9bb1c2;border-radius:8px;font:inherit}form button,.sem-tabs button[aria-pressed=true]{background:#155f5b;color:white;border-color:#155f5b}.sem-info{background:#e9f4f1;padding:11px 14px;border-radius:6px;margin:14px 0}article{padding:16px 0;border-top:1px solid #d9e4e9}article b{color:#006760}p{line-height:1.7;margin:8px 0 12px}code{white-space:normal;word-break:break-all}details{margin:12px 0}
++</style>
+diff --git a/docs/readonly/hub.readonly.v1.md b/docs/readonly/hub.readonly.v1.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..139a6936926d77da2ab4a167247a992ea94afe19
+--- /dev/null
++++ b/docs/readonly/hub.readonly.v1.md
+@@ -0,0 +1,18 @@
++# hub.readonly.v1 只读研究卡
++
++本期只有协议测试。没有网络入口、写接口、项目目录发现或后台订阅。未来须经各项目另行授权，将已批准的原字节交给独立市场读进程。不得把本文作为接入授权。
++
++## 注册与隔离
++
++注册表离线钉住 (project_id, market, kind, trade_date, source_sha256, receipt_sha256)。日期按目标市场交易日 YYYY-MM-DD。A 和 HK 分目录、进程、套接字和页面，各进程只获本市场单个项目授权。在市场根内以 project_id/kind/trade_date/source_sha256 隔离。只按完整键读，不接受请求路径、相对路径、链接、跨市场别名或近邻日期。每个槽无写回，无交易权限。坏件只隔离本槽，旧值不得冒充当日结果。
++
++TOP200/A/card 用已钉住的 364 行历史卡验证兼容。HKC/HK/placement 预留公告解禁与配售，QGQM/A/mistakes 预留张哥六技能错题提醒，QGQM/A/summary、HTFZ/A/summary 预留研究摘要。四个空槽一律无结果。未来注册前独立核查项目字段、日期可见性、市场逐行归属、文本脱敏和访问范围。通用校验不能授权上架。
++
++## 传输约定
++
++ops/semantic/readonly_slot.py 的 validate 接收独立提供的槽三元组、交易日、原件摘要、回执摘要、信封和原始 UTF-8 JSON 字节。信封严格包含 schema_version=hub.readonly.v1，注册表前五项，receipt 与以下标志。
++NO_CUTOVER_POLICY=ACTIVE，NO_PARAMETER_TUNING=true，RESEARCH_ONLY=true，NO_GO=true，FIT=0，orders_sent=false，production_allowed=false，buy_gate_updated=false。严禁将相关性用于选股、风控排序或买点判断。
++
++回执四字段约定为 run_id（安全标识）、generated_at（带时区的生成时间）、bytes（原件字节数，最多 9000000）、sha256（原件 64 位小写十六进制）。回执摘要对键排序后以 Python json.dumps 默认 ASCII 转义、紧凑分隔符编码，UTF-8 后 SHA-256。摘要须来自可信登记，单独的自报摘要无效。外部信封须先拒绝重复键。缺件、冲突、跨槽、错误标签、摘要不符均返回 None，显示“资料不全，暂无法核实”。成功只返回身份键，禁止执行正文或嵌入脚本。
++
++原卡当日 count 为 null，原样保留。仅 65e017651464a49fca273984f5deba431850a4b5695478a87080f0dc3fc35b07 原字节按 364 条唯一 rows 核验，全部 selected=false。仅该摘要旧卡缺 NO_GO、NO_PARAMETER_TUNING、NO_CUTOVER_POLICY 由强制信封补足，测试回执为合成夹具，绝非签发凭证。新增项目必须在原文内声明项目与类型并具备全部标志。
+diff --git a/ops/semantic/build_index.py b/ops/semantic/build_index.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..de8736415bdecc832e98688ea2ffd1cfb1af6985
+--- /dev/null
++++ b/ops/semantic/build_index.py
+@@ -0,0 +1,109 @@
++"""Build a single-market read-only derivative from the pinned 075 evidence."""
++import gzip,hashlib,json,os,re,sys,time,stat,tempfile,unicodedata
++from pathlib import Path
++from difflib import SequenceMatcher
++import numpy as np
++sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'r16_v4_core/v4_core/api/semantic'))
++from embed import encode,MODEL,DIM
++
++def check(ok,code):
++    if not ok:raise ValueError(code)
++def sha(b):return hashlib.sha256(b).hexdigest()
++def wire(x):return json.dumps(x,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()
++def save(path,b):
++    with path.open('xb') as out:
++        out.write(b);out.flush();os.fchmod(out.fileno(),0o400);os.fsync(out.fileno())
++    check(path.read_bytes()==b,'WRITE_MISMATCH')
++    return dict(bytes=len(b),sha256=sha(b))
++def fsync_dir(d):
++    fd=os.open(d,os.O_RDONLY|os.O_DIRECTORY)
++    try:os.fsync(fd)
++    finally:os.close(fd)
++def safe_text(s):
++    return re.sub(r'https?://\S+|[\w.+-]+@[\w.-]+|(?<!\d)1\d{10}(?!\d)','〔已隐去〕',s)
++def partition(code):
++    if re.fullmatch(r'HK\.\d{5}',code):return 'HK'
++    if re.fullmatch(r'\d{6}(?:\.(?:SH|SZ|BJ))?',code):return 'A'
++    raise ValueError('MARKET_UNKNOWN')
++def guard(s):
++    return re.findall(r'否认|未|无|不|没|禁止|暂停|取消|终止|下调|减少|下降|\d+(?:\.\d+)?%?',s)
++def prepare(cfg,market):
++    p=Path(os.environ['REPORT_ROOT'])
++    b=(p/'display.receipt.json').read_bytes()
++    check(sha(b)==cfg['receipt'],'RECEIPT')
++    rec=json.loads(b)
++    z=(p/'research.json.gz').read_bytes()
++    check(rec['files']['research.json.gz']==dict(sha256=sha(z),bytes=len(z)),'GZIP')
++    raw=gzip.decompress(z);src=json.loads(raw)
++    check(rec['full']==dict(bytes=len(raw),sha256=sha(raw)) and rec['full']['sha256']==cfg['source'],'SOURCE')
++    check(src['publication_id']==cfg['pin']==rec['pin'] and src['research_date'].replace('-','')==cfg['day']==rec['day'],'DATE')
++    check(src['RESEARCH_ONLY'] is True and all(src[k] is False for k in ('orders_sent','production_allowed','buy_gate_updated')),'SAFETY')
++    rows=src['zsxq_hourly']['items']
++    check(len(rows)==sum(cfg['counts'].values())==len({r['evidence_id'] for r in rows}),'COVERAGE')
++    mapping=[];paragraphs=[];groups={};idx=[]
++    for offset,r in enumerate(rows):
++        if partition(r['stock_code'])!=market:continue
++        check(r['archive_date']==cfg['day'] and r['recommendation_status']=='RESEARCH_ONLY','SCOPE')
++        check(all(re.fullmatch('[a-f0-9]{64}',r[k]) for k in ('source_path_sha256','evidence_id')),'EVIDENCE')
++        s=r['evidence_sentence'];key=sha(s.encode())
++        if key not in groups:
++            groups[key]=len(paragraphs)
++            paragraphs.append(dict(text=safe_text(s),digest=key,theme=safe_text(r['theme'] or '未标注')[:72],refs=[]))
++        i=groups[key];idx.append(i)
++        paragraphs[i]['refs'].append(len(mapping))
++        mapping.append(dict(offset=offset,id=r['evidence_id'],sha=r['source_path_sha256'],time=r['published_at'],
++                            code=r['stock_code'],name=r['stock_name'],source=r['source_name'],role=r['entity_role'],paragraph=i))
++    check(len(mapping)==cfg['counts'][market],'PARTITION')
++    return paragraphs,mapping,idx
++
++def structure(paras,mapping,v):
++    # Equal source text shares storage. Different issuers and dates keep distinct evidence rows.
++    anchors=[];themes=[];owners=[]
++    sim=v@v.T
++    for i,p in enumerate(paras):
++        p['near']=[]
++        rows=[mapping[j] for j in p['refs']]
++        owners.append({(r['code'],r['time'][:10]) for r in rows})
++        for j in np.flatnonzero(sim[i,:i]>=0.96):
++            j=int(j);q=paras[j]
++            if owners[i]!=owners[j] or guard(p['text'])!=guard(q['text']):continue
++            if SequenceMatcher(None,p['text'],q['text'],autojunk=False).ratio()>=.88:
++                p['near'].append(j);q['near'].append(i)
++        best=int(np.argmax(sim[i,anchors])) if anchors else -1
++        if best<0 or sim[i,anchors[best]]<.74:
++            anchors.append(i);themes.append({'rep':i,'members':[i]})
++        else:themes[best]['members'].append(i)
++    return sorted(themes,key=lambda x:-len(x['members']))
++
++def build(cfg,market,grant):
++    t=time.monotonic();ps,rows,idx=prepare(cfg,market)
++    vectors=[];tokens=0
++    for i in range(0,len(ps),8):
++        vec,count=encode([x['text'] for x in ps[i:i+8]],grant,15)
++        vectors.extend(vec);tokens+=count
++    v=np.array(vectors,dtype='<f4')
++    check(v.shape==(len(ps),DIM) and np.isfinite(v).all() and np.max(np.abs(np.linalg.norm(v,axis=1)-1))<1e-4,'EMBED')
++    themes=structure(ps,rows,v)
++    key={k:cfg[k] for k in ('source','receipt','pin','day','model_revision','model_manifest','encoder','visible_at')}
++    key.update(market=market,model=MODEL,dim=DIM,dtype='<f4',normalize='L2',precision='fp32',count=len(rows),
++               algorithm=sha(Path(__file__).read_bytes()),client=sha(Path(sys.modules['embed'].__file__).read_bytes()),
++               rule='evidence-sentence-v1',research_only=True,production_allowed=False,orders_sent=False,buy_gate_updated=False)
++    ident=sha(wire(key))
++    root=Path(os.environ['INDEX_HOME'])/market/cfg['day'];root.mkdir(parents=True,exist_ok=True,mode=0o700)
++    check(root.resolve()==root and not (root/ident).exists(),'DESTINATION')
++    work=Path(tempfile.mkdtemp(dir=root,prefix='.build-'))
++    data={'vectors.f32':v[idx].tobytes(),'mapping.json':wire(rows),'paragraphs.json':wire(ps),'topics.json':wire(themes)}
++    files={name:save(work/name,b) for name,b in data.items()}
++    vec=np.memmap(work/'vectors.f32',mode='r',dtype='<f4',shape=(len(rows),DIM))
++    check(np.array_equal(vec,v[idx]),'READBACK')
++    receipt=save(work/'manifest.json',wire(dict(key=key,generation=ident,files=files)))
++    fsync_dir(work);os.chmod(work,0o500);os.rename(work,root/ident);fsync_dir(root)
++    print(json.dumps(dict(market=market,day=cfg['day'],generation=ident,manifest=receipt,rows=len(rows),parts=len(ps),
++            themes=len(themes),near_pairs=sum(len(p['near']) for p in ps)//2,seconds=time.monotonic()-t,tokens=tokens,
++            files=files,pid=os.getpid()),indent=2))
++
++if __name__=='__main__':
++    cfg=json.loads(Path(sys.argv[1]).read_bytes())
++    auth=Path(os.environ['V4_BGE_AUTH']).resolve(strict=True)
++    check(auth.stat().st_uid==os.getuid() and stat.S_IMODE(auth.stat().st_mode)==0o600,'AUTH_MODE')
++    build(cfg,sys.argv[2],json.loads(auth.read_bytes())['api_key'])
+diff --git a/ops/semantic/readonly_slot.py b/ops/semantic/readonly_slot.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2305c83de4c269b69932f6cedf4e3fce7e9da982
+--- /dev/null
++++ b/ops/semantic/readonly_slot.py
+@@ -0,0 +1,51 @@
++"""No paths or I/O. Validate producer bytes against an independently supplied registry record."""
++from datetime import date,datetime
++import hashlib,json,re
++
++SLOTS={('TOP200','A','card'),('HKC','HK','placement'),('QGQM','A','mistakes'),
++       ('QGQM','A','summary'),('HTFZ','A','summary')}
++FLAGS={'NO_CUTOVER_POLICY':'ACTIVE','NO_PARAMETER_TUNING':True,'RESEARCH_ONLY':True,'NO_GO':True,'FIT':0,'orders_sent':False,
++       'production_allowed':False,'buy_gate_updated':False}
++
++def need(value):
++    if not value:raise ValueError('FAIL_CLOSED')
++def unique(pairs):
++    need(len(pairs)==len(dict(pairs)))
++    return dict(pairs)
++def admit(slot,day,source_sha256,expected_receipt_sha,env,raw):
++    need(type(slot) is tuple and slot in SLOTS)
++    need(type(raw) is bytes and 0<len(raw)<=9000000)
++    need(type(env) is dict and set(env)==set(FLAGS)|{'project_id','market','trade_date','source_sha256','kind','receipt','schema_version'})
++    need((env['project_id'],env['market'],env['kind'])==slot)
++    need(day==date.fromisoformat(day).isoformat()==env['trade_date'])
++    need(env['schema_version']=='hub.readonly.v1')
++    need(env['source_sha256']==source_sha256==hashlib.sha256(raw).hexdigest())
++    need(all(type(env[k]) is type(v) and env[k]==v for k,v in FLAGS.items()))
++    r=env['receipt']
++    need(type(r) is dict and set(r)=={'run_id','generated_at','bytes','sha256'})
++    need(re.fullmatch('[A-Za-z0-9_-]{1,96}',r['run_id']))
++    need(datetime.fromisoformat(r['generated_at']).utcoffset() is not None)
++    need(type(r['bytes']) is int and len(raw)==r['bytes'] and r['sha256']==source_sha256)
++    need(hashlib.sha256(json.dumps(r,sort_keys=True,separators=(',',':')).encode()).hexdigest()==expected_receipt_sha)
++    doc=json.loads(raw.decode('utf8'),object_pairs_hook=unique,parse_constant=lambda x:need(False))
++    need(isinstance(doc,dict) and doc['schema_version']==env['schema_version'])
++    need(doc['trade_date']==day and doc['market']==slot[1])
++    legacy=slot[0]=='TOP200' and source_sha256=='65e017651464a49fca273984f5deba431850a4b5695478a87080f0dc3fc35b07'
++    for k,v in FLAGS.items():
++        if legacy and k in ('NO_GO','NO_PARAMETER_TUNING','NO_CUTOVER_POLICY') and k not in doc:continue
++        need(type(doc[k]) is type(v) and doc[k]==v)
++    if slot[0]=='TOP200':
++        rows=doc['today_picks']['rows']
++        count=doc['today_picks']['count']
++        if count is None:
++            need(legacy and len(rows)==364)
++        else:
++            need(type(count) is int and count==len(rows))
++        need(0<len(rows)==len({r['ts_code'] for r in rows}))
++        need(all(r['selected'] is False and re.fullmatch(r'\d{6}\.(SH|SZ|BJ)',r['ts_code']) for r in rows))
++    else:
++        need(doc['project_id']==slot[0] and doc['kind']==slot[2])
++    return (*slot,day,source_sha256)
++def validate(*args):
++    try:return admit(*args)
++    except (KeyError,ValueError,TypeError,OverflowError,RecursionError):return None
+diff --git a/ops/semantic/sidecars.py b/ops/semantic/sidecars.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4495fd17997b91112f018cdcf3eacba56bc65e42
+--- /dev/null
++++ b/ops/semantic/sidecars.py
+@@ -0,0 +1,83 @@
++"""Owner-operated session launcher. Secrets stay in an anonymous pipe."""
++import hashlib,json,os,sys,subprocess,stat,time,socket,signal
++from pathlib import Path
++def require(ok):
++    if not ok:raise ValueError('SESSION_DENIED')
++def literal(p):return json.dumps(str(p),ensure_ascii=False)
++def policy(root,market,folder):
++    # Only the dedicated IPC path can be bound. No TCP listener or external DNS.
++    sock=folder/(market+'.sock')
++    blocked=[Path(x) for x in json.loads(os.environ['DENIED_ROOTS'])]
++    blocked+=[root/('HK' if market=='A' else 'A'),Path(os.environ['REPORT_ROOT']),Path(os.environ['V4_BGE_AUTH']).resolve().parent]
++    return '''(version 1)
++(allow default)
++(deny network*)
++(allow network-outbound (remote ip "localhost:1934"))
++(allow network-bind network-inbound (local unix-socket))
++(deny file-write* (require-all (require-not (literal %s)) (require-not (literal "/dev/null"))))
++(deny file-read* %s)
++'''%(literal(sock),' '.join('(subpath '+literal(p)+')' for p in blocked))
++
++def start(market,meta,root,source,folder):
++    require(market in ('A','HK') and root.resolve()==root and folder.resolve()==folder)
++    path=folder/(market+'.sock')
++    require(not os.path.lexists(path))
++    cfg=meta[market]
++    generation=cfg['generation']
++    idx=root/market/cfg['day']/generation
++    program=source/'search_worker.py'
++    for f in [program,source/'embed.py']:
++        require(hashlib.sha256(f.read_bytes()).hexdigest()==cfg['programs'][f.name] and f==f.resolve())
++    require(stat.S_IMODE(folder.stat().st_mode)==0o700)
++    credential=Path(os.environ['V4_BGE_AUTH']).resolve(strict=True)
++    require(credential.stat().st_uid==os.getuid() and stat.S_IMODE(credential.stat().st_mode)==0o600)
++    env={k:os.environ[k] for k in ('PATH','USER','HOME','VECLIB_MAXIMUM_THREADS','OPENBLAS_NUM_THREADS','OMP_NUM_THREADS')}
++    env['TMPDIR']=str(folder)
++    cmd=['/usr/bin/sandbox-exec','-p',policy(root,market,folder),sys.executable,'-IB',str(program),market,str(idx),generation,cfg['manifest'],str(path)]
++    grant=json.loads(credential.read_bytes())['api_key'].encode()
++    require(0<len(grant)<4096)
++    p=subprocess.Popen(cmd,env=env,cwd=folder,stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,start_new_session=True)
++    try:
++        p.stdin.write(grant);p.stdin.close();del grant
++        for _ in range(200):
++            if p.poll() is not None:
++                problem=p.stderr.read()[-320:].decode(errors='replace')
++                raise RuntimeError(problem)
++            if path.is_socket():
++                require(stat.S_IMODE(path.stat().st_mode)==0o600)
++                return dict(pid=p.pid,market=market,socket=path.name,inode=path.stat().st_ino,generation=generation)
++            time.sleep(.05)
++        raise TimeoutError()
++    except BaseException:
++        if p.poll() is None:p.terminate();p.wait(timeout=4)
++        raise
++
++def stop(r,folder):
++    path=folder/r['socket']
++    require(path.is_socket() and path.lstat().st_ino==r['inode'])
++    pid=str(r['pid'])
++    cmd=subprocess.check_output(['ps','-p',pid,'-o','command=']).decode()
++    require('search_worker.py' in cmd and r['generation'] in cmd and str(path) in cmd)
++    os.kill(r['pid'],signal.SIGTERM)
++    for _ in range(60):
++        if subprocess.run(['ps','-p',pid],capture_output=True).returncode:break
++        time.sleep(.1)
++    else:raise TimeoutError()
++    if path.is_socket():
++        require(path.lstat().st_ino==r['inode']);path.unlink()
++if __name__=='__main__':
++    _,action,config,root,code,folder,receipt=sys.argv
++    folder=Path(folder);receipt=Path(receipt);cfg=json.loads(Path(config).read_bytes())
++    if action=='start':
++        require(not receipt.exists())
++        rows=[]
++        try:
++            for m in ['A','HK']:
++                rows.append(start(m,cfg,Path(root),Path(code),folder))
++            with receipt.open('x') as f:json.dump(rows,f)
++        except BaseException:
++            for row in rows:stop(row,folder)
++            raise
++    elif action=='stop':
++        for row in json.loads(receipt.read_bytes()):stop(row,folder)
++    else:raise ValueError()
+diff --git a/r16_v4_core/launch/serve_act032_read_only.py b/r16_v4_core/launch/serve_act032_read_only.py
+index 8473089f2c98f55fba577c2edbe0bc29ba3167ad..83edb4efb4f16dbf04f11d27c77e98fc1b6c54f1 100644
+--- a/r16_v4_core/launch/serve_act032_read_only.py
++++ b/r16_v4_core/launch/serve_act032_read_only.py
+@@ -61,6 +61,9 @@ def _read_manifest(path: Path) -> tuple[dict, bytes]:
+     return manifest, raw
+ 
+ 
++_SEMANTIC_SOCKETS = frozenset()
++
++
+ def _install_network_guard() -> None:
+     global _NETWORK_GUARD_INSTALLED
+     if _NETWORK_GUARD_INSTALLED:
+@@ -73,6 +76,8 @@ def _install_network_guard() -> None:
+                 _PROTECTED_DENIALS += 1
+                 raise PermissionError("PROTECTED_OWNER_ACCESS_DENIED")
+         if event == "socket.connect":
++            if args[0].family == socket.AF_UNIX and args[1] in _SEMANTIC_SOCKETS:
++                return
+             raise PermissionError("ACT032_OUTBOUND_NETWORK_DISABLED")
+         if event == "socket.getaddrinfo":
+             host = args[0]
+@@ -399,6 +404,12 @@ def build_app(manifest_path: Path, expected_sha: str | None = None):
+         runtime["software_release_commit"] = software_id
+         from v4_core.api.display_archive import DisplayArchive
+         app.state.display_archive = DisplayArchive(manifest_path.parent / "assets", display)
++        if semantic := confirmed["inputs"].get("semantic"):
++            global _SEMANTIC_SOCKETS
++            from v4_core.api.semantic.relay import Relay, MARKETS
++            relay = Relay(semantic, app.state.display_archive)
++            app.state.semantic = relay
++            _SEMANTIC_SOCKETS = frozenset(str(relay.folder / (m + ".sock")) for m in MARKETS)
+     return app
+ 
+ 
+diff --git a/r16_v4_core/v4_core/api/app.py b/r16_v4_core/v4_core/api/app.py
+index 19029ecf4d76aa273a99ab18ccdced224a5da289..fb5236fc224d9365f9a5bd8e9b9134c32111cb6d 100644
+--- a/r16_v4_core/v4_core/api/app.py
++++ b/r16_v4_core/v4_core/api/app.py
+@@ -79,6 +79,10 @@ class _ArchiveReadBudget:
+                     await send(message)
+ 
+             path = scope["path"]
++            if path.startswith("/api/v4/research/semantic/"):
++                relay = getattr(scope["app"].state, "semantic", None)
++                if relay is not None:
++                    return await relay.handle(scope, receive, archive_send)
+             display = getattr(scope["app"].state, "display_archive", None)
+             if display and await display.dispatch(scope, receive, archive_send, self.app, self.budget):
+                 return
+diff --git a/r16_v4_core/v4_core/api/display_archive.py b/r16_v4_core/v4_core/api/display_archive.py
+index 2fb0394ad2d9fe4a60ba006310fd8e480f3b6309..fd890f747a0c7197374e6fca5f66b185228ba8cc 100644
+--- a/r16_v4_core/v4_core/api/display_archive.py
++++ b/r16_v4_core/v4_core/api/display_archive.py
+@@ -5,6 +5,7 @@ import asyncio
+ from datetime import datetime, timedelta, timezone
+ from hashlib import sha256
+ import gzip
++import io
+ import json
+ import os
+ from pathlib import Path
+@@ -68,6 +69,8 @@ class DisplayArchive:
+         self.pin = self.meta["pin"]
+         self.bulk = asyncio.Semaphore(1)
+         self.memo = {}
++        self.memo_pin = None
++        self.full_cache = None
+         self.files = {}
+         self.deps = []
+         for name in ("summary.gz", "research.json.gz", CARD):
+@@ -134,19 +137,74 @@ class DisplayArchive:
+             f.seek(start)
+             return json.loads(f.read(size))
+ 
+-    async def stream(self, scope, send):
++    def generation(self, scope):
++        if not self.current(True):
++            return None
++        manifests = scope["app"].state.publication_index.native.manifests
++        from v4_core.composite_manifest import PublicationUnavailable
++        try:
++            active, base = manifests.active(), manifests.resolve(self.pin)
++            through = datetime.strptime(self.day, "%Y%m%d").date().isoformat()
++            def historical(snapshot):
++                return {k:v for k,v in snapshot.references.items() if k[:10]<=through}
++            if active and historical(active)==historical(base):
++                return active.publication_id
++        except (OSError, PublicationUnavailable, ValueError, KeyError):
++            return None
++        return None
++
++    async def rotated_lane(self, scope, receive, send, original):
++        # Only retain actual bytes emitted by the authoritative exact-day reader.
++        # Verify against the sealed gzip stream, allowing only the current publication ID to differ.
++        head = await asyncio.to_thread(self.generation,scope)
++        if not head:
++            return await original(scope,receive,send)
++        if self.full_cache and self.full_cache[0]==head:
++            return await self.stream(scope,send,self.full_cache[1])
++        self.full_cache = None
++        compressor=zlib.compressobj(1,zlib.DEFLATED,31)
++        chunks=[];size=0;valid=False
++        async def collect(msg):
++            nonlocal valid,size
++            if msg["type"]=="http.response.start":
++                valid=msg["status"]==200 and not any(k.lower()==b"content-encoding" for k,v in msg.get("headers",[]))
++            elif valid and msg["type"]=="http.response.body":
++                body=msg.get("body",b"")
++                size+=len(body)
++                if size>self.meta["full"]["bytes"]:
++                    valid=False
++                else:
++                    chunks.append(compressor.compress(body))
++            await send(msg)
++        await original(scope,receive,collect)
++        if not valid or size!=self.meta["full"]["bytes"]:return
++        packed=b"".join(chunks)+compressor.flush()
++        if len(packed)>4*1024**2:return
++        def matches():
++            # Read at bounded size with a 63-byte carry so split IDs compare correctly.
++            h=sha256();tail=b""
++            with gzip.open(io.BytesIO(packed),"rb") as inp:
++                while block:=inp.read(CHUNK):
++                    data=(tail+block).replace(head.encode(),self.pin.encode())
++                    h.update(data[:-63]);tail=data[-63:]
++            h.update(tail)
++            return h.hexdigest()==self.meta["full"]["sha256"] and self.generation(scope)==head
++        if await asyncio.to_thread(matches):self.full_cache=(head,packed)
++
++    async def stream(self, scope, send, packed=None):
+         path = self.bound("research.json.gz")
+         encoded = accepts_gzip(scope["headers"])
+-        size = self.files[path.name][3] if encoded else self.meta["full"]["bytes"]
++        size = (len(packed) if packed else self.files[path.name][3]) if encoded else self.meta["full"]["bytes"]
+         headers = [(b"content-type", b"application/json"), (b"vary", b"Accept-Encoding"),
+                    (b"content-length", str(size).encode()), (b"cache-control", b"no-store")]
+         if encoded:
+             headers.append((b"content-encoding", b"gzip"))
+-        with path.open("rb") as raw:
+-            check = os.fstat(raw.fileno())
+-            if (check.st_dev, check.st_ino, check.st_mode, check.st_size,
+-                    check.st_mtime_ns, check.st_ctime_ns) != self.files[path.name]:
+-                raise ValueError("ARCHIVE_DESCRIPTOR_CHANGED")
++        with (io.BytesIO(packed) if packed else path.open("rb")) as raw:
++            if not packed:
++                check = os.fstat(raw.fileno())
++                if (check.st_dev, check.st_ino, check.st_mode, check.st_size,
++                        check.st_mtime_ns, check.st_ctime_ns) != self.files[path.name]:
++                    raise ValueError("ARCHIVE_DESCRIPTOR_CHANGED")
+             await send({"type": "http.response.start", "status": 200, "headers": headers})
+             decoder = None if encoded else zlib.decompressobj(31)
+             while block := raw.read(CHUNK if encoded else 65536):
+@@ -214,7 +272,10 @@ class DisplayArchive:
+                     if not await asyncio.to_thread(self.current, pin == self.pin):
+                         # A new publication must go through the authoritative reader.
+                         # Never serve bytes from a previous head as the new generation.
+-                        await original(scope, receive, send)
++                        if pin is None and q == {"date":self.day}:
++                            await self.rotated_lane(scope,receive,send,original)
++                        else:
++                            await original(scope, receive, send)
+                         return True
+                     try:
+                         self.bound("research.json.gz")
+@@ -230,8 +291,11 @@ class DisplayArchive:
+         if not expected or self.day >= datetime.now(CST).strftime("%Y%m%d"):
+             return False
+         async with budget:
+-            if not await asyncio.to_thread(self.current):
++            head = await asyncio.to_thread(self.generation,scope)
++            if self.memo_pin!=head:
+                 self.memo.clear()
++                self.memo_pin=head
++            if not head:
+                 await original(scope, receive, send)
+                 return True
+             if key in self.memo:
+@@ -244,7 +308,8 @@ class DisplayArchive:
+                     started_ok = message["status"] == 200
+                 body = message.get("body")
+                 if (started_ok and message["type"] == "http.response.body" and body and not message.get("more_body")
+-                        and len(body) <= 2 * 1024**2 and digest(body) == expected
++                        and len(body) <= 2 * 1024**2 and digest(body.replace(head.encode(), self.pin.encode())) == expected
++                        and await asyncio.to_thread(self.generation,scope)==head
+                         and sum(map(len, self.memo.values())) + len(body) <= 5 * 1024**2):
+                     self.memo[key] = body
+                 await send(message)
+diff --git a/r16_v4_core/v4_core/api/semantic/embed.py b/r16_v4_core/v4_core/api/semantic/embed.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..eeada468831bbea7bd9dd124e6b87a035a3207a4
+--- /dev/null
++++ b/r16_v4_core/v4_core/api/semantic/embed.py
+@@ -0,0 +1,39 @@
++"""Local BGE transport. Imported by isolated search and offline builder only."""
++import json
++import http.client
++import math
++import socket
++
++MODEL = 'BAAI/bge-m3'
++DIM = 1024
++
++
++def encode(texts, grant, timeout=0.65):
++    if not 0 < len(texts) <= 8 or not all(isinstance(t,str) and 0 < len(t.strip()) <= 2048 for t in texts):
++        raise ValueError('INVALID_INPUT')
++    client = http.client.HTTPConnection('127.0.0.1', 1934, timeout=timeout)
++    try:
++        client.request('GET', '/health')
++        resp = client.getresponse()
++        state = json.loads(resp.read(1024))
++        if resp.status != 200 or state.get('model') != MODEL or state.get('mode') != 'LOCAL_ONLY' or state.get('ready') is not True:
++            raise RuntimeError('ENCODER_NOT_READY')
++        client.request('POST','/v1/embeddings',json.dumps(dict(model=MODEL,input=texts,dimensions=DIM)),
++                       {'Content-Type':'application/json','Authorization':'Bearer '+grant})
++        r = client.getresponse()
++        if r.status != 200:
++            raise RuntimeError('ENCODER_UNAVAILABLE')
++        obj = json.loads(r.read(512000))
++        if obj['model'] != MODEL or len(obj['data']) != len(texts):
++            raise ValueError('INVALID_RESULT')
++        vectors = []
++        for i,row in enumerate(obj['data']):
++            vector = row['embedding']
++            if row['index'] != i or len(vector)!=DIM or not all(type(v) in (float,int) and math.isfinite(v) for v in vector):
++                raise ValueError('INVALID_VECTOR')
++            if abs(math.hypot(*vector)-1)>0.0001:
++                raise ValueError('INVALID_NORM')
++            vectors.append(vector)
++        return vectors, obj['usage']['prompt_tokens']
++    finally:
++        client.close()
+diff --git a/r16_v4_core/v4_core/api/semantic/relay.py b/r16_v4_core/v4_core/api/semantic/relay.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..37235c032a0d286c66729fb6ffc48f4c7645d8c5
+--- /dev/null
++++ b/r16_v4_core/v4_core/api/semantic/relay.py
+@@ -0,0 +1,93 @@
++"""Bounded local text search. No model, index mapping or credential in the HTTP process."""
++from pathlib import Path
++from hashlib import sha256
++import asyncio,json,os,stat,re,socket
++from urllib.parse import parse_qsl
++from starlette.responses import JSONResponse
++
++PREFIX='/api/v4/research/semantic/'
++MARKETS=('A','HK')
++
++
++class Relay:
++    def __init__(self,config,archive):
++        self.archive=archive
++        self.config=config
++        self.folder=Path(config['socket_dir'])
++        if self.folder.resolve()!=self.folder or self.folder.stat().st_mode & 0o077 or self.folder.stat().st_uid!=os.getuid():
++            raise ValueError('SEMANTIC_ENDPOINT_UNSAFE')
++        for m in MARKETS:
++            x=config[m]
++            if (x['source']!=archive.meta['full']['sha256'] or x['day']!=archive.day or
++                    not re.fullmatch('[a-f0-9]{64}',x['generation'])):
++                raise ValueError('SEMANTIC_GENERATION_UNVERIFIED')
++        self.limit=asyncio.Semaphore(1)
++        self.pending=0
++
++    async def exchange(self,path,query):
++        ident=path.lstat()
++        if not stat.S_ISSOCK(ident.st_mode) or ident.st_uid!=os.getuid() or ident.st_mode&0o077:
++            raise ValueError('ENDPOINT')
++        r,w=await asyncio.open_unix_connection(str(path),limit=65536)
++        try:
++            if path.lstat().st_ino!=ident.st_ino:raise ValueError('REPLACED')
++            w.write(json.dumps(query).encode()+b'\n')
++            await w.drain()
++            result=json.loads(await r.readline())
++            if (not result.get('available') or any(query[k]!=result[k] for k in ('market','day','generation'))
++                    or len(result['items'])>20):raise ValueError('MISMATCH')
++            return result
++        finally:
++            w.close()
++
++    def keyword(self,m,request):
++        # Independently check a compact, same-market text projection; never open the vectors.
++        spec=self.config[m]
++        path=Path(self.config['index_root'])/m/spec['day']/spec['generation']/'paragraphs.json'
++        if path.resolve()!=path or path.stat().st_size>512000:raise ValueError('UNVERIFIED')
++        raw=path.read_bytes()
++        if sha256(raw).hexdigest()!=spec['paragraphs']:raise ValueError('MISMATCH')
++        ps=json.loads(raw);term=request['query'].casefold()
++        rows=[dict(part=i,text=p['text'],theme=p['theme'],sources=len(p['refs']),near=0,members=0)
++              for i,p in enumerate(ps) if term in p['text'].casefold()][:20]
++        return dict(available=True,market=m,generation=spec['generation'],day=spec['day'],method='keyword',
++                    total=len(rows),items=rows,rows=spec['rows'],parts=len(ps),topics=spec['topics'])
++
++    async def handle(self,scope,receive,send):
++        async def return_json(doc):
++            await JSONResponse(doc,headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})(scope,receive,send)
++        market=scope['path'][len(PREFIX):]
++        unavailable={'available':False,'reason':'UNVERIFIED'}
++        if market=='catalog' and scope['method']=='GET' and not scope['query_string']:
++            return await return_json(dict(day=self.archive.day,pin=self.archive.pin,
++                                     **{k:self.config[k]['generation'] for k in MARKETS}))
++        if market not in MARKETS or scope['method']!='GET':
++            return await return_json(unavailable)
++        pairs=parse_qsl(scope['query_string'].decode('latin1'),keep_blank_values=True)
++        q=dict(pairs);meta=self.config[market]
++        if (len(pairs)!=len(q) or set(q)-{'date','mode','offset','part','query','generation'} or
++                q.get('date')!=meta['day'] or q.get('generation',meta['generation'])!=meta['generation'] or
++                q.get('mode') not in ('unique','topics','members','near','search','sources') or
++                len(q.get('query',''))>120 or any(not re.fullmatch('[0-9]{1,5}',q.get(k,'0')) for k in ('part','offset'))):
++            return await return_json(unavailable)
++        if self.pending>=2:
++            return await return_json({'available':False,'reason':'BUSY'})
++        self.pending+=1
++        verified=False
++        try:
++            request=dict(market=market,day=q['date'],mode=q['mode'],query=q.get('query','').strip(),
++                         part=int(q.get('part','0')),offset=int(q.get('offset','0')),generation=meta['generation'])
++            async with asyncio.timeout(0.94):
++                async with self.limit:
++                    if not await asyncio.to_thread(self.archive.current, True):raise ValueError('SOURCE')
++                    self.archive.bound('research.json.gz')
++                    verified=True
++                    result=await self.exchange(self.folder/(market+'.sock'),request)
++        except (OSError,TimeoutError,TypeError,ValueError,KeyError,asyncio.IncompleteReadError):
++            result=unavailable
++            if verified and request['mode']=='search' and request['query']:
++                try:result=await asyncio.to_thread(self.keyword,market,request)
++                except (ValueError,TypeError,OSError,KeyError):result=unavailable
++        finally:
++            self.pending-=1
++        return await return_json(result)
+diff --git a/r16_v4_core/v4_core/api/semantic/search_worker.py b/r16_v4_core/v4_core/api/semantic/search_worker.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..95bbc2e10aaa5e92dd00215fa24b756c099b51cc
+--- /dev/null
++++ b/r16_v4_core/v4_core/api/semantic/search_worker.py
+@@ -0,0 +1,115 @@
++"""One market, one immutable index, one bounded local query at a time."""
++import argparse,hashlib,json,math,os,re,socket,stat,sys,time
++from pathlib import Path
++import numpy as np
++sys.path.insert(0,str(Path(__file__).resolve().parent))
++from embed import encode
++
++def check(value):
++    if not value:raise ValueError('UNVERIFIED')
++def sha(b):return hashlib.sha256(b).hexdigest()
++def wire(o):return json.dumps(o,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()
++def identity(p):
++    s=p.lstat()
++    check(stat.S_ISREG(s.st_mode) and not s.st_mode&0o222 and s.st_uid==os.getuid() and s.st_nlink==1)
++    return s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns
++
++class Index:
++    def __init__(self,root,market,generation,manifest):
++        check(market in ('A','HK') and re.fullmatch('[a-f0-9]{64}',generation))
++        check(root.resolve()==root and root.name==generation and root.parent.parent.name==market)
++        self.root=root;self.ids={};self.market=market;self.gen=generation
++        raw=self.read('manifest.json',manifest)
++        meta=json.loads(raw);k=self.key=meta['key']
++        check(sha(wire(k))==generation==meta['generation'] and k['market']==market and k['day']==root.parent.name)
++        check(k['dim']==1024 and k['dtype']=='<f4' and k['research_only'] is True and not any(k[s] for s in ('production_allowed','orders_sent','buy_gate_updated')))
++        files=meta['files']
++        for f in ['mapping.json','topics.json','paragraphs.json','vectors.f32']:
++            data=self.read(f,files[f]['sha256'])
++            check(len(data)==files[f]['bytes'])
++            if f.endswith('.json'):setattr(self,f[:-5],json.loads(data))
++        check(len(self.mapping)==k['count'] and len(data)==k['count']*4096)
++        self.matrix=np.memmap(root/'vectors.f32',dtype='<f4',mode='r',shape=(k['count'],1024))
++        self.reps=np.array([p['refs'][0] for p in self.paragraphs])
++        check(sorted(j for p in self.paragraphs for j in p['refs'])==list(range(k['count'])))
++        for i,row in enumerate(self.mapping):
++            check(bool(re.fullmatch(r'HK\.\d{5}' if market=='HK' else r'\d{6}(?:\.(?:SH|SZ|BJ))?',row['code'])))
++            check(i in self.paragraphs[row['paragraph']]['refs'])
++        check(self.current())
++    def read(self,name,digest):
++        path=self.root/name;self.ids[path]=identity(path)
++        data=path.read_bytes();check(sha(data)==digest and identity(path)==self.ids[path])
++        return data
++    def current(self):
++        return self.root.resolve()==self.root and all(identity(p)==v for p,v in self.ids.items())
++    def respond(self,q,grant):
++        check(self.current() and q['generation']==self.gen and q['market']==self.market and q['day']==self.key['day'])
++        mode=q['mode'];offset=q['offset'];text=q['query'];pid=q['part']
++        check(0<=offset<=10000 and len(text)<=120)
++        ps=self.paragraphs;method=mode
++        if mode=='sources':
++            check(0<=pid<len(ps));ids=ps[pid]['refs']
++            items=[self.mapping[j] for j in ids[offset:offset+20]]
++        else:
++            if mode=='search':
++                check(text.strip())
++                try:
++                    v,_=encode([text],grant)
++                except (OSError,RuntimeError,KeyError,ValueError,TypeError,IndexError):
++                    method='keyword'
++                if method=='search':
++                    scores=(self.matrix@np.asarray(v[0],dtype='<f4'))[self.reps]
++                    check(np.isfinite(scores).all())
++                    ids=[int(i) for i in np.argsort(-scores,kind='stable')[:20]]
++                else:
++                    ids=[i for i,p in enumerate(ps) if text.casefold() in p['text'].casefold()][:20]
++            elif mode=='topics':ids=[x['rep'] for x in self.topics]
++            elif mode=='members':
++                ids=next(x['members'] for x in self.topics if x['rep']==pid)
++            elif mode=='near':
++                check(0<=pid<len(ps));ids=ps[pid]['near']
++            elif mode=='unique':
++                ids=[i for i,p in enumerate(ps) if not p['near'] or min(p['near'])>i]
++            else:raise ValueError('MODE')
++            items=[]
++            for i in ids[offset:offset+20]:
++                p=ps[i]
++                items.append(dict(part=i,text=p['text'],theme=p['theme'],sources=len(p['refs']),near=len(p['near']),
++                                  members=next((len(x['members']) for x in self.topics if x['rep']==i),0)))
++        check(self.current())
++        return dict(generation=self.gen,market=self.market,day=self.key['day'],method=method,rows=len(self.mapping),
++                    parts=len(ps),topics=len(self.topics),total=len(ids),items=items,available=True)
++
++def serve(args):
++    path=Path(args.socket)
++    check(path.parent.resolve()==path.parent and path.parent.stat().st_uid==os.getuid() and not path.parent.stat().st_mode&0o077)
++    check(not os.path.lexists(path) and path.name==args.market+'.sock')
++    os.umask(0o177)
++    grant=sys.stdin.buffer.read(4096).decode()
++    check(0<len(grant)<4096)
++    idx=Index(Path(args.root),args.market,args.generation,args.manifest)
++    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
++        server.bind(str(path));server.listen(1)
++        inode=path.lstat().st_ino
++        try:
++            while True:
++                conn,_=server.accept()
++                with conn:
++                    conn.settimeout(1.5)
++                    try:
++                        if hasattr(conn,'getpeereid'):check(conn.getpeereid()[0]==os.getuid())
++                        with conn.makefile('rb') as f:line=f.readline(2049)
++                        check(len(line)<=2048 and line.endswith(b'\n'))
++                        result=wire(idx.respond(json.loads(line),grant))
++                        check(len(result)<65536)
++                        conn.sendall(result+b'\n')
++                    except (OSError,ValueError,TypeError,KeyError,IndexError,StopIteration,RuntimeError,OverflowError):
++                        try:conn.sendall(b'{"available":false}\n')
++                        except OSError:pass
++        finally:
++            if path.lstat().st_ino==inode:path.unlink()
++
++if __name__=='__main__':
++    parser=argparse.ArgumentParser()
++    for field in ('market','root','generation','manifest','socket'):parser.add_argument(field)
++    serve(parser.parse_args())
+diff --git a/tests/semantic/atomic_probe.py b/tests/semantic/atomic_probe.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4882d01e7fc0199255f631457e0470d889e80314
+--- /dev/null
++++ b/tests/semantic/atomic_probe.py
+@@ -0,0 +1,128 @@
++"""Sandbox-only adversarial test of one atomic pointer and a fenced ledger."""
++from pathlib import Path
++import concurrent.futures as cf,sqlite3,json,hashlib,os,fcntl,sys,errno,uuid,time,tempfile,subprocess
++from datetime import date
++from unittest.mock import patch
++
++def require(ok):
++    if not ok:raise ValueError('DENIED')
++def digest(b):return hashlib.sha256(b).hexdigest()
++def wire(obj):return json.dumps(obj,sort_keys=True).encode()
++def historical(day,ref,resolve):
++    if date.fromisoformat(day)<=date(2026,12,13):return 'IMMUTABLE_HISTORICAL_REF'
++    require(ref in ('main','native'))
++    return resolve(ref)
++def durable(d):
++    fd=os.open(d,os.O_RDONLY|os.O_DIRECTORY)
++    try:os.fsync(fd)
++    finally:os.close(fd)
++def put(p,data):
++    with p.open('xb') as f:f.write(data);f.flush();os.fsync(f.fileno())
++def swap(src,dst):
++    if src.stat().st_dev!=dst.parent.stat().st_dev:raise OSError(errno.EXDEV,'cross-volume')
++    os.replace(src,dst);durable(dst.parent)
++
++def read(root):
++    m=json.loads((root/'current').read_bytes())
++    for k in ('main','native'):
++        raw=(root/f"{m['seq']}.{k}").read_bytes()
++        require(digest(raw)==m[k] and json.loads(raw)==[m['seq'],m['value'],k])
++    return m
++def write(root,prior,value,mix=False,manual=None):
++    with (root/'lock').open('a') as f:
++        fcntl.flock(f,fcntl.LOCK_EX)
++        p=root/'current';old=p.read_bytes() if p.exists() else b''
++        require(digest(old)==prior)
++        seq=json.loads(old)['seq']+1 if old else 1
++        require(manual is None or manual==seq)
++        doc=dict(seq=seq,previous=prior,value=value)
++        for k in ('main','native'):
++            block=wire([seq-int(mix and k=='native'),value,k])
++            require(json.loads(block)[0]==seq)
++            doc[k]=digest(block)
++            q=root/f'{seq}.{k}'
++            if q.exists():require(q.read_bytes()==block)
++            else:put(q,block)
++        durable(root)
++        temp=root/uuid.uuid4().hex;put(temp,wire(doc));swap(temp,p)
++        return seq
++
++def ledger(p,mode,owner,now,token=0):
++    db=sqlite3.connect(p,timeout=12,isolation_level=None)
++    try:
++        db.execute('BEGIN IMMEDIATE')
++        status,seq,expiry,holder=db.execute('SELECT * FROM task').fetchone()
++        if status in ('DONE','MISSED'):return 'TERMINAL'
++        if mode=='finish':
++            if holder!=owner or seq!=token or now>=expiry:return 'STALE'
++            db.execute('INSERT INTO done VALUES(?,?)',(seq,int(now>=120)))
++            db.execute("UPDATE task SET status='DONE'")
++            db.commit();return 'LATE' if now>=120 else 'DONE'
++        if status=='LEASE' and expiry>now:return 'BUSY'
++        if now>=120:
++            db.execute("UPDATE task SET status='MISSED'");db.commit();return 'MISSED'
++        if mode=='absent':return 'ALERT' if now>=90 else 'WAIT'
++        db.execute("UPDATE task SET status='LEASE',seq=?,expiry=?,owner=?",(seq+1,now+12,owner))
++        db.commit();return seq+1
++    finally:db.close()
++def dbinit(path):
++    db=sqlite3.connect(path);db.executescript("CREATE TABLE task(status,seq,expiry,owner);INSERT INTO task VALUES('NEW',0,0,'');CREATE TABLE done(token INTEGER PRIMARY KEY, late);");db.close()
++def deny(fn):
++    try:fn()
++    except ValueError:return 1
++    raise AssertionError('accepted invalid transition')
++def race(fn):
++    with cf.ThreadPoolExecutor(16) as pool:return list(pool.map(fn,range(64)))
++def run(root):
++    report={}
++    def fail(s):raise AssertionError('history resolver called')
++    for d in ['20000101','20261212','20261213']:
++        for r in ['../escape','legacy:opaque','/blocked']:require(historical(d,r,fail)=='IMMUTABLE_HISTORICAL_REF')
++    require(historical('20261214','main',str)=='main')
++    deny(lambda:historical('20261214','legacy',fail))
++    report['history']=dict(opaque=9,resolved_old=0,new_checks=2)
++    ptr=root/'current';write(root,digest(b''),'old');ref=digest(ptr.read_bytes())
++    tmp=root/'uncommitted';put(tmp,b'never-publish')
++    require(tmp.stat().st_dev!=os.stat('/dev').st_dev)
++    with patch('os.replace',side_effect=AssertionError('cross-device write')):
++        try:swap(tmp,Path('/dev')/uuid.uuid4().hex)
++        except OSError as e:require(e.errno==errno.EXDEV)
++    with patch('os.replace',side_effect=OSError(errno.EXDEV,'device raced')):
++        try:swap(tmp,ptr)
++        except OSError as e:require(e.errno==errno.EXDEV)
++    require(tmp.exists() and digest(ptr.read_bytes())==ref)
++    report['volumes']=dict(distinct_devices=True,preflight='EXDEV',kernel_race='injected EXDEV',original_unchanged=True,no_cross_device_write=True)
++    p=root/'task';dbinit(p)
++    first=race(lambda n:ledger(p,'claim',n,5));require(first.count(1)==1)
++    winner=first.index(1)
++    require(ledger(p,'claim','new',17)==2 and ledger(p,'finish',winner,18,1)=='STALE')
++    report['lease']=dict(contenders=len(first),claimed=1,stale_rejected=True)
++    late=root/'late';dbinit(late)
++    require(ledger(late,'absent','z',89)=='WAIT' and ledger(late,'absent','z',90)=='ALERT')
++    require(ledger(late,'claim','z',119)==1)
++    def restart(file,mode,t):
++        return subprocess.check_output([sys.executable,'-IBS',__file__,str(file),mode,str(t)],text=True).strip()
++    require(restart(late,'finish',120)=='LATE' and restart(late,'finish',121)=='TERMINAL')
++    missed=root/'missed';dbinit(missed)
++    require(restart(missed,'claim',120)=='MISSED' and restart(missed,'claim',121)=='TERMINAL')
++    report['restart']=dict(soft=90,cutoff=120,accepted_before='LATE',at_cutoff='MISSED',process_reopens=4)
++    deny(lambda:write(root,ref,'new',True))
++    require(read(root)['seq']==1)
++    def compete(_):
++        try:return write(root,ref,'new')
++        except ValueError:return -1
++    results=race(compete);require(results.count(2)==1 and results.count(-1)==63)
++    require(read(root)['value']=='new')
++    report['generation']=dict(mixed_rejected=True,cas_attempts=64,cas_winners=1)
++    submitted=race(lambda n:ledger(p,'finish','new',20,2))
++    require(submitted.count('DONE')==1 and submitted.count('TERMINAL')==63)
++    ref=digest(ptr.read_bytes());deny(lambda:write(root,ref,'old',manual=1))
++    require(write(root,ref,'old')==3 and read(root)['value']=='old')
++    report['idempotent_rollback']=dict(commits=1,duplicates_denied=63,seq=[1,2,3],value=['old','new','old'])
++    return report
++
++if __name__=='__main__':
++    if len(sys.argv)>1:
++        print(ledger(Path(sys.argv[1]),sys.argv[2],'z',int(sys.argv[3]),1))
++    else:
++        with tempfile.TemporaryDirectory(dir=Path.cwd()/'box') as d:print(json.dumps(run(Path(d)),indent=2))
+diff --git a/tests/semantic/test_slots.py b/tests/semantic/test_slots.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b1fc6bce81b502da5bc7782fb82adca2c5f20b4
+--- /dev/null
++++ b/tests/semantic/test_slots.py
+@@ -0,0 +1,37 @@
++from pathlib import Path
++import os,json,hashlib,sys
++sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'ops/semantic'))
++from readonly_slot import validate,SLOTS,FLAGS
++raw=(Path(os.environ['REPORT_ROOT'])/Path(os.environ['CARD']).name).read_bytes()
++sha='65e017651464a49fca273984f5deba431850a4b5695478a87080f0dc3fc35b07'
++assert len(raw)==668963 and hashlib.sha256(raw).hexdigest()==sha
++day='2026-12-14';slot=('TOP200','A','card')
++# Test-only envelope, never a real publisher receipt.
++r=dict(run_id='SYNTHETIC_TEST',generated_at='2026-12-14T00:00:00+08:00',bytes=len(raw),sha256=sha)
++rh=hashlib.sha256(json.dumps(r,sort_keys=True,separators=(',',':')).encode()).hexdigest()
++env=dict(FLAGS,project_id='TOP200',market='A',kind='card',trade_date=day,source_sha256=sha,schema_version='hub.readonly.v1',receipt=r)
++a=(slot,day,sha,rh)
++assert validate(*a,env,raw)
++for s in SLOTS-{slot}:
++ assert validate(s,day,sha,rh,None,None) is None
++ assert validate(s,day,sha,rh,env,raw) is None
++bad=[env|{k:v} for k,v in [('project_id','HKC'),('market','HK'),('trade_date','2026-12-13'),('source_sha256','a'*64),('FIT',False),('orders_sent',True),('NO_GO',False),('path','..'),('RESEARCH_ONLY',False)]]
++bad += [env|{'receipt':{n:v for n,v in r.items() if n!=k}} for k in r]
++assert all(validate(*a,e,raw) is None for e in bad)
++assert validate(*a,env,raw[:-1]) is None and validate(*a,env|{'receipt':r|{'run_id':'BAD'}},raw) is None
++# No project material: synthetic body and separately pinned envelope.
++future=('QGQM','A','summary')
++doc=dict(FLAGS,schema_version='hub.readonly.v1',trade_date=day,market='A',project_id='QGQM',kind='summary')
++def accepts(body):
++ b=json.dumps(body).encode()
++ h=hashlib.sha256(b).hexdigest()
++ rc=r|{'bytes':len(b),'sha256':h}
++ hr=hashlib.sha256(json.dumps(rc,sort_keys=True,separators=(',',':')).encode()).hexdigest()
++ return validate(future,day,h,hr,doc|dict(source_sha256=h,receipt=rc),b)
++assert accepts(doc)
++for key,value in [('NO_PARAMETER_TUNING',False),('NO_CUTOVER_POLICY','DISABLED'),('NO_GO',False)]:
++ assert not validate(*a,env|{key:value},raw)
++ assert not validate(*a,{k:v for k,v in env.items() if k!=key},raw)
++ assert not accepts(doc|{key:value})
++ assert not accepts({k:v for k,v in doc.items() if k!=key})
++print(json.dumps(dict(schema=env['schema_version'],top200_verified_bytes=len(raw),source=sha,synthetic_envelope=True,empty_slots_denied=4,cross_slots_denied=4,negative_tests=len(bad)+2+12,other_project_reads=0)))

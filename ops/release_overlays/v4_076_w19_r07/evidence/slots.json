@@ -1,0 +1,1 @@
+{"schema": "hub.readonly.v1", "top200_verified_bytes": 668963, "source": "65e017651464a49fca273984f5deba431850a4b5695478a87080f0dc3fc35b07", "synthetic_envelope": true, "empty_slots_denied": 4, "cross_slots_denied": 4, "negative_tests": 27, "other_project_reads": 0}
