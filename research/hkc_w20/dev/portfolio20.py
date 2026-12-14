@@ -34,10 +34,10 @@ def target(cash,close,date,ticks):
         n-=UNIT
     return n
 
-def account(q,p0,bm,ticks,stop,log):
+def account(q,p0,bm,ticks,stop,log,*,monthly_plan=None):
     cash=nav=START
     pos={}; due=defaultdict(int); pending={}; blocked={}
-    managed=q.tag in ARMS
+    managed=monthly_plan is None and q.tag in ARMS
     completed=0
     history=[START]
     def record(k,*row):log[k].append((bm,ticks,*row))
@@ -74,11 +74,20 @@ def account(q,p0,bm,ticks,stop,log):
             else:
                 p.why='';p.exit_at=-1
                 if bm:blocked.pop(j,None)
+        if monthly_plan is not None:
+            opening_nav=cash+sum(due.values())+sum(
+                gross(p.shares,q.o[i,j] if q.good[i,j] else p.mark) for j,p in pos.items())
         for j,(issued,n,ch) in pending.items():
             assert issued==t-1 and j not in blocked
             channel=ch&int(q.flags[i,j])
             px=slide(q.o[i,j],ticks,date,'HIST')
-            if not channel:why='PERMISSION'
+            if monthly_plan is not None and px is not None:
+                held=pos[j].shares if j in pos else 0
+                cap=target(opening_nav//8,px,date,0)
+                n=min(n,max(0,cap-held),target(max(0,cash-CUSHION),px,date,0))
+                if j not in pos and len(pos)>=10:n=0
+            if not n:why='CAP_CASH_OR_SLOTS'
+            elif not channel:why='PERMISSION'
             elif px is None:why='OPEN'
             else:
                 v=gross(n,px)
@@ -131,10 +140,12 @@ def account(q,p0,bm,ticks,stop,log):
             record('marks',t,q.codes[j],p.shares,p.mark,p.frozen,-1,p.exit_at,p.sell)
         if bm:record('risk',t,scale,remaining,room)
         if t==stop:continue
-        if bm==0 and (t==0 or date[:7]!=q.dates[t+1][:7]):
-            pool=set(np.flatnonzero(q.flags[i]))
-            budget=nav//len(pool)
-            for j in sorted(pool|set(pos)):
+        if bm==0 and ((monthly_plan is None and (t==0 or date[:7]!=q.dates[t+1][:7])) or
+                      (monthly_plan is not None and t in monthly_plan)):
+            ordered=monthly_plan[t] if monthly_plan is not None else sorted(np.flatnonzero(q.flags[i]))
+            pool=set(ordered)
+            budget=nav//10 if monthly_plan is not None else nav//len(pool)
+            for j in [*ordered,*sorted(set(pos)-pool)]:
                 p=pos.get(j); held=p.shares if p else 0
                 ch=int(q.flags[i,j])
                 if p:ch&=p.ch

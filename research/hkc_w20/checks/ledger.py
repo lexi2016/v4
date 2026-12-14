@@ -5,7 +5,7 @@ from decimal import Decimal,ROUND_HALF_UP
 from pathlib import Path
 if not __debug__:raise RuntimeError("validation requires assertions")
 
-def audit(root):
+def audit(root,account_count=10):
     assert __debug__
     def records(file):
         with (root/(file+'.csv')).open() as h:
@@ -48,7 +48,7 @@ def audit(root):
         for col,x in dict(cash=cash,rec=rec,mv=mv,nav=mv+cash+rec).items():
             book['max_cents'][col]=max(book['max_cents'][col],abs(x-int(r[col])))
         book['cash']=cash
-    assert not marks and not fills and len(books)==10
+    assert not marks and not fills and len(books)==account_count
     assert all(b['n']==903 and max(b['max_cents'].values())==0 for b in books.values())
     return [{k:b[k] for k in ['tag','ticks','n','max_cents']} for b in books.values()]
 

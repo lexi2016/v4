@@ -1,0 +1,9 @@
+# HKC-W20-R07 HK-only read surfaces
+
+The R07 runner reads the sealed R06 proof. It writes only to the R07 HKC research root. Expected R06 freeze SHA begins 767b9170. 18874 has /?date=YYYYMMDD&view=review and /v45/review/?date=YYYYMMDD&market=HK. Its current API is /api/v4/review?date=YYYYMMDD. New HKC tabs and /api/v4/hkc routes are proposed and remain unregistered. See the V4 owner receipt.
+
+Each successful R07 close derives 20 JSONL cases and emits a dated JSON snapshot and byte receipt under readonly_exports/HKC/HK. Internal rows have 14 required fields. The public projection includes compatible display keys, with formal model and stage outcomes null because they have a different denominator. Portfolio data, frozen card, and receipts remain in HK storage. A null chart_ref is retained until V4 registers a HK chart surface.
+
+Shadow V2 uses the same 08:20 announcement cutoff, removes the Top150 rank veto, preserves HKD30m and HKD1, and uses J only for the high-trend lane. Genuine 52-week values require 252 prior sessions and a verified lookback. The sealed 2025 boundary prevents full coverage in December. The separate 2026 proxy is diagnostic. The positive-only route needs a verified HKEX PDF-positive label and materiality. IPO, earnings, and red-flag evidence gates still apply. Issuers with unsupported materiality fall outside A. The offline test covered cutoff consumers without invoking live services. The R06 blind run files stay untouched.
+
+All fractions in DEV metrics are decimal returns. Percentages in daily samples and attribution are percentage points. Watch returns are equal-weight descriptive close-to-close observations for the preceding card's picks with strict matched denominators. Sector snapshots provide turnover, price and retracement. Stock-level net flow remains unknown without independently sourced official stock-level evidence.
