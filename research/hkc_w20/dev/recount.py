@@ -46,8 +46,8 @@ def verify(root, OUT, s, choices,q):
                         assert not qty[c] and (t-1,c) in ss
                         assert ss[t-1,c] in ('green','yellow')
                     if b:assert ('F1',t-1,c) in granted
-                    if tag=='GATE':assert q.gate[t-1]
-                    if tag=='BUFFER':assert q.rs[f'{t-1}-{c}']
+                    if tag=='COOL':assert q.osc[f'{t-1}-{c}']<55
+                    if tag not in ('F1','BM0'):assert q.rs[f'{t-1}-{c}']
                     if not qty[c]:entry[c]=t
                     qty[c]+=a.shares;cash+=a.net
                 else:
@@ -68,19 +68,22 @@ def verify(root, OUT, s, choices,q):
                     j=q.index[x.code]
                     reason=None
                     if t-start>=39:reason='H40'
-                    elif tag=='GATE' and not q.gate[t]:reason='GATE_OFF'
-                    elif tag=='BUFFER' and q.rank[t,j]<.5:reason='RS_EXIT'
+                    elif tag not in ('F1','BM0') and q.rank[t,j]<.5:reason='RS_EXIT'
                     if reason:exits.setdefault(x.code,(t,reason,x.shares))
-                    if tag!='VOL':assert x.issued==(exits[x.code][0] if x.code in exits else -1)
-            if tag=='VOL':
+                    if tag=='F1':assert x.issued==(exits[x.code][0] if x.code in exits else -1)
+            if tag not in ('F1','BM0'):
                 history=[100000000]+g.nav.iloc[:t+1].tolist()
                 sigma=pd.Series(history[-21:]).pct_change().std()*np.sqrt(252) if t>=19 else 0
                 scale=min(1.,max(.3,.15/sigma)) if sigma>0 else 1.
+                previous=set(exits)
                 rest=sum(gross(x.shares,x.mark) for x in mm.get(t,[]) if x.code not in exits)
                 for x in mm.get(t,[]):
                     if t<902 and rest>int(r.nav*scale) and x.code not in exits:
                         retained=x.shares*int(r.nav*scale)//rest//100*100
                         exits[x.code]=(t,'VOL_CAP',x.shares-retained)
+                    if tag=='CAP' and t<902 and gross(x.shares,x.mark)>.18*r.nav and x.code not in previous:
+                        trim=x.shares-100*int(x.shares*15*r.nav//(10000*gross(x.shares,x.mark)))
+                        if trim>exits.get(x.code,(0,'',0))[2]:exits[x.code]=(t,'NAME_CAP',trim)
                     assert x.issued==(exits[x.code][0] if x.code in exits else -1)
                     assert x.selling==(exits[x.code][2] if x.code in exits else 0)
             nights=(dates[t+1]-dates[t]).days if t<902 else 1

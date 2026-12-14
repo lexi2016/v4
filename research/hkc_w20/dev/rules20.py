@@ -2,37 +2,38 @@
 import numpy as np
 import pandas as pd
 
+ARMS=("COMBO","CAP","COOL")
+
 def setup(q,choices,out):
     n=len(q.si)
-    idx=np.ones(n)*100
     ranks=np.full((n,len(q.codes)),np.nan)
-    widths=[]
     for t,i in enumerate(q.si):
-        if t:
-            prev=q.si[t-1]
-            eligible=q.flags[prev]>0
-            valid=eligible & q.valid[prev] & q.valid[i]
-            assert eligible.sum()>0 and valid.any()
-            idx[t]=idx[t-1]*(1+(q.c[i,valid]/q.c[prev,valid]-1).sum()/eligible.sum())
-            widths.append((t,int(eligible.sum()),int(valid.sum())))
         if i>=60:
             valid=(q.flags[i]>0)&(q.streak[i]>=61)
             ranks[t,valid]=pd.Series(q.c[i,valid]/q.c[i-60,valid]-1).rank(pct=True).to_numpy()
-    yellow=sum(pd.Series(idx).rolling(k).mean() for k in (14,28,57,114))/4
-    q.gate=idx>=yellow.to_numpy()
     q.rank=ranks
     q.rs={s.signal:bool(ranks[s.t,q.index[s.code]]>=.8)
           for s in choices[(choices.tag=='F1')&(choices.decision=='PASS')].itertuples()}
     assert len(q.rs)==307
-    pd.DataFrame(dict(date=q.dates,index_hk=idx,yellow=yellow,gate=q.gate,
-                      eligible=[None]+[r[1] for r in widths],valid=[None]+[r[2] for r in widths])).to_csv(out/'gate.csv',index=False)
+    def oscillator(i,j):
+        k=d=50.
+        if q.streak[i,j]<9:return np.nan
+        for u in range(i-int(q.streak[i,j])+9,i+1):
+            low=q.l[u-8:u+1,j].min()
+            rsv=100*(q.c[u,j]-low)/max(.01,q.h[u-8:u+1,j].max()-low)
+            k=(2*k+rsv)/3
+            d=(2*d+k)/3
+        return 3*k-2*d
+    q.osc={key:oscillator(q.si[int(key.split('-')[0])],q.index[key.split('-')[1]])
+           for key,passed in q.rs.items() if passed}
+    assert len(q.osc)==69
+    pd.DataFrame(q.osc.items(),columns=['signal','J']).to_csv(out/'osc.csv',index=False)
     pd.DataFrame([(s,ranks[int(s.split('-')[0]),q.index[s.split('-')[1]]],v) for s,v in q.rs.items()],
                  columns=['signal','rank_pct','pass_rs']).to_csv(out/'rs.csv',index=False)
 
 def exit_reason(q,p,t,i,j,priced):
     if t-p.entry>=39:return 'H40'
-    if q.tag=='GATE' and not q.gate[t]:return 'GATE_OFF'
-    if q.tag=='BUFFER' and q.rank[t,j]<.5:return 'RS_EXIT'
+    if q.tag in ARMS and q.rank[t,j]<.5:return 'RS_EXIT'
     return ''
 
 def multiplier(history):
@@ -50,7 +51,7 @@ def holm(out):
     starts = rng.integers(len(x),size=(9999,23))
     results = []
     table = pd.read_csv(out/'master.csv').set_index(['tag','ticks'])
-    for tag in ['GATE','BUFFER','VOL']:
+    for tag in ARMS:
         res = dict(tag=tag)
         for k in (5,1):
             dx = (returns[tag,k]-returns['F1',k]).to_numpy()

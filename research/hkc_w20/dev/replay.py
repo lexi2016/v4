@@ -19,7 +19,7 @@ from rebuild import rebuild
 from features import pre_event
 from signals import build, signed_overlap
 from clocks import compute, prefix
-from rules20 import setup, holm
+from rules20 import setup, holm, ARMS
 from portfolio20 import account, HEAD
 import pandas as pd
 
@@ -54,16 +54,22 @@ def main(stage):
         checks.to_csv(out/'prefix.csv', index=False)
         account(q, arrays[2], 2, 5, 180, log)
         assert len(log['daily']) == 181 and log['fills']
+        q.tag='COMBO'
+        q.orders={t:[s for s in rows if s.s and q.rs.get(s.key)] for t,rows in q.orders.items()}
+        probe=defaultdict(list)
+        account(q,arrays[2],2,5,240,probe)
+        assert probe['fills'] and not any(row[-1] for row in probe['daily'])
     else:
         before = json.loads((out/'canary.json').read_text())
         assert all(before[k] == audit[k] for k in ('pins', 'choices_sha', 'events_sha'))
         choices.to_csv(out/'filters.csv', index=False)
-        for tag in ['BM0','F1','GATE','BUFFER','VOL']:
+        for tag in ('BM0','F1',*ARMS):
             view = SimpleNamespace(**vars(q))
             view.tag=tag
             if tag!='BM0':
                 passed = set(choices[(choices.tag == 'F1') & (choices.decision == 'PASS')].signal)
-                if tag=="BUFFER":passed={s for s in passed if q.rs[s]}
+                if tag in ARMS:passed={s for s in passed if q.rs[s]}
+                if tag=='COOL':passed={s for s in passed if q.osc[s]<55}
                 view.orders = {t: [s for s in block if s.s and s.key in passed]
                                for t, block in q.orders.items()}
                 assert sum(map(len, view.orders.values())) == len(passed)
@@ -77,6 +83,8 @@ def main(stage):
         from recount import verify
         verify(Path(os.environ['A']),out,ev,choices,q)
         holm(out)
+        from concentration import report
+        report(out,out,ARMS)
     audit.update(elapsed_s=time.monotonic()-start, rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     (out/(stage+'.json')).write_text(json.dumps(audit, default=str, indent=2))
     print(stage, audit['elapsed_s'], audit['rss'])

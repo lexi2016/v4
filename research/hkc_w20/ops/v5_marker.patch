@@ -1,0 +1,11 @@
+--- a/v5_hk_catalyst.py
++++ b/v5_hk_catalyst.py
+@@ -453,7 +453,7 @@
+         "window_start_exclusive_hkt": window.start.isoformat(), "business_cutoff_hkt": window.cutoff.isoformat(),
+         "started_hkt": started_at, "prepared_hkt": datetime.now(HKT).isoformat(),
+         "recipient_folder": FOLDER, "commit_protocol": "TWO_CSV_THEN_RECEIPT",
+-        "calendar_sources": authority.CALENDAR_REFS, "calendar_rule": "HK market previous session at 16:00; target requires Southbound session",
++        "calendar_sources": authority.calendar_refs(window.target), "calendar_rule": "HK market previous session at 16:00; target requires Southbound session",
+         "cutoff_rule": "08:30:00 inclusive. A provider minute of 08:30 with no seconds cannot certify availability and is quarantined.",
+         "scope": "SSE/SZSE Southbound stock union; HKEXnews English and Chinese official issuer disclosures; firm-title and original-document rules",
+         "coverage": coverage, "candidate_audit": audit, "verified_evidence": evidence,

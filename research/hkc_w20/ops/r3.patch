@@ -1,0 +1,68 @@
+--- a/verify_hk057_1214.py
++++ b/verify_hk057_1214.py
+@@ -1 +1 @@
+-"""Verify the 2026-12-14 08:39 HK057 invocation. Read-only, stdout JSON."""
++"""Verify the same-day 08:39 HK057 invocation. Read-only, stdout JSON."""
+@@ -10 +10 @@
+-from datetime import date, datetime, timedelta
++from datetime import date, datetime, time, timedelta
+@@ -19,4 +18,0 @@
+-DAY = "2026-12-14"
+-PRIOR_SESSION = "2026-12-11"
+-SLOT = datetime.fromisoformat(DAY + "T08:39:00+08:00")
+-BUSINESS = SLOT - timedelta(minutes=9)
+@@ -26 +21,0 @@
+-STATE = INSTALL / "state/_live_premarket_2026/20261214"
+@@ -34,5 +28,0 @@
+-OUTPUTS = {
+-    "csv": "HK_PREMARKET_MERGED_20261214_V2.csv",
+-    "futu": "HK_PREMARKET_MERGED_20261214_V2_FUTU.txt",
+-    "receipt": "HK057_V2_E2E_VERIFICATION_RECEIPT_20261214.json",
+-}
+@@ -45,4 +34,0 @@
+-RADAR = "LINE_HK_PREMARKET_20261214.csv"
+-CATALYST = "LINE_HK_CATALYST_PREMARKET_20261214.csv"
+-SWEEP = "HK_SWEEP_20261214.csv"
+-MARKER = "V5_HK_CATALYST_20261214_SHA256_RECEIPT.json"
+@@ -85 +71 @@
+-HKEX_CALENDAR = f"https://www.hkex.com.hk/News/HKEX-Calendar?defaultdate={DAY}&sc_lang=en"
++DAY = None
+@@ -86,0 +73,22 @@
++def bind_session(target):
++    """Bind the one-shot verifier to the HK clock before any live state read."""
++    global DAY, PRIOR_SESSION, SLOT, BUSINESS, STATE, OUTPUTS, RADAR, CATALYST, SWEEP, MARKER, HKEX_CALENDAR
++    from hk_sessions import sessions
++    days = sessions()
++    demand(target in days[1:], "not a covered HK session with a prior close")
++    DAY = target.isoformat()
++    PRIOR_SESSION = days[days.index(target)-1].isoformat()
++    stamp = target.strftime("%Y%m%d")
++    SLOT = datetime.combine(target, time(8, 39), HKT)
++    BUSINESS = SLOT - timedelta(minutes=9)
++    STATE = INSTALL / f"state/_live_premarket_{target.year}/{stamp}"
++    OUTPUTS = {
++        "csv": f"HK_PREMARKET_MERGED_{stamp}_V2.csv",
++        "futu": f"HK_PREMARKET_MERGED_{stamp}_V2_FUTU.txt",
++        "receipt": f"HK057_V2_E2E_VERIFICATION_RECEIPT_{stamp}.json",
++    }
++    RADAR = f"LINE_HK_PREMARKET_{stamp}.csv"
++    CATALYST = f"LINE_HK_CATALYST_PREMARKET_{stamp}.csv"
++    SWEEP = f"HK_SWEEP_{stamp}.csv"
++    MARKER = f"V5_HK_CATALYST_{stamp}_SHA256_RECEIPT.json"
++    HKEX_CALENDAR = f"https://www.hkex.com.hk/News/HKEX-Calendar?defaultdate={DAY}&sc_lang=en"
+@@ -87,0 +96 @@
++
+@@ -1051,0 +1061 @@
++    today = None
+@@ -1053 +1063,4 @@
+-        demand(datetime.now(HKT) >= SLOT, "natural slot is in the future; no live path accessed")
++        now = datetime.now(HKT)
++        today = now.date().isoformat()
++        demand(now.time() >= time(8, 39), "natural slot is in the future; no live path accessed")
++        bind_session(now.date())
+@@ -1058 +1071 @@
+-        value = {"trade_date": DAY, "verification": "CANNOT_CONFIRM", "reason": str(exc)}
++        value = {"trade_date": today, "verification": "CANNOT_CONFIRM", "reason": str(exc)}
+@@ -1060 +1073 @@
+-        value = {"trade_date": DAY, "verification": "FAIL", "reason": str(exc)}
++        value = {"trade_date": today, "verification": "FAIL", "reason": str(exc)}

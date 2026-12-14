@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 from market import gross, charges, holding_fee, slide, UNIT
 from data import OUT
-from rules20 import exit_reason, multiplier
+from rules20 import exit_reason, multiplier, ARMS
 
 START=100_000_000
 CUSHION=10_000
@@ -37,6 +37,8 @@ def target(cash,close,date,ticks):
 def account(q,p0,bm,ticks,stop,log):
     cash=nav=START
     pos={}; due=defaultdict(int); pending={}; blocked={}
+    managed=q.tag in ARMS
+    buys=traded=sum_nav=0
     completed=0
     history=[START]
     def record(k,*row):log[k].append((bm,ticks,*row))
@@ -54,8 +56,11 @@ def account(q,p0,bm,ticks,stop,log):
         cash+=due.pop(t,0)
         blocked={j:d for j,d in blocked.items() if d>t}
         def fill(j,n,px,side,issued,reason,ch):
+            nonlocal buys,traded
             assert issued<t and n>0 and n%UNIT==0
             v=gross(n,px); tax=charges(date,v,'HIST')
+            traded+=v
+            if side=='B':buys+=v
             net=(v if side=='S' else -v)-sum(tax)
             record('fills',t,q.codes[j],side,issued,t+2 if side=='S' else t,n,q.o[i,j],px,v,*tax,net,reason,ch)
             return net
@@ -115,14 +120,23 @@ def account(q,p0,bm,ticks,stop,log):
         assert not residual and not left and cash>=0 and nav>0
         record('daily',t,date,cash,rec,mv,pocket,nav,carry,len(pos),residual)
         history.append(nav)
-        scale=multiplier(history) if q.tag=='VOL' else float(q.tag!='GATE' or q.gate[t])
+        sum_nav+=nav
+        scale=multiplier(history) if managed else 1.
         remaining=sum(marks[j] for j,p in pos.items() if not p.sell)
         room=max(0,int(scale*nav)-remaining)
-        if q.tag=='VOL' and remaining>int(scale*nav) and t<stop:
+        if managed and t<stop:
+            allowance=sum_nav*18//2260
+            room=max(0,min(room,allowance-buys,(2*allowance-traded-mv)//2))
             for j,p in pos.items():
-                if not p.sell:
-                    retain=(p.shares*int(scale*nav)//remaining//UNIT)*UNIT
-                    if retain<p.shares:sell_order(p,t,p.shares-retain,'VOL_CAP')
+                if p.sell:continue
+                retain=p.shares
+                why='VOL_CAP'
+                if remaining>int(scale*nav):
+                    retain=p.shares*int(scale*nav)//remaining//UNIT*UNIT
+                if q.tag=='CAP' and marks[j]*100>18*nav:
+                    cap=p.shares*15*nav//(100*marks[j])//UNIT*UNIT
+                    if cap<retain:retain,why=cap,'NAME_CAP'
+                if retain<p.shares:sell_order(p,t,p.shares-retain,why)
         for j,p in pos.items():
             record('marks',t,q.codes[j],p.shares,p.mark,p.frozen,-1,p.exit_at,p.sell)
         if bm:record('risk',t,scale,remaining,room)
@@ -147,7 +161,8 @@ def account(q,p0,bm,ticks,stop,log):
         if bm:
             slots=10-len(pos)-len(blocked)
             assert slots>=0
-            budget=int(nav*scale)//10
+            budget=int(nav*scale)//(4 if managed else 10)
+            if q.tag=='CAP':budget=min(budget,nav*18//100)
             for s in q.orders.get(t,[]):
                 if not s.s:continue
                 j=q.index[s.code]
@@ -156,11 +171,11 @@ def account(q,p0,bm,ticks,stop,log):
                 elif j in pos or j in blocked:why='BUSY'
                 elif not slots:why='SLOTS'
                 else:
-                    allocated=min(budget,room) if q.tag=="VOL" else budget
+                    allocated=min(budget,room) if managed else budget
                     n=target(allocated,s.close,date,ticks)
                     if n:
                         request(t,j,n,s.ch);slots-=1;room-=allocated;continue
-                    why='NO_UNIT'
+                    why='NO_ROOM' if managed and room<budget else 'NO_UNIT'
                 record('requests',t,s.code,0,why)
     for j,p in pos.items():end_lot(j,p,-1,'OPEN')
 
@@ -169,10 +184,3 @@ HEAD={'risk':'t multiplier nonexit room','daily':'t date cash rec mv pocket nav 
       'fills':'t code side issued due shares op px gross stamp sfc af trade tariff settlement commission flat net reason channel',
       'requests':'t code shares reason','targets':'t code eligible budget held target state',
       'positions':'code entry end status cost sale carry pnl mv reason'}
-
-def run(q,p0):
-    log=defaultdict(list)
-    for ticks in (5,1):
-        for bm in range(4):account(q,p0,bm,ticks,len(q.si)-1,log)
-    for k,cols in HEAD.items():
-        pd.DataFrame(log[k],columns=('bm ticks '+cols).split()).to_csv(OUT/(k+'.csv'),index=False)

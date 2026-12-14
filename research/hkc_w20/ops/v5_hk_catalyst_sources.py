@@ -41,6 +41,15 @@ def measured(raw):
 
 
 def open_day(day, *, connect):
+    if day.year == 2027:
+        from hk_sessions import sessions
+        try:
+            eligible = day in sessions()
+        except (ValueError, OSError) as exc:
+            raise Fail("HK_CALENDAR_UNVERIFIED", str(exc)) from exc
+        if eligible and connect:
+            raise Fail("HK_CONNECT_REQUIRES_DATED_PROOF", day.isoformat())
+        return eligible
     if day.year != 2026:
         raise Fail("HK_CALENDAR_UNSUPPORTED", day.isoformat())
     return day.weekday() < 5 and day.strftime("%m%d") not in (CONNECT_CLOSED if connect else HK_CLOSED)
@@ -60,7 +69,8 @@ class Window:
 
 
 def window_for(day):
-    if not open_day(day, connect=True):
+    # 2027 is a provisional HK window. sources() requires event and two dated rosters.
+    if not open_day(day, connect=day.year!=2027):
         return None
     prev = day - timedelta(days=1)
     while not open_day(prev, connect=False):
@@ -328,6 +338,11 @@ def deduplicate(en, zh):
 
 
 def sources(window, *, deadline, capture=None):
+    event = None
+    if window.target.year == 2027:
+        raw = (capture("HKEX_CALENDAR_" + window.stamp + ".html") if capture is not None
+               else get_bytes(event_url(window.target), deadline=deadline))
+        event = check_events(window.target,raw)
     if capture is None:
         with ThreadPoolExecutor(max_workers=4) as pool:
             sse_job = pool.submit(_sse, deadline)
@@ -345,8 +360,38 @@ def sources(window, *, deadline, capture=None):
         zh_raw = capture("HKEXNEWS_ZH_" + window.stamp + ".raw.json")
     stocks, roster_proof = roster(sse_raw, szse_pages, window.target)
     roster_proof["SZSE_payloads"] = sz_digest
+    if event is not None:roster_proof["session_event"] = event
     en, en_proof = inventory(en_raw, "EN", window, stocks)
     zh, zh_proof = inventory(zh_raw, "ZH", window, stocks)
     paired = deduplicate(en, zh)
     return stocks, paired, {"aliases": sum(len(rows) == 2 for rows in paired), "total_announcement_groups": len(paired),
                             "roster": roster_proof, "HKEXnews_endpoint": SEARCH, "EN": en_proof, "ZH": zh_proof}
+
+def calendar_refs(day):
+    if day.year == 2026:
+        return CALENDAR_REFS
+    from hk_sessions import SHA
+    return dict(HK057_sessions_sha256=SHA, HKEX=event_url(day), SSE=SSE, SZSE=SZSE)
+
+def event_url(day):
+    return f"https://www.hkex.com.hk/News/HKEX-Calendar?defaultdate={day}&sc_lang=en"
+
+def check_events(day, raw):
+    import ast
+    try:
+        found = re.search(r"""var\s+calendarDataSource\s*=\s*('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")\s*;""", raw.decode())
+        if not found:raise ValueError("calendar missing")
+        events = json.loads(ast.literal_eval(found[1]))["monthly"]
+        if not isinstance(events,list):raise ValueError("invalid events")
+        for event in events:
+            start,end = (date.fromisoformat(event[k]) for k in ("startdate","enddate"))
+            if end < start:raise ValueError("inverted dates")
+            if start <= day <= end:
+                title=event["name"].strip().lower()
+                if not title:raise ValueError("missing event name")
+                if re.search(r"south[ -]?bound|stock[ -]?connect|港股通|南向", title):
+                    # Mixed settlement/trading wording is not authority to trade.
+                    raise ValueError("closed or ambiguous Southbound session")
+    except (ValueError,KeyError,AttributeError,SyntaxError,TypeError) as exc:
+        raise Fail("HK_CONNECT_EVENT_UNVERIFIED",str(exc)) from exc
+    return dict(url=event_url(day),**measured(raw))
