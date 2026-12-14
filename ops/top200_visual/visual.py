@@ -1,0 +1,321 @@
+"""One authorized research screenshot slot. Never invokes a business job."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from http.client import HTTPConnection
+
+TZ = ZoneInfo("Asia/Shanghai")
+BASE = Path(__file__).resolve().parent
+HUB = Path.home() / "Library/Application Support/com.top200.hub.research"
+ROOT = HUB / "visual-w8r05b"
+CLI = Path.home() / ".local/bin/gws-mac35-0.22.5"
+FOLDER = "1hFU0Vajdr6VgTScijhpz8NAamV-8LROc"
+RELEASE = "9d04a7edf764"
+FLAGS = dict(RESEARCH_ONLY=True, FIT=0, orders_sent=False, buy_gate_updated=False,
+             production_allowed=False, hk_uploads_count=0, market="A", port_8873_accesses=0)
+SLOTS = {
+    "0836": (4, "盘前预选与排雷", ["pool"]),
+    "0846": (5, "双 TXT 禁发与留痕", ["board"]),
+    "0932": (5, "竞价过滤与早盘结果", ["board"]),
+    "1136": (0, "午盘同分钟量比与行业轮动", ["board"]),
+    "1525": (0, "收盘对账与漏选分桶", ["buckets", "board"]),
+    "1805": (0, "盘后归因、航天对账与次日名单", ["board", "pool"]),
+}
+
+def need(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+def now():
+    return datetime.now(TZ)
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def describe(path):
+    raw = path.read_bytes()
+    need(0 < len(raw) <= 9_000_000, "FILE_SIZE")
+    return dict(name=path.name, bytes=len(raw), sha256=sha(raw))
+
+def save(path, data):
+    raw = (json.dumps(data, ensure_ascii=False, sort_keys=True, allow_nan=False, indent=2)+"\n").encode()
+    need(len(raw) <= 9_000_000, "JSON_SIZE")
+    part = path.with_name(path.name+".part")
+    with part.open("xb") as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+    os.link(part, path)
+    part.unlink()
+
+def clock_gate(stamp, slot, cal):
+    if stamp.year != cal["year"]:
+        return "CALENDAR_UNKNOWN"
+    if stamp.weekday() >= 5 or stamp.strftime("%Y%m%d") in cal["known_non_trading_dates"]:
+        return "CLOSED"
+    return "DUE" if stamp.strftime("%H%M") == slot else "OUTSIDE"
+
+def release():
+    conn = HTTPConnection("127.0.0.1", 18874, timeout=4)
+    try:
+        conn.request("GET", "/api/v4/runtime-graph/frontend-build")
+        r = conn.getresponse()
+        obj = json.loads(r.read(8192))
+        need(r.status == 200 and obj["status"] == "VERIFIED" and obj["api_release_id"] == RELEASE,
+             "RELEASE_MISMATCH")
+        return {k:obj[k] for k in ("api_release_id","bundle_sha256","api_manifest_sha256")}
+    finally:
+        conn.close()
+
+def read_local(path):
+    need(path.resolve() == path and path.is_file() and path.stat().st_size <= 2_000_000, "BAD_SOURCE")
+    return path.read_bytes()
+
+def evidence(slot, day, dry):
+    """Show source states, not interpretations of missing data or formal authorization."""
+    d = day.replace("-", "")
+    lane = HUB / "one-shot" / (d+"-w8r01")
+    fixed = {
+        "0836":[("盘前备用排雷", HUB/"v5-209/archive"/d/"082930/result.json"),
+                ("研究锁池", lane/"lock/research_lock.json")],
+        "0846":[("Hub 禁发审计", lane/"0845_NO_PUBLISH_AUDIT_RECEIPT.json")],
+        "0932":[("竞价与自动出件", lane/"092630.receipt.json")],
+        "1136":[],
+        "1525":[("五表回执", HUB/"review-w8r04/days"/day/"receipt.json"),
+                ("观察账回执", HUB/"research-ledger-w8r02/days"/day/"closed.receipt.json")],
+        "1805":[("异动主抓", HUB/"v5-209/archive"/d/"1630/result.json"),
+                ("公告补全", HUB/"v5-209/archive"/d/"1730/result.json")],
+    }
+    rows, sources = [], []
+    for label,path in fixed[slot]:
+        # Dry mode cannot touch any same-day natural output.
+        if dry:
+            rows.append([label, "仅验截图流程，未读自然产物"])
+            continue
+        try:
+            raw = read_local(path)
+            obj = json.loads(raw)
+            need(obj.get("trade_date",obj.get("day")) == day, "WRONG_DAY")
+            status = obj.get("status","UNKNOWN")
+            need(isinstance(status,str) and re.fullmatch("[A-Z0-9_]{1,60}",status), "BAD_STATE")
+            if slot=="0846":
+                need(read_local(path.with_suffix(".sha256")).decode().strip()==sha(raw) and
+                     status=="FAIL_CLOSED_NO_PUBLISH" and obj["scope"]=="HUB_RESEARCH_EGRESS_ONLY"
+                     and obj["published"] is False and obj["merge_invocations"]==obj["formal_txt_uploaded"]==0
+                     and obj["checked_at_bjt"].startswith(day+"T08:45:") and obj["late_files_cannot_reopen"] is True,
+                     "GATE_UNVERIFIED")
+            rows.append([label, "本地记录 "+status+"  ·  SHA-256 "+sha(raw)[:16]])
+            sources.append(dict(name=path.name,bytes=len(raw),sha256=sha(raw),reported_status=status))
+        except (OSError,ValueError,KeyError,TypeError,AttributeError):
+            rows.append([label,"缺件或身份校验未通过，不能确认"])
+    if slot=="0846":
+        rows.append(["正式双 TXT 签发端", "Hub 留痕仅覆盖研究出口，外部签发须另核，禁止据此放行"])
+    if slot=="1805":
+        rows.append(["HTFZ 对账及四池次日冻结", "以各线次日名单与原子回执为准，本页不代签"])
+    try:
+        if dry:
+            raise ValueError("DRY")
+        root=HUB/"outputs"/day/"readonly"
+        raw=read_local(root/"hub_18874_readonly_view.json")
+        proof=json.loads(read_local(root/"hub_18874_readonly_view.receipt.json"))
+        obj=json.loads(raw)
+        need(proof["trade_date"]==obj["trade_date"]==day and proof["sha256"]==sha(raw)
+             and proof["bytes"]==len(raw) and proof["as_of"]==obj["as_of"],"UNBOUND")
+        stamp=datetime.fromisoformat(proof["as_of"])
+        need(stamp.date().isoformat()==day and stamp.utcoffset()==now().utcoffset() and stamp<=now(),"CLOCK")
+        key={"0836":"lock","0846":"lock","0932":"read","1136":"sop4_midday",
+             "1525":"sop5_close","1805":"close"}[slot]
+        light=next(x for x in obj["daily_health_lights"] if x["node"]==key)
+        status=light["business_status"]
+        need(status in ("SUCCESS","FAIL_CLOSED","DATA_MISSING","NOT_RUN","WAITING_INPUT"),"STATUS")
+        rows.append([key+"  ·  Hub 只读视图",status+"  ·  视图时刻 "+stamp.strftime("%H:%M:%S")])
+        sources.append(dict(name="hub_18874_readonly_view.json",sha256=sha(raw),bytes=len(raw),node=key,status=status))
+    except (OSError,ValueError,KeyError,TypeError,StopIteration):
+        rows.append(["Hub 当日视图","演练未读业务文件" if dry else "当日节点未验签，不能确认"])
+    return rows,sources
+
+def gws(resource, op, params, args=(), cwd=None):
+    r=subprocess.run([CLI,"drive",resource,op,"--params",json.dumps(params),*args],cwd=cwd,
+                     capture_output=True,timeout=16)
+    need(r.returncode==0,"GWS_"+op.upper()+"_FAILED")
+    return json.loads(r.stdout)
+
+def identity():
+    email=gws("about","get",{"fields":"user(emailAddress)"})["user"]["emailAddress"]
+    return sha(email.strip().lower().encode())
+
+def drive_id(path):
+    r=subprocess.run(["/usr/bin/xattr","-p","com.google.drivefs.item-id#S",str(path)],
+                     capture_output=True,timeout=4)
+    return r.stdout.decode().strip() if not r.returncode else ""
+
+def desktop(config):
+    homes=[p for p in (Path.home()/"Library/CloudStorage").glob("GoogleDrive-*")
+           if sha(p.name.split("-",1)[1].strip().lower().encode())==config["account_sha256"]]
+    need(len(homes)==1,"DRIVE_PROFILE")
+    hub=homes[0]/"我的云端硬盘"/"QUANT_SHARED_HUB"
+    dest=hub/"TOP200_MULTILINE_COLLECTION_20261210"/"01_ACTIVE_W7"
+    need(dest.is_dir() and dest.resolve()==dest and drive_id(hub)=="13gJTshej9xD_HtDFRohpmLZlK_AHcDqU"
+         and drive_id(dest)==FOLDER,"DRIVE_DESTINATION")
+    return dest
+
+def sync_upload(path,pin,dest):
+    need(drive_id(dest)==FOLDER and dest.resolve()==dest,"DRIVE_DESTINATION")
+    raw=path.read_bytes()
+    need(0<len(raw)<=9_000_000 and pin==dict(name=path.name,bytes=len(raw),sha256=sha(raw)),"DRIFT")
+    target=dest/path.name
+    with target.open("xb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    # Only wait for the initial provider acknowledgement. Never re-read an acknowledged file.
+    deadline=time.monotonic()+30
+    while time.monotonic()<deadline:
+        item=drive_id(target)
+        if re.fullmatch(r"1[A-Za-z0-9_-]{25,80}",item) and item!=FOLDER:
+            save(path.with_name(path.name+".ack.json"),{**pin,"id":item,"via":"DriveFS"})
+            return item
+        time.sleep(0.7)
+    raise ValueError("DRIVEFS_PENDING")
+
+def preflight(prefix, config):
+    try:
+        account=identity()
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        # No write has been attempted. Both transports bind the same account and folder.
+        return desktop(config)
+    need(account==config["account_sha256"],"WRONG_ACCOUNT")
+    q=f"'{FOLDER}' in parents and trashed=false and name contains '{prefix}'"
+    page=gws("files","list",dict(q=q,fields="nextPageToken,incompleteSearch,files(id,name)",pageSize=20))
+    need(not page.get("incompleteSearch") and not page.get("nextPageToken") and page["files"]==[], "REMOTE_COLLISION")
+
+def upload(path, pin):
+    need(describe(path)==pin,"DRIFT")
+    mime="image/png" if path.suffix==".png" else "application/json"
+    args=["--json",json.dumps(dict(name=path.name,parents=[FOLDER])),"--upload",path.name,
+          "--upload-content-type",mime]
+    a=gws("files","create",dict(fields="id,name,size,sha256Checksum,parents"),args,path.parent)
+    need(re.fullmatch(r"[\w-]{10,}",a["id"]) and a.get("sha256Checksum",pin["sha256"])==pin["sha256"]
+         and int(a.get("size",pin["bytes"]))==pin["bytes"] and FOLDER in a.get("parents",[FOLDER]),"UPLOAD_UNCERTAIN")
+    save(path.with_name(path.name+".ack.json"),{**pin,"id":a["id"]})
+    return a["id"]
+
+def shot(folder, cfg, request):
+    env={"HOME":str(Path.home()),"PATH":"/usr/bin:/bin","TZ":"Asia/Shanghai","LANG":"en_US.UTF-8",
+         "NODE_PATH":str(Path(cfg["deps"])/"node_modules"),"PLAYWRIGHT_BROWSERS_PATH":cfg["deps"]}
+    proc=subprocess.Popen([cfg["node"],BASE/"capture.cjs"],env=env,cwd=folder,start_new_session=True,
+                          stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    try:
+        out,err=proc.communicate(json.dumps(request).encode(),timeout=39)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid,signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        raise
+    if proc.returncode:
+        code=err.decode(errors="replace").splitlines()
+        raise ValueError(code[0] if code and re.fullmatch("[A-Z_]+",code[0]) else "WEBKIT_FAILED")
+    return json.loads(out)
+
+def collect(folder, cfg, slot, instant, dry):
+    day=instant.date().isoformat()
+    prefix=("TOP200_VISUAL_" if dry else "TOP200_VISUAL_RUN_")+instant.strftime("%Y%m%d")+"_"+slot+("_DRY" if dry else "")
+    build=release()
+    rows,sources=evidence(slot,day,dry)
+    _,title,kinds=SLOTS[slot]
+    sheet=dict(title=title,when=instant.strftime("%Y-%m-%d   %H:%M:%S BJT")+
+               ("    隔离干跑" if dry else "    当日只读检查"),rows=rows)
+    pages,files=[],[]
+    for i,kind in enumerate(kinds):
+        name=prefix+"_"+kind+".png"
+        extra=prefix+"_evidence.png"
+        req=dict(day=day,kind=kind,slot=slot,file=name,extra=extra,summary=sheet if not i else None)
+        meta=shot(folder,cfg,req)
+        pages.append(meta)
+        files.append(describe(folder/name))
+        if not i:
+            files.append(describe(folder/extra))
+    need(release()==build,"RELEASE_DRIFT")
+    report=dict(**FLAGS,task="W8-R05B",slot=slot,trade_date=day,observed_at=instant.isoformat(),
+                finished_capture=now().isoformat(),dry_run=dry,build=build,pages=pages,checks=rows,
+                source_metadata=sources,files=files,visual_quality="PASS",
+                business="NOT_RUN" if dry else "CANNOT_CONFIRM",interpretation="人工复核原图与日期，截图合格不等于业务通过")
+    report["destination"]={"name":"01_ACTIVE_W7","id":FOLDER}
+    report["data_state"]="DRY" if dry else "REQUIRES_REVIEW"
+    if any(not p.get("dateBound") for p in pages):
+        report["data_state"]="UNBOUND_DATE"
+    if not dry:
+        # Preserve immutable evidence even when the first Drive request fails.
+        save(folder/(prefix+".local.receipt.json"),dict(report,delivery="PENDING"))
+        dest=preflight(prefix,cfg)
+        send=upload if dest is None else lambda path,pin:sync_upload(path,pin,dest)
+        report["transport"]="GWS" if dest is None else "DriveFS"
+        report["uploads"]={f["name"]:send(folder/f["name"],f) for f in files
+                           if f["name"] not in [p["localOnly"] for p in pages if "localOnly" in p]}
+    marker=folder/(prefix+".receipt.json")
+    save(marker,report)
+    if not dry:
+        send(marker,describe(marker))
+    return dict(status="CAPTURED",receipt=describe(marker),business=report["business"])
+
+def main():
+    os.umask(0o077)
+    p=argparse.ArgumentParser()
+    p.add_argument("slot",choices=SLOTS)
+    p.add_argument("--dry",type=Path)
+    args=p.parse_args()
+    dry=args.dry is not None
+    slot=args.slot
+    t=now()
+    home=args.dry.resolve() if dry else ROOT
+    try:
+        need(dry or BASE==ROOT/"app","NOT_INSTALLED")
+        cfg=json.loads(read_local(home/"config.json"))
+        cal=read_local(home/"calendar.json")
+        need(sha(cal)==cfg["calendar_sha256"],"CALENDAR_CHANGED")
+        state=clock_gate(t,slot,json.loads(cal))
+        if not dry and state!="DUE":
+            need(state!="CALENDAR_UNKNOWN",state)
+            return skip(home,slot,state)
+        if not dry:
+            target=t.replace(second=SLOTS[slot][0],microsecond=0)
+            time.sleep(max(0,(target-now()).total_seconds()))
+            if now().strftime("%Y%m%d%H%M")!=target.strftime("%Y%m%d%H%M"):
+                return skip(home,slot,"LATE")
+        folder=home/("dry" if dry else "runs")/t.strftime("%Y%m%d")/slot
+        try:
+            folder.mkdir(parents=True,mode=0o700,exist_ok=False)
+        except FileExistsError:
+            return skip(home,slot,"ALREADY_CLAIMED")
+        print(json.dumps(collect(folder,cfg,slot,now(),dry)),flush=True)
+        return 0
+    except Exception as exc:
+        reason=str(exc) if isinstance(exc,ValueError) and re.fullmatch("[A-Z_]{1,64}",str(exc)) else type(exc).__name__
+        error=dict(**FLAGS,status="FAILED",delivery="INCOMPLETE",slot=slot,reason=reason,at=now().isoformat(),dry_run=dry)
+        print(json.dumps(error),file=sys.stderr,flush=True)
+        out=home/"failures"
+        out.mkdir(exist_ok=True)
+        save(out/(t.strftime("%Y%m%dT%H%M%S%f")+"_"+slot+".receipt.json"),error)
+        return 2
+
+def skip(home,slot,reason):
+    event=dict(**FLAGS,status="NOOP",reason=reason,slot=slot,at=now().isoformat())
+    out=home/"skips"
+    out.mkdir(exist_ok=True)
+    save(out/(now().strftime("%Y%m%dT%H%M%S%f")+"_"+slot+".receipt.json"),event)
+    print(json.dumps(event))
+    return 0
+
+if __name__=="__main__":
+    sys.exit(main())
