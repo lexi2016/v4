@@ -1,0 +1,30 @@
+{
+  "target": 20261214,
+  "generation_id": "4f06ef0f8a127b67feec08070bc7730d9dd0647376eaf732619d5ec32b377f1e",
+  "module_tuple": {
+    "driver_sha256": "1b5f4caa099add5f0c369b72e0c6b9d8d80c964fe245a662290971e5142dcdae",
+    "formula_sha256": "074a038699eae84d093602ee6df551b5279368c5800ad78067902a496c990258",
+    "adapter_sha256": "a4fcf95cc3cc534aad11f4edc2c897b2659800f11f4f44fd265c29eba14bbe98",
+    "input_adapter_sha256": "1ae16cc880957ce8807fd4cd18c8b16730975b93dc55896bfcc19055a15b6fa1",
+    "factor_cache_sha256": "7907f22efa8fc0dbeee06f46275e90e50fff78fbcb18380556d9e0d335833d1b",
+    "tdx_adapter_sha256": "d631caf228265297205fb194dce4a0af11657d5661a30210b6d8a058953f4ac9",
+    "user_formula_sha256": "924ab78f0adb0ee0705e41d7824282f40ec275a97da532ffee5b61e29d2925e6",
+    "field_contract_sha256": "feb845426d7d37aaf63791ff1c799b575b36821d647d0977b890c0b4389b583c"
+  },
+  "snapshot_sha256": "0c26b6a74d4c75ea38e2565503c16bc4bfb74d8641a8de8cb150df9347833d98",
+  "input_sha256": "0a6b1d02be0599558056743a46ffb97a670375431a54d2093aa8fb98669f1eb4",
+  "immutable_old_modules": [
+    {
+      "path": "${A_MAIN_CONTROL}/original/research_panel_qfq.py",
+      "sha256": "a4fcf95cc3cc534aad11f4edc2c897b2659800f11f4f44fd265c29eba14bbe98"
+    },
+    {
+      "path": "${A_MAIN_CONTROL}/original/research_panel_adjustment_inputs.py",
+      "sha256": "1ae16cc880957ce8807fd4cd18c8b16730975b93dc55896bfcc19055a15b6fa1"
+    },
+    {
+      "path": "${A_MAIN_CONTROL}/original/research_panel_factor_cache.py",
+      "sha256": "7907f22efa8fc0dbeee06f46275e90e50fff78fbcb18380556d9e0d335833d1b"
+    }
+  ]
+}

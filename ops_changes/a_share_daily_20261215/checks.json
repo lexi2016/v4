@@ -1,0 +1,26 @@
+{
+  "baseline": {
+    "contracts/a_share_daily_source_policy.json": "2c883e0373400fb302bdba4197d23abae4e79f0127e2c1087a8eeee0d983aef0",
+    "contracts/a_share_generation_compatibility.json": "54daf439678edba93332ad563372cf8644eb0f1ef52162f2bc033a91f44527a5",
+    "ops/research_panel_adjustment_inputs.py": "1ae16cc880957ce8807fd4cd18c8b16730975b93dc55896bfcc19055a15b6fa1",
+    "ops/research_panel_daily_source.py": "90bd87b86fc03ef6db2ec21639572cd2180ab8fc96aefe893c9d678d3e4e6839",
+    "ops/research_panel_factor_cache.py": "7907f22efa8fc0dbeee06f46275e90e50fff78fbcb18380556d9e0d335833d1b",
+    "ops/research_panel_qfq.py": "a4fcf95cc3cc534aad11f4edc2c897b2659800f11f4f44fd265c29eba14bbe98"
+  },
+  "review_scope": {
+    "contracts/a_share_event_recovery.json": "040dff3e4f8d3962f3c45e2f874702eaaef7bbfee093fda63f41594a612ef550",
+    "contracts/a_share_generation_compatibility.json": "611811f2bb4efdbb5d2117045b4f1ab64d4b64dd2d36d76ede88f905fd7a5248",
+    "ops/research_panel_adjustment_inputs.py": "b0ebe5e27e33ce91b6043ed6a2c4cda775c322246142ae97f88e583792e42bdf",
+    "ops/research_panel_daily_source.py": "ccbc628a0212af93db030d6addb1806870c545485ab444ec7380e9b9a81e9bb5",
+    "ops/research_panel_factor_cache.py": "3f67da677d28d03b9e191d485417a4770db83956b89b1d77990bc6b9de3b37b1",
+    "ops/research_panel_local_events.py": "3e08768965a92522bc40be34a13ee27216414bcacdc48d5668f5561d9c1a011d",
+    "ops/research_panel_qfq.py": "97a5cdb8eb8ef14062755ec6f0138ea9036131d7c4f308b8ab6d9055c2c100ed"
+  },
+  "scope": "offline A-share replay only, no publication",
+  "requested": 5840,
+  "changed": 151,
+  "unchanged": 5689,
+  "local_price_volume_events": 42,
+  "bj_existing_tdx_fallback": 1,
+  "unit_tests": 9
+}

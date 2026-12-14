@@ -1,0 +1,93 @@
+diff --git a/ops/research_panel_adjustment_inputs.py b/ops/research_panel_adjustment_inputs.py
+index 0d505f7..f74610f 100644
+--- a/ops/research_panel_adjustment_inputs.py
++++ b/ops/research_panel_adjustment_inputs.py
+@@ -541,6 +541,8 @@ def prepare_snapshot(*, tdx_root: Path, data_root: Path, target: int, driver,
+             sources[ref["path"]] = ref
+             sources[research_cache_config_ref["path"]] = research_cache_config_ref
+             method = "RESEARCH_CACHE_CARRY_FORWARD"
++            if receipt.get("local_evidence"):
++                response_scope += "; additional verified TDX terms; no new provider observation"
+             factor_refs = [ref]
+             inherited = receipt.get("historical_official_cash")
+             if inherited is not None:
+diff --git a/ops/research_panel_daily_source.py b/ops/research_panel_daily_source.py
+index 4d29bd8..1b8d589 100644
+--- a/ops/research_panel_daily_source.py
++++ b/ops/research_panel_daily_source.py
+@@ -235,6 +235,10 @@ def build_cache_configuration(*, data_root: Path, tdx_root: Path, target: int, c
+         observed_provider_only_exceptions=policy["observed_provider_only_exceptions"],
+         provider_only_exception_scope=policy["provider_only_exception_scope"],
+         source_comparison_refs=policy["source_comparison_refs"])
++    from ops.research_panel_factor_cache import local_event_policy
++    recovery = local_event_policy(target)
++    if recovery and target >= recovery["effective_from"]:
++        config["local_event_recovery"] = recovery
+     # The hash path allows input changes to form a distinct proof; no existing
+     # proof is overwritten or masqueraded as fresh provider observation.
+     return _immutable(config_root / "configs" / (canonical_sha(config) + ".json"), config)
+diff --git a/ops/research_panel_factor_cache.py b/ops/research_panel_factor_cache.py
+index 600728a..aa846d7 100644
+--- a/ops/research_panel_factor_cache.py
++++ b/ops/research_panel_factor_cache.py
+@@ -593,6 +593,15 @@ def _inherited_official_cash(prior: dict, previous: dict, code: str, prior_date:
+     return inherited
+ 
+ 
++def local_event_policy(target: int) -> dict | None:
++    if target < 20261215:
++        return None
++    path = Path(__file__).resolve().parents[1] / "contracts/a_share_event_recovery.json"
++    if sha(path) != "040dff3e4f8d3962f3c45e2f874702eaaef7bbfee093fda63f41594a612ef550":
++        raise QfqGateError("LOCAL_EVENT_POLICY_DRIFT")
++    return json.loads(path.read_bytes())
++
++
+ def research_cache_plan(codes: list[str], *, target: int, config_ref: dict) -> dict:
+     """Bound explicit research-only opt-in. No provider/default writes or I/O."""
+     from ops.research_panel_tdx_adjustment_inputs import load_event_detector, event_invalidation
+@@ -700,7 +709,17 @@ def research_cache_plan(codes: list[str], *, target: int, config_ref: dict) -> d
+             RESEARCH_ONLY=True, production_allowed=False, buy_gate_updated=False, orders_sent=False)
+         if inherited_cash is not None:
+             receipt["historical_official_cash"] = inherited_cash
++        if prior.get("local_evidence"):
++            receipt["local_evidence"] = prior["local_evidence"]
+         plans[code] = dict(route=RESEARCH_CARRY_LABEL, receipt=receipt)
++    if config.get("local_event_recovery"):
++        if config["local_event_recovery"] != local_event_policy(target):
++            raise QfqGateError("LOCAL_EVENT_CONFIGURATION_DRIFT")
++        local_source = Path(__file__).with_name("research_panel_local_events.py")
++        if sha(local_source) != config["local_event_recovery"]["module_sha256"]:
++            raise QfqGateError("LOCAL_EVENT_MODULE_DRIFT")
++        from ops.research_panel_local_events import recover
++        recover(plans, config, config_ref, sync_rows, identities[1]["symbols"], exceptional)
+     return dict(symbols=plans, detector_binding=after["binding"], configuration=config_ref)
+ 
+ 
+@@ -910,4 +929,10 @@ def research_carry_events(receipt: dict, code: str, target: int, start: int, *,
+     events = _event_rows(response["rows"], through, start)
+     if inherited and start < inherited["event"]["ex_date"] <= target:
+         events.append(inherited["event"])
++    for proof in receipt.get("local_evidence", []):
++        event = proof["event"]
++        if start < event["ex_date"] <= target:
++            if events and events[-1]["ex_date"] >= event["ex_date"]:
++                raise QfqGateError("LOCAL_EVENT_ORDER_CONFLICT:" + code)
++            events.append(event)
+     return events, RESEARCH_CARRY_LABEL + "; provider_revision_coverage=CANNOT_CONFIRM; historical_PIT=false"
+diff --git a/ops/research_panel_qfq.py b/ops/research_panel_qfq.py
+index 14efc8b..435476f 100644
+--- a/ops/research_panel_qfq.py
++++ b/ops/research_panel_qfq.py
+@@ -595,6 +595,11 @@ def _validate_daily_symbol_coverage(snapshot: dict, target: int, metadata: dict,
+         elif code not in cached and plan["symbols"][code].get("receipt") != {
+                 key: value for key, value in receipt.items() if key != "checked_at"}:
+             raise QfqGateError("DAILY_SYMBOL_FACTOR_PLAN_RECEIPT_DRIFT:" + code)
++        if receipt.get("local_evidence") and code in snapshot["symbols"]:
++            item = snapshot["symbols"][code]
++            rebuilt, _ = research_carry_events(receipt, code, target, item["compute_start_date"], plan=plan)
++            if rebuilt != item["events"]:
++                raise QfqGateError("DAILY_SYMBOL_LOCAL_EVENT_DRIFT:" + code)
+         if receipt.get("historical_official_cash") is not None and code in snapshot["symbols"]:
+             fact = receipt["historical_official_cash"]
+             item = snapshot["symbols"][code]

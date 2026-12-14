@@ -1,0 +1,69 @@
+{
+  "effective_from": 20261215,
+  "issuer_terms": {
+    "000750.SZ@20261208": {
+      "adjusted": "0.015",
+      "kind": "cash",
+      "nominal": "0.15",
+      "notice": {
+        "bytes": 136859,
+        "sha256": "97844fed0e5620df03d8cb973f502d2d0968688022c809ad60f7c0ba32c3334e",
+        "url": "https://static.cninfo.com.cn/finalpage/2026-12-02/1225701150.PDF"
+      }
+    },
+    "000753.SZ@20261211": {
+      "adjusted": "0.005",
+      "kind": "cash",
+      "nominal": "0.05",
+      "notice": {
+        "bytes": 122879,
+        "sha256": "7b7ff7b83b0554e975008c432ecdcae9fb79d0be35eff0761ce501355a3e7fa1",
+        "url": "https://static.cninfo.com.cn/finalpage/2026-12-04/1225707054.PDF"
+      }
+    },
+    "000972.SZ@20261214": {
+      "calculation": {
+        "bytes": 194438,
+        "sha256": "dde997e7c9fcc922af2fbb1175c133b93d3be5e0072b7a94cb27c8b2e0979238",
+        "url": "https://static.cninfo.com.cn/finalpage/2026-12-08/1225712578.PDF"
+      },
+      "close": "3.58",
+      "debt_shares": 210040486,
+      "debt_value": "1260242916.00",
+      "investor_cash": "1245824307.63",
+      "investor_shares": 561243093,
+      "kind": "reorganization",
+      "last_session": 20261210,
+      "nominal": "10",
+      "notice": {
+        "bytes": 111315,
+        "sha256": "3dc171ecb32054306a7c43850659ad7154c2e046c356994b26f0757205e5901d",
+        "url": "https://static.cninfo.com.cn/finalpage/2026-12-12/1225722689.PDF"
+      },
+      "old_shares": 771283579,
+      "reference": "3.41"
+    },
+    "300832.SZ@20261209": {
+      "adjusted": "1.1936655",
+      "kind": "cash",
+      "nominal": "12",
+      "notice": {
+        "bytes": 128465,
+        "sha256": "46e962b7339f96d3f97f1e0df307a409f228c42dba9da4b18472f72f0f4858bf",
+        "url": "https://static.cninfo.com.cn/finalpage/2026-12-02/1225699993.PDF"
+      }
+    },
+    "603882.SH@20261214": {
+      "adjusted": "0.9882",
+      "kind": "cash",
+      "nominal": "10",
+      "notice": {
+        "bytes": 114390,
+        "sha256": "61255e3d6e9ed4e396856d4a95ff600dfc39207c8d38af9a1b8ffb65c628d376",
+        "url": "https://static.cninfo.com.cn/finalpage/2026-12-08/1225712035.PDF"
+      }
+    }
+  },
+  "module_sha256": "3e08768965a92522bc40be34a13ee27216414bcacdc48d5668f5561d9c1a011d",
+  "schema": "a_daily_verified_event_recovery.v1"
+}
