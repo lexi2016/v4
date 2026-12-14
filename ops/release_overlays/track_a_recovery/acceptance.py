@@ -3,6 +3,16 @@ from pathlib import Path
 import json,hashlib,os,sys,re
 from datetime import datetime
 root=Path(__file__).absolute().parent
+import ctypes
+assert __debug__ and sys.flags.isolated and sys.dont_write_bytecode and Path.cwd()==root
+check=ctypes.CDLL('/usr/lib/libsandbox.1.dylib').sandbox_check
+check.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int]
+base=Path.home()/'Library/Application Support/com.lexi.v4.local'
+for denied in (base.parent/'com.lexi.v35.local',Path.home()/'Desktop/学习/v4_app',base/'state/research_panel_daily/a_history_authority'):
+ for op in ('file-read-data','file-read-metadata','file-write-data'):
+  assert check(os.getpid(),op.encode(),1,ctypes.c_char_p(os.fsencode(denied)))==1
+os.environ['B']=str(base/'candidates/v4-core-act032p-09cf224049bf-live-20261203')
+os.environ['Z']=str(base/'candidates/v4-056-native-hk-stage-paired-20261210-r3/native-addon/v4_core/runner')
 sys.path.insert(0,str(root))
 from intake import runtime, read,sha
 cal,cfg,owner=runtime()
@@ -88,6 +98,62 @@ for slot in ('0100','0200','0630','0810','0850'):
               slots=sorted({v['handoff_slot'] for v in items if 'handoff_slot' in v}),
               excluded_from_selection=sum(v.get('selection_eligible') is False for v in items))
   if not items:item['result']='FAILED_EMPTY'
+from v4_core.runner.schedule import MAIN_STAGES
+def stage_evidence(day, pin):
+ out={}
+ for (hour,minute),s in MAIN_STAGES.items():
+  name=s.stage_id
+  time=f'{hour:02}{minute:02}'
+  keys=[k for k in plan['events'] if k.startswith('fixed:'+time+':main_')]
+  assert len(keys)==1
+  event=plan['events'][keys[0]]
+  e=out[name]=dict(state=event['state'],scheduled=event['spec']['scheduled_for'],expires=event['spec']['claim_before'],
+    attempts=len(event['attempts']),reason=str(event['history'][-1].get('reason',''))[:220],delivered=False)
+  record=owner.publications.read_pinned(pin,day,'stage',name)
+  if not record:continue
+  body=record['payload']
+  assert record['trade_date']==day and record['slot']==body['stage']==name
+  assert all(record[k] is False for k in ('buy_gate_updated','orders_sent','production_allowed'))
+  assert re.fullmatch('[0-9a-f]{64}',record['input_sha256'])
+  e.update(publication=record['publication_id'],input_sha=record['input_sha256'],observed_at=record['observed_at'],
+           mode=record['execution_mode'],markets={},delivered=True)
+  for m,v in body['markets'].items():
+   assert m in ('A','HK')
+   items=v['rows']
+   assert all(i['market']==m and re.fullmatch(r'[0-9]{6}\.(SH|SZ|BJ)' if m=='A' else r'[0-9]{5}\.HK',i['symbol'])
+             and all(i[k] is False for k in ('buy_gate_updated','orders_sent','production_allowed')) for i in items)
+   assert len(items)==len({i['symbol'] for i in items})
+   e['markets'][m]=dict(source_rows=v['source_rows'],shown=len(items),origin=v['data_origin'],cutoff=v['cutoff_at'],
+            shown_bj=sum(i['symbol'].endswith('.BJ')for i in items),status=v['data_completeness'],gaps=v['gaps'][:6])
+  if audit:=body.get('shared_a_source'):
+   e['a_receipt']={k:audit.get(k) for k in ('status','shared_requested_rows','shared_raw_rows','rejected_rows','delivered_at',
+             'source_declared_cutoff','raw_available_at','manifest_sha256','raw_artifact_sha256','bundle_receipt_sha256','dispatch_sha256')}
+ return out
+stages=stage_evidence(day,head)
+for slot,item in forensic.items():
+ if not item.get('publication'): continue
+ pub=product('preopen',slot)
+ a=pub['payload']
+ assert a['checkpoint']==slot and a['refs'].get('d1') in chain
+ assert all(a[k] is False for k in ('production_allowed','orders_sent','buy_gate_updated'))
+ from collections import Counter
+ item['gap_types']=Counter(v.split(':')[0] for v in a['cannot_confirm'])
+ prior={'0100':{},'0200':{'0100':'0100'},'0630':{'0100':'0100','0200':'0200'},
+        '0810':{'overnight_0630':'0630'},'0850':{'formal_delivery':'0810','overnight_0630':'0630'}}[slot]
+ item['references_verified']={key:bool(forensic[when].get('publication') and a['refs'].get(key)==forensic[when]['publication']) for key,when in prior.items()}
+ if slot in ('0810','0850'):
+  original=chain[a['refs']['d1']]['payload']['pools']
+  item['lane_counts']=a['lane_counts']
+  item['primary_counts_verified']={k:bool(k in original and a['lane_counts'].get(k)==len(original[k]['rows'])) for k in ('a_share_main_pool','hk_connect_pool')}
+ if slot=='0100':
+  for v in a['materials']:
+   assert datetime.fromisoformat(v['published_at'])<=datetime.fromisoformat(v['first_seen_at'])<=datetime.fromisoformat(a['cutoff_at'])
+   assert re.fullmatch('[0-9a-f]{64}',v['article_id']) and re.fullmatch(r'[0-9]{6}\.(SH|SZ|BJ)',v['symbol'])
+   if 'handoff_sha256' in v:assert v['selection_eligible'] is False and v['handoff_sha256']==v['source_input_sha256']
+  item['distinct_source_paths']=len({v['source_path_sha256'] for v in a['materials'] if v.get('source_path_sha256')})
+  item['stock_count']=len({v['symbol'] for v in a['materials']})
+  item['article_stock_pairs']=len({(v['symbol'],v['article_id']) for v in a['materials']})
+
 assert read(folder/'manifest.json')==before and read(plan_path)==plan_raw and owner.publications.manifests.active().publication_id==head.publication_id
 print(json.dumps(dict(verification_time=now.isoformat(),date=day,plan_sha=sha(plan_raw),manifest_sha=sha(before),composite=head.publication_id,
-  changes=rows,checkpoints=forensic,status='PARTIAL',next_session_auto='NOT_PROVEN',production_allowed=False,orders_sent=False,buy_gate_updated=False),ensure_ascii=False,indent=2))
+  changes=rows,checkpoints=forensic,stages=stages,status='PARTIAL',next_session_auto='NOT_PROVEN',production_allowed=False,orders_sent=False,buy_gate_updated=False),ensure_ascii=False,indent=2))

@@ -1,0 +1,173 @@
+--- a/ops/research_panel_logical.py
++++ b/ops/research_panel_logical.py
+@@ -3,6 +3,12 @@
+ Ordinary Parquet remains unchanged. Logical anchors fail in unadapted Parquet
+ readers instead of masquerading as an empty successful panel.
+ """
++import ctypes
++import os
++import stat
++import struct
++import sys
++from uuid import UUID
+ import base64
+ import hashlib
+ import json
+@@ -28,7 +34,8 @@
+ 
+ 
+ def digest(path):
+-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
++    with Path(path).open('rb') as stream:
++        return hashlib.file_digest(stream, 'sha256').hexdigest()
+ 
+ 
+ def stamp(path):
+@@ -39,6 +46,70 @@
+     return dict(device=s.st_dev, inode=s.st_ino, size=s.st_size, mtime_ns=s.st_mtime_ns)
+ 
+ 
++def _volume_uuid(fd: int) -> str:
++    # Darwin sys/attr.h, ATTR_VOL_INFO | ATTR_VOL_UUID. Bind to the open directory.
++    attrs = struct.pack("=HH5I", 5, 0, 0, 0x80040000, 0, 0, 0)
++    result = ctypes.create_string_buffer(20)
++    read_attrs = ctypes.CDLL(None, use_errno=True).fgetattrlist
++    read_attrs.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
++                           ctypes.c_size_t, ctypes.c_ulong)
++    if read_attrs(fd, attrs, result, len(result), 0) != 0:
++        raise OSError(ctypes.get_errno(), "NATIVE_VOLUME_UUID_UNAVAILABLE")
++    size, raw = struct.unpack("=I16s", result.raw)
++    if size != len(result) or not any(raw):
++        raise ValueError("NATIVE_VOLUME_UUID_INVALID")
++    return str(UUID(bytes=raw))
++
++
++def _block_identity(info):
++    return dict(inode=info.st_ino, size=info.st_size, mtime_ns=info.st_mtime_ns)
++
++
++def _current_file(source, path):
++    info = os.fstat(source.fileno())
++    observed = os.stat(path, follow_symlinks=False)
++    if (not stat.S_ISREG(info.st_mode) or Path(path).resolve(strict=True) != Path(path)
++            or not os.path.samestat(info, observed) or _block_identity(info) != _block_identity(observed)
++            or info.st_ctime_ns != observed.st_ctime_ns):
++        raise ValueError('LOGICAL_SOURCE_REPLACED')
++    return info
++
++
++def _checked_digest(source, expected):
++    source.seek(0)
++    actual = hashlib.file_digest(source, 'sha256').hexdigest()
++    source.seek(0)
++    if actual != expected:
++        raise ValueError('LOGICAL_BLOCK_DIGEST_CHANGED')
++
++
++@contextmanager
++def _verified_block(block):
++    path = Path(block['path'])
++    observed = stamp(path)
++    if 'volume_uuid' not in block:
++        # No stable volume evidence in a legacy descriptor. Never infer a replacement.
++        if observed != block['stat']:
++            raise ValueError('LOGICAL_BLOCK_CHANGED:' + str(path))
++    with path.open('rb') as source:
++        first = _current_file(source, path)
++        if 'volume_uuid' in block:
++            if (_volume_uuid(source.fileno()) != block['volume_uuid'] or str(path) != block['path']
++                    or _block_identity(first) != {k:v for k,v in block['stat'].items() if k != 'device'}):
++                raise ValueError('LOGICAL_BLOCK_CHANGED:' + str(path))
++            _checked_digest(source, block['sha256'])
++            if _current_file(source, path).st_ctime_ns != first.st_ctime_ns:
++                raise ValueError('LOGICAL_BLOCK_CHANGED:' + str(path))
++        elif dict(device=first.st_dev, **_block_identity(first)) != observed:
++            raise ValueError('LOGICAL_BLOCK_CHANGED:' + str(path))
++        try:
++            yield source
++        finally:
++            now = _current_file(source, path)
++            if now.st_ctime_ns != first.st_ctime_ns or _block_identity(now) != _block_identity(first):
++                raise ValueError('LOGICAL_BLOCK_CHANGED:' + str(path))
++
++
+ def is_logical(path):
+     if not isinstance(path, (str, Path)):
+         return False
+@@ -57,6 +128,14 @@
+     result = dict(path=str(path), sha256=sha256 or digest(path), stat=stamp(path),
+                   rows=physical.ParquetFile(path).metadata.num_rows,
+                   row_groups=physical.ParquetFile(path).num_row_groups)
++    if sys.platform == 'darwin':
++        with path.open('rb') as source:
++            before = _current_file(source, path)
++            result['volume_uuid'] = _volume_uuid(source.fileno())
++            _checked_digest(source, result['sha256'])
++            if (_current_file(source, path).st_ctime_ns != before.st_ctime_ns
++                    or stamp(path) != result['stat']):
++                raise ValueError('LOGICAL_DESCRIPTOR_RACE')
+     if symbols is not None:
+         result['symbols'] = sorted(symbols)
+     if key_rows is not None:
+@@ -115,21 +194,22 @@
+             row_group=self._row_group_metadata)
+         self.schema = self.schema_arrow
+ 
+-    def _check(self, block):
+-        if stamp(block['path']) != block['stat'] or stamp(self.path) != self.anchor_stat:
+-            raise ValueError('LOGICAL_BLOCK_CHANGED:' + block['path'])
++    def _check_anchor(self):
++        if stamp(self.path) != self.anchor_stat:
++            raise ValueError('LOGICAL_ANCHOR_CHANGED')
+ 
+     @contextmanager
+-    def _file(self,index):
+-        # A request owns this handle. Never cache handles across blocks or
+-        # close another thread's reader through a shared LRU.
+-        self._check(self.blocks[index])
+-        handle=physical.ParquetFile(self.blocks[index]['path'])
+-        try:
+-            yield handle
+-        finally:
+-            handle.close()
+-            self._check(self.blocks[index])
++    def _file(self, index):
++        block = self.blocks[index]
++        self._check_anchor()
++        with _verified_block(block) as source:
++            # Pin Arrow and verification to the same open file, including streamed reads.
++            handle = physical.ParquetFile(source)
++            try:
++                yield handle
++            finally:
++                handle.close()
++        self._check_anchor()
+ 
+     def _row_group_metadata(self,index):
+         block,group=self.groups[index]
+@@ -218,7 +298,7 @@
+             block = self.blocks[index]
+             if requested_symbols is not None and block.get('symbols') is not None and not requested_symbols.intersection(block['symbols']):
+                 continue
+-            self._check(block)
++            self._check_anchor()
+             group_ids = None
+             if requested_symbols is not None and block.get('key_rows'):
+                 group_ids = sorted({g for c in requested_symbols for g in block['key_rows'].get(c, [])})
+@@ -234,7 +314,7 @@
+             seen.update(keys)
+             table = table.filter(pa.array(keep, type=pa.bool_()))
+             tables.append(self._project(table))
+-            self._check(block)
++            self._check_anchor()
+         if not tables:
+             return pa.Table.from_batches([], schema=pa.schema([self.schema_arrow.field(c) for c in selected], metadata=self.schema_arrow.metadata))
+         table = pa.concat_tables(list(reversed(tables)))
+@@ -311,5 +391,5 @@
+ 
+ def validate_closure(path):
+     for block in closure(path):
+-        if stamp(block['path']) != block['stat']:
+-            raise ValueError('LOGICAL_BLOCK_CHANGED:' + block['path'])
++        with _verified_block(block):
++            pass

@@ -1,0 +1,401 @@
+diff --git a/apps/web/src/App.vue b/apps/web/src/App.vue
+index 4615b7e..634eefe 100644
+--- a/apps/web/src/App.vue
++++ b/apps/web/src/App.vue
+@@ -14,6 +14,7 @@ import AShareTop200Panel from "./components/research/AShareTop200Panel.vue";
+ import ReviewView from "./views/ReviewView.vue";
+ import ResearchView from "./views/ResearchView.vue";
+ import GlobalIndustryMap from "./components/research/GlobalIndustryMap.vue";
++import WechatReturn from "./components/research/WechatReturn.vue";
+ import WechatMentionPool from "./components/research/WechatMentionPool.vue";
+ import { useAppShell } from "./app_shell/useAppShell";
+ import { newsScoreLabel } from "./app_shell/formatters";
+@@ -826,6 +827,7 @@ const stockGroups=computed(()=>preselectionGroups.value.filter(g=>poolTab.value!
+             data-testid="open-wechat-archive"
+             @click="openResearch(true)"
+           >打开公众号研究归档</button>
++          <WechatReturn v-if="isWechatPool(group)" :target="selectedDate" />
+           <WechatMentionPool
+             v-if="isWechatPool(group) && canLoadWechatMentions && !collapsedPools[group.pool_id]"
+             :article-date="selectedDate"
+diff --git a/apps/web/src/components/research/WechatReturn.vue b/apps/web/src/components/research/WechatReturn.vue
+new file mode 100644
+index 0000000..72bcd66
+--- /dev/null
++++ b/apps/web/src/components/research/WechatReturn.vue
+@@ -0,0 +1,52 @@
++<script setup lang="ts">
++import { ref, watch } from "vue";
++const props = defineProps<{ target: string }>();
++type Item = { symbol: string; name: string; evidence: string[] };
++type Evidence = { target: string; article_date: string; received_at: string; items: Item[];
++  source_sha256: string; receipt_sha256: string; return_id: string };
++const result = ref<Evidence>();
++const busy = ref(false);
++watch(() => props.target, async (target, _, cleanup) => {
++  result.value = undefined;
++  busy.value = true;
++  const ctrl = new AbortController();
++  cleanup(() => ctrl.abort());
++  try {
++    const r = await fetch("/api/v4/readonly/wechat-research?date=" + encodeURIComponent(target),
++      { signal: ctrl.signal, cache: "no-store", redirect: "error" });
++    const data = await r.json();
++    if (!ctrl.signal.aborted && r.ok && data.available === true && data.target === target &&
++        data.status === "WATCH_ONLY_UNSCREENED" && data.stage_selection_eligible === false &&
++        data.trade_signal === false && Array.isArray(data.items) && data.items.length &&
++        data.items.every((row: Record<string, unknown>) => row.market === "A" && row.technical_status === "NOT_RUN"
++          && row.stage_selection_eligible === false && row.trade_signal === false && Array.isArray(row.evidence))) {
++      result.value = data;
++    }
++  } catch { /* The empty state is scoped to this date and card. */ }
++  finally { if (!ctrl.signal.aborted) busy.value = false; }
++}, { immediate: true });
++</script>
++<template>
++  <section class="returned" data-testid="wechat-return" aria-label="公众号回传研究">
++    <template v-if="result && result.target === target">
++      <strong>公众号回传 · A 股待二筛 {{ result.items.length }} 只</strong>
++      <p>文章日 {{ result.article_date }} · 观察日 {{ target }} · 尚未技术二筛，不计入正式池、阶段评分或买点。</p>
++      <ul>
++        <li v-for="row in result.items" :key="row.symbol">
++          <b>{{ row.name }}</b> {{ row.symbol }} <small>原图 {{ row.evidence.join("、") }}</small>
++        </li>
++      </ul>
++      <details><summary>本地归档与来源核验</summary>
++        <p>{{ result.return_id }} · {{ result.received_at }}</p>
++        <p>报告摘要 SHA-256 {{ result.source_sha256 }}</p>
++        <p>归档回执 SHA-256 {{ result.receipt_sha256 }}</p>
++      </details>
++    </template>
++    <p v-else>{{ busy ? "核对公众号回传中…" : "该观察日没有可验证的公众号回传，未沿用往期名单。" }}</p>
++  </section>
++</template>
++<style scoped>
++.returned{margin:12px 0;padding:14px 16px;background:#f1f6fa;border-left:3px solid #35718a;color:#183a4c;overflow-wrap:anywhere}
++.returned p,.returned ul{margin:7px 0;line-height:1.6}.returned ul{padding-left:18px}.returned small{color:#466175}
++.returned summary{cursor:pointer;font-size:13px}
++</style>
+diff --git a/r16_v4_core/v4_core/api/app.py b/r16_v4_core/v4_core/api/app.py
+index cb97ba9..6ed8fbb 100644
+--- a/r16_v4_core/v4_core/api/app.py
++++ b/r16_v4_core/v4_core/api/app.py
+@@ -79,6 +79,10 @@ class _ArchiveReadBudget:
+                     await send(message)
+ 
+             path = scope["path"]
++            if path == "/api/v4/readonly/wechat-research":
++                from .wechat_observation import handle
++                async with self.budget:
++                    return await handle(scope, receive, archive_send)
+             if path == "/api/v4/readonly/cross-line-board":
+                 from .cross_line_board import handle
+                 return await handle(scope, receive, archive_send)
+diff --git a/r16_v4_core/v4_core/api/semantic/a_groups.py b/r16_v4_core/v4_core/api/semantic/a_groups.py
+new file mode 100644
+index 0000000..2cb238c
+--- /dev/null
++++ b/r16_v4_core/v4_core/api/semantic/a_groups.py
+@@ -0,0 +1,73 @@
++"""Split existing A groups. Never merge markets, missing/shared identities or opposing claims."""
++import json
++from pathlib import Path
++import re
++from ..verified_reader import read, require
++
++UP = re.compile(r"上调|增长|提升|增加|回升|扭亏|预增|超预期|改善|利好|增持|盈利|中标|上涨|看多|买入|扩产|放量")
++DOWN = re.compile(r"下调|下降|减少|下滑|下跌|亏损|预减|低于预期|不及预期|恶化|利空|减持|看空|卖出|解约|终止|违约|处罚|立案|暴雷")
++UNCERTAIN = re.compile(r"未|无|否认|辟谣|不(?!及预期)|澄清|存疑|传闻|风险|尚待|取消|预计|或将|拟|[?？]")
++ROLES = {"NONREPORT_EXISTING_ENTITY", "TITLE_SUBJECT_EXPLICIT_CODE"}
++
++
++def key(i, paragraph, mapping):
++    refs = [mapping[n] for n in paragraph["refs"]]
++    codes = {v["code"] for v in refs}
++    text = paragraph["text"]
++    up, down = bool(UP.search(text)), bool(DOWN.search(text))
++    if (len(codes) != 1 or any(v["role"] not in ROLES or v.get("market", "A") != "A" for v in refs)
++            or up == down or UNCERTAIN.search(text)):
++        return ("isolated", i)
++    code = next(iter(codes))
++    if not re.fullmatch(r"(?:(?:60[0-9]|68[89])[0-9]{3}(?:\.SH)?|(?:00[0-9]|30[01])[0-9]{3}(?:\.SZ)?|(?:920|[48][0-9]{2})[0-9]{3}(?:\.BJ)?)", code):
++        return ("isolated", i)
++    return ("A", code, up)
++
++
++def groups(config, query):
++    spec = config["A"]
++    day, gen = spec["day"], spec["generation"]
++    require(query["market"] == "A" and query["generation"] == gen and query["day"] == day
++            and re.fullmatch("[0-9]{8}", day) and re.fullmatch("[a-f0-9]{64}", gen))
++    folder = Path(config["index_root"]) / "A" / day / gen
++    manifest = json.loads(read(folder / "manifest.json", spec["manifest"]))
++    binding = manifest["key"]
++    require(manifest["generation"] == gen and binding["market"] == "A"
++            and binding["day"] == day and binding["source"] == spec["source"]
++            and binding["research_only"] is True and all(binding[k] is False for k in
++            ("buy_gate_updated", "orders_sent", "production_allowed")))
++    def load(name):
++        info = manifest["files"][name]
++        require(re.fullmatch("[a-f0-9]{64}", info["sha256"]))
++        raw = read(folder / name, info["sha256"], 3*1024**2)
++        require(len(raw) == info["bytes"])
++        return json.loads(raw)
++    ps, mapping, topics = map(load, ("paragraphs.json","mapping.json","topics.json"))
++    require(len(mapping) == spec["rows"] and len(topics) == spec["topics"]
++            and sorted(j for p in ps for j in p["refs"]) == list(range(len(mapping)))
++            and all(p["refs"] and all(mapping[j]["paragraph"] == i for j in p["refs"]) for i,p in enumerate(ps))
++            and sorted(j for t in topics for j in t["members"]) == list(range(len(ps))))
++    keys = [key(i,p,mapping) for i,p in enumerate(ps)]
++    near = [[j for j in p["near"] if 0 <= j < len(ps) and i != j and keys[i] == keys[j]]
++            for i,p in enumerate(ps)]
++    buckets = {}
++    for t in topics:
++        for j in t["members"]:
++            buckets.setdefault((t["rep"],keys[j]),[]).append(j)
++    members = {v[0]:v for v in buckets.values()}
++    mode, part, offset = query["mode"], query["part"], query["offset"]
++    if mode == "members":
++        ids = members[part]
++    elif mode == "near":
++        require(0 <= part < len(ps))
++        ids = near[part]
++    elif mode == "topics":
++        ids = list(members)
++    else:
++        require(mode == "unique")
++        ids = [i for i,n in enumerate(near) if not n or min(n)>i]
++    items = [dict(part=i, text=ps[i]["text"], theme=ps[i]["theme"], sources=len(ps[i]["refs"]),
++                  near=len(near[i]), members=len(members.get(i,()))) for i in ids[offset:offset+20]]
++    return dict(available=True, day=day, generation=gen, market="A", method=mode,
++                topics=len(members), total=len(ids), items=items, rows=len(mapping), parts=len(ps),
++                guarded=True)
+diff --git a/r16_v4_core/v4_core/api/semantic/relay.py b/r16_v4_core/v4_core/api/semantic/relay.py
+index 9fbaef0..a71781e 100644
+--- a/r16_v4_core/v4_core/api/semantic/relay.py
++++ b/r16_v4_core/v4_core/api/semantic/relay.py
+@@ -83,19 +83,12 @@ class Relay:
+                     if not await asyncio.to_thread(self.archive.current, True):raise ValueError('SOURCE')
+                     self.archive.bound('research.json.gz')
+                     verified=True
+-                    search_a = market == "A" and request["mode"] == "search" and request["query"]
+-                    clock = asyncio.get_running_loop().time
+-                    if search_a and clock() < self.retry_at:
+-                        raise ValueError("SEMANTIC_COOLDOWN")
+-                    try:
+-                        result=await self.exchange(self.folder/(market+'.sock'),request)
+-                    except (OSError, asyncio.CancelledError, ValueError, KeyError, TypeError):
+-                        if search_a:
+-                            self.retry_at = clock() + 30
+-                        raise
+-                    if search_a and result.get("method") == "keyword":
+-                        self.retry_at = clock() + 30
+-        except (OSError,TimeoutError,TypeError,ValueError,KeyError,asyncio.IncompleteReadError):
++                    if market == "A" and request["mode"] in ("unique", "members", "topics", "near"):
++                        from .a_groups import groups
++                        result = await asyncio.to_thread(groups, self.config, request)
++                    else:
++                        result = await self.search_or_sources(market, request)
++        except (OSError,TimeoutError,TypeError,ValueError,KeyError,IndexError,RecursionError,asyncio.IncompleteReadError):
+             result=unavailable
+             if verified and request['mode']=='search' and request['query']:
+                 try:result=await asyncio.to_thread(self.keyword,market,request)
+@@ -103,3 +96,21 @@ class Relay:
+         finally:
+             self.pending-=1
+         return await return_json(result)
++
++    async def search_or_sources(self, market, request):
++        search_a = market == "A" and request["mode"] == "search" and request["query"]
++        clock = asyncio.get_running_loop().time
++        if search_a and clock() < self.retry_at:
++            raise ValueError("SEMANTIC_COOLDOWN")
++        try:
++            result=await self.exchange(self.folder/(market+'.sock'),request)
++        except (OSError, asyncio.CancelledError, ValueError, KeyError, TypeError):
++            if search_a:
++                self.retry_at = clock() + 30
++            raise
++        if search_a and result.get("method") == "keyword":
++            self.retry_at = clock() + 30
++        if market == "A" and request["mode"] == "search":
++            for item in result["items"]:
++                item.update(near=0, members=0)
++        return result
+diff --git a/r16_v4_core/v4_core/api/verified_reader.py b/r16_v4_core/v4_core/api/verified_reader.py
+new file mode 100644
+index 0000000..eb9811d
+--- /dev/null
++++ b/r16_v4_core/v4_core/api/verified_reader.py
+@@ -0,0 +1,48 @@
++"""Bounded read of regular, local files only. No links in the path or path inputs from reports."""
++import hashlib
++import os
++from pathlib import Path
++import stat
++
++
++def require(condition):
++    if not condition:
++        raise ValueError("UNVERIFIED_SOURCE")
++
++
++def identity(s):
++    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
++
++
++def read(path: Path, expected=None, limit=1024*1024, *, hash_only=False):
++    require(path.is_absolute() and ".." not in path.parts)
++    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
++    parent = os.open("/", flags)
++    try:
++        for part in path.parts[1:-1]:
++            child = os.open(part, flags, dir_fd=parent)
++            os.close(parent)
++            parent = child
++        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
++        try:
++            s = os.fstat(fd)
++            require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == os.getuid()
++                    and not s.st_mode & 0o022 and 0 < s.st_size <= limit)
++            digest = hashlib.sha256()
++            data = bytearray()
++            count = 0
++            while chunk := os.read(fd, 65536):
++                count += len(chunk)
++                require(count <= s.st_size)
++                digest.update(chunk)
++                if not hash_only:
++                    data.extend(chunk)
++            require(count == s.st_size and identity(os.fstat(fd)) == identity(s)
++                    and identity(os.stat(path, follow_symlinks=False)) == identity(s))
++            if expected is not None:
++                require(digest.hexdigest() == expected)
++            return digest.hexdigest() if hash_only else bytes(data)
++        finally:
++            os.close(fd)
++    finally:
++        os.close(parent)
+diff --git a/r16_v4_core/v4_core/api/wechat_observation.py b/r16_v4_core/v4_core/api/wechat_observation.py
+new file mode 100644
+index 0000000..067696b
+--- /dev/null
++++ b/r16_v4_core/v4_core/api/wechat_observation.py
+@@ -0,0 +1,117 @@
++"""Show returned research separately. Never materialize, score, rank or extend a D1 roster."""
++import asyncio
++import csv
++from datetime import datetime, timedelta, timezone
++from hashlib import sha256
++import io
++import json
++from pathlib import Path
++import re
++
++from starlette.responses import JSONResponse
++from ..contracts.session_calendar import SessionCalendar
++from .verified_reader import read, require
++from .cross_line_board import strict_object
++
++V4 = Path.home() / "Library/Application Support/com.lexi.v4.local"
++RUNS = Path.home() / "Desktop/学习/agents调试/_active_runs"
++ARCHIVE = V4 / "state/data/research/wechat_archive"
++CAL = V4 / "candidates/v4-core-act032p-09cf224049bf-live-20261203/runtime_source/pins/calendar.json"
++PIN = "601cd78e386a3695b1b2eed33fc1f0033d6c6461fc7ad9a58bdc9bdbe06fbf6e"
++ZONE = timezone(timedelta(hours=8))
++SAFE = dict(RESEARCH_ONLY=True, WATCH_ONLY=True, NO_BUY_GATE=True, FIT=0,
++            production_allowed=False, orders_sent=False, buy_gate_updated=False,
++            stage_selection_eligible=False, trade_signal=False)
++
++
++def doc(raw):
++    return json.loads(raw, object_pairs_hook=strict_object)
++
++
++def limited(rows):
++    for row in rows:
++        require(row["research_priority"] == "P1" and row["disposition"] == "PROMOTE"
++                and row["technical_status"] == "NOT_RUN" and row["performance_rank"] is None
++                and row["trade_signal"] is False and row["market"] == "A"
++                and re.fullmatch(r"(?:6[0-9]{5}\.SH|[03][0-9]{5}\.SZ)", row["code"])
++                and re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9 *-]{1,24}", row["name"]))
++        yield dict(symbol=row["code"], name=row["name"], evidence=row["source_indices"],
++                   market="A", technical_status="NOT_RUN", **SAFE)
++
++
++def project(target):
++    require(re.fullmatch("[0-9]{8}", target))
++    day = datetime.strptime(target, "%Y%m%d").date().isoformat()
++    cal = SessionCalendar.from_bytes(read(CAL, PIN), PIN, require_v2=True)
++    require(cal.session("A", day))
++    src = cal.previous_session("A", day).date.replace("-", "")
++    root = RUNS / ("WECHAT_" + src + "_0013_RETURN")
++    pending = read(root / "pending_sync.json", limit=65536)
++    p = doc(pending)
++    receipt = read(root / "bound/IMPORT_RECEIPT.json", limit=65536)
++    r = doc(receipt)
++    bind = r["binding"]
++    require(p["target"] == target and p["orders_sent"] is False and p["production_allowed"] is False
++            and bind["article_date"] == src and r["status"] == "REPORT_AND_STRUCTURED_ARCHIVED"
++            and r["receipt_version"] == "wechat-chat-return-v2" and r["structured_validation_status"] == "COMPLETE"
++            and r["event_dispositions_contract_status"] == "PASS"
++            and all(r["local_acceptance"][k] is True for k in ("input_binding_valid", "bytes_archived", "structure_valid"))
++            and all(r[k] is False for k in ("orders_sent","production_allowed","buy_gate_updated")))
++    acquired = datetime.fromisoformat(r["received_at"])
++    pending_at = datetime.fromisoformat(p["timestamp"])
++    require(acquired.utcoffset() == pending_at.utcoffset() == timedelta(hours=8)
++            and acquired <= pending_at <= datetime.now(ZONE) and pending_at.strftime("%Y%m%d") <= target)
++    files = p["files"]
++    report = {"summary.json", "report.md", "coverage.csv", "mentions.csv", "unmapped.csv"}
++    perf = "performance_receipt_" + src + ".json"
++    results = "performance_" + src + "_all_listings.csv"
++    require(set(files) == report | {perf, results} and all(re.fullmatch("[a-f0-9]{64}", h) for h in files.values()))
++    blobs = {name: read(root / name, files[name]) for name in files}
++    for name in report:
++        record = r["archived_files"][name.split(".")[0]]
++        require(record["archived_filename"] == name and record["sha256"] == files[name]
++                and record["bytes"] == len(blobs[name]))
++        read(root / "bound" / name, files[name], hash_only=True)
++    s = doc(blobs["summary.json"])
++    require(s["return_id"] == p["return_id"] and s["article_date"] == src
++            and s["package_id"] == bind["package_id"] == bind["package_id_embedded"]
++            and s["input_digest"] == bind["input_digest"]
++            and s["manifest_sha256"] == bind["package_manifest_sha256_observed"]
++            and s["manifest_json_raw_sha256"] == bind["frozen_manifest_sha256_observed"]
++            and all(bind[k] == "VERIFIED" for k in ("package_sha256_status","package_identity_status",
++                    "package_manifest_sha256_status","package_id_binding_status"))
++            and all(s[k] is SAFE[k] for k in ("RESEARCH_ONLY","WATCH_ONLY","NO_BUY_GATE",
++                    "orders_sent","production_allowed","buy_gate_updated")) and type(s["FIT"]) is int and s["FIT"] == 0)
++    pkg = re.fullmatch(r"wechat-([0-9]{8})-([0-9]{1,15})-([0-9]{1,4})-v1", s["package_id"])
++    require(pkg and pkg[1] == src)
++    path = ARCHIVE / "handoffs" / "_".join(pkg.groups()) / ("wechat_chat_materials_" + pkg[0] + ".zip")
++    require(re.fullmatch("[a-f0-9]{64}", bind["package_sha256_observed"]) and str(path) == bind["package_zip"] and bind["package_sha256_observed"] == bind["package_sha256_declared"])
++    read(path, bind["package_sha256_observed"], 32*1024**2, hash_only=True)
++    selected = [v for v in s["P1"] if v["market"] == "A"]
++    require(0 < len(selected) <= 50 and selected == p["pending"]
++            and len(selected) == s["P1_counts"]["A"] == len({v["code"] for v in selected}))
++    mentions = list(csv.DictReader(io.StringIO(blobs["mentions.csv"].decode("utf-8-sig"))))
++    for row in selected:
++        refs = [m["source_index"] for m in mentions if m["market"] == "A" and m["code"] == row["code"]
++                and m["name"] == row["name"] and m["entity_id"] == row["entity_id"]]
++        require(0 < len(refs) == row["mention_rows"] and sorted(set(refs)) == sorted(row["source_indices"])
++                and all(re.fullmatch(r"IMAGE[0-9]{3}", x) for x in refs))
++    prior = doc(blobs[perf])
++    require(prior["performance_csv"]["sha256"] == files[results] and prior["observation_date"] == src
++            and prior["formal_usable"] is False and prior["confirmed_total"] == 0)
++    require(read(root / "pending_sync.json", limit=65536) == pending
++            and read(root / "bound/IMPORT_RECEIPT.json", limit=65536) == receipt)
++    return dict(available=True, target=target, article_date=src, received_at=r["received_at"],
++                source_sha256=files["summary.json"], receipt_sha256=sha256(receipt).hexdigest(),
++                evidence_sha256=sha256(pending).hexdigest(), return_id=p["return_id"],
++                status="WATCH_ONLY_UNSCREENED", items=list(limited(selected)), **SAFE)
++
++
++async def handle(scope, receive, send):
++    match = re.fullmatch(rb"date=([0-9]{8})", scope["query_string"])
++    try:
++        require(match)
++        body = await asyncio.to_thread(project, match[1].decode("ascii"))
++    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError, csv.Error):
++        body = dict(available=False, reason="RETURN_NOT_VERIFIED", **SAFE)
++    await JSONResponse(body, headers={"Cache-Control": "no-store"})(scope, receive, send)
