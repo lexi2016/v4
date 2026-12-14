@@ -1,0 +1,117 @@
+--- backup/minute.py	2026-12-15 00:09:43
++++ src/minute.py	2026-12-15 00:09:43
+@@ -30,12 +30,43 @@
+     module = _v4_global(_v4_scope, '_load_shared_module')(root, "scripts.live_acquisition.pytdx_hq")
+     scoped_runner = _v4_global(_v4_scope, '_scoped_process_runner')(root, process_runner)
+     tdx_codes = [_v4_global(_v4_scope, '_tdx_code')(code) for code in codes]
+-    result = module.collect_pytdx_hq_minute(
+-        python_path,
+-        plan.trade_date,
+-        plan.stage_id,
+-        tdx_codes,
+-        market="A_SHARE",
+-        process_runner=scoped_runner,
+-    )
++    result = _bounded_a_minutes(module, python_path, plan.trade_date, plan.stage_id,
++                                tdx_codes, scoped_runner)
+     return _v4_global(_v4_scope, '_to_source')(result, source_id="pytdx_hq", route="shared_pytdx_hq_a_share_exact_cutoff", requested=_v4_global(_v4_scope, 'len')(codes))
++
++
++def _bounded_a_minutes(module, python_path, trade_date, stage_id, codes, process_runner):
++    """Use the existing HQ adapter with separate BJ market-2 requests, preserving input order."""
++    from concurrent.futures import ThreadPoolExecutor
++    from contextvars import copy_context
++    from time import monotonic
++
++    wanted = module._validate_codes(codes)
++    if len(wanted) > 8192 or module.PYTDX_HQ_BATCH_SIZE != 32 or module.MARKET_BJ != 2:
++        raise ValueError("STAGE_A_BATCH_SCOPE_UNBOUND")
++    bj = [c for c in wanted if c.startswith("BJ.")]
++    other = [c for c in wanted if not c.startswith("BJ.")]
++    # Give both feeds a chance in the first wave. No duplicate retry or Futu fallback.
++    batches = [group[i:i + 32] for i in range(0, max(len(bj), len(other)), 32)
++               for group in (bj, other) if i < len(group)]
++    deadline = monotonic() + 90.0
++
++    def collect(batch):
++        remaining = deadline - monotonic()
++        if remaining <= 0.5:
++            return module._failure("READ_FAILED", error="STAGE_A_BATCH_BUDGET_EXHAUSTED",
++                                   cannot_confirm=["STAGE_A_BATCH_NOT_REQUESTED"],
++                                   requested=len(batch), no_data_codes=batch)
++        return module.collect_pytdx_hq_minute(
++            python_path, trade_date, stage_id, batch, market="A_SHARE",
++            process_runner=process_runner, timeout_seconds=min(remaining, 25.0))
++
++    # Preserve append-only collector request context separately for every child.
++    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="stage-a-hq") as workers:
++        futures = [workers.submit(copy_context().run, collect, batch) for batch in batches]
++        results = [job.result() for job in futures]
++    for batch, result in zip(batches, results, strict=True):
++        actual = [row["code"] for row in result.rows]
++        if len(set(actual)) != len(actual) or not set(actual) <= set(batch):
++            raise ValueError("STAGE_A_BATCH_RETURNED_OUT_OF_SCOPE")
++    return module._merge_batch_results(results, wanted)
+--- backup/sender.py	2026-12-15 00:09:43
++++ src/sender.py	2026-12-15 00:09:43
+@@ -18,8 +18,8 @@
+ CODE = re.compile(r"(SH|SZ|BJ)\.([0-9]{6})")
+ STAGES = frozenset({"STAGE_0930_0935", "STAGE_0935_0940", "STAGE_0940_0945", "STAGE_0945_1030",
+                     "STAGE_1300_1315", "STAGE_1445_1500"})
+-MAX_ARTIFACT = 2 * 1024 * 1024
+-MAX_PACKET = 4 * 1024 * 1024
++MAX_ARTIFACT = 6 * 1024 * 1024
++MAX_PACKET = 8 * 1024 * 1024
+ SOURCE_WAIT = timedelta(seconds=118)
+ NATIVE_CLAIM = timedelta(seconds=119)
+ 
+@@ -138,7 +138,8 @@
+              and _sha(packet["bundle_binding"]["bundle_receipt_sha256"]),
+              "ARTIFACT_SHA_MISMATCH")
+     rows, rejected = _market_rows(artifact, day, lower, upper, partial=partial)
+-    _require(0 < len(rows) <= len(rows) + rejected == raw["row_count"] <= raw["requested_rows"] <= 2500,
++    _require(0 < len(rows) <= len(rows) + rejected == raw["row_count"] <= raw["requested_rows"] <= 8192
++             and type(raw["row_count"]) is int and type(raw["requested_rows"]) is int,
+              "COUNT_INVALID")
+     if not partial:
+         _require(len(rows) == raw["requested_rows"] and timing["deadline_met"] is True
+--- backup/receiver.py	2026-12-15 00:09:43
++++ src/receiver.py	2026-12-15 00:09:43
+@@ -18,8 +18,8 @@
+ CODE = re.compile(r"(SH|SZ|BJ)\.([0-9]{6})")
+ STAGES = frozenset({"STAGE_0930_0935", "STAGE_0935_0940", "STAGE_0940_0945", "STAGE_0945_1030",
+                     "STAGE_1300_1315", "STAGE_1445_1500"})
+-MAX_ARTIFACT = 2 * 1024 * 1024
+-MAX_PACKET = 4 * 1024 * 1024
++MAX_ARTIFACT = 6 * 1024 * 1024
++MAX_PACKET = 8 * 1024 * 1024
+ SOURCE_WAIT = timedelta(seconds=118)
+ NATIVE_CLAIM = timedelta(seconds=119)
+ 
+@@ -156,7 +156,8 @@
+              and _sha(packet["bundle_binding"]["bundle_receipt_sha256"]),
+              "ARTIFACT_SHA_MISMATCH")
+     rows, rejected = _market_rows(artifact, day, lower, upper, partial=partial)
+-    _require(0 < len(rows) <= len(rows) + rejected == raw["row_count"] <= raw["requested_rows"] <= 2500,
++    _require(0 < len(rows) <= len(rows) + rejected == raw["row_count"] <= raw["requested_rows"] <= 8192
++             and type(raw["row_count"]) is int and type(raw["requested_rows"]) is int,
+              "COUNT_INVALID")
+     if not partial:
+         _require(len(rows) == raw["requested_rows"] and timing["deadline_met"] is True
+--- backup/capture.py	2026-12-15 00:09:43
++++ src/capture.py	2026-12-15 00:09:43
+@@ -1054,7 +1054,13 @@
+         if supplement := stage7_supplement(pool, stage7):
+             source_only.update(item["symbol"] for item in supplement["rows"])
+         excluded_source_only = len(source_only - a_scope.keys())
+-        a_rows = list(a_scope.values())[:STAGE_SNAPSHOT_A_LIMIT]
++        # The registered PyTDX reader receives the complete eligible A scope.
++        # Never let the legacy direct adapter present a prefix or drop Beijing.
++        a_rows = list(a_scope.values())
++        if (market_scope is None or "A" in market_scope) and role != "stage/STAGE_1545_1555":
++            if len(a_rows) > STAGE_SNAPSHOT_A_LIMIT or any(
++                    not row["symbol"].endswith((".SH", ".SZ")) for row in a_rows):
++                raise ValueError("STAGE_A_REGISTERED_BATCH_HANDOFF_REQUIRED")
+         hk = groups.get("hk_connect_pool") or {}
+         hk_binding = hk.get("source_binding") or {}
+         hk_scope = {item["symbol"]: item for item in hk.get("rows", []) if item["symbol"].endswith(".HK")

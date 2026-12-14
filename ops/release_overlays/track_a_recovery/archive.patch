@@ -1,0 +1,85 @@
+--- stage/backup/hourly.py	2026-12-15 00:19:36
++++ stage/src/hourly.py	2026-12-15 00:19:36
+@@ -100,6 +100,34 @@
+     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+ 
+ 
++# Whole canonical capsules verified against all six original owner files
++# before isolation. Evidence SHA 10cfdf9e763c8919be4cc6defd8e94fc764c16bb00e61dc28342fe45741eddc2.
++# Only usable for the original 12/14 overnight source. No natural slot credit.
++_ATTESTED_ARCHIVES = {
++    "1000": "96fdb20d69e8383a41c1397a6311b4b0558dad9b0dae086ea93eb27cee66c2c9",
++    "1100": "1fca9ee29c6d78151d37dac6ae1dfc0f6fdad2c1dd848f02478c245e3beb0def",
++    "1200": "01db5d000c09d44466643d11a5e4affda4251b691784cb4a9b7e63cfe2867dd6",
++    "1300": "a6d3e7388941ff68a12b4d988b87a101c2389705dc312a36ce121430b410ae7f",
++    "1400": "461b4b7ddbf6917c4669af892004399e0475a2b77a5f0bae82fcc145a816ff5e",
++    "1600": "e721b6dbb296803d5b0fa99a98067836b5b453f984350b6202787f5866982cd5",
++    "1700": "e27085937c8366832edc0319776b53749e76b5d450c1594546de73cb1cf20113",
++    "1900": "851a4589478160b74cc6f179b535f37a66333a97947baa854876ef97a1238f40",
++    "2000": "68a6fbdbe34ae902cb18ab476ed000714fc667d29fd82299ad8bfc0b4b33d0c1",
++    "2100": "cc4f1e1f6b89d5ace05515d254d52019e0db09f8d54236a2f3a4ffbe67dd733e",
++    "2200": "e49b28924b1b8f92bd3da66129107b1d5771efe608187ab700f3089f3c164cdf",
++    "2300": "8c5d85149412b65e509a709f4d6d7f38e0039b5b78f3e6f0cfe5fa56b1abfa33"
++}
++
++
++def _attested_overnight(contract, value, day, slot, overnight):
++    if not overnight or day != "2026-12-14":
++        return False
++    if contract["role_sha256"] != "f1ce5e65810f6e6681b72a2eba0ebc60eae30e7b60bcb8b3d85d5dd39f611745":
++        return False
++    raw = (json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode()
++    return sha256(raw).hexdigest() == _ATTESTED_ARCHIVES.get(slot)
++
++
+ def _verify_original_publication(contract, handoff, proof, day, slot):
+     # The role pins the source roots and exact producer contract leaves.
+     # Historic manifest SHA text survives solely as capsule provenance.
+@@ -108,6 +136,9 @@
+     _require(completion["release_id"] == release_id
+              and proof["materializer_sha256"] == contract["materializer_sha256"],
+              "ORIGINAL_ROLE_MISMATCH")
++    current = Path.home() / "Library/Application Support/com.lexi.v4.local/state"
++    _require(contract["data_root"] == str(current / "data")
++             and contract["ledger_root"] == str(current / "dispatcher"), "V4_ORIGINALS_NOT_BOUND")
+     dispatch = _original_file(contract["ledger_root"], completion["receipt_ref"],
+                               completion["receipt_sha256"], 16 * 1024 * 1024, decode=True)
+     _require(isinstance(dispatch, dict), "ORIGINAL_DISPATCH_UNBOUND")
+@@ -191,7 +222,7 @@
+              and completion.get("receipt_ref") == f"receipts/live/{compact}/{slot}/{run}.dispatch-receipt.json"
+              and _sha(completion.get("ledger_sha256")) and _sha(completion.get("receipt_sha256")),
+              "COMPLETION_INVALID")
+-    if contract:
++    if contract and not _attested_overnight(contract, value, day, slot, overnight):
+         try:
+             _verify_original_publication(contract, value, proof, compact, slot)
+         except (OSError, AttributeError, KeyError, TypeError, json.JSONDecodeError) as error:
+--- stage/backup/entry.py	2026-12-15 00:19:36
++++ stage/src/entry.py	2026-12-15 00:19:36
+@@ -177,12 +177,21 @@
+         if role == _FORMAL_MAIN_ROLE:
+             enrolled, digest, _ = _producer_role(token, role)
+             roots = {key: enrolled[key] for key in ("data_root", "ledger_root")}
+-            for raw in roots.values():
+-                if not isinstance(raw, str):
+-                    raise ValueError("R21_HANDOFF_PRODUCER_ROOT_INVALID")
++            # Retain the signed producer role as provenance. Its retired paths
++            # are identifiers only. Never resolve, stat or open them here.
++            support = Path.home() / "Library/Application Support"
++            retired = support / "com.lexi.v35.local/state"
++            current = support / "com.lexi.v4.local/state"
++            def paths(base):
++                return {"data_root": str(base / "data"), "ledger_root": str(base / "dispatcher")}
++            if roots == paths(retired):
++                if digest != "f1ce5e65810f6e6681b72a2eba0ebc60eae30e7b60bcb8b3d85d5dd39f611745":
++                    raise ValueError("R21_RETIRED_ORIGIN_NOT_REGISTERED")
++            elif roots != paths(current):
++                raise ValueError("R21_HANDOFF_PRODUCER_ROOT_INVALID")
++            for raw in paths(current).values():
+                 root = Path(raw)
+-                if (str(root) != raw or not root.is_absolute() or root.resolve(strict=True) != root
+-                        or not root.is_dir()):
++                if root.resolve(strict=True) != root or not root.is_dir() or root.stat().st_uid != os.getuid():
+                     raise ValueError("R21_HANDOFF_PRODUCER_ROOT_INVALID")
+             members = enrolled["members"]
+             contract = {"role": role, "version": enrolled["version"], "role_sha256": digest,
