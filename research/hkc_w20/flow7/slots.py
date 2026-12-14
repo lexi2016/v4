@@ -92,9 +92,9 @@ def finish(home,source,w,out,main,alt):
         close=load(top20)
         if len(close['rows'])!=20:raise ValueError("R06 Top20 length")
         for i,(r,source_row) in enumerate(zip(close['rows'],top),1):
-            assert (r['rank'],r['code'],r['price'],r['pct'],r['tick'])==(
+            assert (r['rank'],r['code'],r['price'],r['pct'],r['tick'],r['name'])==(
                 i,'HK.'+source_row['symbol'],float(source_row['lasttrade']),
-                float(source_row['changepercent']),source_row['ticktime'])
+                float(source_row['changepercent']),source_row['ticktime'],source_row['name'])
         projection_sha=sha(top20.read_bytes())
     else:
         pins={};v4=radar.snapshot(w.target,True,pins)
