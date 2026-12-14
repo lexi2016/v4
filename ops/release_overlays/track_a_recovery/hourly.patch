@@ -1,0 +1,155 @@
+--- backup/formal_hourly_archive.py	2026-12-11 23:41:47
++++ native/formal_hourly_archive.py	2026-12-14 23:37:19
+@@ -161,7 +161,7 @@
+              == sha256(_compact(manifest) + b"\n").hexdigest(), "ORIGINAL_SOURCE_MANIFEST_UNBOUND")
+ 
+ 
+-def _validate_capsule(value, day, slot, owner_manifest_sha, now):
++def _validate_capsule(value, day, slot, owner_manifest_sha, now, *, overnight=False):
+     scope = _registration()
+     contract = _current_contract(scope, day, slot)
+     _validate_handoff_bytes(value, day, slot, scope)
+@@ -199,7 +199,8 @@
+     cutoff = _instant(value["source_cutoff_at"])
+     provided = _instant(value["handoff_at"])
+     _require(start <= _instant(proof["input_available_at"]) <= _instant(proof["available_at"])
+-             <= _instant(completion["finished_at"]) <= provided <= now < start + timedelta(minutes=2)
++             <= _instant(completion["finished_at"]) <= provided <= now and provided < start + timedelta(minutes=2)
++             and (now < start + timedelta(minutes=2) or (overnight and contract is not None))
+              and start <= cutoff <= start + timedelta(seconds=59), "TIMING_INVALID")
+     archive = value.get("archive_raw")
+     _require(isinstance(archive, str), "ARCHIVE_INVALID")
+@@ -268,7 +269,7 @@
+     return f"{DIRECTORY}/{day}/{slot}.json"
+ 
+ 
+-def read_handoff(data_root, day, slot, owner_manifest_sha, now):
++def read_handoff(data_root, day, slot, owner_manifest_sha, now, *, overnight=False):
+     path = Path(data_root) / relative_path(day, slot)
+     if path.resolve() != path:
+         raise ValueError("FORMAL_HOURLY_MAILBOX_PATH_INVALID")
+@@ -281,7 +282,17 @@
+     capsule = json.loads(raw)
+     _require((json.dumps(capsule, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode() == raw,
+              "MAILBOX_NONCANONICAL")
+-    product = _validate_capsule(capsule, day, slot, owner_manifest_sha, now)
++    if overnight:
++        # Availability is bounded twice, by the signed producer clock and by
++        # the actual mailbox version. Never republish a missed natural slot.
++        _require(now.date() > date.fromisoformat(day) and now <= datetime.now(ZONE)
++                 and max(info.st_mtime_ns, info.st_ctime_ns) <= int(now.timestamp() * 1e9)
++                 and _current_contract(_registration(), day, slot) is not None,
++                 "OVERNIGHT_BOUNDARY")
++    product = _validate_capsule(capsule, day, slot, owner_manifest_sha, now, overnight=overnight)
++    if overnight:
++        product.update(natural_execution_verified=False, selection_eligible=False,
++                       source_mode="OVERNIGHT_ORIGINAL_HANDOFF")
+     return product, sha256(raw).hexdigest()
+ 
+ 
+--- backup/plan_native_owner.py	2026-12-10 19:57:37
++++ native/plan_native_owner.py	2026-12-14 23:37:19
+@@ -76,13 +76,14 @@
+ 
+ def _read_formal_hourly_during_claim(data_dir, day, start, owner_pin, now, clock):
+     claim_before = start + CLAIM_WINDOW
+-    final_poll_seconds = 15
+-    for retries in range(final_poll_seconds + 1):
++    # Workers run separately from the scheduling loop. Leave time for claim and validation.
++    wait_budget = 55
++    for retries in range(wait_budget + 1):
+         try:
+             return read_handoff(data_dir, day, start.strftime("%H%M"), owner_pin, now)
+         except FileNotFoundError:
+             remaining = (claim_before - now).total_seconds()
+-            if retries == final_poll_seconds or not 0 < remaining <= final_poll_seconds:
++            if retries == wait_budget or remaining <= 4:
+                 raise
+             sleep(min(1, remaining))
+             now = beijing_time(clock())
+--- backup/workflow_owner.py	2026-12-10 19:57:37
++++ native/workflow_owner.py	2026-12-14 23:50:09
+@@ -1634,6 +1634,19 @@
+                 return False
+             base = prior
+         return False
++
++    def _research_for_overnight(self, source_day, slot, cutoff):
++        from v4_core.runner.formal_hourly_archive import enabled_owner_pin, read_handoff
++        record = self._available_overnight_product(source_day, "research", slot, cutoff)
++        if record and record["payload"].get("articles"):
++            return record, False
++        if source_day >= cutoff.date().isoformat():
++            return record, False
++        pin = enabled_owner_pin(source_day, slot)
++        if not pin:
++            return record, False
++        body, digest = read_handoff(self.config.data_dir, source_day, slot, pin, cutoff, overnight=True)
++        return {"payload": body, "input_sha256": digest}, True
+ 
+     def _overnight_materials(self, active, day, cutoff):
+         # Inspect only the preceding market sessions and intervening natural days.
+@@ -1643,15 +1656,31 @@
+         empty_digest = sha256(b"").hexdigest()
+         for archive in days:
+             source_day = archive.isoformat()
+-            for slot in self.publications.slots(source_day, "research"):
+-                record = self._available_overnight_product(source_day, "research", slot, cutoff)
++            from v4_core.runner.formal_hourly_archive import SLOTS
++            slots = set(self.publications.slots(source_day, "research"))
++            if active.get("A") and active["A"] <= source_day < day:
++                slots.update(SLOTS)
++            for slot in sorted(slots):
++                owner = f"{source_day}/{slot}"
++                try:
++                    record, late = self._research_for_overnight(source_day, slot, cutoff)
++                except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError) as exc:
++                    gaps.append(f"OVERNIGHT_HANDOFF_REJECTED:{owner}:{type(exc).__name__}")
++                    continue
+                 if not record:
++                    gaps.append(f"OVERNIGHT_RESEARCH_MISSING:{owner}")
+                     continue
+                 body = record["payload"]
+                 publication_id, input_sha = record.get("publication_id"), record.get("input_sha256")
+-                owner = f"{source_day}/{slot}"
++                formal = body.get("source_mode") in {"ATTESTED_SHARED_SAME_HOUR_ARCHIVE", "OVERNIGHT_ORIGINAL_HANDOFF"}
++                if late:
++                    gaps.append(f"OVERNIGHT_HANDOFF_ONLY:{owner}")
+                 if (not all(isinstance(value, str) and SHA256.fullmatch(value) and value != empty_digest
+-                            for value in (publication_id, input_sha)) or body.get("raw_collector_sha256") != input_sha):
++                            for value in ((input_sha,) if late else (publication_id, input_sha)))
++                        or (not formal and body.get("raw_collector_sha256") != input_sha)
++                        or (formal and (body.get("selection_eligible") is not False or
++                            body.get("archive_scope") != "HOURLY_RESEARCH_ONLY_NO_STAGE_SELECTION" or
++                            not safe_record(body)))):
+                     gaps.append(f"OVERNIGHT_RESEARCH_INPUT_UNBOUND:{owner}")
+                     continue
+                 for status in dict.fromkeys(str(body.get(field) or "CANNOT_CONFIRM") for field in ("status", "source_status")):
+@@ -1667,7 +1696,14 @@
+                         published = aware_timestamp(item["published_at"])
+                         seen = aware_timestamp(item["first_seen_at"])
+                         article_id = item["article_id"]
+-                        code = symbol(item["stock_code"], "A")
++                        raw = item["stock_code"]
++                        if a_share_instrument_rejection(raw, item):
++                            raise ValueError("NON_A_EQUITY")
++                        if formal and isinstance(raw, str) and len(raw) == 6 and raw.isdigit():
++                            exchange = "SZ" if raw.startswith(("00", "30")) else (
++                                "SH" if raw.startswith(("60", "688", "689")) else "BJ")
++                            raw = f"{raw}.{exchange}"
++                        code = symbol(raw, "A")
+                         sentence = item.get("evidence_sentence")
+                         if (not published <= seen <= cutoff or not SHA256.fullmatch(article_id)
+                                 or not isinstance(sentence, str) or not sentence.strip()):
+@@ -1678,7 +1714,10 @@
+                     path_sha = item.get("source_path_sha256")
+                     by_identity[article_id, code] = {
+                         "article_id": article_id, "symbol": code, "research_date": source_day,
+-                        "publication_id": publication_id, "source_input_sha256": input_sha,
++                        **({"handoff_sha256": input_sha, "handoff_slot": slot,
++                            "original_handoff_at": body["original_handoff_at"], "selection_eligible": False}
++                           if late else {"publication_id": publication_id}),
++                        "source_input_sha256": input_sha,
+                         "source_path_sha256": (path_sha if isinstance(path_sha, str) and path_sha != empty_digest
+                                                and SHA256.fullmatch(path_sha) else None),
+                         "published_at": published.isoformat(), "first_seen_at": seen.isoformat(),

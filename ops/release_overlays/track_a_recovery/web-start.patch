@@ -1,0 +1,99 @@
+diff --git a/r16_v4_core/launch/serve_act032_read_only.py b/r16_v4_core/launch/serve_act032_read_only.py
+index 83edb4e..e0b8329 100644
+--- a/r16_v4_core/launch/serve_act032_read_only.py
++++ b/r16_v4_core/launch/serve_act032_read_only.py
+@@ -13,6 +13,7 @@ import re
+ import socket
+ import subprocess
+ import sys
++import time
+ 
+ 
+ _SOURCE_FILES = {
+@@ -425,6 +426,21 @@ def worker_app():
+         raise SystemExit(STARTUP_FAILURE) from exc
+ 
+ 
++def _bounded_start(start, sleep=time.sleep):
++    # RunAtLoad only. No outer KeepAlive loop when the launch budget is exhausted.
++    for attempt in range(1, 4):
++        try:
++            return start()
++        except (Exception, SystemExit) as exc:
++            if isinstance(exc, SystemExit) and exc.code in (0, None):
++                raise
++            logging.exception("18874_START_FAILED attempt=%s breaker=%s", attempt,
++                              "OPEN" if attempt == 3 else "CLOSED")
++            if attempt == 3:
++                raise
++            sleep(2 ** attempt)
++
++
+ def main() -> None:
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--manifest", type=Path, required=True)
+@@ -443,7 +459,13 @@ def main() -> None:
+     options = {**listener, "log_level": "warning", "access_log": False, "workers": args.workers}
+     if args.workers == 1:
+         digest = os.environ["V4_RELEASE_MANIFEST_SHA256"]
+-        uvicorn.run(build_app(args.manifest, digest), **options)
++        def start():
++            uvicorn.run(build_app(args.manifest, digest), **options)
++
++        if args.uds:
++            start()
++        else:
++            _bounded_start(start)
+         return
+ 
+     # Fail on a bad release before binding a listener. Initialize private
+diff --git a/r16_v4_core/v4_core/read_models/native_access.py b/r16_v4_core/v4_core/read_models/native_access.py
+index eba47ab..a9957c5 100644
+--- a/r16_v4_core/v4_core/read_models/native_access.py
++++ b/r16_v4_core/v4_core/read_models/native_access.py
+@@ -2,16 +2,42 @@
+ from dataclasses import dataclass
+ from hashlib import sha256
+ from pathlib import Path
++import ctypes
++import os
+ import re
++import struct
++from uuid import UUID
+ 
+ from .same_source_replay import SameSourceReplay
+ 
+ 
+-def _directory(path: Path) -> list[int]:
++def _volume_uuid(fd: int) -> str:
++    # Darwin sys/attr.h, ATTR_VOL_INFO | ATTR_VOL_UUID. Bind to the open directory.
++    attrs = struct.pack("=HH5I", 5, 0, 0, 0x80040000, 0, 0, 0)
++    result = ctypes.create_string_buffer(20)
++    read_attrs = ctypes.CDLL(None, use_errno=True).fgetattrlist
++    read_attrs.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
++                           ctypes.c_size_t, ctypes.c_ulong)
++    if read_attrs(fd, attrs, result, len(result), 0) != 0:
++        raise OSError(ctypes.get_errno(), "NATIVE_VOLUME_UUID_UNAVAILABLE")
++    size, raw = struct.unpack("=I16s", result.raw)
++    if size != len(result) or not any(raw):
++        raise ValueError("NATIVE_VOLUME_UUID_INVALID")
++    return str(UUID(bytes=raw))
++
++
++def _directory(path: Path) -> dict:
+     if path.resolve(strict=True) != path or not path.is_dir():
+         raise ValueError("NATIVE_ROOT_NOT_PHYSICAL")
+-    info = path.stat()
+-    return [info.st_dev, info.st_ino]
++    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
++    try:
++        info = os.fstat(fd)
++        volume = _volume_uuid(fd)
++        if path.resolve(strict=True) != path or not os.path.samestat(info, path.stat()):
++            raise ValueError("NATIVE_ROOT_RACED")
++        return {"volume_uuid": volume, "path": str(path), "inode": info.st_ino}
++    finally:
++        os.close(fd)
+ 
+ 
+ def _pinned_file(path: Path, expected: str):
