@@ -1,0 +1,76 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>千股千面 · 380 次入场复盘</title>
+<style>
+*{box-sizing:border-box}body{background:#f4f5f1;color:#192e32;margin:0;font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}main{margin:auto;max-width:1200px;padding:28px 20px 80px}header{background:#113b3f;color:white;padding:34px;border-radius:16px}h1{margin:8px 0 10px;font-size:clamp(25px,3vw,38px);line-height:1.33}header p{color:#d8e7e4;margin:8px 0}small{color:#597477}header small{color:#9ad5c3;letter-spacing:1.4px}h2{font-size:21px;margin:26px 0 9px}h3{margin:10px 0;font-size:18px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}section{background:white;padding:18px 22px;border-radius:13px;min-width:0;border:1px solid #dce5df}table{border-collapse:collapse;width:100%;text-align:right;white-space:nowrap;font-size:14px}td,th{padding:7px 9px;border-bottom:1px solid #ecf0ed}th{color:#516669;background:#f0f4f1;position:sticky;top:0}td:first-child,th:first-child{text-align:left}b,.pos{color:#a04131}.neg{color:#00795a}button,select,input{font:inherit;background:white;color:#234446;border:1px solid #c3d3d0;border-radius:8px;padding:6px 10px;margin:4px 5px 4px 0;max-width:100%}button,select,tr[data-row]{cursor:pointer}button.on,button:hover,tr[data-row]:hover{background:#d9f2e8}button.on{border-color:#147160}#plot{background:#122631;border-radius:10px;margin-top:12px}svg{display:block;width:100%}.scroll{overflow:auto;max-height:440px}.chips{margin:10px 0}p{margin:8px 0}.sm{font-size:13px;color:#486263}#card{padding:12px 0}#detail{scroll-margin-top:12px}#detail:empty{display:none}.banner{background:#fbf1df;padding:9px 14px;border-radius:8px;margin-top:12px}.count{color:#056357;font-size:14px}@media(max-width:840px){.grid{grid-template-columns:1fr}main{padding:12px}header,section{padding:14px}td,th{padding:6px}table{font-size:13px}}
+</style><main>
+<header><small>千股千面　 /　 W25–02A　　2014 — 2016　　开发集复盘</small><h1>少赚的 6.28 个百分点，丢在了哪里？</h1><p>换入场规则，平均少赚 6.29 个百分点。换退出规则，平均多赚 0.015 个百分点。新版回撤也从 5.46% 降到 2.84%。</p><p>60 股各自滚存　·　每股初始 10 万　·　单边费用 30 基点　·　含现金与期末估值</p></header>
+<h2>01　先把入场和退出拆开</h2><div class="grid"><section><h3>四组组合回放</h3><div class="scroll" id="matrix"></div><p class="sm">入场侧固定买点和结构锚。退出侧固定卖出路线、缓冲与每日阈值。每组独立处理持仓占用。</p></section>
+<section><h3>每个开仓日只归一类</h3><div id="groups" class="scroll"></div><p class="sm">按股票和开仓日配对。贡献按当时可用资金计算，红色为新版增加的贡献，绿色为减少。旧版独有的盈利含一笔期末浮盈。</p></section></div>
+<h2>02　先看信号日，再揭晓后续走势</h2><section><div id="cases"></div><div id="card"></div><button id="later">展开后续走势和结果</button><button id="pick">查看这一笔的退出对照</button><div id="plot"></div><p class="sm">红涨绿跌，白线与黄线沿用原算子，竖虚线为信号日。历史按连续活跃段展示，最多前 58、后 110 根，长停牌处截断。图中价格为因果调整口径，成交量同尺度。</p><div id="note"></div></section>
+<h2>03　逐笔查账 <span id="total" class="count"></span></h2>
+<section><div><input id="search" placeholder="代码或信号日" maxlength="24"><select id="filter"><option value="">全部类别</option></select><select id="kind"><option value="">全部买点</option></select><select id="order"><option value="lost">损失最大在前</option><option value="saved">改善最大在前</option><option value="date">按开仓日</option></select><button id="reset">重置</button></div>
+<p class="sm">点击任意一行查看八种退出回放。空白版本用横线表示。单笔净收益与组合贡献的分母不同。</p><div id="list" class="scroll"></div></section>
+<section id="detail"></section>
+<div class="banner">研究诊断专用。60 股已多次用于开发，资金条件来自量价代理，不能推断真实换手或主力意图。未进入跨股预演或盲测。</div>
+</main><script>
+const data=/*PAYLOAD*/;
+const el=id=>document.getElementById(id), rows=k=>data[k].map(r=>Object.fromEntries(data[k+'_cols'].map((c,i)=>[c,r[i]])));
+const events=rows('attribution'),fixed=rows('same_entry'),M=data.matrix;
+const group={old_win:'旧版独有盈利',old_loss:'旧版独有亏损',shared:'共同开仓',new_only:'新版独有'};
+const kinds={brick_19:'金砖 19',brick_local:'局部反包',trend_push:'趋势推进',breakout_keyk:'关键 K',b2_ignite:'B2 点火',super_b1:'超级 B1'};
+const fmt=(x,n=2)=>x==null?'—':x.toFixed(n), delta=(x,n=2)=>x==null?'—':'<span class="'+(x>=0?'pos':'neg')+'">'+(x>0?'+':'')+x.toFixed(n)+'</span>',pct=x=>x==null?'—':delta(x*100)+'%';
+const table=(cols,body)=>'<table><thead><tr>'+cols.map(c=>'<th>'+c+'</th>').join('')+'</tr></thead><tbody>'+body.map(r=>'<tr'+(r.row==null?'':' data-row="'+r.row+'"')+'>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+el('matrix').innerHTML=table(['入场 / 退出','收益','回撤','平均仓位','开仓'],['A','B','C','D'].map((k,i)=>{const v=M[k];return [['22 / 22','25 / 22','22 / 25','25 / 25'][i],pct(v.nav_ret),fmt(v.max_drawdown*100)+'%',fmt(v.mean_daily_gross_exposure*100)+'%',v.filled_initial_entries]}));
+el('groups').innerHTML=table(['类别','事件数','变化（百分点）'],Object.keys(group).map(k=>[group[k],M.groups[k].size,delta(M.groups[k].sum,3)]).concat([['合计',events.length,delta(M.change_pp.net,3)]]));
+let active=0,later=false;
+function show(i){
+ active=i;const c=data.cases[i];const e=events.find(e=>e.code==c.code&&e.signal==c.signal);
+ el('cases').innerHTML=data.cases.map((x,j)=>'<button class="'+(i==j?'on':'')+'" onclick="selectCase('+j+')">'+x.code.slice(0,6)+' · '+x.signal.slice(2,4)+'/'+x.signal.slice(5,7)+'</button>').join('');
+ el('card').innerHTML='<strong>'+c.code+'　'+c.signal+'　'+kinds[e.A_kind||e.D_kind]+'</strong>　　量比 '+fmt(e.volume_ratio)+'　J '+fmt(e.j,1)+'　距黄线 '+fmt(e.dy)+' ATR　区间振幅 '+fmt(e.r60*100,1)+'%';
+ el('note').innerHTML=later?'<h3>'+c.title+'</h3>'+c.note:'';
+ el('later').textContent=later?'隐藏后续走势和结果':'展开后续走势和结果';
+ let bars=c.bars.slice(0,later?c.bars.length:c.focus+1),n=bars.length,w=984/n,X=j=>70+(j+.5)*w;
+ const lo=Math.min(...bars.map(b=>Math.min(b[2],b[5]||Infinity,b[6]||Infinity))),hi=Math.max(...bars.map(b=>Math.max(b[1],b[5]||0,b[6]||0))),vol=Math.max(...bars.map(b=>b[4])),Y=v=>265-(v-lo)*235/Math.max(1e-8,hi-lo);
+ let s='<svg viewBox="0 0 1072 390" role="img" aria-label="信号日及前后日K线和成交量">';
+ for(let j=0;j<5;j++){let v=lo+j*(hi-lo)/4;s+='<path d="M65 '+Y(v)+'H1058" stroke="#2a414c"/><text x="10" y="'+(Y(v)+5)+'" fill="#bfd1db" font-size="13">'+fmt(v)+'</text>'}
+ bars.forEach(([o,h,l,c1,v],j)=>{let x=X(j),a=c1>=o?'#fa7871':'#35c8a1';s+='<g fill="'+a+'"><title>'+c.dates[j]+'　开 '+fmt(o)+' 高 '+fmt(h)+' 低 '+fmt(l)+' 收 '+fmt(c1)+'</title><path stroke="'+a+'" d="M'+x+' '+Y(h)+'V'+Y(l)+'"/><rect x="'+(x-w*.33)+'" y="'+Y(Math.max(o,c1))+'" width="'+w*.66+'" height="'+Math.max(1,Math.abs(Y(o)-Y(c1)))+'"/><rect opacity=".8" x="'+(x-w*.33)+'" y="'+(355-v/vol*65)+'" width="'+w*.66+'" height="'+(v/vol*65)+'"/></g>'});
+ for(let k of [5,6])s+='<polyline fill="none" stroke="'+(k==5?'#fff':'#ffe388')+'" stroke-width="1.8" points="'+bars.map((b,j)=>b[k]!=null?X(j)+','+Y(b[k]):'').join(' ')+'"/>';
+ s+='<path d="M'+X(c.focus)+' 19V360" stroke="#a0d3fc" stroke-dasharray="4 3"/>';
+ for(let j of [0,Math.floor(n/2),n-1])s+='<text x="'+(X(j)-42)+'" y="379" fill="#cbdde2" font-size="13" text-anchor="'+(j==n-1?'middle':'start')+'">'+c.dates[j]+'</text>';el('plot').innerHTML=s+'</svg>';
+}
+function selectCase(i){later=false;show(i)}
+el('later').onclick=()=>{later=!later;show(active)};
+el('pick').onclick=()=>{const c=data.cases[active];detail(events.find(e=>e.code==c.code&&e.signal==c.signal))};
+const gates={wave:'资金代理',class:'类别限制',j:'当日 J',prev_j:'前一日 J',low_j:'前段低 J',dist_y:'距黄线',dist_w:'距白线',anchor:'止损锚距离',heavy_20:'20 日重压',s1_10:'10 日压力',range80:'区间振幅',vr20:'20 日量比累计',vr60:'60 日量比累计',vr250:'250 日量比累计',peak_bear:'近期峰量阴线',up_down:'阳量不足',no_proof:'本阶段无启动证据',expansion:'量能扩张上限',family_absent:'旧版无此买点',close_yl:'收盘低于黄线',funding20:'缺少近期资金迹象',phase:'阶段',clean:'形态杂乱',extension:'位置偏高',occupied:'已持仓',bought:'成交',no_signal:'无信号',rejected:'开盘未成交'};
+const explain=s=>s?s.split('|').map(k=>gates[k]||k).join('、'):'无';
+const exits={X22:'旧版原生',X25:'新版原生',P1:'仅换迟滞',FULL:'S1 全清',RUNNER:'高分减半跟白线',DEFENSIVE:'高分防守式减半',FOUR:'第四砖减半',FOUR4:'第四砖且中长阳'};
+function detail(e){
+ let html='<h3>'+e.code+'　'+e.entry+'　'+group[e.group]+'</h3><p>信号日 '+e.signal+'　量比 '+fmt(e.volume_ratio)+'　J '+fmt(e.j)+'　距黄线 '+fmt(e.dy)+' ATR　收盘 '+fmt(e.close)+'　旧锚 '+fmt(e.A_anchor)+'　新锚 '+fmt(e.D_anchor)+'</p>';
+ html+='<p>W22 '+explain(e.A_status)+'　W25 '+explain(e.D_status)+'　迟滞 '+explain(e.P1_status)+'</p>';
+ if(e.A_kind&&!e.D_kind)html+='<p>旧买点在新版未过的条件　'+explain(e.A_other_blocks)+'</p>';
+ if(e.D_kind&&!e.A_kind)html+='<p>新买点在旧版未过的条件　'+explain(e.D_other_blocks)+'</p>';
+ html+='<p class="sm">新版资金代理未过项　'+explain(e.wave25_blocks)+'　前三阳 20 / 60 / 250 日累计量比　'+[e.wave25_sum20,e.wave25_sum60,e.wave25_sum250].map(x=>fmt(x)).join(' / ')+'</p>';
+ html+='<p class="sm">计入阳线　'+(e.wave25_first3||'无')+'　迟滞后　'+(e.p1_first3||'无')+'　迟滞后 20 日量比合计 '+fmt(e.p1_sum20)+'</p>';
+ for(let src of ['A','D']){
+  const subset=fixed.filter(x=>x.code===e.code&&x.entry===e.entry&&x.source===src);
+  if(!subset.length)continue;
+  html+='<h3>固定 W'+(src==='A'?'22':'25')+' 入场</h3><div class="scroll">'+table(['退出方案','单笔净收益','较新版原生（基点）','减半日','退出日','触发原因'],subset.map(x=>[exits[x.variant],pct(x.ret),delta(x.delta_bp,1),x.trim||'—',x.exit,x.reason]))+'</div>';
+ }
+ el('detail').innerHTML=html+'<p class="sm">独立回放允许持有期重叠，不能累加成组合回报。MTM 为期末未平仓估值。P1 固定入场对照强制保留原交易，即使迟滞后已经没有入场信号。</p>';
+ el('detail').scrollIntoView({behavior:'smooth'});
+}
+function list(){
+ const f=el('filter').value,k=el('kind').value,s=el('search').value.trim().toUpperCase(),o=el('order').value;
+ let matches=events.filter(e=>(!f||e.group==f)&&(!k||e.A_kind==k||e.D_kind==k)&&(!s||e.code.includes(s)||e.signal.includes(s)||e.entry.includes(s)));
+ matches.sort((a,b)=>o=='date'?a.entry.localeCompare(b.entry):(a.delta_pp-b.delta_pp)*(o=='lost'?1:-1));
+ el('total').textContent=matches.length+' / '+events.length+' 笔';
+ el('list').innerHTML=table(['代码','入场日','归类','买点','旧版收益','新版收益','变化（百分点）','对侧未过条件或状态'],matches.map(e=>{
+ let a=[e.code,e.entry,group[e.group],kinds[e.A_kind||e.D_kind],pct(e.A_ret),pct(e.D_ret),delta(e.delta_pp,3),explain(e.A_other_blocks||e.D_other_blocks||(e.group=='shared'?'':(e.A_kind?e.D_status:e.A_status)))];a.row=events.indexOf(e);return a;}));
+ el('list').scrollTop=0;
+}
+el('list').onclick=ev=>{let tr=ev.target.closest('tr[data-row]');if(tr)detail(events[+tr.dataset.row])};
+for(let [sel,values] of [['filter',group],['kind',kinds]])Object.entries(values).forEach(([k,v])=>el(sel).add(new Option(v,k)));
+for(let id of ['filter','kind','search','order'])el(id).oninput=list;
+el('reset').onclick=()=>{for(let id of ['filter','kind','search'])el(id).value='';el('order').value='lost';el('detail').innerHTML='';list()};
+show(0);list();
+</script></html>

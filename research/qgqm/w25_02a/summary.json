@@ -1,0 +1,78 @@
+{
+  "A": {
+    "nav_ret": 0.11212612107184605,
+    "max_drawdown": -0.054602,
+    "mean_daily_gross_exposure": 0.102847,
+    "filled_initial_entries": 333,
+    "completed_trade_count": 332,
+    "stress_ret": 0.08683111107751529
+  },
+  "B": {
+    "nav_ret": 0.04932065749320924,
+    "max_drawdown": -0.031575,
+    "mean_daily_gross_exposure": 0.048046,
+    "filled_initial_entries": 151,
+    "completed_trade_count": 151,
+    "stress_ret": 0.03785220163080982
+  },
+  "C": {
+    "nav_ret": 0.11236921455808879,
+    "max_drawdown": -0.048392,
+    "mean_daily_gross_exposure": 0.104709,
+    "filled_initial_entries": 331,
+    "completed_trade_count": 330,
+    "stress_ret": 0.08733084839569227
+  },
+  "D": {
+    "nav_ret": 0.049372532089280385,
+    "max_drawdown": -0.028383,
+    "mean_daily_gross_exposure": 0.049589,
+    "filled_initial_entries": 151,
+    "completed_trade_count": 151,
+    "stress_ret": 0.037859775870325185
+  },
+  "P1": {
+    "nav_ret": 0.07111390706992538,
+    "max_drawdown": -0.031067,
+    "mean_daily_gross_exposure": 0.046425,
+    "filled_initial_entries": 132,
+    "completed_trade_count": 132,
+    "stress_ret": 0.0608453427186626
+  },
+  "change_pp": {
+    "entry_first": -6.28054635786368,
+    "entry_last": -6.299668246880841,
+    "exit_first": 0.024309348624274918,
+    "exit_last": 0.00518745960711442,
+    "entry_mean": -6.2901073023722605,
+    "exit_mean": 0.014748404115694669,
+    "interaction": -0.0191218890171605,
+    "net": -6.275358898256566
+  },
+  "groups": {
+    "new_only": {
+      "size": 47,
+      "sum": 1.1187060070069734
+    },
+    "old_loss": {
+      "size": 129,
+      "sum": 16.357721007790538
+    },
+    "old_win": {
+      "size": 100,
+      "sum": -24.04263415335782
+    },
+    "shared": {
+      "size": 104,
+      "sum": 0.2908482046917688
+    }
+  },
+  "scope": "W25-02A_LEGACY60_DEV_ONLY",
+  "stage_B": "NOT_RUN",
+  "FIT": 0,
+  "RESEARCH_ONLY": true,
+  "orders_sent": false,
+  "buy_gate_updated": false,
+  "production_allowed": false,
+  "paired_exit_replays": 3872
+}

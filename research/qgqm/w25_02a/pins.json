@@ -1,0 +1,50 @@
+{
+  "A": [
+    "qgqm_adaptive_ops.py",
+    "7ceef1cc11309c0c846efcd17e6972005cb4a9bafafa75682515785d2c146042"
+  ],
+  "I": [
+    "qgqm_stage_b_portfolio_ledger.py",
+    "55817d2b591a16e38c729387f2f8ff3cd1bc553a84c403941a00b609ded9974c"
+  ],
+  "X": [
+    "qgqm_legacy60_desize_dna_check.py",
+    "11f151635a456b8fd31088ce0c4872194fe12593559e35891b6ac884280ce1eb"
+  ],
+  "B": [
+    "qgqm_legacy60_dna5_screen.py",
+    "cfe50a58eaafcd06ba7212fadeaf0787274f53cc5e6f723b363fa53f541d2d77"
+  ],
+  "a33": [
+    "qgqm_a3_3_final_true_dna_router.py",
+    "44452513fa6d013297fc35fa490a703a8fe2fafd1152264e8e9abd0276531f6d"
+  ],
+  "old": [
+    "qgqm_w22_r04_true_qgqm_engine.py",
+    "c75ea73c8afada75cdc93e3bb912ef8db48d1408a78d947db5f3d1dc7139580d"
+  ],
+  "new": [
+    "qgqm_w25_01b_dna2_engine.py",
+    "784a68a476646ad7f03714d7a520483c1caadb5ca3ef907a58341f5ffecc15c6"
+  ],
+  "loader": [
+    "qgqm_w25_01a_clean_loader_hysteresis_s1runner.py",
+    "f3ce7d4dd153e3582ab7b157e7f818ff04e52a4fe66b25c2d5b7b797584db87b"
+  ],
+  "ledger": [
+    "qgqm_stage_b_portfolio_ledger_v2_3.py",
+    "00988b49570be281e8781c0bc66dcd01f6a9279252eaeea5c24385c7e139b652"
+  ],
+  "ref22": [
+    "true_qgqm_dev_verification.json",
+    "17050578bc06c699a925742b8fb03aca600405482ea81dae7a8cab351f6bb982"
+  ],
+  "ref25": [
+    "w25_01b_dev_verification.json",
+    "803dcb808eefb3c97eb84be490843823a93b9a7979ebffaae697afc1520a9fb6"
+  ],
+  "panel": [
+    "DEV_LEGACY60_2010_2016_ISOLATED.parquet",
+    "b764ff50ed11803eeef8941529cda6c631566735d36f02602c747aedecc5fab7"
+  ]
+}
