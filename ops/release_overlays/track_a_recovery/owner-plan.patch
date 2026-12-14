@@ -1,0 +1,24 @@
+diff --git a/r16_v4_core/v4_core/api/routes_review.py b/r16_v4_core/v4_core/api/routes_review.py
+index 37b1ed3..6419ed3 100644
+--- a/r16_v4_core/v4_core/api/routes_review.py
++++ b/r16_v4_core/v4_core/api/routes_review.py
+@@ -592,7 +592,8 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
+         if native:
+             logs = request.app.state.config.logs_dir
+             seal = facts.get("release_manifest_sha256")
+-            owner_scope = bool(bound and same_source_replay is not None and iso_date <= plan_now.date().isoformat())
++            # A verified NativeAccess may have no historical replay. Its owner ledger is independent.
++            owner_scope = bool(bound and owner_access is not None and iso_date <= plan_now.date().isoformat())
+             if owner_scope:
+                 owner_plan = read_isolated_owner_plan_source(publication_index)
+                 if owner_plan is not None:
+@@ -737,7 +738,8 @@ def build_review_router(store: V4Store, publication_index=None, *, native=False,
+                 ("NATIVE_DAILY_WINDOW_RECEIPTS" if historical_count else "NO_NATIVE_DAILY_WINDOW_RECEIPTS")
+                 if native else ("SQLITE_SLOT_EXECUTIONS" if recorded else "NO_SQLITE_SLOT_EXECUTIONS"),
+                 "receipt_namespace": "plan_ledger" if plan_observation else "daily_windows" if native else None,
+-                "receipt_origin": "VERIFIED_NATIVE_OWNER" if owner_plan is not None else None,
++                "receipt_origin": ("VERIFIED_NATIVE_OWNER" if owner_plan is not None
++                                   and plan["status"] == "PLAN_LEDGER_READ" else None),
+                 "message": message,
+                 "slot_count": len(timeline_nodes),
+                 "executed_slots": finished_count,
