@@ -1,0 +1,119 @@
+diff --git a/r16_v4_core/v4_core/api/registered_lane.py b/r16_v4_core/v4_core/api/registered_lane.py
+new file mode 100644
+index 0000000..3215c3c
+--- /dev/null
++++ b/r16_v4_core/v4_core/api/registered_lane.py
+@@ -0,0 +1,99 @@
++"""Recover display evidence only from an authenticated, same-slot V4 handoff."""
++from dataclasses import replace
++from hashlib import sha256
++import json
++from pathlib import Path
++
++from v4_core.contracts.workflows import HOURLY_RESEARCH_SLOTS, SAFE, SHA256, aware_timestamp
++from v4_core.read_models.vertical import VerticalReads
++from .verified_reader import read, require
++from .wechat_observation import CAL, PIN, SessionCalendar, doc
++
++
++def _safe(x):
++    require(all(x.get(k) is v for k, v in SAFE.items()))
++
++
++def _registered(reads, root, slot):
++    day, compact = reads.day, reads.compact
++    cal = SessionCalendar.from_bytes(read(CAL, PIN), PIN, require_v2=True)
++    target = cal.next_session("A", day).date
++    require(cal.previous_session("A", target).date == day and day.replace("-", "") == compact)
++    checkpoint = reads.read_product(target, "preopen", "0100")
++    proof = checkpoint["payload"]
++    _safe(checkpoint)
++    _safe(proof)
++    require(checkpoint["publication_id"] == reads.snapshot.references[f"{target}/preopen/0100"]
++            and checkpoint["execution_mode"] == "NATURAL" and checkpoint["kind"] == "preopen"
++            and proof["schema"] == "v4.native_overnight_checkpoint.v1"
++            and proof["source_sessions"]["A"] == day and proof["calendar_sha256"] == PIN
++            and proof["trade_date"] == checkpoint["trade_date"] == target
++            and proof["checkpoint"] == checkpoint["slot"] == "0100")
++    # The checkpoint binds the whole original envelope, even though its own
++    # overnight subset omits quarantined items. Never merge the two judgments.
++    hashes = {m["handoff_sha256"] for m in proof["materials"]
++              if m["research_date"] == day and m["handoff_slot"] == slot and m["selection_eligible"] is False}
++    require(len(hashes) == 1)
++    digest, = hashes
++    require(SHA256.fullmatch(digest))
++    capsule = doc(read(Path(root) / "registered_hourly_archives" / day / (slot + ".json"),
++                       digest, limit=2**21))
++    pub = capsule["shared_publication"]
++    _safe(capsule)
++    _safe(pub)
++    require(capsule["schema"] == "v4.r21_formal_hourly_archive.v1"
++            and capsule["trade_date"] == day and pub["trade_date"] == compact
++            and pub["slot"] == capsule["slot"] == slot and capsule["native_stage_eligible"] is False
++            and capsule["RESEARCH_ONLY"] is pub["RESEARCH_ONLY"] is True
++            and aware_timestamp(capsule["handoff_at"]) <= aware_timestamp(proof["cutoff_at"]))
++    body = capsule["archive_raw"].encode()
++    require(sha256(body).hexdigest() == pub["artifact_sha256"])
++    data = doc(body)
++    _safe(data)
++    items, stocks = data["articles"], data["stock_pool"]
++    require(data["archive_date"] == compact and data["schema_version"] == "v3_5.research_archive.v1"
++            and data["source_input_sha256"] == pub["source_input_sha256"]
++            and data["article_count"] == len(items) == len({i["article_id"] for i in items}) > 0
++            and data["stock_pool_count"] == len(stocks) == len({i["stock_code"] for i in stocks})
++            and all(i["archive_date"] == compact and i["recommendation_status"] == "RESEARCH_ONLY"
++                    for i in items + stocks))
++    binding = dict(slot=slot, archive_sha256=pub["artifact_sha256"], handoff_sha256=digest,
++                   checkpoint_id=checkpoint["publication_id"], verified_at=checkpoint["observed_at"],
++                   receipt_sha256=pub["receipt_sha256"], selection_eligible=False, formal_eligible=False,
++                   execution_mode="RECOVERY", scope="SAME_SLOT_RESEARCH_DISPLAY")
++    return data, binding
++
++
++def registered_lane(reads, payload, root):
++    if (not reads.snapshot or payload.get("endpoint_mode") != "EXACT"
++            or payload.get("execution_mode") != "RECOVERY" or payload.get("status") != "LIVE_HOURLY"
++            or payload.get("stock_research_timeline") != [] or payload.get("stock_research_daily") != []
++            or payload.get("zsxq_hourly", {}).get("items") != []
++            or "day" in reads.publication.owned.get("research", {})):
++        return payload
++    try:
++        _safe(payload)
++        current = payload["source_binding"]
++        slot = current["slot"]
++        require(payload["research_date"] == reads.compact and payload["publication_id"] == reads.snapshot.publication_id
++                and slot in HOURLY_RESEARCH_SLOTS and slot == payload["hourly_research"]["latest_slot"]
++                and reads.snapshot.references[f"{reads.day}/research/{slot}"] == current["payload_sha256"])
++        data, binding = _registered(reads, root, slot)
++        for row in data["articles"] + data["stock_pool"]:
++            row.update(formal_eligible=False, selection_eligible=False, stage_selection_eligible=False)
++        note = "同日小时归档回看，仅供研究。日档未发布，不代表隔夜入选或买点。"
++        source = (data, binding, [binding], [])
++        view = replace(reads.publication, research=source)
++        result = VerticalReads(view).research("EXACT")
++        summary = result["research_quality_summary"]
++        summary.update(research_item_count=len(data["articles"]),
++                       stock_evidence_count=len(result["stock_research_timeline"]),
++                       stock_daily_count=len(result["stock_research_daily"]))
++        # Retain the original empty recovery publication and all of its gaps.
++        keys = ("stock_research_daily", "stock_research_timeline", "stock_pool_original_count",
++                "quarantined_row_count", "stock_pool_quarantined", "research_event_count", "zsxq_hourly",
++                "report_title_subjects", "report_entity_classification", "research_quality_summary")
++        return {**payload, **{k: result[k] for k in keys}, "registered_hourly_display": binding,
++                "cannot_confirm": list(dict.fromkeys([note, *payload["cannot_confirm"], *result["cannot_confirm"]]))}
++    except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, OSError):
++        return {**payload, "cannot_confirm": [*payload["cannot_confirm"], "同日小时归档缺失或验签失败，无法确认数量。"]}
+diff --git a/r16_v4_core/v4_core/api/routes_research.py b/r16_v4_core/v4_core/api/routes_research.py
+index 510947a..50dc8a9 100644
+--- a/r16_v4_core/v4_core/api/routes_research.py
++++ b/r16_v4_core/v4_core/api/routes_research.py
+@@ -382,6 +382,9 @@ def build_research_router(
+             if pdf_summary is not None:
+                 payload = {**payload, "pdf_partial_enqueue": pdf_summary}
+             payload = evening_projection(payload, reads, native_data)
++            if endpoint_mode == "EXACT" and owner_view is None and reads.day < shanghai_request_date(publication_index.clock()).isoformat():
++                from .registered_lane import registered_lane
++                payload = registered_lane(reads, payload, native_data)
+         return ResearchLaneResponse.for_payload(payload)
+ 
+     def wechat_record_missing(snapshot, record_id, artifact_id=None):
