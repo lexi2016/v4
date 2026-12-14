@@ -58,12 +58,12 @@ def main(stage):
         before = json.loads((out/'canary.json').read_text())
         assert all(before[k] == audit[k] for k in ('pins', 'choices_sha', 'events_sha'))
         choices.to_csv(out/'filters.csv', index=False)
-        for tag in ['BM0','F1','A','B','C']:
+        for tag in ['BM0','F1','GATE','BUFFER','VOL']:
             view = SimpleNamespace(**vars(q))
             view.tag=tag
             if tag!='BM0':
                 passed = set(choices[(choices.tag == 'F1') & (choices.decision == 'PASS')].signal)
-                if tag=="C":passed={s for s in passed if q.rs[s]}
+                if tag=="BUFFER":passed={s for s in passed if q.rs[s]}
                 view.orders = {t: [s for s in block if s.s and s.key in passed]
                                for t, block in q.orders.items()}
                 assert sum(map(len, view.orders.values())) == len(passed)

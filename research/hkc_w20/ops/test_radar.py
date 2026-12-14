@@ -12,8 +12,44 @@ class Radar(TestCase):
         cls.picks = [(.6-i*.01,f'HK.{i:05d}',f'fixture{i}') for i in range(1,6)]
     def test_window(self):
         self.assertTrue(r.allowed(self.t))
-        for t in (self.t-r.timedelta(days=1),self.w.deadline,self.w.cutoff,self.t.replace(year=2027)):
+        for t in (self.t-r.timedelta(days=1),self.w.deadline,self.w.cutoff,self.t.replace(year=2028)):
             self.assertFalse(r.allowed(t))
+    def test_calendar_2027(self):
+        d=r.date
+        dt=r.timedelta
+        self.assertEqual(r.window(d(2026,12,15)).previous,d(2026,12,14))
+        self.assertEqual(r.window(d(2027,1,4)).previous,d(2026,12,31))
+        self.assertTrue(r.allowed(self.t.replace(year=2027)))
+        self.assertEqual(r.window(d(2027,12,31)).previous,d(2027,12,30))
+        holidays=set("0101 0208 0209 0326 0329 0405 0513 0609 0701 0916 1001 1008 1227".split())
+        prior=d(2026,12,31)
+        count=0
+        for i in range(365):
+            day=d(2027,1,1)+dt(days=i)
+            w=r.window(day)
+            if day.weekday()>=5 or day.strftime('%m%d') in holidays:
+                self.assertIsNone(w)
+            else:
+                self.assertEqual(w.previous,prior)
+                self.assertEqual(w.deadline.hour*60+w.deadline.minute,519)
+                prior=day
+                count+=1
+        self.assertEqual(count,248)
+        with self.assertRaises(ValueError):r.window(d(2028,1,1))
+    def test_connect_2027(self):
+        import hk057_official_evidence as module
+        day=r.date(2027,2,10)
+        evidence=dict(status='VERIFIED',target_date=str(day),source_sha256='0'*64,
+                      events=[dict(name='Southbound - Trading is Closed')])
+        with mock.patch.object(module,'official_event_calendar',return_value=evidence):
+            self.assertEqual(r.southbound_event(day)[0],'CLOSED')
+            evidence['events']=[]
+            self.assertEqual(r.southbound_event(day)[0],'CHECK_DATED_ROSTERS')
+            evidence['status']='UNAVAILABLE'
+            with self.assertRaises(ValueError):r.southbound_event(day)
+    def test_stale_calendar(self):
+        with mock.patch.object(r,'CAL_SHA','different'):
+            with self.assertRaises(ValueError):r.window(r.date(2027,12,31))
     def test_no_manual(self):
         with mock.patch.object(r,'now_hkt',return_value=self.t-r.timedelta(days=1)),mock.patch.object(r.v5,'_sse') as net:
             r.main()

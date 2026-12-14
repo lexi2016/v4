@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 from market import gross, charges, holding_fee, slide, UNIT
 from data import OUT
-from rules20 import exit_reason
+from rules20 import exit_reason, multiplier
 
 START=100_000_000
 CUSHION=10_000
@@ -38,6 +38,7 @@ def account(q,p0,bm,ticks,stop,log):
     cash=nav=START
     pos={}; due=defaultdict(int); pending={}; blocked={}
     completed=0
+    history=[START]
     def record(k,*row):log[k].append((bm,ticks,*row))
     def request(t,j,n,ch):
         pending[j]=(t,n,ch)
@@ -69,7 +70,9 @@ def account(q,p0,bm,ticks,stop,log):
             if not p.shares:
                 completed+=end_lot(j,p,t,'SETTLED' if t+2<=stop else 'UNSETTLED')
                 del pos[j]
-            else:p.why='';p.exit_at=-1
+            else:
+                p.why='';p.exit_at=-1
+                if bm:blocked.pop(j,None)
         for j,(issued,n,ch) in pending.items():
             assert issued==t-1 and j not in blocked
             channel=ch&int(q.flags[i,j])
@@ -99,7 +102,7 @@ def account(q,p0,bm,ticks,stop,log):
             if bm and not p.sell:
                 why=exit_reason(q,p,t,i,j,priced)
                 if why:sell_order(p,t,p.shares,why)
-            record('marks',t,q.codes[j],p.shares,p.mark,int(not priced),int(p0[i,j]) if bm==3 else -1,p.exit_at,p.sell)
+            p.frozen=int(not priced)
         mv=sum(marks.values())
         nights=(datetime.date.fromisoformat(str(q.dates[t+1]))-datetime.date.fromisoformat(date)).days if t<stop else 1
         carry=holding_fee(mv,nights,'HIST')
@@ -111,6 +114,18 @@ def account(q,p0,bm,ticks,stop,log):
         residual=nav-START-completed-mv-sum(p.sale-p.cost-p.carry for p in pos.values())
         assert not residual and not left and cash>=0 and nav>0
         record('daily',t,date,cash,rec,mv,pocket,nav,carry,len(pos),residual)
+        history.append(nav)
+        scale=multiplier(history) if q.tag=='VOL' else float(q.tag!='GATE' or q.gate[t])
+        remaining=sum(marks[j] for j,p in pos.items() if not p.sell)
+        room=max(0,int(scale*nav)-remaining)
+        if q.tag=='VOL' and remaining>int(scale*nav) and t<stop:
+            for j,p in pos.items():
+                if not p.sell:
+                    retain=(p.shares*int(scale*nav)//remaining//UNIT)*UNIT
+                    if retain<p.shares:sell_order(p,t,p.shares-retain,'VOL_CAP')
+        for j,p in pos.items():
+            record('marks',t,q.codes[j],p.shares,p.mark,p.frozen,-1,p.exit_at,p.sell)
+        if bm:record('risk',t,scale,remaining,room)
         if t==stop:continue
         if bm==0 and (t==0 or date[:7]!=q.dates[t+1][:7]):
             pool=set(np.flatnonzero(q.flags[i]))
@@ -132,22 +147,24 @@ def account(q,p0,bm,ticks,stop,log):
         if bm:
             slots=10-len(pos)-len(blocked)
             assert slots>=0
-            budget=nav//10
+            budget=int(nav*scale)//10
             for s in q.orders.get(t,[]):
                 if not s.s:continue
                 j=q.index[s.code]
-                if bm>=2 and p0[i,j] not in (0,1):why='P0'
+                if not scale:why='OFF'
+                elif bm>=2 and p0[i,j] not in (0,1):why='P0'
                 elif j in pos or j in blocked:why='BUSY'
                 elif not slots:why='SLOTS'
                 else:
-                    n=target(budget,s.close,date,ticks)
+                    allocated=min(budget,room) if q.tag=="VOL" else budget
+                    n=target(allocated,s.close,date,ticks)
                     if n:
-                        request(t,j,n,s.ch);slots-=1;continue
+                        request(t,j,n,s.ch);slots-=1;room-=allocated;continue
                     why='NO_UNIT'
                 record('requests',t,s.code,0,why)
     for j,p in pos.items():end_lot(j,p,-1,'OPEN')
 
-HEAD={'daily':'t date cash rec mv pocket nav carry held residual',
+HEAD={'risk':'t multiplier nonexit room','daily':'t date cash rec mv pocket nav carry held residual',
       'marks':'t code shares mark frozen color issued selling',
       'fills':'t code side issued due shares op px gross stamp sfc af trade tariff settlement commission flat net reason channel',
       'requests':'t code shares reason','targets':'t code eligible budget held target state',

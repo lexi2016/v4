@@ -95,10 +95,4 @@ def run(r):
     return out
 
 if __name__=='__main__':
-    rows=pool()
-    with concurrent.futures.ThreadPoolExecutor(3) as ex:
-        records=list(ex.map(run,rows[:3] if sys.argv[1]=='test' else rows))
-    df=pd.DataFrame(records)
-    df.to_csv(sys.argv[1]+'.csv',index=False,encoding='utf-8-sig')
-    print(collections.Counter(r['tier'] for r in records),collections.Counter(r.get('error') for r in records))
-    print(df[['rank','code','tier','reason','QFQ']].head())
+    raise SystemExit('R01 only. Use audit_card, matched and summarize in R02.')

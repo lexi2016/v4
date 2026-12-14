@@ -26,9 +26,52 @@ def require(ok, message):
 def sha(b):
     return hashlib.sha256(b).hexdigest()
 
+# HK057 owns the securities session file. HK Connect eligibility is a separate check.
+CALENDAR = APP/'app/hkex_sessions_2026_2027.json'
+CAL_SHA = '2f6dc7cb1907dcd8a88352a637253d16bde0e5c33be6eb26fc3bd684823811fb'
+FIRST = date(2026,12,15)
+LAST = date(2027,12,31)
+
+def sessions():
+    require(CALENDAR.is_file() and not CALENDAR.is_symlink(),'no HK calendar')
+    raw=CALENDAR.read_bytes()
+    require(sha(raw)==CAL_SHA,'calendar differs from reviewed HK057 authority')
+    data=json.loads(raw)
+    days=[date.fromisoformat(x) for x in data['session_dates']]
+    require(data['covered_through']==LAST.isoformat() and days==sorted(set(days))
+            and days[-1]==LAST and all(d.weekday()<5 for d in days),'invalid session range')
+    return days
+
+def window(target):
+    require(FIRST<=target<=LAST,'unsupported radar date')
+    days=sessions()
+    if target not in days:return None
+    if target.year==2026:
+        w=v5.window_for(target)
+        require(w is None or w.previous==days[days.index(target)-1],'calendar mismatch')
+        return w
+    prev=days[days.index(target)-1]
+    return v5.Window(target,prev,datetime.combine(prev,time(16),v5.HKT),
+                     datetime.combine(target,time(8,30),v5.HKT),
+                     datetime.combine(target,time(8,39),v5.HKT))
+
+def southbound_event(target):
+    from hk057_official_evidence import official_event_calendar
+    event=official_event_calendar(target)
+    require(event.get('status')=='VERIFIED' and event.get('target_date')==target.isoformat()
+            and re.fullmatch('[0-9a-f]{64}',event.get('source_sha256','')) and
+            isinstance(event.get('events'),list),'unverified HKEX date events')
+    for e in event['events']:
+        name=e['name'].lower()
+        if 'southbound' in name or 'stock connect' in name:
+            if 'trading is closed' in name:return 'CLOSED',event['source_sha256']
+            if 'settlement' not in name:raise ValueError('ambiguous connect calendar event')
+    # Not affirmative permission. Both official buy rosters must still carry the exact session.
+    return 'CHECK_DATED_ROSTERS',event['source_sha256']
+
 def snapshot(day, close, pins):
     stamp = day.strftime('%Y%m%d')
-    require(day.year == 2026, 'year')
+    require(date(2026,1,1) <= day <= LAST, 'year')
     path = STATE / (f'data/hkconnect_close_snapshots/{stamp}.json' if close else
                     f'research_panel_daily/receipts/hk-{stamp}.json')
     require(path.is_file() and not path.is_symlink(), 'no same-day receipt '+stamp)
@@ -82,7 +125,7 @@ def panel(w, roster, sf, pins, body):
     pins['hkex_close'] = sha(body)
     hkex = exchange(body,w.previous,roster)
 
-    require(w.previous.year==2026 and sf['as_of_date']==w.target.isoformat()
+    require(date(2026,12,9)<=w.previous<w.target<=LAST and sf['as_of_date']==w.target.isoformat()
             and sf['coverage_through']==sf['as_of_date'] and sf['notices'], 'wrong SFC vintage')
     codes = np.array(sorted('HK.'+k for k in roster))
     require(len(codes)>0 and all(re.fullmatch(r'HK[.][0-9]{5}', k) for k in codes),'scope')
@@ -102,8 +145,9 @@ def panel(w, roster, sf, pins, body):
     pins['hk050_projection'] = sha(pd.util.hash_pandas_object(df,index=False).values.tobytes())
     daily = []
     day = date(2026,12,9)
+    openings=set(sessions())
     while day<=w.previous:
-        if v5.open_day(day,connect=False):
+        if day in openings:
             rows = snapshot(day,False,pins)
             for k in codes:
                 if k in rows:
@@ -166,7 +210,7 @@ def score(p, active, weights):
     return sorted(picks,key=lambda r:(-r[0],r[1]))[:5]
 
 def allowed(now):
-    return now.date()>=date(2026,12,15) and now.year==2026 and time(8,31)<=now.time()<time(8,39)
+    return FIRST<=now.date()<=LAST and time(8,31)<=now.time()<time(8,39)
 
 def render(picks, now, w):
     require(now.date()==w.target and w.cutoff<=now<w.deadline, 'radar time')
@@ -199,10 +243,16 @@ def main():
     if not allowed(now):
         print('OUTSIDE_WINDOW')
         return
-    w = v5.window_for(now.date())
+    w = window(now.date())
     if not w:
         print('CLOSED')
         return
+    event_pin=None
+    if w.target.year==2027:
+        decision,event_pin=southbound_event(w.target)
+        if decision=='CLOSED':
+            print('SOUTHBOUND_CLOSED',w.stamp,event_pin,flush=True)
+            return
     deadline = w.deadline-timedelta(seconds=30)
     raw = v5._sse(deadline)
     pages,diag = v5._szse(w.target,deadline)
@@ -214,7 +264,7 @@ def main():
     p, active = panel(w,roster,sf,pins,body)
     picks = score(p,active,ROOT/'weights')
     data = render(picks,now_hkt(),w)
-    receipt = dict(target=w.stamp,previous=str(w.previous),source=proof,pages=diag,
+    receipt = dict(calendar=CAL_SHA,connect_event=event_pin,target=w.stamp,previous=str(w.previous),source=proof,pages=diag,
                    sfc=sf['source_sha256'],pins=pins,eligible=len(active),sha256=sha(data),
                    RESEARCH_ONLY=True,production_allowed=False,orders_sent=False,FIT=0)
     path = publish(APP/'upstream',w,data,now_hkt)

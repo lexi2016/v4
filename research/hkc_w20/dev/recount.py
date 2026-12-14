@@ -46,12 +46,14 @@ def verify(root, OUT, s, choices,q):
                         assert not qty[c] and (t-1,c) in ss
                         assert ss[t-1,c] in ('green','yellow')
                     if b:assert ('F1',t-1,c) in granted
-                    if tag=='C':assert q.rs[f'{t-1}-{c}']
+                    if tag=='GATE':assert q.gate[t-1]
+                    if tag=='BUFFER':assert q.rs[f'{t-1}-{c}']
                     if not qty[c]:entry[c]=t
                     qty[c]+=a.shares;cash+=a.net
                 else:
                     assert a.due==t+2
-                    if b:assert exits[c]==(a.issued,a.reason) and qty[c]==a.shares
+                    if b:
+                        assert exits.pop(c)==(a.issued,a.reason,a.shares)
                     qty[c]-=a.shares;due[t+2]+=a.net
                     assert qty[c]>=0
                     if qty[c]==0:
@@ -64,18 +66,23 @@ def verify(root, OUT, s, choices,q):
                 if b:
                     start=entry[x.code]
                     j=q.index[x.code]
-                    if tag in ('A','B') and not x.frozen:
-                        i=q.si[t]
-                        if q.l[i,j]<=q.l[q.si[start-1],j]:exits.setdefault(x.code,(t,'LOW_T0'))
-                        if tag=='B' and q.double[i,j]:exits.setdefault(x.code,(t,'YELLOW_2'))
-                        if tag=='A':
-                            at=q.si[start:t+1]
-                            valid=(q.good[at,j] & np.isfinite(q.c[at,j]))
-                            cc=q.c[at[valid],j]
-                            line=np.maximum.accumulate(cc)-3*q.atr[at[valid],j]
-                            if np.isfinite(line).any() and cc[-1]<=np.nanmax(line):exits.setdefault(x.code,(t,'ATR3'))
-                    if t-start>=39:exits.setdefault(x.code,(t,'H40'))
-                    assert x.issued==exits.get(x.code,(-1,''))[0]
+                    reason=None
+                    if t-start>=39:reason='H40'
+                    elif tag=='GATE' and not q.gate[t]:reason='GATE_OFF'
+                    elif tag=='BUFFER' and q.rank[t,j]<.5:reason='RS_EXIT'
+                    if reason:exits.setdefault(x.code,(t,reason,x.shares))
+                    if tag!='VOL':assert x.issued==(exits[x.code][0] if x.code in exits else -1)
+            if tag=='VOL':
+                history=[100000000]+g.nav.iloc[:t+1].tolist()
+                sigma=pd.Series(history[-21:]).pct_change().std()*np.sqrt(252) if t>=19 else 0
+                scale=min(1.,max(.3,.15/sigma)) if sigma>0 else 1.
+                rest=sum(gross(x.shares,x.mark) for x in mm.get(t,[]) if x.code not in exits)
+                for x in mm.get(t,[]):
+                    if t<902 and rest>int(r.nav*scale) and x.code not in exits:
+                        retained=x.shares*int(r.nav*scale)//rest//100*100
+                        exits[x.code]=(t,'VOL_CAP',x.shares-retained)
+                    assert x.issued==(exits[x.code][0] if x.code in exits else -1)
+                    assert x.selling==(exits[x.code][2] if x.code in exits else 0)
             nights=(dates[t+1]-dates[t]).days if t<902 else 1
             assert r.carry==holding_fee(mv,nights,'HIST')
             cash-=r.carry
@@ -94,6 +101,9 @@ def verify(root, OUT, s, choices,q):
         prev=v[0]
         for year,h in g.groupby(g.date.str[:4]):
             x=[prev,*h.nav];row['Y'+year]=x[-1]/prev-1;row['DD'+year]=draw(x);prev=x[-1]
+        row.update(turnover=fills.gross.sum()/2/g.nav.mean()*365.25/1457,fills=len(fills),
+                   buys=(fills.side=='B').sum(),sells=(fills.side=='S').sum(),
+                   exposure=(g.mv/g.nav).mean(),idle=(g.held==0).mean(),idle_days=(g.held==0).sum())
         report.append(row)
 
     table = pd.DataFrame(report).sort_values(['ticks','tag'], ascending=[False, True])
@@ -102,7 +112,7 @@ def verify(root, OUT, s, choices,q):
     for row in table[table.tag.isin(['BM0','F1'])].itertuples(index=False):
         other = ref[(ref.tag == row.tag) & (ref.ticks == row.ticks)].iloc[0]
         for k, val in row._asdict().items():
-            if k != 'tag':
+            if k != 'tag' and k in other.index:
                 assert abs(val-other[k]) < 1e-9, (row.tag, row.ticks, k)
     table.to_csv(OUT/'master.csv', index=False)
     print('PASS',len(d),len(f),len(m),len(z),'max_abs_cents',d.residual.abs().max())
