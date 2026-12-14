@@ -1,0 +1,550 @@
+diff --git a/apps/web/src/App.vue b/apps/web/src/App.vue
+index 2fd6a3d..4615b7e 100644
+--- a/apps/web/src/App.vue
++++ b/apps/web/src/App.vue
+@@ -1,4 +1,9 @@
+ <script setup lang="ts">
++function shanghaiToday() {
++  const fmt = new Intl.DateTimeFormat("en-GB", {timeZone:"Asia/Shanghai", year:"numeric",month:"2-digit",day:"2-digit"});
++  const parts = fmt.formatToParts(new Date());
++  return ["year","month","day"].map(k => parts.find(p=>p.type===k)?.value).join("");
++}
+ 
+ 
+ import { computed, ref, watch } from "vue";
+@@ -369,6 +374,7 @@ const stockGroups=computed(()=>preselectionGroups.value.filter(g=>poolTab.value!
+         <button @click="openTaskStatus()">任务状态</button><button @click="openSop()">操作指南</button>
+         <a href="http://127.0.0.1:8910/a-share/review" target="_blank" rel="noopener noreferrer">原版 Vibe · 8910</a>
+       </div></details>
++      <a class="board-entry" href="/?view=cross-line">全线任务分解与错题整改</a>
+     </nav>
+     <nav v-if="selectedDate && !sopActive && !taskStatusActive" class="q-sub" aria-label="栏目">
+       <template v-if="researchActive"><a :href="link('/daily-research-command/')">全天研究指挥台</a><button @click="loadCloseReview('research')">研究复盘</button></template>
+@@ -413,7 +419,8 @@ const stockGroups=computed(()=>preselectionGroups.value.filter(g=>poolTab.value!
+           <option v-for="day in intradayDates" :key="day" :value="day">{{ formatDateInput(day) }}</option>
+         </select>
+       </label>
+-      <button type="button" data-testid="go-today" @click="goToday">今日</button>
++      <button type="button" data-testid="go-today" @click="selectDate(shanghaiToday())">今日</button>
++      <button v-if="inMain" type="button" @click="goToday">最近发布</button>
+       <button
+         v-if="nextFutureTargetDate"
+         type="button"
+@@ -441,6 +448,15 @@ const stockGroups=computed(()=>preselectionGroups.value.filter(g=>poolTab.value!
+ 
+     <p v-if="navigationStatus" class="navigation-status" role="status">{{ navigationStatus }}</p>
+ 
++    <p v-if="aTop200Active || inPool" class="scope-note">跨项目选股待接入。全线错题页只展示独立核验的历史资料，不并入预选池。</p>
++    <div v-if="inMain && !inPool && selectedDate===shanghaiToday() && !stageLoading && (stageError || !sameDayStage || sameDayStage.status==='CANNOT_CONFIRM')" class="scope-note warn" role="status">
++      <b>{{formatDateInput(selectedDate)}} · 此阶段缺少可核验的正式结果</b>
++      <span>尚无同日正式回执，不能把缺件当作零入选。预选名单可独立查看。</span>
++      <button @click="goPool">查看预选来源</button>
++    </div>
++    <div v-if="inMain && !inPool && selectedDate && selectedDate!==shanghaiToday()" class="scope-note">
++      当前查看 {{formatDateInput(selectedDate)}} 的资料，非今日。<button @click="selectDate(shanghaiToday())">查看今日 {{formatDateInput(shanghaiToday())}}</button>
++    </div>
+     <section v-if="sopActive" class="panel" aria-label="SOP 运行规程" data-sop-view>
+       <h2>运行规程与修复记录</h2>
+       <nav aria-label="SOP 文档"><button v-for="item in sopChoices" :key="item.id" type="button" @click="loadSop(item.id)">{{ item.title }}</button><button type="button" @click="loadSop(sopDocument?.id || 'overview')">刷新文档</button></nav>
+@@ -724,6 +740,9 @@ const stockGroups=computed(()=>preselectionGroups.value.filter(g=>poolTab.value!
+         <p>{{poolTab==="Top200 选股卡"?"按原件独立核验":zh(pool?.data_status || (loading ? "读取目标日预选池" : "目标日回执待核"))}}</p>
+       </div>
+       <p class="q-status">交易日 {{selectedDate}}　·　{{originText(poolTab==='双核预选'?dualBinding:null)}}　·　{{(poolTab==='双核预选'&&dualBinding?.pit_certified===false)||(poolTab==='Top200 选股卡'&&selectedDate==='20261214')?'历史时点未认证':'历史时点待核'}}　·　仅供研究</p>
++      <p v-if="!loading && !loadError && sameDayTotals && pool?.publication_id" class="scope-note" data-testid="d1-source">
++        所有来源汇总 · {{ formatDateInput(selectedDate) }} · A 股 {{sameDayTotals.A ?? '待核'}} 只 · 港股通 {{sameDayTotals.HK ?? '待核'}} 只 · 正式发布 {{pool.publication_id.slice(0,12)}}
++      </p>
+       <nav class="q-tabs" aria-label="预选来源"><button v-for="tab in ['所有来源','双核预选','Top200 选股卡']" :key="tab" :aria-pressed="poolTab===tab" @click="poolTab=tab">{{tab}}</button></nav>
+       <OpeningCard v-if="poolTab==='Top200 选股卡'" :date="selectedDate" @stock="quick=$event"/>
+       <template v-else>
+@@ -835,7 +854,7 @@ const stockGroups=computed(()=>preselectionGroups.value.filter(g=>poolTab.value!
+             </table>
+           </div>
+         </section>
+-        <p v-if="!stockGroups.length">该交易日没有可确认的独立 D-1 池。</p>
++        <p v-if="!stockGroups.length">本日双核预选缺少可核验的独立回执。请切换到“所有来源”查看主预选池和其他已接收来源。</p>
+       </div>
+       </template>
+     </section>
+diff --git a/apps/web/src/components/OpeningCard.vue b/apps/web/src/components/OpeningCard.vue
+index d3752a9..26f55b4 100644
+--- a/apps/web/src/components/OpeningCard.vue
++++ b/apps/web/src/components/OpeningCard.vue
+@@ -39,7 +39,7 @@ function pct(n?:number){return n===undefined?"待核":n.toFixed(2)+"%"}
+       <label v-if="layer!=='C'"><input type="checkbox" v-model="byJ"/> J 值升序</label>
+     </div>
+     <component v-for="locked in [false,true]" :key="String(locked)" :is="locked?'details':'section'" :class="locked?'q-held':'q-eligible'">
+-      <summary v-if="locked">风控待核 / 已否决（暂不参与推荐排序） · 350 只</summary>
++      <summary v-if="locked">风控隔离 321 只 · 未达条件 29 只（折叠，展开可查）</summary>
+       <template v-if="locked">
+         <p>15 只待核与 310 只已否决重叠 4 只，保留两项原因，合计只算一次。另有 29 只未达条件。</p>
+         <div class="q-tabs"><button v-for="k of ['全部','待核','已否决','未达条件']" :key="k" :aria-pressed="filter===k" @click="filter=k">{{k}}</button></div>
+@@ -49,7 +49,7 @@ function pct(n?:number){return n===undefined?"待核":n.toFixed(2)+"%"}
+           <td><button @click="$emit('stock',s)">{{s.name}}<small>{{s.code}}</small></button></td>
+           <td>{{locked?(s.veto?'已否决':s.s1==='UNKNOWN'?'待核':'未达条件'):s.group==='C'?'观察':s.group+' 组'}}</td>
+           <td>{{pct(s.pct)}}</td><td>{{pct(s.deviation)}}</td><td>{{s.j?.toFixed(2)??'待核'}}</td>
+-          <td class="q-flags"><span v-if="s.b1">B1 低吸</span><strong v-for="w of warnings(s)" :class="{orange:w==='前日涨幅高'}" :key="w">{{w}}</strong></td>
++          <td class="q-flags"><span v-if="s.b1">B1 研究条件</span><strong v-for="w of warnings(s)" :class="{orange:w==='前日涨幅高'}" :key="w">{{w}}</strong></td>
+         </tr></tbody></table></div>
+       <p v-if="!(locked?held:visible).length">本组没有匹配的股票。</p>
+       <div v-if="locked" class="q-tabs"><button :disabled="page===0" @click="page--">上一页</button>第 {{page+1}} 页 · {{held.length}} 只<button :disabled="(page+1)*10>=held.length" @click="page++">下一页</button></div>
+diff --git a/apps/web/src/components/ReportPages.vue b/apps/web/src/components/ReportPages.vue
+index b58ca04..5e213a3 100644
+--- a/apps/web/src/components/ReportPages.vue
++++ b/apps/web/src/components/ReportPages.vue
+@@ -48,6 +48,9 @@ onBeforeUnmount(()=>pending?.abort());
+ <template>
+ <section class="panel q-card" aria-label="研报摘要">
+   <h2>研报与催化摘要 <small>{{date}} · 仅供研究</small></h2>
++  <p v-if="catalog && catalog.day===date && !ownerLive">当前为 {{catalog.day}} 已核验归档批次。按市场独立检索，批次之外的小时资料不计入本页。</p>
++  <p v-else-if="ownerLive">后台按所选日期交付小时批次。缺少正式归档的时段单独隔离。</p>
++  <p v-else>所选日期的检索批次尚未通过核验。下方只读取该日有凭据的原文摘要。</p>
+   <template v-if="catalog && catalog.day===date && !ownerLive">
+     <nav class="q-tabs" aria-label="研报市场">
+       <button :aria-pressed="market==='A'" @click="market='A'">A 股研报</button>
+diff --git a/apps/web/src/components/SemanticSearch.vue b/apps/web/src/components/SemanticSearch.vue
+index 3ecfe0f..566a707 100644
+--- a/apps/web/src/components/SemanticSearch.vue
++++ b/apps/web/src/components/SemanticSearch.vue
+@@ -45,7 +45,7 @@ onBeforeUnmount(()=>pending?.abort());
+   <button v-for="[m,label] of tabs" :key="m" :aria-pressed="page.mode===m" @click="show(m)">{{label}}</button>
+   <button v-if="stack.length" @click="back">返回上层</button>
+  </div>
+- <p v-if="busy" role="status">语义检索准备中…</p><p v-if="notice" role="status">{{notice}}</p>
++ <p v-if="busy" role="status">语义检索准备中…</p><p v-if="notice" role="status" class="semantic-warning">{{notice}}</p>
+  <template v-if="data">
+   <div class="sem-info">{{data.rows.toLocaleString('zh-CN')}} 条证据 · {{data.parts}} 段不同原文 · {{data.topics}} 组题材</div>
+   <h3>{{headings[page.mode]}} <small v-if="page.mode==='search'">“{{page.query}}” · 最多 20 段</small></h3>
+@@ -76,5 +76,6 @@ onBeforeUnmount(()=>pending?.abort());
+ </section>
+ </template>
+ <style scoped>
++.semantic-warning{background:#fff0b5;color:#593600;border-left:5px solid #b87500;padding:12px 16px;font-weight:700}
+ .sem{margin-top:16px;overflow-wrap:anywhere;color:#19334a}.sem-meta,.sem-tabs,form{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.sem-meta{justify-content:space-between;color:#155f5b}.sem-meta span,.sem-hint,small{color:#526a7a;font-size:13px}form{margin:18px 0}input{flex:1;min-width:140px;padding:11px;border:1px solid #9bb1c2;border-radius:8px;font:inherit}form button,.sem-tabs button[aria-pressed=true]{background:#155f5b;color:white;border-color:#155f5b}.sem-info{background:#e9f4f1;padding:11px 14px;border-radius:6px;margin:14px 0}article{padding:16px 0;border-top:1px solid #d9e4e9}article b{color:#006760}p{line-height:1.7;margin:8px 0 12px}code{white-space:normal;word-break:break-all}details{margin:12px 0}
+ </style>
+diff --git a/apps/web/src/main.ts b/apps/web/src/main.ts
+index e8dc287..aea03e7 100644
+--- a/apps/web/src/main.ts
++++ b/apps/web/src/main.ts
+@@ -1,11 +1,13 @@
+ import { createApp } from "vue";
+ 
++import LineBoard from "./views/LineBoard.vue";
+ import App from "./App.vue";
+ import V45ReadView from "./views/V45ReadView.vue";
+ import "./style.css";
+ 
+ const leaf = /^\/v45\/(selection|research|review)(?:\/|\/index[.]html)?$/.exec(window.location.pathname)?.[1];
+ const surface = leaf === "research" ? "stock" : leaf;
+-const app = surface === "selection" || surface === "stock" || surface === "review"
++const isBoard = location.pathname === "/" && new URLSearchParams(location.search).get("view") === "cross-line";
++const app = isBoard ? createApp(LineBoard) : surface === "selection" || surface === "stock" || surface === "review"
+   ? createApp(V45ReadView, { surface }) : createApp(App);
+ app.mount("#app");
+diff --git a/apps/web/src/styles/researchHome.css b/apps/web/src/styles/researchHome.css
+index 3cab9b2..a5cf2f0 100644
+--- a/apps/web/src/styles/researchHome.css
++++ b/apps/web/src/styles/researchHome.css
+@@ -59,3 +59,9 @@
+  .dashboard-shell .pool-panel{display:block}
+  .dashboard-shell .market-column{min-width:0}
+ }
++
++.q-nav .board-entry{margin-left:auto;color:#075a54;background:#ecfaf6;border-color:#9bdacd;font-weight:650}
++.scope-note{font-size:14px;line-height:1.55;border-radius:8px;background:#edf6fa;color:#174c65;border:1px solid #bad7e6;margin:8px 0 12px;padding:10px 13px;display:flex;align-items:center;gap:5px 12px;flex-wrap:wrap;overflow-wrap:anywhere}
++.scope-note.warn{background:#fff7e6;color:#774109;border-color:#ecd197}
++.scope-note button{border:1px solid currentColor;padding:5px 9px;border-radius:6px;background:white;color:inherit;cursor:pointer}
++@media(max-width:650px){.q-nav .board-entry{margin-left:0}.scope-note{font-size:13px}}
+diff --git a/apps/web/src/views/LineBoard.vue b/apps/web/src/views/LineBoard.vue
+new file mode 100644
+index 0000000..98533ae
+--- /dev/null
++++ b/apps/web/src/views/LineBoard.vue
+@@ -0,0 +1,125 @@
++<script setup lang="ts">
++import {computed,onMounted,onBeforeUnmount,ref,shallowRef} from 'vue';
++type Line={line:string;market_scope:string;light:string;scheduled_slots:string};
++type Task={owner:string;market_scope:string;task_id:string;issue:string;plan:string;acceptance:string;status:string};
++type Issue={id:string;line:string;summary:string};
++type Stock={code:string;name:string;rank:number;bucket:string|null;source_reason:string};
++type Board={trade_date:string;as_of:string;view_binding:string;line_health:Line[];task_breakdown:Task[];
++ errorbook_sync:{A_SHARE:Issue[];CROSS_INFRA:Issue[];HK:{status:string};coverage:string};
++ top200_five_buckets:{assigned:number;counts:Record<string,number>;other_count:number;total:number;rows:Stock[];notes:string;source_basis:string}};
++const path=ref('~/Desktop/学习/agents调试/_active_runs/TOP200_HUB/01_ACTIVE_DELIVERABLES/TOP200_CROSS_LINE_BOARD_20261214.json');
++const record=shallowRef<Board>(),digest=ref(''),stamp=ref(''),size=ref(0);
++const busy=ref(false),message=ref(''),filter=ref(''),line=ref('');
++const states=['OPEN','IN_PROGRESS','VERIFIED_FIXED'];
++const labels:Record<string,string>={OPEN:'待整改',IN_PROGRESS:'整改中',VERIFIED_FIXED:'已核实修复'};
++const lamps:Record<string,string>={AMBER:'黄灯',YELLOW:'黄灯',GRAY:'灰灯',GREEN:'绿灯',RED:'红灯'};
++const bucket=ref('');
++const filtered=computed(()=>(record.value?.task_breakdown??[]).filter(t=>(!line.value||line.value===t.owner)&&(!filter.value||filter.value===t.status)));
++const stocks=computed(()=>(record.value?.top200_five_buckets.rows??[]).filter(s=>!bucket.value||(s.bucket??'other')===bucket.value));
++const parts=computed(()=>record.value?.top200_five_buckets);
++function tone(v:unknown){
++ const s=String(v).toUpperCase();
++ if(['GREEN','VERIFIED_FIXED','绿','绿灯','🟢'].includes(s))return 'green';
++ if(['RED','OPEN','红','红灯','🔴'].includes(s))return 'red';
++ if(['YELLOW','AMBER','IN_PROGRESS','黄','黄灯','🟡'].includes(s))return 'amber';
++ return '';
++}
++const page=ref(1);
++let pending:AbortController|undefined;
++async function refresh(){
++ if(busy.value)return;
++ const ctl=new AbortController();pending=ctl;
++ const timer=window.setTimeout(()=>ctl.abort(),2400);
++ busy.value=true;record.value=undefined;message.value='';filter.value='';line.value='';bucket.value='';page.value=1;
++ try{
++  const r=await fetch('/api/v4/readonly/cross-line-board',{signal:ctl.signal,cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'});
++  if(!r.ok)throw Error();
++  const bytes=await r.arrayBuffer();
++  if(bytes.byteLength>2097152)throw Error();
++  const obj=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
++  if(!obj||typeof obj!=="object")throw Error();
++  const hash=r.headers.get('x-source-sha256');
++  if(!hash){
++   if(obj.available!==false||obj.day!=='2026-12-14'||typeof obj.path!=='string'||!obj.path.endsWith(path.value.slice(path.value.indexOf('/Desktop/'))))throw Error();
++   path.value=obj.path;
++   message.value=obj.reason==='WAITING'?'等待 Top200 Hub 落盘':obj.reason==='TIMEOUT'||obj.reason==='BUSY'?'读取超时或繁忙，请手动刷新':'原件未通过核验，暂不展示';
++   return;
++  }
++  const actual=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),n=>n.toString(16).padStart(2,'0')).join('');
++  const at=r.headers.get('x-modified-at');
++  if(ctl.signal.aborted||actual!==hash||String(bytes.byteLength)!==r.headers.get('x-source-bytes')||
++    r.headers.get('x-board-date')!=='2026-12-14'||!at||!Number.isFinite(Date.parse(at)))throw Error();
++  if(obj.trade_date!=='2026-12-14'||obj.read_only!==true||obj.RESEARCH_ONLY!==true)throw Error();
++  digest.value=hash;size.value=bytes.byteLength;stamp.value=at;record.value=obj;
++ }catch{message.value=ctl.signal.aborted?'读取超时，请手动刷新':'原件未通过核验，暂不展示';}
++ finally{clearTimeout(timer);busy.value=false;}
++}
++onMounted(refresh);
++onBeforeUnmount(()=>pending?.abort());
++</script>
++<template>
++<main class="cross">
++ <div class="mast"><a href="/?date=20261214">← 阶段选股</a><span>仅供研究 · 只读　RESEARCH_ONLY / READ_ONLY</span></div>
++ <header><div><small>2026 年 12 月 14 日　/　跨线协作</small><h1>全线任务分解与错题整改</h1></div>
++ <button :disabled="busy" @click="refresh">{{busy?'读取中…':'刷新看板'}}</button></header>
++ <div class="source" v-if="record">原件 {{size}} B　·　修改时间 {{stamp}}　·　SHA-256 {{digest.slice(0,12)}}</div>
++ <div v-else-if="!busy" class="waiting" role="status"><strong>{{message}}</strong>
++ <p>只读取 12 月 14 日原件。文件到齐后点击「刷新看板」，不引用其他日期。</p><code>{{path}}</code></div>
++ <section><h2>五条线红绿灯总览</h2>
++ <div v-if="record" class="lights">
++  <article v-for="r in record.line_health" :key="r.line" :class="{hk:r.market_scope==='HK'}">
++   <strong>{{r.line}}</strong><span class="tag" :class="tone(r.light)">{{lamps[r.light]||'来源状态'}} · {{r.light}}</span>
++   <div>{{r.market_scope==='HK'?'港股 · 仅状态':'A 股 · 研究'}}</div>
++   <details><summary>原始字段</summary><pre>{{JSON.stringify(r,null,2)}}</pre></details>
++  </article>
++ </div><p v-else>等待五条线的状态，不推断红绿灯。</p></section>
++ <section><div class="bar"><h2>错题与整改任务</h2>
++ <select aria-label="按条线筛选" v-model="line"><option value="">所有条线</option><option v-for="n in record?.line_health" :key="n.line">{{n.line}}</option></select>
++ <select aria-label="按状态筛选" v-model="filter"><option value="">全部状态</option><option v-for="s in states" :key="s" :value="s">{{labels[s]}} · {{s}}</option></select></div>
++ <div v-if="filtered.length" class="scroll"><table aria-label="整改任务"><thead><tr><th>条线</th><th>错题 / 问题</th><th>整改任务</th><th>验收依据</th><th>原始状态</th></tr></thead><tbody>
++ <tr v-for="r in filtered" :key="r.task_id" :class="{hk:r.market_scope==='HK'}">
++ <td><b>{{r.owner}}</b><br><small>{{r.task_id}}</small><br><small v-if="r.market_scope==='HK'">港股独立 · 仅状态</small></td>
++ <td>{{r.issue}}</td><td>{{r.plan}}</td><td>{{r.acceptance}}</td>
++ <td><span class="tag" :class="tone(r.status)">{{labels[r.status]||'来源状态'}}<br>{{r.status}}</span></td></tr></tbody></table></div>
++ <p v-else>{{record?'筛选条件下无匹配任务。':'等待来源提供任务与整改证据。'}}</p>
++ <details v-if="record" class="err"><summary>展开各线错题原文与同步状态</summary>
++  <p>同步覆盖 · {{record.errorbook_sync.coverage}}　港股独立 · {{record.errorbook_sync.HK.status}}</p>
++  <div v-for="scope in (['A_SHARE','CROSS_INFRA'] as const)" :key="scope">
++   <h3>{{scope==='A_SHARE'?'A 股错题':'公共流程错题'}}</h3>
++   <p v-for="e in record.errorbook_sync[scope]" :key="e.id"><b>{{e.line}} · {{e.id}}</b>　{{e.summary}}</p>
++  </div>
++ </details></section>
++ <section><h2>Top 200 五大资金生态分桶</h2>
++ <template v-if="parts">
++ <p>原榜 {{parts.total}} 只 · 已分桶 {{parts.assigned}} 只 · 保留其他分类 {{parts.other_count}} 只</p>
++ <p>{{parts.notes}}</p>
++ <div class="scroll"><table aria-label="资金生态"><thead><tr><th>资金生态</th><th>原件数量</th></tr></thead>
++ <tbody><tr v-for="(n,name) in parts.counts" :key="name"><td>{{name}}</td><td>{{n}}</td></tr></tbody></table></div>
++ <details><summary>查看 A 股原榜与分桶依据</summary>
++ <select v-model="bucket" aria-label="按资金生态筛选" @change="page=1"><option value="">全部原榜</option><option v-for="(_,name) in parts.counts" :key="name">{{name}}</option><option value="other">其他原分类</option></select>
++ <div class="scroll"><table aria-label="原榜明细"><thead><tr><th>排名</th><th>代码 / 名称</th><th>原分桶</th><th>来源归因</th></tr></thead>
++ <tbody><tr v-for="s in stocks.slice((page-1)*40,page*40)" :key="s.code"><td>{{s.rank}}</td><td>{{s.code}} · {{s.name}}</td><td>{{s.bucket??'未分桶'}}</td><td>{{s.source_reason}}</td></tr></tbody></table></div>
++ <button :disabled="page===1" @click="page--">上一页</button> 第 {{page}} 页 <button :disabled="page*40>=stocks.length" @click="page++">下一页</button>
++ </details></template><p v-else>等待资金分桶原件，不用零值占位。</p></section>
++ <details v-if="record" class="raw"><summary>数据来源与核验详情 · 查看完整原文</summary><code>{{path}}　{{digest}}</code><pre>{{JSON.stringify(record,null,2)}}</pre></details>
++</main>
++</template>
++<style scoped>
++.cross{--ink:#102f43;--mute:#51697c;--edge:#d6e2e9;--blue:#006e70;color:var(--ink);font:14px/1.55 system-ui,sans-serif;max-width:1440px;margin:auto;padding:18px 24px 40px;overflow-wrap:anywhere}
++.mast,header,.bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}.mast{color:var(--mute);font-size:12px}.mast a{color:var(--blue);font-weight:650}
++header{margin:15px 0 0;background:#11374a;color:white;padding:18px 22px;border-radius:14px 14px 0 0}
++header small{font-size:13px;color:#a2e6da}h1{font-size:clamp(20px,3vw,29px);line-height:1.35;margin:5px 0 0;color:white}
++h2{font-size:17px;margin:0 auto 0 0;color:var(--ink)}button,select{color:var(--ink);background:#fff;border:1px solid #b5cbd5;border-radius:8px;font:inherit;padding:7px 12px;cursor:pointer;max-width:100%}
++header button{color:#06343b;background:#97efda;border:0;font-weight:700}
++.waiting,.source{border:1px solid var(--edge);background:#e4f4f1;border-radius:0 0 12px 12px;padding:12px 20px;color:#075253}
++.waiting{color:#784109;background:#fff6db;border-color:#ebd99f}.waiting strong{font-size:17px}
++p{margin:7px 0 3px}code,pre{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}
++section,.raw{background:white;border:1px solid var(--edge);padding:17px 20px;border-radius:12px;margin:14px 0}
++section>p,article div{color:var(--mute)}.lights{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-top:14px}
++article{padding:12px;background:#f5f9fb;border-radius:8px;border:1px solid var(--edge)}article>strong{display:block;margin-bottom:6px}
++summary{color:var(--blue);cursor:pointer;font-size:13px;margin-top:5px}
++.tag{display:inline-block;padding:3px 8px;font-size:12px;border-radius:6px;background:#e7eef4;font-weight:700;margin-bottom:4px}
++.red{background:#fee9e6;color:#a62b19}.green{background:#dff4e9;color:#10603d}.amber{background:#fff1c8;color:#865206}
++.hk{border-left:3px solid #687494;background:#f5f7fc}.err{margin-top:12px}.scroll{overflow:auto;margin-top:12px}table{border-collapse:collapse;table-layout:fixed;width:100%;min-width:660px;font-size:13px}th,td{text-align:left;vertical-align:top;padding:8px;white-space:normal;overflow-wrap:anywhere;border-bottom:1px solid var(--edge)}th{background:#edf4f7}th:first-child{width:13%}th:nth-child(3){width:28%}th:last-child{width:18%}table[aria-label="资金生态"]{min-width:0}table[aria-label="资金生态"] th:first-child{width:65%}
++@media(max-width:780px){.lights{grid-template-columns:repeat(2,minmax(0,1fr))}.cross{padding:12px}section,header,.waiting,.source{padding:13px}.bar h2{width:100%}.bar{gap:6px}.bar select{max-width:100%;font-size:13px}.mast{gap:5px}header{margin-top:10px}}
++</style>
+diff --git a/r16_v4_core/v4_core/api/app.py b/r16_v4_core/v4_core/api/app.py
+index fb5236f..cb97ba9 100644
+--- a/r16_v4_core/v4_core/api/app.py
++++ b/r16_v4_core/v4_core/api/app.py
+@@ -79,6 +79,9 @@ class _ArchiveReadBudget:
+                     await send(message)
+ 
+             path = scope["path"]
++            if path == "/api/v4/readonly/cross-line-board":
++                from .cross_line_board import handle
++                return await handle(scope, receive, archive_send)
+             if path.startswith("/api/v4/research/semantic/"):
+                 relay = getattr(scope["app"].state, "semantic", None)
+                 if relay is not None:
+diff --git a/r16_v4_core/v4_core/api/cross_line_board.py b/r16_v4_core/v4_core/api/cross_line_board.py
+new file mode 100644
+index 0000000..a6491c0
+--- /dev/null
++++ b/r16_v4_core/v4_core/api/cross_line_board.py
+@@ -0,0 +1,175 @@
++"""Single fixed, same-day Hub export. No discovery, redirects, caching or writeback."""
++import asyncio
++from datetime import datetime, timedelta, timezone
++import hashlib
++import json
++import re
++import math
++import os
++from pathlib import Path
++import stat
++import threading
++
++from starlette.responses import JSONResponse, Response
++
++ROUTE = "/api/v4/readonly/cross-line-board"
++DAY = "2026-12-14"
++FILE = Path.home() / "Desktop/学习/agents调试/_active_runs/TOP200_HUB/01_ACTIVE_DELIVERABLES/TOP200_CROSS_LINE_BOARD_20261214.json"
++LIMIT = 2 * 1024 * 1024
++LOCK = threading.Lock()
++HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
++
++
++def strict_object(items):
++    data = dict(items)
++    if len(data) != len(items):
++        raise ValueError("duplicate keys")
++    return data
++
++
++def validate(raw):
++    data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=strict_object)
++    if not isinstance(data, dict) or not data:
++        raise ValueError("document")
++    count = 0
++    def walk(value, depth=0):
++        nonlocal count
++        count += 1
++        if depth > 20 or count > 60000:
++            raise ValueError("structure")
++        if isinstance(value, float) and not math.isfinite(value):
++            raise ValueError("number")
++        if isinstance(value, list):
++            for item in value:
++                walk(item, depth + 1)
++        elif isinstance(value, dict):
++            for name, item in value.items():
++                if name in ("__proto__", "prototype", "constructor"):
++                    raise ValueError("unsafe field")
++                if name in ("orders_sent", "buy_gate_updated", "production_allowed") and item is not False:
++                    raise ValueError("policy")
++                if name in ("RESEARCH_ONLY", "READ_ONLY", "research_only", "read_only") and item is not True:
++                    raise ValueError("policy")
++                walk(item, depth + 1)
++    walk(data)
++    flags = dict(schema_version="top200.cross_line_board.v1", trade_date=DAY, market="A",
++                 read_only=True, RESEARCH_ONLY=True, FIT=0, NO_CUTOVER_POLICY="ACTIVE",
++                 orders_sent=False, production_allowed=False, buy_gate_updated=False,
++                 execution_eligible=False, hk_uploads_count=0)
++    if any(type(data.get(k)) is not type(v) or data[k] != v for k, v in flags.items()):
++        raise ValueError("scope")
++    for key in ("date", "board_date", "target_date", "business_date", "as_of_date"):
++        if key in data and str(data[key]) not in (DAY, DAY.replace("-", "")):
++            raise ValueError("date")
++    stamp = datetime.fromisoformat(data["as_of"])
++    if not stamp.utcoffset() == timedelta(hours=8) or stamp.date().isoformat() != DAY:
++        raise ValueError("stamp")
++    lines = data["line_health"]
++    markets = {"Top200":"A_SHARE", "V4":"A_SHARE", "V5_Dot":"A_SHARE", "HKC":"HK", "HTFZ":"A_SHARE"}
++    if not isinstance(lines, list) or len(lines) != 5 or {r["line"] for r in lines} != set(markets):
++        raise ValueError("lines")
++    def strings(row, keys):
++        if not all(isinstance(row[k], str) and row[k].strip() for k in keys):
++            raise ValueError("fields")
++    tasks = data["task_breakdown"]
++    if not isinstance(tasks, list) or len(tasks) != len({r["task_id"] for r in tasks}):
++        raise ValueError("tasks")
++    for row in lines:
++        strings(row, ("light", "line"))
++        if markets[row["line"]] != row["market_scope"]:
++            raise ValueError("line scope")
++    for row in tasks:
++        strings(row, ("task_id", "owner", "issue", "plan", "acceptance", "status"))
++        allowed = {markets[row["owner"]]}
++        if row["owner"] in {"HTFZ", "Top200"} and row["task_id"] == {"HTFZ":"ROUTE-HTFZ","Top200":"ROUTE-HUB"}[row["owner"]]:
++            allowed = {"CROSS_INFRA"}
++        if row["market_scope"] not in allowed:
++            raise ValueError("task scope")
++    errors = data["errorbook_sync"]
++    if set(errors["HK"]) != {"status"} or not isinstance(errors["HK"]["status"], str):
++        raise ValueError("HK status only")
++    for key in ("A_SHARE", "CROSS_INFRA"):
++        if not isinstance(errors[key], list):
++            raise ValueError("errors")
++        for row in errors[key]:
++            strings(row, ("id", "line", "summary"))
++            if row["market_scope"] != key or markets[row["line"]] != "A_SHARE":
++                raise ValueError("error scope")
++    buckets = data["top200_five_buckets"]
++    counts = buckets["counts"]
++    if not isinstance(counts, dict) or len(counts) != 5 or not isinstance(buckets["rows"], list):
++        raise ValueError("buckets")
++    for row in buckets["rows"]:
++        strings(row, ("name","source_reason","code"))
++        if row["market_scope"] != "A_SHARE" or not re.fullmatch("[0-9]{6}",row["code"]):
++            raise ValueError("market")
++        if row["bucket"] is not None and row["bucket"] not in counts:
++            raise ValueError("category")
++    # Counts are verified, never substituted or displayed from computed values.
++    from collections import Counter
++    tally = Counter(row["bucket"] for row in buckets["rows"])
++    if (any(type(n) is not int or n != tally[k] for k,n in counts.items())
++            or buckets["assigned"] != sum(counts.values()) or buckets["other_count"] != tally[None]
++            or buckets["total"] != len(buckets["rows"]) or len({r["code"] for r in buckets["rows"]}) != len(buckets["rows"])):
++        raise ValueError("counts")
++
++
++def identity(s):
++    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
++
++
++def snapshot():
++    # openat for every component prevents redirects even during concurrent rename.
++    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
++    fd = os.open("/", flags)
++    try:
++        for part in FILE.parts[1:-1]:
++            child = os.open(part, flags, dir_fd=fd)
++            os.close(fd)
++            fd = child
++        with os.fdopen(os.open(FILE.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as src:
++            s = os.fstat(src.fileno())
++            if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or s.st_uid != os.getuid() or not 0 < s.st_size <= LIMIT:
++                raise ValueError("unsafe")
++            raw = src.read(LIMIT + 1)
++            if len(raw) != s.st_size or identity(s) != identity(os.fstat(src.fileno())):
++                raise ValueError("changing")
++            if len(raw) != 87096 or hashlib.sha256(raw).hexdigest() != "825200bfdf9bab6fa0646aaada879452211beefad1aa785bd27ebe9deda9628e":
++                raise ValueError("BOARD_REFERENCE_CHANGED")
++            validate(raw)
++            if identity(s) != identity(os.stat(FILE, follow_symlinks=False)) or FILE.resolve(strict=True) != FILE:
++                raise ValueError("replaced")
++        stamp = datetime.fromtimestamp(s.st_mtime, timezone(timedelta(hours=8))).isoformat(timespec="seconds")
++        return Response(raw, media_type="application/json", headers={
++            **HEADERS, "X-Source-SHA256": hashlib.sha256(raw).hexdigest(),
++            "X-Source-Bytes": str(s.st_size), "X-Modified-At": stamp, "X-Board-Date": DAY})
++    finally:
++        os.close(fd)
++
++
++def read_one():
++    if not LOCK.acquire(blocking=False):
++        return gap("BUSY")
++    try:
++        return snapshot()
++    except FileNotFoundError:
++        return gap("WAITING")
++    except (OSError, ValueError, OverflowError, RecursionError, KeyError, TypeError, AttributeError):
++        return gap("UNVERIFIED")
++    finally:
++        LOCK.release()
++
++
++def gap(reason, status=200):
++    return JSONResponse(dict(available=False, reason=reason, day=DAY, path=str(FILE)),
++                        status_code=status, headers=HEADERS)
++
++
++async def handle(scope, receive, send):
++    if scope["method"] != "GET" or scope["query_string"] or scope.get("raw_path", b"") != ROUTE.encode():
++        return await gap("INVALID", 400)(scope, receive, send)
++    try:
++        response = await asyncio.wait_for(asyncio.to_thread(read_one), timeout=1.5)
++    except TimeoutError:
++        response = gap("TIMEOUT")
++    return await response(scope, receive, send)
+diff --git a/r16_v4_core/v4_core/api/display_archive.py b/r16_v4_core/v4_core/api/display_archive.py
+index fd890f7..0ff5e81 100644
+--- a/r16_v4_core/v4_core/api/display_archive.py
++++ b/r16_v4_core/v4_core/api/display_archive.py
+@@ -85,11 +85,25 @@ class DisplayArchive:
+         # Ancestor inode checks prevent a lexical prefix from being retargeted later.
+         parents = set()
+         v4 = Path.home() / "Library/Application Support/com.lexi.v4.local"
++        from v4_core.read_models.native_access import _directory
++        volumes = {}
+         for name, old in self.meta["dependencies"].items():
+             path = Path(name)
+             if ".." in path.parts or not any(path.is_relative_to(v4 / key)
+                                              for key in ("state/stage","state/manager_workbench","state/data/security_master","state/data/preselection_pools","candidates")):
+                 raise ValueError("DISPLAY_SCOPE")
++            # The receipt predates volume UUIDs. Only the transient device number
++            # may differ. Keep the sealed inode, mode, length and both clocks.
++            now = identity(path)
++            if (old and now and old[0] != now[0] and tuple(old[1:]) == now[1:]
++                    and not name.endswith("/publications/composite/active.json")):
++                if path.parent not in volumes:
++                    volumes[path.parent] = _directory(path.parent)["volume_uuid"]
++                if (volumes[path.parent] != pins.get("volume_uuid") or path.resolve(strict=True) != path
++                        or not (stat.S_ISREG(now[2]) or stat.S_ISDIR(now[2])) or path.parent.stat().st_dev != now[0]
++                        or identity(path) != now):
++                    raise ValueError("DISPLAY_VOLUME_MISMATCH")
++                old = now
+             self.deps.append((name, tuple(old) if old else None))
+             parents.update(path.parents)
+         self.parents = []
+diff --git a/r16_v4_core/v4_core/api/semantic/relay.py b/r16_v4_core/v4_core/api/semantic/relay.py
+index 37235c0..9fbaef0 100644
+--- a/r16_v4_core/v4_core/api/semantic/relay.py
++++ b/r16_v4_core/v4_core/api/semantic/relay.py
+@@ -23,6 +23,7 @@ class Relay:
+                 raise ValueError('SEMANTIC_GENERATION_UNVERIFIED')
+         self.limit=asyncio.Semaphore(1)
+         self.pending=0
++        self.retry_at = 0.0
+ 
+     async def exchange(self,path,query):
+         ident=path.lstat()
+@@ -77,12 +78,23 @@ class Relay:
+         try:
+             request=dict(market=market,day=q['date'],mode=q['mode'],query=q.get('query','').strip(),
+                          part=int(q.get('part','0')),offset=int(q.get('offset','0')),generation=meta['generation'])
+-            async with asyncio.timeout(0.94):
++            async with asyncio.timeout(2.0):
+                 async with self.limit:
+                     if not await asyncio.to_thread(self.archive.current, True):raise ValueError('SOURCE')
+                     self.archive.bound('research.json.gz')
+                     verified=True
+-                    result=await self.exchange(self.folder/(market+'.sock'),request)
++                    search_a = market == "A" and request["mode"] == "search" and request["query"]
++                    clock = asyncio.get_running_loop().time
++                    if search_a and clock() < self.retry_at:
++                        raise ValueError("SEMANTIC_COOLDOWN")
++                    try:
++                        result=await self.exchange(self.folder/(market+'.sock'),request)
++                    except (OSError, asyncio.CancelledError, ValueError, KeyError, TypeError):
++                        if search_a:
++                            self.retry_at = clock() + 30
++                        raise
++                    if search_a and result.get("method") == "keyword":
++                        self.retry_at = clock() + 30
+         except (OSError,TimeoutError,TypeError,ValueError,KeyError,asyncio.IncompleteReadError):
+             result=unavailable
+             if verified and request['mode']=='search' and request['query']:
