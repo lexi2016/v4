@@ -1,0 +1,62 @@
+diff --git a/apps/web/public/research-panel/display-terms.js b/apps/web/public/research-panel/display-terms.js
+index 8ac8a1c..152d3a1 100644
+--- a/apps/web/public/research-panel/display-terms.js
++++ b/apps/web/public/research-panel/display-terms.js
+@@ -81,17 +81,19 @@
+   const calendar = document.getElementById("researchCalendar");
+   const status = document.getElementById("researchDateStatus");
+   if (!panel || !calendar || !status) return;
+-  let request;
+-  async function update() {
++  let request, timer, last = "";
++  async function update(force = true) {
+     request?.abort();
+     const current = request = new AbortController();
+     const date = calendar.value;
+     panel.hidden = !date;
+-    panel.textContent = "";
+-    if (!date) return;
++    if (!date) { panel.textContent = last = ""; return; }
+     const day = date.replaceAll("-", "");
+     const missing = date + " · A 股复权覆盖待核。未取得该日现行配对回执，未借用其他日期。";
+-    panel.textContent = date + " · 正在核对 A 股复权回执…";
++    if (last !== day) {
++      panel.textContent = date + " · 正在核对 A 股复权回执…";
++      last = day;
++    }
+     try {
+       const res = await fetch("/api/v4/readonly/a-panel-coverage?date=" + encodeURIComponent(day),
+         {cache:"no-store", signal:current.signal});
+@@ -109,14 +111,29 @@
+       const summary = document.createElement("summary");
+       summary.textContent = "查看配对来源 · " + v.pair.slice(0,12);
+       details.append(summary, "数据代次 " + v.generation + "　配对 " + v.pair + "　原生产者回执 SHA-256 " + v.receipt_sha256);
++      const old = panel.querySelector("details");
++      if (!force && panel.querySelector("strong")?.textContent === title.textContent && old?.textContent === details.textContent) return;
++      details.open = !!old?.open;
+       panel.replaceChildren(title, info, details);
+     } catch {
+       if (current === request && calendar.value === date) panel.textContent = missing;
+     }
+   }
+-  new MutationObserver(update).observe(status,{childList:true,subtree:true,characterData:true});
+-  calendar.addEventListener("change",update);
+-  update();
++  function poll() {
++    clearInterval(timer);
++    if (document.hidden) return;
++    update(false);
++    timer = setInterval(() => {
++      if (!document.hidden) update(false);
++    }, 60000);
++  }
++  document.getElementById("refreshObservations")?.addEventListener("click", () => update());
++  document.addEventListener("visibilitychange", poll);
++  window.addEventListener("pageshow", e => { if (e.persisted) poll(); });
++  window.addEventListener("pagehide", () => { clearInterval(timer); request?.abort(); request = null; });
++  new MutationObserver(() => update()).observe(status,{childList:true,subtree:true,characterData:true});
++  calendar.addEventListener("change", () => update());
++  poll();
+ })();
+ 
+ // A separate observation-day roster never supplies formula groups or scores.

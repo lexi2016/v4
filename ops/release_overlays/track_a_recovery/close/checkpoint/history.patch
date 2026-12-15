@@ -1,0 +1,68 @@
+--- a/ops/research_panel_history_checkpoint.py
++++ b/ops/research_panel_history_checkpoint.py
+@@ -238,13 +238,64 @@
+     if current is not None and current != recorded:
+         raise HistoryCheckpointError('HISTORY_CHECKPOINT_LEGACY_REPLACED:' + str(path))
+     return current
+ 
+ 
++def _reattest_device(path, recorded, legacy_day, day, ref):
++    """Allow only a mount-number change against a verified, local delta chain."""
++    current = _legacy_stamp(path)
++    if current is None or current == recorded:
++        return current
++    reason = 'HISTORY_CHECKPOINT_LEGACY_REPLACED:' + str(path)
++    if (type(recorded) is not list or len(recorded) != 4
++            or any(type(x) is not int for x in recorded)
++            or current[1:] != recorded[1:] or not legacy_day or _date(legacy_day) >= day
++            or path.name != 'checkpoint.json'):
++        raise HistoryCheckpointError(reason)
++    # This migration applies only below the registered A product directory.
++    root = os.environ.get('V4_A_SHARE_DAILY_PRODUCT_ROOT')
++    if not root:
++        raise HistoryCheckpointError(reason)
++    history = _path(Path(root) / 'daily_products/a_share/history')
++    if (path.parents[2] != history or not re.fullmatch('[a-f0-9]{64}', path.parent.parent.name)
++            or not re.fullmatch(r'[0-9]{6}\.(?:SH|SZ|BJ)', path.parent.name)
++            or current[0] != history.stat().st_dev or current[0] != Path(__file__).stat().st_dev):
++        raise HistoryCheckpointError(reason)
++    # Use the oldest pinned witness for this same legacy inode. A later
++    # chain may have retired it. Never return that witness as current data.
++    oldest = min((_date(f.stem[5:]) for f in path.parent.glob('head-*.json')), default=day)
++    if oldest < day:
++        _, original, stamp, date = _head(path, oldest)
++        if stamp != recorded or date != legacy_day or oldest <= legacy_day:
++            raise HistoryCheckpointError(reason)
++        ref, day = original, oldest
++    deps = {}
++    chain = load_checkpoint_ref(ref, dependencies=deps)
++    if _asof(chain) != day or not deps:
++        raise HistoryCheckpointError(reason)
++    for name, (_, digest) in deps.items():
++        if Path(name).parent != path.parent or _named_checkpoint_sha(name) != digest:
++            raise HistoryCheckpointError(reason)
++    # _apply_chain reads newest first. A retired legacy file is never used
++    # when the oldest authenticated delta has an explicit null base.
++    last = Path(next(reversed(deps)))
++    expected = deps[str(last)][1]
++    _, base = _read(last, expected)
++    if last.name.startswith('seed-'):
++        if not path.samefile(last) or _asof(base) != legacy_day:
++            raise HistoryCheckpointError(reason)
++        _read_bytes(path, expected, deps)
++    elif not (last.name.startswith('delta-') and base.get('storage_schema') == DELTA_SCHEMA
++              and base['base'] is None and _date(base['asof']) > legacy_day):
++        raise HistoryCheckpointError(reason)
++    _assert_dependencies(deps)
++    return _check_legacy_stamp(path, current)
++
++
+ def _visible_checkpoint(path, asof):
+     day, ref, recorded_stamp, legacy_day = _head(path, asof)
+-    stamp = _check_legacy_stamp(path, recorded_stamp) if ref is not None else _legacy_stamp(path)
++    stamp = _reattest_device(path, recorded_stamp, legacy_day, day, ref) if ref is not None else _legacy_stamp(path)
+     if stamp is not None and (ref is None or legacy_day is None or legacy_day > day):
+         dependencies = {}
+         legacy_ref, value = _read(path, dependencies=dependencies)
+         verified_day = _asof(value)
+         if legacy_day is not None and verified_day != legacy_day:
