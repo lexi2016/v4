@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HTFZ 040 · 两日选股复盘</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f3;color:#152f35;font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1440px;margin:auto;padding:30px 4vw 55px}
+header{border-top:4px solid #096760;padding-top:17px}
+small,.note{color:#536a71}small{font-weight:650;letter-spacing:1px}
+h1{font-size:clamp(25px,3.4vw,38px);line-height:1.3;margin:12px 0 8px;letter-spacing:-.03em}
+h2{font-size:21px;margin:28px 0 10px}p{margin:7px 0 12px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:16px 0}
+article,.box,details{border:1px solid #d6deda;background:white;border-radius:10px;overflow:hidden}
+article,details{padding:16px 20px}article b{font-size:18px}article p{margin:5px 0}
+.box{overflow:auto}table{font-size:14px;white-space:nowrap;border-spacing:0;min-width:100%;text-align:right}
+th,td{border-bottom:1px solid #eef1f0;padding:8px 14px}th{background:#e6efea;color:#375855;position:sticky;top:0;z-index:2;font-weight:600}
+td:first-child,th:first-child{text-align:left;position:sticky;left:0;z-index:1}th:first-child{z-index:3}td:first-child{background:#fff}
+tr:hover td{background:#f2f7f5}tr:last-child td{border:0}
+.pos{color:#b5442d}.neg{color:#08765f}details{margin-top:16px}summary{font-weight:650;cursor:pointer}
+.actions,nav{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}
+button,input,select{font:inherit;color:inherit;border:1px solid #b6c8c2;border-radius:7px;background:#fff;padding:7px 13px;cursor:pointer}
+button.active{background:#0c5753;color:white;border-color:#0c5753}input{cursor:text;max-width:100%}
+#count{margin-left:auto;color:#0c5753;font-weight:700}#list{max-height:64vh}#list th{cursor:pointer}
+#list td:nth-child(2){font-weight:600;text-align:left}
+footer{margin-top:30px;border-top:1px solid #cfd9d5;padding-top:12px}
+@media(max-width:680px){.grid{grid-template-columns:1fr}main{padding:18px 12px}th,td{padding:7px 10px}body{font-size:14px}}
+</style></head>
+<body><main><header><small>HTFZ &nbsp; / &nbsp; 040　　 沪深 A 股　·　2026 年 12 月 15 日　·　离线研究</small>
+<h1>提前一天，哪些股票已经露出信号？</h1>
+<p>12 月 11 日收盘回放与 14 日收盘涨幅榜对照。14 日收盘另做一次重建，供 15 日核对。昨晚实际冻结的只有 B 路前十，其余均为事后回放。</p></header>
+<div class="grid">
+<article><b>茂业商业　600828.SH</b><p>12 月 14 日收 3.75，高于白线，低于黄线 3.9041。白线从 3.6862 降到 3.6844。</p><span class="note">12 月 10 日涨 4.24%，成交量仅为 20 日均量的 0.86 倍。</span></article>
+<article><b>华昌达　300278.SZ</b><p>12 月 14 日收 3.44，高于白线，低于黄线 3.4799。白线从 3.3928 降到 3.3921。</p><span class="note">12 月 8 日涨 5.92%，成交量仅为 20 日均量的 0.95 倍。</span></article></div>
+<p>两只均未进四路。D 路只差白线上拐，同样只差这一项的有 69 只。12 月 11 日同类漏选 61 只，次日 39 只涨，22 只平或跌，只有精锻科技进 Top200。此项只做漏选归因。</p>
+<h2>12 月 11 日选出，12 月 14 日收盘核对</h2>
+<div class="box"><table id="stats"></table></div>
+<p class="note">涨跌按次日收盘相对官方昨收计算，未扣成本。各路按各自可判断范围比较，未选中均值排除缺报价的 1 只。四路共同可比 3,303 只，主表用 A、B 前十、C、D。若保留其他路线缺证的 48 只，主表实际共 280 只，有 20 只进榜。</p>
+<p><b>C 路的 9 只上榜股中，最靠前的也只排在相似度第 55。</b>相似度前十平均跌 3.50%。启动整理模板匹配 34 只，均涨 1.01%，加速模板匹配 99 只，均跌 1.03%。单日结果只供查漏。</p>
+<h2>逐股核查</h2>
+<nav id="days"></nav><div class="actions"><select id="filter" aria-label="分组"></select>
+<input type="search" id="query" placeholder="输入股票名称或代码" aria-label="搜索股票"><span id="count"></span></div>
+<div class="box" id="list"><table id="rows"></table></div>
+<p class="note">点击表头可排序，横向滑动可看完整指标。仅价表示价格相关达到门槛、成交量相关未达门槛，不计入 C。空白表示缺记录或不适用，B 未过项为已核的拦截条件。D 形态日按近五日合格阳线记录，仍须逐项过关。</p>
+<details><summary>四路口径与证据边界</summary>
+<p><b>A</b>　按 033 的 C1 与 ASTRA 原规则去掉市场限制，保留 T0、回调日 RS 前 25% 和历史候选中位数。2022 年开始预热，以 2025 年末前累计 3,282 笔做种子。12 月 11 日和 14 日分别有 4,171、4,176 笔严格在先的候选。</p>
+<p><b>B</b>　保留 038 的真阳放量、1 至 5 日缩量回调、站黄线和风险排除。12 月 14 日 27 只的次序、分数及前十都与原档对上。B、C、D 限同代沪深正常非 ST、20 日均额至少 5,000 万元。</p>
+<p><b>C</b>　对照航天发展 8 段启动前 20 根，日内开高低收取对数后顺序展开，相关系数至少 0.8，另要求对数成交量相关至少 0.5。先量价双过，再按价格相关、量相关降序。2025 年 11 月 4 日为启动整理参照，11 月 28 日为加速参照。</p>
+<p><b>D</b>　20 日下跌，白线 ≤ 收盘 &lt; 黄线且白线上升，距黄线最多一倍 20 日平均真实波幅。前 5 日曾收在白线下，且有涨幅至少 4%、收上半区的阳线。自最近一根起不破其低点且无 S1。按距黄线的波幅倍数升序。</p>
+<p>榜单只参与结果核对。榜单页的“含12/14”把上涨当日也算入图形，不能充当前一日信号。仅按绑定的历史版本回放，B、D 对照排除了 30 日资料不连续的记录，D 还排除白线不足以判断者。数据发布时点未全部认证，原面板有隔离缺口。未读取 12 月 15 日行情，未做盲考或交易，未改策略、排程或原冻结名单。</p>
+</details>
+<footer class="note">HTFZ-040　·　研究用　·　数据截至 2026-12-14　·　页面独立离线运行</footer>
+</main>
+<script id="payload" type="application/json">%%DATA%%</script>
+<script>
+const data=JSON.parse(document.getElementById('payload').textContent);
+const by=id=>document.getElementById(id);
+const menu={"20261214":"12/14 收盘 → 12/15 观察","20261211":"12/11 收盘 → 12/14 核对",board:"12/14 Top200 全榜"};
+const groups={main:"去重主表",all:"含 B 全部",a:"A 双解锁",b:"B 前十",bb:"B 全部",c:"C 量价相似",d:"D 低位修复",px:"仅价格相似",both:"多路入选",case:"两只漏选股",hit:"进入次日 Top200"};
+const board={all:"全榜",pre:"11 日量价相似",post:"14 日量价相似",price:"14 日仅价格相似",hit:"前一日四路覆盖"};
+let day='20261214',key='',dir=1;
+const fmt=v=>v==null||v===''?'—':typeof v==='number'?Number(v.toFixed(4)).toString():String(v);
+function table(el,cols,rows,interactive){
+ el.replaceChildren();
+ let h=el.createTHead().insertRow();
+ for(const col of cols){
+  let th=document.createElement('th');th.textContent=col+(interactive&&key===col?(dir===1?' ↑':' ↓'):'');
+  if(interactive)th.onclick=()=>{dir=key===col?-dir:1;key=col;render()};
+  h.append(th);
+ }
+ let body=el.createTBody();
+ for(const values of rows){
+  let tr=body.insertRow();
+  values.forEach((v,i)=>{let td=tr.insertCell();td.textContent=fmt(v);
+   if(cols[i].includes('涨跌')&&typeof v==='number')td.className=v>0?'pos':v<0?'neg':'';
+  });
+ }
+}
+const comparison=[];
+for(let j=0;j<data.stats.length;j+=2){
+ let r=data.stats[j],s=data.stats[j+1];
+ comparison.push([data.labels[r.route],r.n,r.up,r.nonpositive,(100*r.up/r.priced).toFixed(1)+'%',r.mean.toFixed(2)+'%',s.priced,s.mean.toFixed(2)+'%',r.hit,r.in_board]);
+}
+table(by('stats'),['路线','可比选中','涨','平或跌','上涨率','选中均值','未选有报价','未选均值','进榜','可比榜内'],comparison,false);
+function eligible(x,m){
+ if(day==='board'){
+  if(m==='pre')return x['截至12/11分类']==='量价相似';
+  if(m==='post')return x['含12/14分类']==='量价相似';
+  if(m==='price')return x['含12/14分类']==='价格相似';
+  return m==='all'||/[ABCD]/.test(x['12/11回放']);
+ }
+ let group=x['分组'],a=group.includes('A'),b=group.includes('B前十'),bb=group.includes('B'),c=group.includes('C'),d=group.includes('D');
+ return {a,b,bb,c,d,main:a||b||c||d,all:a||bb||c||d,case:data.cases.includes(x['代码']),px:group.includes('仅价'),both:[a,bb,c,d].filter(Boolean).length>1,hit:(a||b||c||d)&&x['次日榜名次']!=null}[m];
+}
+function render(){
+ let m=by('filter').value,q=by('query').value.trim().toUpperCase();
+ let rows=data[day].filter(x=>eligible(x,m)&&[x['代码'],x['名称']].join(' ').toUpperCase().includes(q));
+ let cols=Object.keys(data[day][0]).filter(x=>x!=='信号日');
+ if(day!=='board')cols=['代码','名称','分组',...cols.filter(c=>!['代码','名称','分组'].includes(c))];
+ if(key)rows.sort((a,b)=>a[key]==null?(b[key]==null?0:1):b[key]==null?-1:dir*(typeof a[key]==='number'?a[key]-b[key]:String(a[key]).localeCompare(String(b[key]),'zh')));
+ by('count').textContent=rows.length+' 只';
+ table(by('rows'),cols,rows.map(x=>cols.map(c=>x[c])),true);
+ by('list').scrollTop=by('list').scrollLeft=0;
+}
+function groupChange(){
+ key=({c:'C序',d:'D序',b:'B序',bb:'B序',hit:'次日榜名次'})[by('filter').value]||'';
+ if(day==='board')key='';dir=1;render();
+}
+function selectDay(d){
+ day=d;by('filter').replaceChildren();by('query').value='';
+ for(let x of by('days').children)x.className=x.dataset.day===day?'active':'';
+ for(let [v,t] of Object.entries(day==='board'?board:groups)){
+  if(day==='20261214'&&v==='hit')continue;
+  by('filter').add(new Option(t,v));
+ }
+ groupChange();
+}
+for(const d of ['20261214','20261211','board']){
+ const title=menu[d];
+ const b=document.createElement('button');b.dataset.day=d;b.textContent=title;b.onclick=()=>selectDay(d);by('days').append(b);
+}
+by('filter').onchange=groupChange;by('query').oninput=render;selectDay(day);
+</script></body></html>
