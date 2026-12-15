@@ -1,0 +1,132 @@
+from datetime import date,datetime
+import json
+from pathlib import Path
+import sys
+from unittest.mock import patch
+import pytest
+
+from ops.w7_mac import morning as m, w7_channel as c, agents
+from ops.w7_mac.drive import digest,save,Fault
+
+DAY=date(2026,12,16)
+CODES=['600156']
+TARGET={'file_id':'target','sha256':'a'*64}
+
+
+def at(h,minute,second=0):
+    return datetime(2026,12,16,h,minute,second,tzinfo=m.TZ)
+
+
+def test_slots():
+    assert m.slot_at(at(8,24))=='FAIL_CLOSED'
+    assert m.slot_at(at(8,25))==m.slot_at(at(8,28,59))=='0825'
+    assert m.slot_at(at(8,29))==m.slot_at(at(8,32,59))=='0829'
+    assert m.slot_at(at(8,33))==m.slot_at(at(8,43,59))=='FAIL_CLOSED'
+    for t in [at(8,45),at(9,10),at(9,35),at(8,25).replace(day=15),at(8,29).replace(day=19)]:
+        assert m.slot_at(t)=='OFF'
+
+
+def test_calendar():
+    job=agents.config('am','a'*12,sys.executable)
+    assert sorted((x['Weekday'],x['Hour'],x['Minute']) for x in job['StartCalendarInterval'])==[
+        (w,8,k) for w in range(1,6) for k in [25,29]]
+    assert job['ProgramArguments'][-1].endswith('ops.w7_mac.morning')
+    assert agents.config('pm','b'*12,sys.executable)['ProgramArguments'][-1].endswith('ops.w7_mac.run pm')
+
+
+@pytest.fixture
+def storage(tmp_path,monkeypatch):
+    root=tmp_path/'mock'
+    root.mkdir()
+    monkeypatch.setattr(c,'validate',lambda p:None)
+    monkeypatch.setattr(c,'item_id',lambda p:'1'+digest(p.name.encode())[:32])
+    channel=c.Channel.__new__(c.Channel)
+    channel.root=root
+    channel.fs_required=True
+    monkeypatch.setattr(c,'now',lambda:at(8,25,5))
+    monkeypatch.setattr(m,'now',lambda:at(8,29,3))
+    return channel,tmp_path/'out'
+
+
+def pair(channel,folder):
+    data=dict(trade_date=str(DAY),producer=m.OWNER,slot='0825',mode=m.MODE,
+              count=1,status='PASS',target_sha256=TARGET['sha256'],target_id='target',
+              rows=[dict(code=CODES[0],gaps=[],em_rows_checked=2)])
+    return c.publish(channel,folder,m.stem(DAY,'0825'),data)
+
+
+def test_fresh_skip_and_no_rewrite(storage):
+    channel,folder=storage
+    pair(channel,folder)
+    assert m.fresh(channel,DAY,CODES,TARGET)
+    assert not m.fresh(channel,DAY,CODES,{**TARGET,'sha256':'b'*64})
+    assert not m.fresh(channel,DAY,['300977'],TARGET)
+    with patch.object(m,'Channel',return_value=channel),patch.object(channel,'targets',return_value=(CODES,TARGET)),patch('ops.w7_mac.notices.collect') as collect:
+        assert m.execute(folder,DAY,'0829')==0
+        collect.assert_not_called()
+    assert list(folder.glob('SKIP_ALREADY_FRESH*'))
+    with pytest.raises(Fault,match='DEST_EXISTS'):
+        channel.send(folder/(m.stem(DAY,'0825')+'.json'))
+
+
+@pytest.mark.parametrize('fault',['partial','wrong_date','bad_hash','altered','no_receipt'])
+def test_stale(storage,fault):
+    channel,folder=storage
+    pair(channel,folder)
+    mark=next(channel.root.glob('*.receipt.json'))
+    r=json.loads(mark.read_text())
+    if fault=='partial':
+        r['status']='PARTIAL'
+    elif fault=='wrong_date':
+        r['trade_date']='2026-12-15'
+    elif fault=='bad_hash':
+        r['files'][0]['sha256']='b'*64
+    elif fault=='altered':
+        (channel.root/(m.stem(DAY,'0825')+'.json')).write_text('{}')
+    mark.write_text(json.dumps(r))
+    if fault=='no_receipt':
+        mark.unlink()
+    assert not m.fresh(channel,DAY,CODES,TARGET)
+
+
+def test_no_blind_fallback(storage,monkeypatch):
+    channel,folder=storage
+    monkeypatch.setattr(c,'item_id',lambda p:'')
+    with patch.object(c.drive,'upload') as upload,pytest.raises(Fault,match='PENDING'):
+        channel.send(save(folder/'pending.json',{'ok':1}),0)
+    upload.assert_not_called()
+
+
+def test_wrong_folder(storage):
+    with patch.object(c,'VISUAL') as v,patch.object(c,'desktop',side_effect=Fault('WRONG_DRIVEFS_FOLDER')),patch.object(c.Channel,'account') as account:
+        v.read_text.return_value=json.dumps({'account_sha256':'a'*64})
+        with pytest.raises(Fault,match='WRONG_DRIVEFS_FOLDER'):
+            c.Channel()
+        account.assert_not_called()
+
+
+def test_fallback():
+    with patch.object(c,'VISUAL') as v,patch.object(c,'desktop',return_value=None),patch.object(c.Channel,'account',return_value='fixture'):
+        v.read_text.return_value=json.dumps({'account_sha256':digest(b'fixture')})
+        assert c.Channel().via=='GWS'
+        with pytest.raises(Fault,match='DRIVEFS_REQUIRED'):
+            c.Channel(True)
+
+
+def test_late_receipt(tmp_path,monkeypatch):
+    monkeypatch.setattr(m,'BASE',tmp_path)
+    monkeypatch.setattr(m,'now',lambda:at(8,41))
+    assert m.main([])==1
+    assert len(list(tmp_path.rglob('FAIL_CLOSED*.receipt.json')))==1
+
+
+@pytest.mark.parametrize('status',['PASS','PARTIAL'])
+def test_partial_never_publishes(storage,status):
+    channel,folder=storage
+    obj=dict(status=status,count=2,rows=[dict(code='600156',em_rows_checked=1,gaps=[]),
+             dict(code='000721',gaps=['CLOCK_MISSING'])])
+    with patch.object(m,'Channel',return_value=channel),patch.object(channel,'targets',return_value=(['600156','000721'],TARGET)),patch('ops.w7_mac.notices.collect',return_value=obj),patch.object(m,'publish') as pub:
+        assert m.execute(folder,DAY,'0829')==1
+        pub.assert_not_called()
+        assert list(folder.glob('FAIL_CLOSED*.receipt.json'))
+        assert (folder/'partial_evidence.json').exists()

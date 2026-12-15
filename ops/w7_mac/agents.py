@@ -15,7 +15,9 @@ def config(lane, release, python):
     runtime=(BASE/'releases'/release).relative_to(Path.home()).as_posix()
     command = (f'cd "$HOME/{runtime}" && exec "$HOME/{relative}" '
                f'-B -m ops.w7_mac.run {lane}')
-    times=[(8,29)] if lane=='am' else [(16,30),(17,30)]
+    if lane=='am':
+        command=command.replace('ops.w7_mac.run am','ops.w7_mac.morning')
+    times=[(8,25),(8,29)] if lane=='am' else [(16,30),(17,30)]
     return dict(Label=LABEL+lane,ProgramArguments=['/bin/sh','-c',command],
                 EnvironmentVariables=dict(TZ='Asia/Shanghai',PYTHONDONTWRITEBYTECODE='1',
                                           PYTHONNOUSERSITE='1'),

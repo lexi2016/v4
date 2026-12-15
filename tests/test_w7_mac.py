@@ -13,7 +13,7 @@ def at(h,m,s=0):
 
 
 def test_calendars_portable():
-    for job,n in [('am',5),('pm',10)]:
+    for job,n in [('am',10),('pm',10)]:
         config=agents.config(job,'ab0123456789',Path.home()/'other dir/python')
         assert len(config['StartCalendarInterval'])==n
         assert not config['RunAtLoad'] and not config['KeepAlive']
