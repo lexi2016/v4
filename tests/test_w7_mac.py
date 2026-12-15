@@ -13,12 +13,12 @@ def at(h,m,s=0):
 
 
 def test_calendars_portable():
-    for job,n in [('am',40),('pm',10)]:
+    for job,n in [('am',42),('pm',10)]:
         config=agents.config(job,'ab0123456789',Path.home()/'other dir/python')
         assert len(config['StartCalendarInterval'])==n
         assert not config['RunAtLoad'] and not config['KeepAlive']
         assert str(Path.home()) not in str(config)
-        assert set(x['Weekday'] for x in config['StartCalendarInterval'])==set(range(1,6))
+        assert set(x['Weekday'] for x in config['StartCalendarInterval'] if 'Weekday' in x)==set(range(1,6))
 
 
 def test_guard():

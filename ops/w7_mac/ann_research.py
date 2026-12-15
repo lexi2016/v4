@@ -31,7 +31,7 @@ def eastmoney(day, prior, fetch=request, clock=now, deadline=None):
         data = fetch(EM, params=dict(sr=-1, page_size=100, page_index=page, ann_type='A',
                      client_source='web', begin_time=str(prior), end_time=str(day)), timeout=3).json()['data']
         seen = clock()
-        require(seen.date() == day, 'OBSERVATION_DATE')
+        require(prior <= seen.date() <= day, 'OBSERVATION_DATE')
         require(int(data['page_index']) == page, 'EM_PAGE')
         size = int(data['total_hits'])
         require(total is None or size == total, 'EM_TOTAL_CHANGED')
@@ -104,33 +104,58 @@ def title_key(title, name=''):
     return re.sub(r'[\s:：()（）]', '', title)
 
 
-def collect(day, prior, observed, clock=now):
-    require(prior < day and observed.date() == day and observed.tzinfo is not None,
+def collect(day, prior, observed, clock=now, night_cache=None):
+    require(prior < day and prior <= observed.date() <= day and observed.tzinfo is not None,
             'OBSERVATION_DATE')
     em_error = cn_error = None
     try:
         rows, stats = eastmoney(day, prior, clock=clock, deadline=monotime.monotonic()+18)
     except Exception as e:
         rows, stats, em_error = [], {}, reason(e)
-    try:
-        cn = cninfo(day, prior, deadline=monotime.monotonic()+35)
-    except Exception as e:
-        cn, cn_error = {}, reason(e)
+    cached = {}
+    if night_cache is not None:
+        # Reuse only a previously observed identical EM article and identical issuer/title/date.
+        for snapshot in night_cache:
+            for old in snapshot['rows']:
+                key=(old['article_id'],old['title'],old['notice_date'],old.get('display_at'))
+                cached.setdefault(key, []).append(old)
+        cn, cn_error = {}, None
+    else:
+        try:
+            cn = cninfo(day, prior, deadline=monotime.monotonic()+35)
+        except Exception as e:
+            cn, cn_error = {}, reason(e)
     matched = set()
     for row in rows:
         matches = []
-        for code in row['codes']:
-            for v in cn.get((code,row['notice_date']), []):
-                if (not row['names'].get(code) or row['names'][code]==v['name']) and \
-                   title_key(v['title']) == title_key(row['title'], row['names'].get(code) or v['name']):
-                    matches.append(dict(code=code, source_url=v['source_url'], title=v['title']))
-                    matched.add((code, v['source_url']))
+        if night_cache is not None:
+            for old in cached.get((row['article_id'],row['title'],row['notice_date'],row.get('display_at')), []):
+                if old.get('names') != row.get('names') or old.get('codes') != row.get('codes'):
+                    continue
+                for match in old.get('cninfo_matches', []):
+                    if match not in matches:
+                        matches.append(match)
+            row['cninfo_state'] = 'CACHED_MATCH' if matches else 'NOT_REFRESHED'
+        else:
+            for code in row['codes']:
+                for v in cn.get((code,row['notice_date']), []):
+                    if (not row['names'].get(code) or row['names'][code]==v['name']) and \
+                       title_key(v['title']) == title_key(row['title'], row['names'].get(code) or v['name']):
+                        matches.append(dict(code=code, source_url=v['source_url'], title=v['title']))
+                        matched.add((code, v['source_url']))
+            row['cninfo_state'] = 'MATCHED' if matches else 'NO_MATCH'
         row['cninfo_matches'] = matches
         row['causality'] = 'CANNOT_CONFIRM'
     cn_only = [dict(code=c, notice_date=d, **v) for (c,d), group in cn.items() for v in group
                if (c, v['source_url']) not in matched]
+    cn_count=sum(len(group) for group in cn.values()) if night_cache is None else None
+    complete=bool(stats.get('complete') and stats.get('total',0)>0 and rows and cn_count)
+    status=('CACHED' if night_cache is not None and not em_error and rows else
+            'OBSERVED' if complete and not em_error and not cn_error else 'PARTIAL')
     return dict(trade_date=str(day), prior_trade_date=str(prior), observed_at=observed.isoformat(),
                 completed_at=clock().isoformat(), eastmoney=stats, eastmoney_error=em_error,
-                cninfo_error=cn_error, status='PARTIAL' if em_error or cn_error else 'OBSERVED',
+                cninfo_error=cn_error, cninfo_count=cn_count,
+                cninfo_mode='NIGHT_CACHE' if night_cache is not None else 'FRESH',
+                status=status,
                 rows=rows, cninfo_only=cn_only,
                 source_note='东财展示时间用于截止判断；巨潮日期和标题仅作公告印证，因果未核。')

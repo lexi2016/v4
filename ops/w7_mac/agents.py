@@ -22,8 +22,9 @@ def config(lane, release, python):
                 EnvironmentVariables=dict(TZ='Asia/Shanghai',PYTHONDONTWRITEBYTECODE='1',
                                           PYTHONNOUSERSITE='1'),
                 RunAtLoad=False,KeepAlive=False,ProcessType='Background',
-                StartCalendarInterval=[dict(Weekday=w,Hour=h,Minute=m)
-                    for w in range(1,6) for h,m in times])
+                StartCalendarInterval=([dict(Weekday=w,Hour=h,Minute=m)
+                    for w in range(1,6) for h,m in times] +
+                    ([dict(Hour=21,Minute=30),dict(Hour=23,Minute=30)] if lane=='am' else [])))
 
 
 if __name__=='__main__':

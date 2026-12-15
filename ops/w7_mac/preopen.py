@@ -68,6 +68,24 @@ elif a['op'] == 'calendar':
     prior = next(((day-timedelta(days=i)).strftime('%Y%m%d') for i in range(1,16)
                   if evaluate_a_share_trade_date((day-timedelta(days=i)).strftime('%Y%m%d')).get('eligible')), None)
     result = dict(prior=prior)
+elif a['op'] == 'next_calendar':
+    from datetime import datetime, timedelta
+    day = datetime.strptime(a['day'], '%Y%m%d').date()
+    def eligible(d):
+        state = evaluate_a_share_trade_date(d.strftime('%Y%m%d'))
+        if state.get('status') not in ('TRADING_DAY_READY', 'SKIPPED_NON_TRADING_DAY_WEEKEND',
+                                        'SKIPPED_NON_TRADING_DAY_HOLIDAY'):
+            raise ValueError('CALENDAR_UNKNOWN')
+        return state['eligible']
+    target = next((day+timedelta(days=i) for i in range(1, 16)
+                   if eligible(day+timedelta(days=i))), None)
+    if target is None:
+        raise ValueError('CALENDAR_UNKNOWN')
+    prior = next((target-timedelta(days=i) for i in range(1, 16)
+                  if eligible(target-timedelta(days=i))), None)
+    if prior is None:
+        raise ValueError('CALENDAR_UNKNOWN')
+    result = dict(target=str(target), prior=str(prior))
 elif a['op'] == 'publish':
     if a.get('deadline'):
         from datetime import datetime
@@ -143,7 +161,7 @@ print(json.dumps(result, ensure_ascii=False))
 CHILD = ("try:\n" + textwrap.indent(CHILD, "    ") +
          "\nexcept Exception as e:\n"
          "    message = str(e) if str(e) in ('EXISTING_MASTER_CONFLICT', 'ARTICLE_BODY_MISSING', "
-         "'STOCK_MENTIONS_ZERO', 'MASTER_IDENTITY_CONFLICT', 'MASTER_SLOT_EXPIRED') else type(e).__name__\n"
+         "'STOCK_MENTIONS_ZERO', 'MASTER_IDENTITY_CONFLICT', 'MASTER_SLOT_EXPIRED', 'CALENDAR_UNKNOWN') else type(e).__name__\n"
          "    print(json.dumps(dict(error=message)))\n"
          "    sys.exit(1)\n")
 

@@ -1,11 +1,11 @@
 """Retrospective evidence joins. A mention, pool membership and causality are separate."""
 from collections import Counter
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 import json
 from pathlib import Path
 import re
 
-from .drive import BASE, POLICY, TZ, digest, now
+from .drive import BASE, POLICY, TZ, digest, now, Fault
 
 
 def read_json(path):
@@ -77,7 +77,8 @@ def local_early(day, base=BASE):
                 continue
             if not x.get('rows') and not x.get('cninfo_only'):
                 continue
-            if meta['announcements']=='UNKNOWN':
+            existing=meta['announcements']
+            if (existing=='UNKNOWN' or (x['status']=='OBSERVED' and existing.get('status')!='OBSERVED')):
                 meta['announcements']=dict(slot=slot,status=x['status'],completed_at=x['completed_at'],
                                           prior_trade_date=x.get('prior_trade_date'))
             for r in x['rows']:
@@ -147,6 +148,30 @@ def build(day, stocks, *, source_evidence=None, base=BASE, instant=None, canonic
     ann_meta=meta['announcements'] if isinstance(meta['announcements'],dict) else {}
     signal=lock.get('signal_date') or morning_meta.get('signal') or ann_meta.get('prior_trade_date')
     old,prior=previous(day,signal,base)
+    meta['night']='UNKNOWN'
+    if (base/'night').is_dir():
+        from . import night
+        try:
+            from datetime import date
+            target,night_prior=night.context(day-timedelta(days=1))
+            if target!=day:
+                raise ValueError('NIGHT_TARGET')
+            snapshots,refs=night.verified(day,night_prior,instant,base=base,include_partial=True)
+            if refs:
+                meta['night']=dict(refs=refs,coverage='OBSERVED_NIGHT_ONLY')
+            merged={}
+            for r in [r for x in snapshots for r in x['rows']] + ann:
+                if not r['available_0830']:
+                    continue
+                key=r['article_id']
+                if key not in merged or r['observed_at']<merged[key]['observed_at']:
+                    merged[key]=r
+            ann=list(merged.values())
+        except Exception as exc:
+            # Night evidence is optional. Preserve independent post-market evidence.
+            meta['night']='UNKNOWN'
+            code=str(exc) if isinstance(exc,Fault) else ''
+            meta['night_error']=code if re.fullmatch(r'[A-Z0-9_]{1,80}',code) else type(exc).__name__
     tabs,sector={},{}
     for tab,items in (source_evidence or {}).items():
         for item in items:
@@ -194,12 +219,16 @@ def build(day, stocks, *, source_evidence=None, base=BASE, instant=None, canonic
     announced={c for c,r in zip(stocks,rows) if r['announcement_clues']}
     locked=set(roster) & universe if lock['status']=='VERIFIED' else None
     morning_known=isinstance(meta['morning'],dict)
-    ann_known=isinstance(meta['announcements'],dict)
+    ann_known=(isinstance(meta['announcements'],dict) and
+               meta['announcements'].get('status')=='OBSERVED')
     counts=dict(unique_stocks=len(universe),eastmoney_unique_stocks=em_count,
         jygs_only_stocks=len(universe)-em_count,
         mentioned=len(mentioned) if morning_known else None,
         retrospective_mentioned=len(mentioned) if meta['morning']=='CANONICAL_READ_AT_PM' else None,
-        announcement_clues=len(announced) if ann_known else None,
+        announcement_clues=len(announced) if isinstance(meta['announcements'],dict) or meta['night']!='UNKNOWN' else None,
+        announcement_coverage=('FRESH_AS_OBSERVED' if ann_known else
+                               'PARTIAL' if isinstance(meta['announcements'],dict) or meta['night']!='UNKNOWN'
+                               else 'UNKNOWN'),
         locked=len(locked) if locked is not None else None,
         locked_total=len(roster) if locked is not None else None,
         mentioned_without_announcement=len(mentioned-announced) if morning_known and ann_known else None,

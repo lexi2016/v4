@@ -99,11 +99,21 @@ def announcement_slot(folder,day,slot):
     prior=preopen.invoke(v,dict(op='calendar',day=day.strftime('%Y%m%d')))['prior']
     require(prior, 'PRIOR_SESSION_UNKNOWN')
     prior=datetime.strptime(prior,'%Y%m%d').date()
-    result=collect(day,prior,observed)
+    cache,refs=None,[]
+    if slot=='0800':
+        from . import night
+        snapshots,refs=night.verified(day,prior,observed,local_date=day-timedelta(days=1))
+        if snapshots:
+            cache=snapshots
+    result=collect(day,prior,observed,night_cache=cache)
+    result['night_cache_refs']=refs
     require(now().date()==day and slot_at(now())==slot,'MISSED_CUTOFF')
     save(folder/'ann_research.json',{**POLICY,**result,'slot':slot})
-    return outcome(folder,result['status'] if result['status']=='PARTIAL' else 'PASS',
-                   slot=slot,trade_date=str(day),count=len(result['rows']))
+    status={'OBSERVED':'PASS','CACHED':'CACHED'}.get(result['status'],'PARTIAL')
+    return outcome(folder,status,slot=slot,trade_date=str(day),count=len(result['rows']),
+                   cninfo_mode=result['cninfo_mode'],night_cache_refs=refs,
+                   coverage=('CNINFO_NIGHT_ONLY' if cache else
+                             'FRESH_AS_OBSERVED' if result['status']=='OBSERVED' else 'PARTIAL'))
 
 
 def prepare_slot(folder,day,slot):
@@ -141,10 +151,13 @@ def supervise(folder,n,slot):
 
 def supervise_child(folder,n,slot,projection=None):
     start=time.monotonic()
+    from . import night
+    is_night=slot in night.SLOTS
     early=slot in ('0800','0815','0820','0824','0827','0828')
-    stop=(n.replace(hour=8,minute=int(slot[-2:])+1,second=0,microsecond=0) if early else
+    stop=(n.replace(second=0,microsecond=0)+timedelta(minutes=1) if is_night else
+          n.replace(hour=8,minute=int(slot[-2:])+1,second=0,microsecond=0) if early else
           n.replace(hour=8,minute=29 if slot=='0825' else 33,second=0,microsecond=0))
-    budget=60 if early else 14.8
+    budget=60 if early or is_night else 14.8
     if (stop-now()).total_seconds()<.5:
         return outcome(folder,'FAIL_CLOSED',reason='NO_BUDGET',slot=slot)
     env=os.environ.copy()
@@ -180,13 +193,18 @@ def supervise_child(folder,n,slot,projection=None):
 def main(args):
     os.umask(0o077)
     n=now()
-    slot=slot_at(n)
-    base=BASE/'primary'/n.strftime('%Y%m%d')
+    from . import night
+    slot=night.slot_at(n) or slot_at(n)
+    is_night=slot in night.SLOTS
+    base=BASE/('night' if is_night else 'primary')/n.strftime('%Y%m%d')
     folder=base/slot
     try:
         if args:
-            require(slot in ('0800','0815','0820','0824','0827','0828','0825','0829') and args==['child',str(n.date()),slot]
+            require(slot in (*night.SLOTS,'0800','0815','0820','0824','0827','0828','0825','0829') and args==['child',str(n.date()),slot]
                     and folder.is_dir(),'CHILD_OUTSIDE_SLOT')
+            if is_night:
+                status=night.capture(folder,n.date(),slot)
+                return 0 if status=='PASS' else 2 if status=='PARTIAL' else 1
             if slot in ('0800','0820','0827'):
                 return announcement_slot(folder,n.date(),slot)
             return (prepare_slot(folder,n.date(),slot) if slot in ('0815','0824','0828')
