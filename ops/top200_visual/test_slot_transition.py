@@ -56,3 +56,14 @@ class SwitchTest(unittest.TestCase):
             with self.assertRaises(ValueError):s.revive(j,park)
             call.assert_not_called()
             self.assertEqual(place.read_text(),"changed")
+
+    def test_completion(self):
+        now=dt.datetime(2026,12,16,16,0,tzinfo=s.TZ)
+        def valid(stamp):
+            s.completion('natural_accepted',dict(completed_at=stamp,trade_date="2026-12-16"),now)
+        valid('2026-12-16T15:25:00+08:00')
+        valid('2026-12-16T07:26:00Z')
+        for stamp in ('','2026-12-16T15:24:59+08:00','2026-12-16T16:00:01+08:00',
+                      '2026-12-16T15:26:00','2026-12-17T15:25:00+08:00'):
+            with self.assertRaises(ValueError):
+                valid(stamp)

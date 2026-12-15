@@ -44,4 +44,4 @@ hub_prescreen.py 安装在 Hub 的 prescreen 目录，与 risk_backup.py 和本�
 
 paths.json 的 watch 和 ranking 指向 HTFZ 正式交付目录与 193 合同根目录，pools 指向 V4 原始预选池，v5 指向 V5 primary 原件，output 为本机研究输出目录。仅接受四个登记来源。不把空池、缺证、错日或 V5 不完整行当成阴性结果。08:15 先交目标，08:25 同步公告，08:32 吸收主备风险回包。跨时点名单或源摘要不一致时保留 UNKNOWN。临时登记的生命周期到三槽经 owner 授权接管，保留失败证据及每个时点的小文件，不自动清理原件。
 
-slot_transition.py 与唯一 manifest.json 配套，只允许指定 16 签退役或还原。变更登记身份、校验哈希或业务时点时要重新审查。独立保留 3 个时槽的改绑由运维管理。脚本不处理临时签、系统全局配置、下单与策略参数。使用项目 Python 运行 unittest discover，TEST_RUN_ROOT 指向本次新建隔离目录，R05E_PACK 指向随交付包提供的 manifest 所在目录。39 项离线用例通过。
+slot_transition.py 与唯一 manifest.json 配套，只允许指定 16 签退役或还原。变更登记身份、校验哈希或业务时点时要重新审查。独立保留 3 个时槽的改绑由运维管理。脚本不处理临时签、系统全局配置、下单与策略参数。使用项目 Python 运行 unittest discover，TEST_RUN_ROOT 指向本次新建隔离目录，R05E_PACK 指向随交付包提供的 manifest 所在目录。40 项离线用例通过。

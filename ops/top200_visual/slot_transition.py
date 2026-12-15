@@ -72,6 +72,15 @@ def inventory(manifest):
     return base,retire,keep
 
 
+def completion(key,proof,now):
+    stamp=dt.datetime.fromisoformat(proof.get("completed_at",""))
+    check(stamp.tzinfo is not None and stamp<=now,"missing timezone or future completion")
+    if key=="natural_accepted":
+        local=stamp.astimezone(TZ)
+        check(local.date().isoformat()==proof["trade_date"] and
+              local>=dt.datetime(2026,12,16,15,25,tzinfo=TZ),"natural proof before final slot")
+
+
 def gate(approval,manifest,retire,keep,now):
     check(now>=dt.datetime(2026,12,16,15,25,tzinfo=TZ),
           "wait for natural trading sessions")
@@ -85,6 +94,7 @@ def gate(approval,manifest,retire,keep,now):
               and not re.search("hkc|hkconnect|港股通",str(path),re.I) and path.suffix==".json" and
               path.is_file() and path.stat().st_size<1000000 and digest(path)==approval[key]["sha256"],"evidence")
         proof=json.loads(path.read_bytes())
+        completion(key,proof,now)
         check(proof["status"]=="PASS" and proof["kind"]==key and proof["trade_date"]=="2026-12-16"
               and proof["RESEARCH_ONLY"] is True and proof["orders_sent"] is False and
               proof["production_allowed"] is False and proof["buy_gate_updated"] is False and
