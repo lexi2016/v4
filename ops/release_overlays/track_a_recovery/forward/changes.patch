@@ -1,0 +1,115 @@
+--- original/sender.py
++++ updated/sender.py
+@@ -141,10 +141,30 @@
+     _require(0 < len(rows) <= len(rows) + rejected == raw["row_count"] <= raw["requested_rows"] <= 8192
+              and type(raw["row_count"]) is int and type(raw["requested_rows"]) is int,
+              "COUNT_INVALID")
++    verified_on_time = timing["deadline_met"] is True and timing["natural_verified"] is True
++    # The five-second observer and the native intake window measure different things.
++    # Admit an explicitly evidenced overrun only as research at actual availability.
++    late = False
+     if not partial:
+-        _require(len(rows) == raw["requested_rows"] and timing["deadline_met"] is True
+-                 and timing["natural_verified"] is True, "RAW_READY_TIMING_UNVERIFIED")
+-    return rows, {"raw_artifact_sha256": raw["artifact_sha256"], "raw_receipt_sha256": packet["raw_receipt_sha256"],
++        _require(len(rows) == raw["requested_rows"], "RAW_READY_COUNT_MISMATCH")
++        if not verified_on_time:
++            elapsed = timing.get("elapsed_ns")
++            due_ns = timing.get("due_to_final_receipt_wall_ns")
++            _require(timing.get("schema_version") == "stage_center.end_to_end_timing.v1"
++                     and timing.get("policy") == "observe" and timing.get("budget_status") == "EXCEEDED"
++                     and timing.get("budget_ns") == 5_000_000_000 and type(elapsed) is int
++                     and elapsed > timing["budget_ns"] and type(due_ns) is int and due_ns > 0
++                     and timing["deadline_met"] is False and timing["natural_verified"] is False,
++                     "RAW_READY_TIMING_UNVERIFIED")
++            final = _time(timing["final_receipt"]["wall_time_utc"])
++            wall_ns = round((final - upper).total_seconds() * 1_000_000_000)
++            _require(a_raw <= final <= _time(dispatch["recorded_at"])
++                     and min(abs(wall_ns - due_ns), abs(wall_ns - allowance * 1_000_000_000 - due_ns)) <= 1000,
++                     "LATE_FINAL_UNBOUND")
++            late = True
++    supplement = ({"late_research_only": True, "decision_available_at": now.astimezone(ZONE).isoformat(),
++                   "on_time_verified": False} if late else {})
++    return rows, {**supplement, "raw_artifact_sha256": raw["artifact_sha256"], "raw_receipt_sha256": packet["raw_receipt_sha256"],
+                   "manifest_sha256": raw["manifest_sha256"], "dispatch_sha256": packet["owner_dispatch_sha256"],
+                   "raw_run_id": raw["run_id"], "source_owner_manifest_sha256": owner_manifest_sha,
+                   "bundle_id": dispatch["bundle_id"], "capture_through": upper.isoformat(),
+@@ -168,6 +188,12 @@
+     _require(binding["manifest_sha256"] == raw["manifest_sha256"], "BUNDLE_MANIFEST_UNBOUND")
+     original["end_to_end_deadline"] = {key: timing[key] for key in ("deadline_met", "natural_verified")}
+     original["end_to_end_deadline"]["final_receipt"] = {"receipt_durable": timing["final_receipt"]["receipt_durable"]}
++    if raw["status"] == "READY" and timing["deadline_met"] is False:
++        trace = original["end_to_end_deadline"]
++        for field in ("schema_version", "policy", "budget_status", "budget_ns", "elapsed_ns",
++                      "due_to_final_receipt_wall_ns"):
++            trace[field] = timing[field]
++        trace["final_receipt"]["wall_time_utc"] = timing["final_receipt"]["wall_time_utc"]
+     events = timing["events"]
+     wakes = [event for event in events if event.get("phase") == "SCHEDULER_WAKE"]
+     raw_events = [event for event in events if event.get("phase") == "RAW_PUBLISH_COMPLETED"
+--- original/receiver.py
++++ updated/receiver.py
+@@ -159,10 +159,30 @@
+     _require(0 < len(rows) <= len(rows) + rejected == raw["row_count"] <= raw["requested_rows"] <= 8192
+              and type(raw["row_count"]) is int and type(raw["requested_rows"]) is int,
+              "COUNT_INVALID")
++    verified_on_time = timing["deadline_met"] is True and timing["natural_verified"] is True
++    # The five-second observer and the native intake window measure different things.
++    # Admit an explicitly evidenced overrun only as research at actual availability.
++    late = False
+     if not partial:
+-        _require(len(rows) == raw["requested_rows"] and timing["deadline_met"] is True
+-                 and timing["natural_verified"] is True, "RAW_READY_TIMING_UNVERIFIED")
+-    return rows, {"raw_artifact_sha256": raw["artifact_sha256"], "raw_receipt_sha256": packet["raw_receipt_sha256"],
++        _require(len(rows) == raw["requested_rows"], "RAW_READY_COUNT_MISMATCH")
++        if not verified_on_time:
++            elapsed = timing.get("elapsed_ns")
++            due_ns = timing.get("due_to_final_receipt_wall_ns")
++            _require(timing.get("schema_version") == "stage_center.end_to_end_timing.v1"
++                     and timing.get("policy") == "observe" and timing.get("budget_status") == "EXCEEDED"
++                     and timing.get("budget_ns") == 5_000_000_000 and type(elapsed) is int
++                     and elapsed > timing["budget_ns"] and type(due_ns) is int and due_ns > 0
++                     and timing["deadline_met"] is False and timing["natural_verified"] is False,
++                     "RAW_READY_TIMING_UNVERIFIED")
++            final = _time(timing["final_receipt"]["wall_time_utc"])
++            wall_ns = round((final - upper).total_seconds() * 1_000_000_000)
++            _require(a_raw <= final <= _time(dispatch["recorded_at"])
++                     and min(abs(wall_ns - due_ns), abs(wall_ns - allowance * 1_000_000_000 - due_ns)) <= 1000,
++                     "LATE_FINAL_UNBOUND")
++            late = True
++    supplement = ({"late_research_only": True, "decision_available_at": now.astimezone(ZONE).isoformat(),
++                   "on_time_verified": False} if late else {})
++    return rows, {**supplement, "raw_artifact_sha256": raw["artifact_sha256"], "raw_receipt_sha256": packet["raw_receipt_sha256"],
+                   "manifest_sha256": raw["manifest_sha256"], "dispatch_sha256": packet["owner_dispatch_sha256"],
+                   "raw_run_id": raw["run_id"], "source_owner_manifest_sha256": owner_manifest_sha,
+                   "bundle_id": dispatch["bundle_id"], "capture_through": upper.isoformat(),
+@@ -186,6 +206,12 @@
+     _require(binding["manifest_sha256"] == raw["manifest_sha256"], "BUNDLE_MANIFEST_UNBOUND")
+     original["end_to_end_deadline"] = {key: timing[key] for key in ("deadline_met", "natural_verified")}
+     original["end_to_end_deadline"]["final_receipt"] = {"receipt_durable": timing["final_receipt"]["receipt_durable"]}
++    if raw["status"] == "READY" and timing["deadline_met"] is False:
++        trace = original["end_to_end_deadline"]
++        for field in ("schema_version", "policy", "budget_status", "budget_ns", "elapsed_ns",
++                      "due_to_final_receipt_wall_ns"):
++            trace[field] = timing[field]
++        trace["final_receipt"]["wall_time_utc"] = timing["final_receipt"]["wall_time_utc"]
+     events = timing["events"]
+     wakes = [event for event in events if event.get("phase") == "SCHEDULER_WAKE"]
+     raw_events = [event for event in events if event.get("phase") == "RAW_PUBLISH_COMPLETED"
+@@ -263,6 +289,16 @@
+         raise ValueError("STAGE_A_HANDOFF_D1_OVERLAP_EMPTY")
+     if len(rows) != expected:
+         gaps.append(f"STAGE_A_HANDOFF_NATIVE_D1_COVERAGE:{len(rows)}/{expected}")
++    if proof.get("late_research_only"):
++        registration = json.loads(os.environ.get("V4_R21_STAGE_A_SCOPE", "{}"))
++        _require("current_owner_effective_at" in registration
++                 and _time(registration["current_owner_effective_at"]) <= _window(day, stage)[1]
++                 and sources is not None and proof["stage_candidate_sha256"] and
++                 owner_pin(day, stage) == owner_manifest_sha, "LATE_ROSTER_UNBOUND")
++        gaps.append("STAGE_A_LATE_RESEARCH_ONLY:" + proof["decision_available_at"])
++        for row in rows:
++            row.update(decision_available_at=proof["decision_available_at"], late_research_only=True,
++                       recommendation_status="WATCH_ONLY", formal_eligible=False)
+     if not proof["shared_aggregate_pit"]:
+         gaps.append("STAGE_A_HANDOFF_SHARED_AGGREGATE_PARTIAL")
+     return {"status": "PARTIAL_WITH_ROWS" if gaps else "READY", "candidate_rows": rows,
