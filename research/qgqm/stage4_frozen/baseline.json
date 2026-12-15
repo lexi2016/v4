@@ -1,0 +1,83 @@
+{
+  "identity": "QGQM_STAGE4_W18_09_V3_WYCKOFF",
+  "inputs": {
+    "run_junda_dualclock_v3.py": "e13eebea56b4906368575601a5684936074615205ff5b67ea81781e1edbc6654",
+    "run_htfz_dualclock_v3_xeval.py": "f07b645ed365870e19b089ab3928950d8640e22a7d433e3d35df2af2caafd0f5",
+    "locked_v3_params.npz": "91bae6dc4e091dba3e556a733777a2bb325a50e7f20e676cabdfd14ed31e2cd2"
+  },
+  "extracted": {
+    "WARMUP_DP": [
+      "run_junda_dualclock_v3.py",
+      55,
+      55,
+      "641de98055900d2a32f826e9d2403a79b665e06feea48f267ad72a6e40947189"
+    ],
+    "M_CW": [
+      "run_junda_dualclock_v3.py",
+      69,
+      74,
+      "66b61a1325b2b423f5011b26b21e148566b2099c04beeae3aeeecb416e91fa14"
+    ],
+    "np_softmax": [
+      "run_junda_dualclock_v3.py",
+      97,
+      100,
+      "6aa1b15ca50a0ec9093dc68d3c2f84d17c75eef005c928b087d463076780bb6e"
+    ],
+    "trange": [
+      "run_junda_dualclock_v3.py",
+      103,
+      106,
+      "3fb6e3e959afc2b3da6089afe0ca4d7f9723cef3b3b53c53ad9c74aad9ad4b8c"
+    ],
+    "compute_dualclock_9feats": [
+      "run_junda_dualclock_v3.py",
+      109,
+      145,
+      "f66f693c3dfb17ab48a3b0e69480612a02ac51732d6b8bc4bd8b156d714bafd8"
+    ],
+    "build_wyckoff_costs": [
+      "run_junda_dualclock_v3.py",
+      251,
+      278,
+      "9daf001977eb9f0069edda4799f8a9417ad662df22fcbd7dd86ad689cc167b0f"
+    ],
+    "decode_4state_online": [
+      "run_junda_dualclock_v3.py",
+      281,
+      304,
+      "e68f4def9a9676f4d7449e00e4e4ac2da12c664bde21abef053c78f833f793cb"
+    ],
+    "GAP_RESET_DAYS": [
+      "run_htfz_dualclock_v3_xeval.py",
+      48,
+      48,
+      "c6b66e0c4adfb673db70b1d41d21f54a2d9d5ddef57f985a381649ae1ce2fb63"
+    ],
+    "split_suspension_segments": [
+      "run_htfz_dualclock_v3_xeval.py",
+      88,
+      109,
+      "4dba2a07103068c0f731ecb7e942e52396eecea4246aca2e3d9bb79f451da8b7"
+    ]
+  },
+  "scope": "stage_only",
+  "fit": 0,
+  "orders_sent": false,
+  "production_allowed": false,
+  "params": {
+    "pooled_rms": [
+      0.09507365307993595,
+      1.114373576840844,
+      0.3434399900864287,
+      0.22108173881734303
+    ],
+    "wyk_chand_k": [
+      2.2
+    ],
+    "wyk_gamma": [
+      7.5
+    ]
+  },
+  "core_sha256": "b97760de08ccfd4cfa9281177636ddfb1420cb5a6a7da6bbe82ef9cfbb0ce2e3"
+}

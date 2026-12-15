@@ -1,0 +1,22 @@
+[
+  {
+    "seed": 11,
+    "gap": 0,
+    "sha256": "8d05301b0ff7126545409570a1ecaf12a07a27bb307a2ead7a7d663a6774ff62"
+  },
+  {
+    "seed": 37,
+    "gap": 30,
+    "sha256": "4dd51f33d8e4a5d976a5e2c49b5b8b756c9190c8a0abf951fdd4258e6addf704"
+  },
+  {
+    "seed": 117,
+    "gap": 31,
+    "sha256": "6c71da4b68df24b7562dd33edf3ba09dc68960f2e7a21918ea124c990ae902ab"
+  },
+  {
+    "seed": 991,
+    "gap": 75,
+    "sha256": "a8df0a6ba9455df632af2d4d3bf0597722f6cbdd05a05e9c5a09d46e037889c3"
+  }
+]
