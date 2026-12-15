@@ -83,11 +83,7 @@ class Channel:
 
     @staticmethod
     def account():
-        cli=os.environ.get('W7_GWS',str(Path.home()/'.local/bin/gws-mac35-0.22.5'))
-        r=subprocess.run([cli,'drive','about','get','--params','{"fields":"user(emailAddress)"}'],
-                         capture_output=True,timeout=5)
-        require(not r.returncode,'GWS_AUTH_FAILED')
-        return json.loads(r.stdout)['user']['emailAddress']
+        return drive.call('get',{'fields':'user(emailAddress)'},resource='about')['user']['emailAddress']
 
     @property
     def via(self):

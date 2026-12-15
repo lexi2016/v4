@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import re
+import pwd
+import stat
 import subprocess
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -49,10 +51,38 @@ def save(path, obj):
     return path
 
 
-def call(op, params, *args, cwd=None):
-    cli = os.environ.get('W7_GWS', str(Path.home()/'.local/bin/gws-mac35-0.22.5'))
-    r = subprocess.run([cli, 'drive', 'files', op, '--params', json.dumps(params), *args],
-                       cwd=cwd, capture_output=True, timeout=12)
+def protected_command(resource,op,params,*args):
+    """Match MAC35B's UID-bound keyring and unlink protection, including under launchd."""
+    uid=os.getuid()
+    owner=pwd.getpwuid(uid)
+    home=Path(owner.pw_dir)
+    require(os.geteuid()==uid and home==Path.home(),'GWS_USER')
+    cfg=home/'.config/gws'
+    cli=home/'.local/bin/gws-mac35-0.22.5'
+    require(cli.resolve()==cli and cli.is_file() and cli.stat().st_uid==uid
+            and not cli.stat().st_mode & 0o022 and digest(cli.read_bytes())==
+            '0f27b8b0815bf09cdf95da48d3c604f05ceb8f16bf5c9f0ba355b1f957cdd47e','GWS_BINARY')
+    require(cfg.resolve()==cfg and cfg.is_dir() and cfg.stat().st_uid==uid
+            and not cfg.stat().st_mode & 0o077,'GWS_CONFIG')
+    files=[cfg/k for k in ('credentials.enc','token_cache.json','sa_token_cache.json')]
+    for path in files:
+        if path!=files[0] and not os.path.lexists(path):
+            continue
+        info=path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid==uid and info.st_nlink==1
+                and not info.st_mode & 0o077 and info.st_size>0,'GWS_STORAGE')
+    deny=' '.join('(literal '+json.dumps(str(p),ensure_ascii=False)+')' for p in files)
+    profile='(version 1) (allow default) (deny file-write-unlink '+deny+')'
+    env=dict(HOME=str(home),USER=owner.pw_name,LOGNAME=owner.pw_name,
+             PATH='/usr/bin:/bin:/usr/sbin:/sbin',GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND='keyring',
+             GOOGLE_WORKSPACE_CLI_CONFIG_DIR=str(cfg))
+    return (['/usr/bin/sandbox-exec','-p',profile,str(cli),'drive',resource,op,
+             '--params',json.dumps(params),*args],env)
+
+
+def call(op,params,*args,cwd=None,resource='files'):
+    argv,env=protected_command(resource,op,params,*args)
+    r=subprocess.run(argv,env=env,cwd=cwd,stdin=subprocess.DEVNULL,capture_output=True,timeout=12)
     if r.returncode:
         code = re.search(rb'\b(401|403|429|5\d\d)\b', r.stderr + r.stdout)
         raise Fault('GWS_' + op + '_' + (code[1].decode() if code else 'ERROR'))

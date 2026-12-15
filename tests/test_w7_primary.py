@@ -130,3 +130,36 @@ def test_partial_never_publishes(storage,status):
         pub.assert_not_called()
         assert list(folder.glob('FAIL_CLOSED*.receipt.json'))
         assert (folder/'partial_evidence.json').exists()
+
+
+def test_gws_os_identity_and_unlink_guard(tmp_path,monkeypatch):
+    import os
+    from types import SimpleNamespace
+    h=tmp_path
+    cfg=h/'.config/gws'
+    cfg.mkdir(parents=True,mode=0o700)
+    stub=cfg/'credentials.enc'
+    stub.write_text('local-test-only')
+    stub.chmod(0o600)
+    cli=h/'.local/bin/gws-mac35-0.22.5'
+    cli.parent.mkdir(parents=True)
+    cli.write_text('test binary')
+    cli.chmod(0o700)
+    monkeypatch.setenv('HOME',str(h))
+    monkeypatch.delenv('USER',raising=False)
+    monkeypatch.delenv('LOGNAME',raising=False)
+    monkeypatch.setattr(c.drive.pwd,'getpwuid',lambda uid:SimpleNamespace(pw_dir=str(h),pw_name='test-owner'))
+    with pytest.raises(Fault,match='GWS_BINARY'):
+        c.drive.protected_command('files','list',{})
+    monkeypatch.setattr(c.drive,'digest',lambda b:'0f27b8b0815bf09cdf95da48d3c604f05ceb8f16bf5c9f0ba355b1f957cdd47e')
+    for resource,method in [('files','list'),('files','create'),('about','get')]:
+        args,env=c.drive.protected_command(resource,method,{})
+        assert args[:2]==['/usr/bin/sandbox-exec','-p']
+        assert 'deny file-write-unlink' in args[2]
+        assert all(str(cfg/f) in args[2] for f in ['credentials.enc','token_cache.json','sa_token_cache.json'])
+        assert env['USER']==env['LOGNAME']=='test-owner' and env['HOME']==str(h)
+        assert env['GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND']=='keyring'
+        assert env['GOOGLE_WORKSPACE_CLI_CONFIG_DIR']==str(cfg)
+    stub.chmod(0o644)
+    with pytest.raises(Fault,match='GWS_STORAGE'):
+        c.drive.protected_command('files','list',{})
