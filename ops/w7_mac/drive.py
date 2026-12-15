@@ -176,16 +176,17 @@ def targets(t, iso):
     return codes
 
 
-def upload(path):
+def upload(path, name=None):
+    name = name or path.name
     b = path.read_bytes()
     require(0 < len(b) <= 9_000_000, 'SIZE')
     sha = digest(b)
     ack = call('create', dict(fields='id,name,size,sha256Checksum'),
-               '--json',json.dumps(dict(name=path.name, parents=[W7])),
+               '--json',json.dumps(dict(name=name, parents=[W7])),
                '--upload',path.name,'--upload-content-type','application/json',cwd=path.parent)
     require(re.fullmatch(r'[\w-]{10,}',ack.get('id','')) and
             ack.get('sha256Checksum',sha)==sha and int(ack.get('size',len(b)))==len(b), 'UNCERTAIN_ACK')
-    ref = dict(file_id=ack['id'],file_name=path.name,bytes=len(b),sha256=sha,parent=W7)
+    ref = dict(file_id=ack['id'],file_name=name,bytes=len(b),sha256=sha,parent=W7)
     save(path.with_name(path.name+'.ack.json'),ref)
     return ref
 

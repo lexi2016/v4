@@ -6,9 +6,9 @@ import signal
 import subprocess
 import sys
 import time
-from datetime import timedelta
+from datetime import date, timedelta
 
-from .drive import now, save, publish, preflight, digest, require, Fault, POLICY, BASE
+from .drive import now, save, preflight, digest, require, Fault, POLICY, BASE
 
 
 def window(lane,n):
@@ -29,7 +29,7 @@ def merge_pm(obj,prior):
     require(prior['trade_date']==obj['trade_date'] and prior['slot']=='1630' and
             prior['producer']=='MAC_POSTMARKET','BAD_PM_PARENT')
     prev = {r['code']:r for r in prior['rows']}
-    order = ['UNKNOWN','EM_BOARD','EM_ANN_5D','CNINFO_5D','EM_FLASH','JYGS_PUBLIC_CHART_OCR','JYGS_ACTION']
+    order = ['UNKNOWN','EM_BOARD','EM_ANN_5D','CNINFO_5D','EM_FLASH','JYGS_PUBLIC_CHART_OCR','JYGS_ACTION','JYGS_ACTION_AI','JYGS_ACTION_MANUAL']
     for row in obj['rows']:
         old = prev.get(row['code'])
         if not old or old['name']!=row['name']:
@@ -40,6 +40,21 @@ def merge_pm(obj,prior):
             row['evidence_from']='1630'
     from collections import Counter
     obj['coverage']=dict(Counter(r['driver_source'] for r in obj['rows']))
+
+
+def publish(folder,stem,obj):
+    from .w7_channel import post_channel, require_new_names
+    # Save the local artifact before checking either external channel.
+    payload=save(folder/(stem+'.json'),{**obj,**POLICY})
+    channel=post_channel()
+    remote=stem+('_1730' if obj['slot']=='1730' else '')
+    require_new_names(channel,[remote+'.json',remote+'.receipt.json'],
+                      date.fromisoformat(obj['trade_date']))
+    ref=channel.send(payload,name=remote+'.json')
+    receipt=dict(**POLICY,schema='mac.top200.atomic_receipt.v1',files=[ref],
+                 generated_at=now().isoformat(),transport=channel.via,
+                 **{k:obj[k] for k in ('trade_date','producer','slot','status','count')})
+    return channel.send(save(folder/(stem+'.receipt.json'),receipt),name=remote+'.receipt.json')
 
 
 def work(lane,slot,day,folder):
@@ -58,11 +73,23 @@ def work(lane,slot,day,folder):
         from .movers import collect_post
         obj=collect_post(day)
         stem='MAC_POSTMARKET_MOVERS_DRIVERS_'+k
+        evidence={tab:list(rows) for tab,rows in obj['jygs'].get('evidence',{}).items()}
         main=folder.parent/'1630'/(stem+'.json')
         if slot=='1730' and main.is_file():
             raw=main.read_bytes()
-            merge_pm(obj,json.loads(raw))
+            prior=json.loads(raw)
+            merge_pm(obj,prior)
             obj['supplements_sha256']=digest(raw)
+            for tab,rows in prior.get('jygs',{}).get('evidence',{}).items():
+                evidence.setdefault(tab,[]).extend(rows)
+        from . import review, preopen
+        stocks={r['code']:r for r in obj['rows']}
+        def canonical():
+            v,_,shared=preopen.locations()
+            union=review.union_stocks(stocks,evidence)
+            return preopen.invoke(v,dict(op='canonical',store=str(shared),day=k,
+                stocks=[dict(code=r['code'],name=r['name']) for r in union.values()]))['mentions']
+        obj['review']=review.build(day,stocks,source_evidence=evidence,canonical=canonical)
     obj.update(slot=slot)
     ack=publish(folder,stem,obj)
     save(folder/'result.json',dict(**POLICY,trade_date=str(day),slot=slot,status=obj['status'],

@@ -18,8 +18,9 @@ def at(h,minute,second=0):
 
 
 def test_slots():
-    assert m.slot_at(at(8,24))=='FAIL_CLOSED'
-    assert m.slot_at(at(8,25))==m.slot_at(at(8,28,59))=='0825'
+    assert m.slot_at(at(8,24))=='0824'
+    assert m.slot_at(at(8,15))=='0815' and m.slot_at(at(8,28))=='0828'
+    assert m.slot_at(at(8,25))==m.slot_at(at(8,26,59))=='0825'
     assert m.slot_at(at(8,29))==m.slot_at(at(8,32,59))=='0829'
     assert m.slot_at(at(8,33))==m.slot_at(at(8,43,59))=='FAIL_CLOSED'
     for t in [at(8,45),at(9,10),at(9,35),at(8,25).replace(day=15),at(8,29).replace(day=19)]:
@@ -29,7 +30,7 @@ def test_slots():
 def test_calendar():
     job=agents.config('am','a'*12,sys.executable)
     assert sorted((x['Weekday'],x['Hour'],x['Minute']) for x in job['StartCalendarInterval'])==[
-        (w,8,k) for w in range(1,6) for k in [25,29]]
+        (w,8,k) for w in range(1,6) for k in [0,15,20,24,25,27,28,29]]
     assert job['ProgramArguments'][-1].endswith('ops.w7_mac.morning')
     assert agents.config('pm','b'*12,sys.executable)['ProgramArguments'][-1].endswith('ops.w7_mac.run pm')
 

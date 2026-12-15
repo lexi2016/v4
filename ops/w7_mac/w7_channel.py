@@ -114,13 +114,14 @@ class Channel:
             obj,ref=self.input(name,day)
         return drive.targets(obj,str(day)),ref
 
-    def send(self,path,wait=5):
+    def send(self,path,wait=5,name=None):
+        name=name or path.name
         if not self.root:
-            return drive.upload(path)
+            return drive.upload(path,name)
         validate(self.root)
         raw=path.read_bytes()
         require(0<len(raw)<=9_000_000,'SIZE')
-        dest=self.root/path.name
+        dest=self.root/name
         temp=self.root/('.'+uuid.uuid4().hex+'.writing')
         require(not dest.exists() and not dest.is_symlink(),'DEST_EXISTS')
         with temp.open('xb') as f:
@@ -132,7 +133,7 @@ class Channel:
         while True:
             fid=item_id(dest)
             if ID.fullmatch(fid) and fid not in (HUB,COLLECTION,W7):
-                ack=dict(file_id=fid,file_name=path.name,bytes=len(raw),sha256=digest(raw),parent=W7)
+                ack=dict(file_id=fid,file_name=name,bytes=len(raw),sha256=digest(raw),parent=W7)
                 save(path.with_name(path.name+'.ack.json'),dict(**ack,via='DriveFS'))
                 return ack
             require(time.monotonic()<until,'DRIVEFS_PENDING')
@@ -146,3 +147,40 @@ def publish(channel,folder,stem,obj,extra=(),wait=5):
                  generated_at=now().isoformat(),transport=channel.via,
                  **{k:obj[k] for k in ['trade_date','producer','slot','status','count','target_sha256','mode']})
     return channel.send(save(folder/(stem+'.receipt.json'),receipt),wait)
+
+
+
+def post_channel():
+    """Check the protected account and destination before any external write."""
+    try:
+        pin = json.loads(VISUAL.read_text())['account_sha256']
+        require(re.fullmatch('[a-f0-9]{64}', pin), 'PROFILE_PIN')
+        require(digest(Channel.account().strip().lower().encode()) == pin, 'WRONG_GWS_PROFILE')
+        meta = drive.call('get', dict(fileId=W7, fields='id,capabilities(canAddChildren)'))
+        require(meta.get('id') == W7 and meta.get('capabilities', {}).get('canAddChildren') is True,
+                'W7_NOT_WRITABLE')
+    except Fault as e:
+        if str(e) == 'GWS_get_401':
+            return Channel(fs_required=True)
+        raise
+    channel=object.__new__(Channel)
+    channel.pin=pin
+    channel.fs_required=False
+    channel.items=None
+    channel.root=None
+    return channel
+
+
+def require_new_names(channel, names, day):
+    """A pending DriveFS file is also a collision. Never retry it through GWS."""
+    if channel.root:
+        validate(channel.root)
+        require(all(not (channel.root / n).exists() and not (channel.root / n).is_symlink()
+                    for n in names), 'DEST_EXISTS')
+    else:
+        require(all(re.fullmatch(r'[A-Za-z0-9_.-]+', n) for n in names), 'BAD_NAME')
+        query = f"'{W7}' in parents and trashed=false and (" + ' or '.join(
+            f"name = '{n}'" for n in names) + ')'
+        page=drive.call('list',dict(q=query,pageSize=100,fields='nextPageToken,incompleteSearch,files(id,name)'))
+        require(not page.get('incompleteSearch') and not page.get('nextPageToken'), 'INCOMPLETE_DRIVE_LIST')
+        require(not page.get('files'), 'DEST_EXISTS')

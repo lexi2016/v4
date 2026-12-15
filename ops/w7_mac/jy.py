@@ -10,19 +10,60 @@ ROOT = Path(__file__).parent
 SITE = 'https://www.jiuyangongshe.com'
 
 
+def parse_tabs(payload, day, movers):
+    """Validate the rendered page as source attribution, retaining unmatched rows too."""
+    require(payload.get('day') == str(day), 'JYGS_DATE_UNKNOWN')
+    found, evidence, coverage = {}, {}, {}
+    for tab in ('manual', 'ai'):
+        page = payload[tab]
+        counts = ([page.get('count')] if tab == 'manual' else page.get('counts'))
+        expected = sum(counts) if counts and all(type(n) is int and n >= 0 for n in counts) else None
+        rows, seen, valid = page['rows'], set(), []
+        invalid = duplicates = 0
+        for row in rows:
+            code, name = row.get('code', ''), row.get('name', '').strip()
+            url = row.get('url', '')
+            allowed = re.fullmatch(re.escape(SITE) + r'/a/[a-z0-9]+/?', url, re.I)
+            if tab == 'ai':
+                allowed = allowed or url == SITE + '/action/' + str(day)
+            if not (re.fullmatch(r'\d{6}', code) and name and row.get('summary', '').strip() and allowed):
+                invalid += 1
+                continue
+            if code in seen:
+                duplicates += 1
+                continue
+            seen.add(code)
+            item = dict(code=code, name=name, sector=row.get('sector', ''),
+                        summary=row['summary'].strip(), display_time=row.get('time', ''),
+                        observed_at=page.get('observed_at'), url=url)
+            valid.append(item)
+            if code in movers and movers[code]['name'] == name and code not in found:
+                found[code] = dict(driver_source='JYGS_ACTION_' + tab.upper(),
+                    driver_fact=item['summary'], source_url=url, evidence_type='SOURCE_ATTRIBUTION')
+        evidence[tab] = valid
+        coverage[tab] = dict(expected=expected, displayed=len(rows), valid=len(valid),
+                             invalid=invalid, duplicates=duplicates,
+                             missing_display_time=sum(not x['display_time'] or '-' in x['display_time']
+                                                      for x in valid),
+                             observed_at=page.get('observed_at'))
+        coverage[tab]['complete'] = (expected is not None and expected == len(rows) == len(valid)
+                                    and bool(page.get('observed_at')))
+    nonempty = bool(evidence['manual'] or evidence['ai'])
+    ok = (nonempty and bool(sum(payload['ai'].get('counts') or []))
+          and all(x['complete'] for x in coverage.values()))
+    status = 'OK' if ok else ('JYGS_EMPTY' if not nonempty else 'JYGS_COUNT_GAP')
+    return status, found, dict(tabs=coverage, evidence=evidence, field_seen=bool(payload.get('field_seen')))
+
+
 def browser(day, movers):
     js = (ROOT/'jy.js').read_text()
     r = subprocess.run(['/usr/bin/osascript',str(ROOT/'session.applescript'),SITE+'/action/'+str(day),js],
-                       timeout=24,capture_output=True,text=True)
+                       timeout=32,capture_output=True,text=True)
     require(not r.returncode,'JYGS_AUTOMATION_UNAVAILABLE')
     s = r.stdout.strip()
     if re.fullmatch(r'JYGS_[A-Z_0-9-]+',s):
-        return s,{}
-    rows = json.loads(s)
-    found = {c:dict(driver_source='JYGS_ACTION',driver_fact=v[1],
-                    source_url=SITE+'/action/'+str(day),evidence_type='SOURCE_ATTRIBUTION')
-             for c,v in rows.items() if c in movers and movers[c]['name'] in v[0]}
-    return ('OK' if found else 'JYGS_NO_MATCH'),found
+        return s,{},{}
+    return parse_tabs(json.loads(s), day, movers)
 
 
 def chart(day, movers):
@@ -80,10 +121,10 @@ def chart(day, movers):
 
 def attributed(day,movers):
     try:
-        status,found = browser(day,movers)
+        status,found,tabs = browser(day,movers)
     except Exception as e:
-        status,found = reason(e),{}
-    stats = dict(session=status,api_matches=len(found))
+        status,found,tabs = reason(e),{},{}
+    stats = dict(session=status,source_matches=len(found),**tabs)
     try:
         supplement,stats['chart'] = chart(day,movers)
         found = {**supplement,**found}

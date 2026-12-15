@@ -5,6 +5,7 @@ on run argv
     tell application "Google Chrome"
         set w to first window whose mode is "normal"
         set wid to id of w
+        set originalId to id of active tab of w
         set tid to id of (make new tab at end of tabs of w with properties {URL:target})
         set answer to "JYGS_NO_DATA"
         try
@@ -14,17 +15,19 @@ on run argv
                 if URL of ownedTab is not target then exit repeat
                 set answer to execute ownedTab javascript (item 2 of argv)
                 if answer begins with "{" or answer begins with "[" or answer is "GUEST_FAILED" then exit repeat
-                if answer is "JYGS_COOKIE_EXPIRED" then
-                    delay 2
-                    set answer to execute ownedTab javascript (item 2 of argv)
-                    exit repeat
-                end if
+                if answer is "JYGS_AUTH_401" then exit repeat
             end repeat
         on error number n
             set answer to "JYGS_BROWSER_ERROR_" & n
         end try
-        if exists tab id tid of window id wid then
-            if URL of tab id tid of window id wid is target then close tab id tid of window id wid
+        if exists window id wid then
+            if exists tab id tid of window id wid then close tab id tid of window id wid
+            repeat with i from 1 to count of tabs of window id wid
+                if id of tab i of window id wid is originalId then
+                    set active tab index of window id wid to i
+                    exit repeat
+                end if
+            end repeat
         end if
         return answer
     end tell

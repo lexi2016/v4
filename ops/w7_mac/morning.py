@@ -19,6 +19,8 @@ def slot_at(n):
     if n.date()<START_DATE or n.weekday()>=5:
         return 'OFF'
     hm=n.hour*100+n.minute
+    if hm in (800,815,820,824,827,828):
+        return str(hm).zfill(4)
     if 825<=hm<829:
         return '0825'
     if 829<=hm<833:
@@ -88,26 +90,91 @@ def execute(folder,day,slot):
     return outcome(folder,result['status'],slot=slot,trade_date=str(day),ack=ack)
 
 
+def announcement_slot(folder,day,slot):
+    from .ann_research import collect
+    from . import preopen
+    from datetime import datetime
+    observed=now()
+    v,_,_=preopen.locations()
+    prior=preopen.invoke(v,dict(op='calendar',day=day.strftime('%Y%m%d')))['prior']
+    require(prior, 'PRIOR_SESSION_UNKNOWN')
+    prior=datetime.strptime(prior,'%Y%m%d').date()
+    result=collect(day,prior,observed)
+    require(now().date()==day and slot_at(now())==slot,'MISSED_CUTOFF')
+    save(folder/'ann_research.json',{**POLICY,**result,'slot':slot})
+    return outcome(folder,result['status'] if result['status']=='PARTIAL' else 'PASS',
+                   slot=slot,trade_date=str(day),count=len(result['rows']))
+
+
+def prepare_slot(folder,day,slot):
+    from . import preopen
+    from .notices import reason
+    master,packet,errors=None,None,[]
+    try:
+        master=preopen.prepare(day,publish=True)
+    except Exception as e:
+        errors.append('MASTER:' + reason(e))
+    try:
+        v,_,shared=preopen.locations()
+        packet=preopen.invoke(v,dict(op='news',store=str(shared),day=day.strftime('%Y%m%d'),
+            master_run_id=master.get('master_run_id') if master else None,
+            signal=master.get('signal') if master else None))
+        errors.extend(packet['errors'])
+    except Exception as e:
+        errors.append('NEWS:' + reason(e))
+    require(now().date()==day and slot_at(now())==slot,'MISSED_CUTOFF')
+    payload=packet['payload'] if packet else None
+    save(folder/'morning_research.json',dict(**POLICY,trade_date=str(day),slot=slot,
+         observed_at=now().isoformat(),master=master,news=payload,errors=errors))
+    return outcome(folder,'PARTIAL' if errors else 'PASS',slot=slot,trade_date=str(day),
+                   article_count=payload['article_count'] if payload else 0,
+                   mention_count=payload['mention_count'] if payload else 0,errors=errors)
+
+
 def supervise(folder,n,slot):
+    if slot in ('0815','0824','0828'):
+        from .preopen import managed_projection
+        with managed_projection() as (path,fd):
+            return supervise_child(folder,n,slot,projection=(path,fd))
+    return supervise_child(folder,n,slot)
+
+
+def supervise_child(folder,n,slot,projection=None):
     start=time.monotonic()
-    stop=n.replace(hour=8,minute=29 if slot=='0825' else 33,second=0,microsecond=0)
+    early=slot in ('0800','0815','0820','0824','0827','0828')
+    stop=(n.replace(hour=8,minute=int(slot[-2:])+1,second=0,microsecond=0) if early else
+          n.replace(hour=8,minute=29 if slot=='0825' else 33,second=0,microsecond=0))
+    budget=60 if early else 14.8
     if (stop-now()).total_seconds()<.5:
         return outcome(folder,'FAIL_CLOSED',reason='NO_BUDGET',slot=slot)
+    env=os.environ.copy()
+    if projection:
+        from .preopen import PROJECTION_ENV
+        env[PROJECTION_ENV]=str(projection[0])
     child=subprocess.Popen([sys.executable,'-B','-m','ops.w7_mac.morning','child',str(n.date()),slot],
-                           start_new_session=True)
-    while child.poll() is None:
-        left=min(14.8-(time.monotonic()-start),(stop-now()).total_seconds()-.2)
-        if left<=0:
+                           start_new_session=True,env=env,pass_fds=(projection[1],) if projection else ())
+    try:
+        while child.poll() is None:
+            left=min(budget-(time.monotonic()-start),(stop-now()).total_seconds()-.2)
+            if left<=0:
+                try:
+                    os.killpg(child.pid,signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()
+                return outcome(folder,'FAIL_CLOSED',slot=slot,reason='DEADLINE_CHECK_LOCAL_ACKS')
+            time.sleep(min(.04,left))
+        if child.returncode not in (0,2):
+            return outcome(folder,'FAIL_CLOSED',reason='CHILD_EXIT_'+str(child.returncode),slot=slot)
+        return child.returncode
+    finally:
+        # Only the process group started above belongs to this supervisor.
+        if child.poll() is None:
             try:
                 os.killpg(child.pid,signal.SIGKILL)
             except ProcessLookupError:
                 pass
             child.wait()
-            return outcome(folder,'FAIL_CLOSED',slot=slot,reason='DEADLINE_CHECK_LOCAL_ACKS')
-        time.sleep(min(.04,left))
-    if child.returncode not in (0,2):
-        return outcome(folder,'FAIL_CLOSED',reason='CHILD_EXIT_'+str(child.returncode),slot=slot)
-    return child.returncode
 
 
 def main(args):
@@ -118,9 +185,12 @@ def main(args):
     folder=base/slot
     try:
         if args:
-            require(slot in ('0825','0829') and args==['child',str(n.date()),slot]
+            require(slot in ('0800','0815','0820','0824','0827','0828','0825','0829') and args==['child',str(n.date()),slot]
                     and folder.is_dir(),'CHILD_OUTSIDE_SLOT')
-            return execute(folder,n.date(),slot)
+            if slot in ('0800','0820','0827'):
+                return announcement_slot(folder,n.date(),slot)
+            return (prepare_slot(folder,n.date(),slot) if slot in ('0815','0824','0828')
+                    else execute(folder,n.date(),slot))
         if slot=='OFF':
             return outcome(base,'NOOP_OFF_WINDOW')
         if slot=='FAIL_CLOSED':

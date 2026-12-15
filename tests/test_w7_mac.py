@@ -13,7 +13,7 @@ def at(h,m,s=0):
 
 
 def test_calendars_portable():
-    for job,n in [('am',10),('pm',10)]:
+    for job,n in [('am',40),('pm',10)]:
         config=agents.config(job,'ab0123456789',Path.home()/'other dir/python')
         assert len(config['StartCalendarInterval'])==n
         assert not config['RunAtLoad'] and not config['KeepAlive']
@@ -149,7 +149,7 @@ def test_noop_no_network_effects(tmp_path):
 
 def test_result_exit_codes(tmp_path):
     for status,rc in [('PASS',0),('PARTIAL',2)]:
-        with patch.object(movers,'collect_post',return_value={'status':status}),patch.object(run,'publish',return_value={'id':'ack'}):
+        with patch.object(movers,'collect_post',return_value={'status':status,'rows':[],'jygs':{}}),patch.object(run,'publish',return_value={'id':'ack'}):
             assert run.work('pm','1630',DAY,tmp_path/status)==rc
             assert json.loads((tmp_path/status/'result.json').read_text())['status']==status
 
