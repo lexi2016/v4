@@ -1,0 +1,11 @@
+--- a/v4_core/runner/native_capture.py
++++ b/v4_core/runner/native_capture.py
+@@ -480,7 +480,7 @@
+     owner_slot = "1610"
+     if original_owner_dispatch is not None:
+         if (not isinstance(original_owner_dispatch, dict) or set(original_owner_dispatch) != {"slot", "sha256"}
+-                or original_owner_dispatch["slot"] not in {"1540", "1610", "1640"}
++                or original_owner_dispatch["slot"] not in {"1540", "1610", "1630", "1640"}
+                 or not isinstance(original_owner_dispatch["sha256"], str)
+                 or not SHA256.fullmatch(original_owner_dispatch["sha256"])):
+             raise ValueError("A_WORKBENCH_COMPLETION_ORIGINAL_DISPATCH_INVALID")

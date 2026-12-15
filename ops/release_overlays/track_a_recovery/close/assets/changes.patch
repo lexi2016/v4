@@ -1,0 +1,51 @@
+--- a/ops/complete_workbench_v192_assets.py
++++ b/ops/complete_workbench_v192_assets.py
+@@ -13,10 +13,34 @@
+ 
+ from ops import research_panel_daily_product as owner
+ from ops import materialize_workbench_v192_assets as assets
+ 
+ FLAGS=owner.FLAGS
++
++
++def _optional_recurrence(module, day, target):
++    """Read a prior cache only. Current evidence and integrity errors are mandatory."""
++    import logging
++    import re
++    from datetime import datetime
++    date = str(day)
++    if (not re.fullmatch(r'[0-9]{8}',date)
++            or datetime.strptime(date,'%Y%m%d').date() >= datetime.strptime(str(target),'%Y%m%d').date()):
++        raise ValueError('V192_FUTURE_RECURRENCE_REJECTED')
++    ref = module['score_action']['index']
++    path = Path(ref['path'])
++    if (not path.is_absolute() or path.resolve(strict=False) != path
++            or not re.fullmatch(r'[0-9a-f]{64}',ref['sha256'])):
++        raise ValueError('V192_PRIOR_REFERENCE_INVALID')
++    try:
++        return assets.score.checked(ref)
++    except FileNotFoundError:
++        if path.exists() or any(p.is_symlink() for p in (path,*path.parents)):
++            raise
++        logging.getLogger(__name__).warning(
++            'V192_PRIOR_CACHE_UNAVAILABLE day=%s target=%s sha256=%s',date,target,ref['sha256'])
++        return None
+ 
+ 
+ def prepare_completed(context,product,manifest,observation_date,*,output_root=None):
+     """Called only with a completed numeric product, never all5808 computation."""
+     verified=assets.original_model_reader(os.environ['V4_SHARED_PACKAGE_ROOT'],
+@@ -46,11 +70,12 @@
+             context._v192_asset_reuse=dict(status='NOOP',computed=0,reused=len(missing))
+             return current
+     for day,descriptor in sorted(index.get('v192_assets',{}).items(),reverse=True):
+         if day>=str(context.target) or not descriptor.get('module'):continue
+         module=assets.score.checked(descriptor['module'])
+-        prior=assets.score.checked(module['score_action']['index'])
++        prior=_optional_recurrence(module,day,context.target)
++        if prior is None:continue
+         for symbol in set(missing)&set(prior['items']):
+             row=assets.score.checked(prior['items'][symbol])
+             if str(row.get('trade_date',''))>=str(context.target):raise ValueError('V192_FUTURE_RECURRENCE_REJECTED')
+             owner.save(destination/symbol/(owner.digest(row['cache_identity'])+'.json'),row,immutable=True)
+     return assets.prepare(context,product,manifest,verified,base,symbols=missing)
