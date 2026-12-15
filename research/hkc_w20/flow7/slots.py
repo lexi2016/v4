@@ -5,7 +5,10 @@ import sys
 
 from cases import publish, sha, build, raw, v4_rows
 from shadow import INTEREST,POLICY_URL,FROZEN
-from daily import load, now, radar, window, validate, dump
+from daily import load, now, radar, window, validate, dump, SLOTS
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlencode
+import math
 import journal
 
 def original(source,stamp):
@@ -79,14 +82,49 @@ def returns(home,source,w):
                           n=len(vals),denominator=len(universe) if card is not None else None,price_pins=pins)
     return result
 
+def close_receipt(src, content, w, clock):
+    """Require the actual HKT receipt minute in the producer's inclusive slot."""
+    expected=journal.URL+'?'+urlencode(dict(page=1,num=20,sort='changepercent',asc=0,node='sgt_hk'))
+    if src['url']!=expected or sha(content)!=src['sha']:
+        raise ValueError('wrong close source or digest')
+    received=datetime.fromisoformat(src['received'])
+    lo,hi=SLOTS['1615']
+    if (received.utcoffset()!=timedelta(hours=8) or received.date()!=w.target
+            or not lo<=received.hour*100+received.minute<=hi or received>clock):
+        raise ValueError('close receipt outside HKT slot')
+    if src.get('server'):
+        server=parsedate_to_datetime(src['server'])
+        if server.tzinfo is None or abs((received-server).total_seconds())>60:
+            raise ValueError('server clock mismatch')
+    top=journal.check(content,w,'1615')
+    for row in top:
+        tick=datetime.strptime(row['ticktime'],'%Y/%m/%d %H:%M:%S').replace(tzinfo=received.tzinfo)
+        price=float(row['lasttrade'])
+        if tick>received or not math.isfinite(price) or price<=0:
+            raise ValueError('invalid close tick or price')
+    return top
+
+def close_bars(w,pins):
+    try:
+        return radar.snapshot(w.target,False,pins)
+    except ValueError as exc:
+        if str(exc)!='no same-day receipt '+w.stamp:
+            raise
+        return {}
+
 def finish(home,source,w,out,main,alt):
     previous=source/w.stamp
     slot=previous/'1615'
     if not (slot/'raw.bin').is_file():slot=previous/'.1615-failed'
     src=load(slot/'source.json')
     content=(slot/'raw.bin').read_bytes()
-    assert sha(content)==src['sha'] and src['received'].startswith(w.target.isoformat()+'T16:1')
-    top=journal.check(content,w,'1615')
+    top=close_receipt(src,content,w,now())
+    pins={}
+    closed=radar.snapshot(w.target,True,pins)
+    for item in top:
+        quote=closed.get('HK.'+item['symbol'])
+        if not quote or not math.isclose(float(item['lasttrade']),quote['close'],rel_tol=0,abs_tol=.00001):
+            raise ValueError('V4 close mismatch '+item['symbol'])
     top20=slot/'top20.json'
     if top20.is_file() and main is not None:
         close=load(top20)
@@ -97,14 +135,13 @@ def finish(home,source,w,out,main,alt):
                 float(source_row['changepercent']),source_row['ticktime'],source_row['name'])
         projection_sha=sha(top20.read_bytes())
     else:
-        pins={};v4=radar.snapshot(w.target,True,pins)
         rows=[]
         for i,x in enumerate(top,1):
             k='HK.'+x['symbol']
-            assert k in v4 and abs(float(x['lasttrade'])-v4[k]['close'])<=.00001
-            rows.append(dict(rank=i,code=k,name=x['name'],pct=float(x['changepercent']),tick=x['ticktime'],
-                             match=bool(k[3:] in codes(main)),veto=[],premarket_leads=[]))
-        close=dict(date=str(w.target),rows=rows,V4_close=pins)
+            rows.append(dict(rank=i,code=k,name=x['name'],price=float(x['lasttrade']),
+                             pct=float(x['changepercent']),tick=x['ticktime'],
+                             match=k[3:] in codes(main) if main is not None else None,veto=[],premarket_leads=[]))
+        close=dict(date=str(w.target),rows=rows,V4_close=dict(pins))
         projection_sha=sha(raw(close))
     techpath=previous/'0820/technical.json'
     if techpath.is_file():
@@ -121,30 +158,29 @@ def finish(home,source,w,out,main,alt):
     compare['receiver_case_dedupe']='case_id'
     if (home/w.stamp/'watch_1430/theme.json').is_file():
         compare['sector_snapshot_1430']=load(home/w.stamp/'watch_1430/theme.json')
-    pins={}
-    closed=radar.snapshot(w.target,True,pins)
     previous_close=radar.snapshot(w.previous,True,pins)
-    daybars=radar.snapshot(w.target,False,pins)
+    daybars=close_bars(w,pins)
     trail=[]
     dates=[d for d in radar.sessions() if w.previous-timedelta(days=37)<=d<=w.previous][-19:]
-    for d in dates:
+    for d in dates if daybars else []:
         try:trail.append(radar.snapshot(d,False,pins))
         except (OSError,ValueError):trail.append({})
     sectors={}
     for code in sorted(set(k for group in INTEREST.values() for k in group)):
         code_hk='HK.'+code
-        if code_hk not in closed or code_hk not in previous_close or code_hk not in daybars:continue
-        row=closed[code_hk]; prev=previous_close[code_hk]; bar=daybars[code_hk]
-        if prev['close']<=0 or bar['close']!=row['close']:continue
+        if code_hk not in closed or code_hk not in previous_close:continue
+        row=closed[code_hk]; prev=previous_close[code_hk]; bar=daybars.get(code_hk,{})
+        if prev['close']<=0 or (bar and bar['close']!=row['close']):continue
         volumes=[x.get(code_hk,{}).get('volume') for x in trail]
         vol=bar.get('volume')
         s1=None
         if vol and len(volumes)==19 and all(x and x>0 for x in volumes):
             s1=bool(row['close']<bar['open'] and vol>=3.5*sum(volumes[-5:])/5 and vol>=max(volumes))
-        sectors[code]=dict(high=bar['high'],lasttrade=row['close'],amount=row['amount'],s1_at_close=s1,
-                   changepercent=100*(row['close']/prev['close']-1),ticktime=str(w.target)+' 16:10 V4')
+        sectors[code]=dict(high=bar.get('high'),lasttrade=row['close'],amount=row['amount'],s1_at_close=s1,
+                   changepercent=100*(row['close']/prev['close']-1),ticktime=row.get('source_update_time') or row.get('update_time'))
     compare['sector_close']=theme(sectors)
     compare['sector_close']['price_pins']=pins
+    compare['sector_close']['daily_bars']='AVAILABLE' if daybars else 'MISSING_HIGH_AND_S1_UNKNOWN'
     dump(out/'comparison.json',compare)
     dump(out/'publication.json',dict(trade_date=str(w.target),main=bool(main),shadow=bool(alt),cases=len(cases)))
     return cases,compare
