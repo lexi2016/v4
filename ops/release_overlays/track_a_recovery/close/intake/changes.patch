@@ -1,0 +1,70 @@
+--- a/ops/research_a_daily_physical.py
++++ b/ops/research_a_daily_physical.py
+@@ -152,11 +152,17 @@
+             if (contract.get("asof_date") != target
+                     or contract.get("generation_id") != authority["generation_id"]
+                     or contract.get("input_sha256") != authority["source_sha256"]):
+                 raise SnapshotGateError("A_DAILY_QFQ_PAIR_IDENTITY_CONFLICT")
+         manifest = publish_configured(paths)
+-        return pair_reference(data_root, target, authority, paths, expected_id=manifest["id"])
++        reference = pair_reference(data_root, target, authority, paths, expected_id=manifest["id"])
++        try:
++            result["coverage_delivery"] = deliver_coverage_receipt(data_root, target, authority, paths, manifest)
++        except (OSError, ValueError, KeyError, TypeError, RuntimeError, AttributeError) as exc:
++            # Preserve the committed pair. A missing receipt stays unavailable to the Web reader.
++            result["coverage_delivery"] = {"status": "CANNOT_CONFIRM", "error_type": type(exc).__name__}
++        return reference
+ 
+ 
+ def pair_reference(data_root, target, authority, paths, expected_id=None):
+     from ops.research_storage_pair import SCHEMA, canonical, safe_path, settings
+ 
+@@ -220,5 +226,48 @@
+                     or receipt.get(role + "_pointer_ready") is not True
+                     for role, value in paths.items()))):
+             raise SnapshotGateError("A_DAILY_QFQ_RECEIPT_IDENTITY_CONFLICT")
+         refs[name] = {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
+     return {"return_root": str(root), "run_dir": str(directory), **refs}
++
++
++def deliver_coverage_receipt(data_root, target, authority, paths, manifest):
++    """Publish only the exact current A receipt, never another data panel."""
++    from infrastructure.owned_io import SafeRoot
++    from ops.research_storage_pair import settings
++    from ops.research_storage_retention import safe_path, stamp
++
++    root, _ = settings(data_root)
++    if root != Path.home() / "Library/Application Support/com.lexi.v4.local/state/storage_governance_v2/paired":
++        raise SnapshotGateError("A_PANEL_COVERAGE_ROOT_UNBOUND")
++    reference = pair_reference(data_root, target, authority, paths, expected_id=manifest["id"])
++    raw_manifest = SafeRoot(root).read_bytes("generations/" + reference["id"] + ".json", max_bytes=65536)
++    if hashlib.sha256(raw_manifest).hexdigest() != reference["sha256"] or json.loads(raw_manifest) != manifest:
++        raise SnapshotGateError("A_PANEL_COVERAGE_PAIR_CHANGED")
++    roles = manifest["roles"]
++    source = roles["selector"]["producer_receipt"]
++    generation = authority["generation_id"]
++    run_root = safe_path(os.environ["V4_RESEARCH_PANEL_A_RETURN_ROOT"])
++    directory = run_root / ("qfq_" + generation[:20])
++    refs = ready_receipts(run_root, str(directory), generation, target, authority["source_sha256"],
++                          {k: str(p) for k, p in paths.items()})
++    if source != roles["backtest"]["producer_receipt"] or refs["candidate_receipt"] != source:
++        raise SnapshotGateError("A_PANEL_COVERAGE_SOURCE_CONFLICT")
++    raw = SafeRoot(directory).read_bytes("candidate_receipt.json", max_bytes=1024 ** 2)
++    q = json.loads(raw)
++    if (hashlib.sha256(raw).hexdigest() != source["sha256"] or q.get("RESEARCH_ONLY") is not True
++            or any(q.get(k) is not False for k in ("production_allowed", "orders_sent", "buy_gate_updated"))
++            or q.get("asof_date") != target or q["daily_symbol_coverage"]["target_date"] != target
++            or any(q["candidate_sha256"][role] != roles[role]["sha256"] for role in roles)):
++        raise SnapshotGateError("A_PANEL_COVERAGE_RECEIPT_INVALID")
++    dest = safe_path(root.parents[1] / "research_panel_daily/receipts")
++    store = SafeRoot(dest)
++    name = source["sha256"] + ".json"
++    try:
++        store.write_bytes(name, raw, require_absent=True)
++    except FileExistsError:
++        pass
++    before = stamp(dest / name)
++    if (store.read_bytes(name, max_bytes=1024 ** 2) != raw or stamp(dest / name) != before
++            or reference != pair_reference(data_root, target, authority, paths, expected_id=manifest["id"])):
++        raise SnapshotGateError("A_PANEL_COVERAGE_READBACK_FAILED")
++    return {"status": "DELIVERED", "target_date": target, "sha256": source["sha256"], "bytes": len(raw)}

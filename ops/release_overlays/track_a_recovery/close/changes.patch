@@ -1,0 +1,61 @@
+--- a/ops/research_panel_delta.py
++++ b/ops/research_panel_delta.py
+@@ -580,11 +580,12 @@
+             if failure is None and stop.exists():failure=InterruptedError('DELTA_STOP_REQUESTED_DRAINED')
+             while failure is None and not exhausted and len(pending)<limit:
+                 code=next(iterator,None)
+                 if code is None:exhausted=True;break
+                 if backend=='process':
+-                    stock_frames={role:frames[role][code]for role in frames if code in frames[role]}
++                    # A symbol may be new in either panel. Preserve the role even without a prior row.
++                    stock_frames = {role: frames[role].get(code) for role in currents}
+                     payload=(code,snapshot['symbols'][code],old_snapshot['symbols'].get(code),old_snapshot['asof_date'],
+                              stock_frames,c.get('recovered',{}).get(code),append_counts.get(code))
+                     future=pool.submit(_delta_process_task,payload)
+                 else:
+                     future=pool.submit(_stock_work,q,c,code,frames,old_snapshot,schemas,source_semantics,
+@@ -1211,11 +1212,13 @@
+ def _delta_process_task(payload):
+     from ops import research_panel_qfq as owner
+     code,item,old_item,old_asof,stock_frames,restored,append_counts=payload
+     c={**_PROCESS_STATE,'snapshot':dict(symbols={code:item}),'recovered':({code:restored}if restored else{})}
+     old=dict(asof_date=old_asof,symbols=({code:old_item}if old_item else{}))
+-    frames={role:{code:table}for role,table in stock_frames.items()}
++    if stock_frames.keys() != c['currents'].keys() or stock_frames.keys() != c['schemas'].keys():
++        raise ValueError('DELTA_PROCESS_ROLE_MISMATCH')
++    frames = {role: {} if table is None else {code: table} for role, table in stock_frames.items()}
+     return _stock_work(vars(owner),c,code,frames,old,c['schemas'],c['source_semantics'],append_counts)
+ 
+ 
+ def _process_state(c,source_semantics):
+     fields=['target','run_dir','currents','schemas','contracts','baseline_hashes','identity','turnover','role_start','driver_path','formula_path','sealed_records']
+--- a/addon/v4_core/runner/a_workbench_original_owner.py
++++ b/addon/v4_core/runner/a_workbench_original_owner.py
+@@ -22,11 +22,11 @@
+ PRODUCT_BASE = Path("Desktop/学习/因子工厂/research/a_daily_update_path_20261029_r1/dashboard_completion_r1")
+ PRODUCT = PRODUCT_BASE / "today_full_r1/daily_products/a_share"
+ FORMULA = PRODUCT_BASE / "dashboard_resume_20261030/workbench_engineering_rectification_20261030/formula_groups"
+ READER = OWNER_APP / "ops/research_panel_logical.py"
+ EVALUATOR_SHA = "8ed647524c70ae2b7f57bde27bbed91e7c84c3864b33d1cbfe1ae589a48f003e"
+-OWNER_SLOTS = ("1540", "1610", "1640")
++OWNER_SLOTS = ("1540", "1610", "1630", "1640")
+ SELECTOR_ROOT = Path("workspace/数据/selector_ready_panels/data_layer_daily_formula_increment_update_v1")
+ LOGICAL_MAGIC = b"V4_LOGICAL_PANEL_V1\n"
+ A_SYMBOL = re.compile(r"[0-9]{6}\.(?:SH|SZ|BJ)")
+ JSON_LIMIT = 32 * 1024 * 1024
+ DATED_RECEIPT_LIMIT = 192 * 1024 * 1024
+--- a/addon/v4_core/runner/native_capture.py
++++ b/addon/v4_core/runner/native_capture.py
+@@ -290,11 +290,11 @@
+     roles = frozenset({WORKBENCH_ROLE})
+     require_capture_config(cfg, day, roles=roles)
+     owner_slot = "1610"
+     if original_owner_dispatch is not None:
+         if (not isinstance(original_owner_dispatch, dict) or set(original_owner_dispatch) != {"slot", "sha256"}
+-                or original_owner_dispatch["slot"] not in {"1540", "1610", "1640"}
++                or original_owner_dispatch["slot"] not in {"1540", "1610", "1630", "1640"}
+                 or not isinstance(original_owner_dispatch["sha256"], str)
+                 or not SHA256.fullmatch(original_owner_dispatch["sha256"])):
+             raise ValueError("A_WORKBENCH_COMPLETION_ORIGINAL_DISPATCH_INVALID")
+         owner_slot = original_owner_dispatch["slot"]
+     retry_start = timestamp(f"{day}T{owner_slot[:2]}:{owner_slot[2:]}:00+08:00", day)
