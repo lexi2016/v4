@@ -1,0 +1,12 @@
+--- a/w8_match.py
++++ b/w8_match.py
+@@ -255,6 +255,9 @@
+     except Exception as e:print(json.dumps(dict(retirement='NOT_CONFIRMED',error=str(e)[:160])),file=sys.stderr,flush=True)
+ def main():
+     os.umask(0o077)
++    if sys.argv[1:2]==["prescreen"]:
++        entry=RT.parent/"prescreen"/"hub_prescreen.py"
++        return subprocess.run([sys.executable,"-I","-B",str(entry),*sys.argv[2:]],check=False).returncode
+     stage=sys.argv[1];cfg=get(HERE/'config.json');day=cfg['day'];mode=decision(stage,day,now())
+     if stage=='prescreen' and at(day,'08:29:00')<=now()<at(day,'08:29:30'):
+         wait_until(at(day,'08:29:30'))

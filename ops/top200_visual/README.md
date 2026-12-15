@@ -37,3 +37,11 @@ Hub 独立研究运行目录的 hub_plan_daily.patch 仅改变共同写入路径
 五表伴随任务原始输入位置不变。daily_registration.patch 使到期自注销核对正式安装目录的 plist。15:10、15:13 启动，沿用原日历有效期。登记指向 review-w8r04/plist，登录入口使用同一文件。回滚时由有权操作的 Hub owner 先核当前哈希、运行状态与引用，再按登记路径恢复原代码并回退本批新增登记。保留旧 plist 和回滚依据。
 
 本批使用 PANEL_PYTHON 运行 unittest discover，23 项通过。真实上传单列在本地回执中。
+
+### W8 R05E | 按交易日签收和排雷
+
+hub_prescreen.py 安装在 Hub 的 prescreen 目录，与 risk_backup.py 和本地 paths.json 同级。w8_prescreen.patch 将原 w8_match.py 的 prescreen 子命令接入相同入口，其他子命令维持原样。默认使用北京当日或最近交易日。显式 --trade-date YYYYMMDD 只核对可见的原件、交易日、签名和池成员。--scheduled 仅在当日指定分钟写出。原 V5 及双核任务的沙箱保持原样。
+
+paths.json 的 watch 和 ranking 指向 HTFZ 正式交付目录与 193 合同根目录，pools 指向 V4 原始预选池，v5 指向 V5 primary 原件，output 为本机研究输出目录。仅接受四个登记来源。不把空池、缺证、错日或 V5 不完整行当成阴性结果。08:15 先交目标，08:25 同步公告，08:32 吸收主备风险回包。跨时点名单或源摘要不一致时保留 UNKNOWN。临时登记的生命周期到三槽经 owner 授权接管，保留失败证据及每个时点的小文件，不自动清理原件。
+
+slot_transition.py 与唯一 manifest.json 配套，只允许指定 16 签退役或还原。变更登记身份、校验哈希或业务时点时要重新审查。独立保留 3 个时槽的改绑由运维管理。脚本不处理临时签、系统全局配置、下单与策略参数。使用项目 Python 运行 unittest discover，TEST_RUN_ROOT 指向本次新建隔离目录，R05E_PACK 指向随交付包提供的 manifest 所在目录。39 项离线用例通过。
