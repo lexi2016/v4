@@ -92,6 +92,53 @@ class Tests(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     v.sync_upload(p,pin,dest)
             self.assertEqual(json.loads((root/'test.png.ack.json').read_bytes())['sha256'],pin['sha256'])
+    def test_batch_handles_late_id(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder).resolve()
+            dest=root/'dest'
+            dest.mkdir()
+            images=[root/'first.png',root/'second.png']
+            for i,path in enumerate(images):
+                path.write_bytes(bytes([i]))
+            ids=[v.FOLDER,v.FOLDER,'','1'+'b'*32,'1'+'a'*32]
+            with patch.object(v,'drive_id',side_effect=ids) as check,patch.object(v.time,'sleep'), \
+                    patch.object(v.time,'monotonic',side_effect=[1,2,40]):
+                acks=v.sync_batch([(p,v.describe(p)) for p in images],dest)
+            self.assertEqual(acks,{'first.png':'1'+'a'*32,'second.png':'1'+'b'*32})
+            self.assertEqual(check.call_count,5)
+    def test_pending_retains_both(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder).resolve()
+            dest=root/'dest'
+            dest.mkdir()
+            images=[root/'first.png',root/'second.png']
+            for i,path in enumerate(images):
+                path.write_bytes(bytes([i]))
+            with patch.object(v,'drive_id',side_effect=[v.FOLDER,v.FOLDER,'','1'+'b'*32]), \
+                    patch.object(v.time,'sleep'),patch.object(v.time,'monotonic',side_effect=[1,2,90]):
+                with self.assertRaisesRegex(ValueError,'DRIVEFS_PENDING'):
+                    v.sync_batch([(p,v.describe(p)) for p in images],dest)
+            self.assertEqual(len(list(dest.iterdir())),2)
+            pending=json.loads((root/'first.png.pending.json').read_bytes())
+            self.assertEqual(pending['unconfirmed'],['first.png'])
+            self.assertEqual(pending['acknowledged'],{'second.png':'1'+'b'*32})
+    def test_protected_cli(self):
+        with patch.object(v,'gws_command',return_value=(['sandbox','-p','guard','cli'],{'USER':'fixture'})), \
+                patch.object(v.subprocess,'run',return_value=v.subprocess.CompletedProcess([],0,b'{}')) as run:
+            self.assertEqual(v.gws('files','list',{}),{})
+            self.assertEqual(run.call_args.args[0][:4],['sandbox','-p','guard','cli'])
+            self.assertEqual(run.call_args.kwargs['env'],{'USER':'fixture'})
+            self.assertEqual(run.call_args.kwargs['stdin'],v.subprocess.DEVNULL)
+    def test_ambiguous_accepted_id_never_resends(self):
+        with tempfile.TemporaryDirectory() as folder,patch.object(v,'gws',return_value={'id':'1'+'x'*32}) as send, \
+                patch.object(v,'desktop') as fallback:
+            img=Path(folder)/'test.png'
+            img.write_bytes(b'raw')
+            with self.assertRaisesRegex(ValueError,'UPLOAD_UNCERTAIN'):
+                v.upload(img,v.describe(img))
+            self.assertEqual(send.call_count,1)
+            fallback.assert_not_called()
+            self.assertFalse(list(Path(folder).glob('*.ack.json')))
     def test_bad_gate(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(v,'HUB',Path(folder)):
             day="2030-01-07"

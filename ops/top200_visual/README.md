@@ -17,3 +17,7 @@ Top200 Hub owns the generation identified by the code digest. Consumers are Gemi
 ## Delivery
 
 Before any upload, if the local CLI cannot supply its identity, the observer may select the existing Drive for desktop profile pinned to the same account and the two expected folder IDs. An explicit account mismatch stops the run. Exclusive creation prevents replacement. The Google Drive file ID attribute is the initial acknowledgement. A pending ID stops the run with local evidence and no second upload. Only a terminal receipt binds the uploaded screenshots. The RUN prefix separates natural evidence from DRY evidence. The 2026 pinned calendar fails closed at year rollover.
+
+### Transport guard
+
+The CLI runs under the current macOS account with USER and LOGNAME derived from its UID, a pinned executable, the original keyring and configuration directory, and a sandbox rule denying removal of credentials and caches. Never invoke the unguarded CLI for a minimal-environment test. Select the pre-authorized DriveFS profile only on a pre-write transport failure. A mismatched account, name collision, uncertain create or pending ID never permits a second write. The fallback queues eligible images before waiting up to 75 seconds for their initial IDs, records partial progress and queues the final receipt only after all image IDs arrive. Exit 2 on incomplete delivery. Successful preflight does not certify a future slot.

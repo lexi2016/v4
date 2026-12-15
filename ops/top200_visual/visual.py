@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import re
+import pwd
+import stat
 import signal
 import subprocess
 import sys
@@ -143,9 +145,32 @@ def evidence(slot, day, dry):
         rows.append(["Hub 当日视图","演练未读业务文件" if dry else "当日节点未验签，不能确认"])
     return rows,sources
 
+def gws_command():
+    # MAC35B: gws 0.22.5 may unlink the live store on keyring lookup failure.
+    account=pwd.getpwuid(os.getuid())
+    home=Path(account.pw_dir)
+    conf=home/".config/gws"
+    need(os.geteuid()==os.getuid() and Path.home()==home and conf.resolve()==conf,"GWS_HOME")
+    for path in (conf,conf/"credentials.enc"):
+        st=path.lstat()
+        regular=stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_size>0
+        need(st.st_uid==os.getuid() and not st.st_mode&0o077 and
+             (stat.S_ISDIR(st.st_mode) if path==conf else regular),"GWS_STORE")
+    need(CLI.resolve()==CLI and CLI.stat().st_uid==os.getuid() and not CLI.stat().st_mode&0o022
+         and sha(CLI.read_bytes())=="0f27b8b0815bf09cdf95da48d3c604f05ceb8f16bf5c9f0ba355b1f957cdd47e",
+         "GWS_BINARY")
+    deny=" ".join("(literal "+json.dumps(str(conf/name))+")" for name in
+                  ("credentials.enc","token_cache.json","sa_token_cache.json"))
+    profile="(version 1) (allow default) (deny file-write-unlink "+deny+")"
+    env=dict(HOME=str(home),USER=account.pw_name,LOGNAME=account.pw_name,
+             PATH="/usr/bin:/bin:/usr/sbin:/sbin",GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND="keyring",
+             GOOGLE_WORKSPACE_CLI_CONFIG_DIR=str(conf))
+    return ["/usr/bin/sandbox-exec","-p",profile,str(CLI)],env
+
 def gws(resource, op, params, args=(), cwd=None):
-    r=subprocess.run([CLI,"drive",resource,op,"--params",json.dumps(params),*args],cwd=cwd,
-                     capture_output=True,timeout=16)
+    cmd,env=gws_command()
+    r=subprocess.run([*cmd,"drive",resource,op,"--params",json.dumps(params),*args],cwd=cwd,
+                     env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=18)
     need(r.returncode==0,"GWS_"+op.upper()+"_FAILED")
     return json.loads(r.stdout)
 
@@ -168,24 +193,40 @@ def desktop(config):
          and drive_id(dest)==FOLDER,"DRIVE_DESTINATION")
     return dest
 
+def sync_batch(entries,dest):
+    # Queue every eligible image before waiting for slow File Provider acknowledgements.
+    pending={}
+    for path,pin in entries:
+        need(drive_id(dest)==FOLDER and dest.resolve()==dest,"DRIVE_DESTINATION")
+        raw=path.read_bytes()
+        need(0<len(raw)<=9_000_000 and pin==dict(name=path.name,bytes=len(raw),sha256=sha(raw)),"DRIFT")
+        target=dest/path.name
+        with target.open("xb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        pending[path.name]=(path,pin,target)
+    deadline=time.monotonic()+75
+    ids={}
+    while pending and time.monotonic()<deadline:
+        for name,(path,pin,target) in list(pending.items()):
+            item=drive_id(target)
+            if re.fullmatch(r"1[A-Za-z0-9_-]{25,80}",item) and item!=FOLDER:
+                need(item not in ids.values(),"DUPLICATE_ID")
+                save(path.with_name(name+".ack.json"),{**pin,"id":item,"via":"DriveFS"})
+                ids[name]=item
+                del pending[name]
+        if pending:
+            time.sleep(1)
+    if pending:
+        path=next(iter(pending.values()))[0]
+        save(path.with_name(path.name+".pending.json"),dict(at=now().isoformat(),unconfirmed=list(pending),
+             acknowledged=ids,delivery="INCOMPLETE",transport="DriveFS"))
+        raise ValueError("DRIVEFS_PENDING")
+    return ids
+
 def sync_upload(path,pin,dest):
-    need(drive_id(dest)==FOLDER and dest.resolve()==dest,"DRIVE_DESTINATION")
-    raw=path.read_bytes()
-    need(0<len(raw)<=9_000_000 and pin==dict(name=path.name,bytes=len(raw),sha256=sha(raw)),"DRIFT")
-    target=dest/path.name
-    with target.open("xb") as stream:
-        stream.write(raw)
-        stream.flush()
-        os.fsync(stream.fileno())
-    # Only wait for the initial provider acknowledgement. Never re-read an acknowledged file.
-    deadline=time.monotonic()+30
-    while time.monotonic()<deadline:
-        item=drive_id(target)
-        if re.fullmatch(r"1[A-Za-z0-9_-]{25,80}",item) and item!=FOLDER:
-            save(path.with_name(path.name+".ack.json"),{**pin,"id":item,"via":"DriveFS"})
-            return item
-        time.sleep(0.7)
-    raise ValueError("DRIVEFS_PENDING")
+    return sync_batch([(path,pin)],dest)[path.name]
 
 def preflight(prefix, config):
     try:
@@ -195,7 +236,10 @@ def preflight(prefix, config):
         return desktop(config)
     need(account==config["account_sha256"],"WRONG_ACCOUNT")
     q=f"'{FOLDER}' in parents and trashed=false and name contains '{prefix}'"
-    page=gws("files","list",dict(q=q,fields="nextPageToken,incompleteSearch,files(id,name)",pageSize=20))
+    try:
+        page=gws("files","list",dict(q=q,fields="nextPageToken,incompleteSearch,files(id,name)",pageSize=20))
+    except (ValueError,OSError,subprocess.TimeoutExpired):
+        return desktop(config)
     need(not page.get("incompleteSearch") and not page.get("nextPageToken") and page["files"]==[], "REMOTE_COLLISION")
 
 def upload(path, pin):
@@ -204,8 +248,9 @@ def upload(path, pin):
     args=["--json",json.dumps(dict(name=path.name,parents=[FOLDER])),"--upload",path.name,
           "--upload-content-type",mime]
     a=gws("files","create",dict(fields="id,name,size,sha256Checksum,parents"),args,path.parent)
-    need(re.fullmatch(r"[\w-]{10,}",a["id"]) and a.get("sha256Checksum",pin["sha256"])==pin["sha256"]
-         and int(a.get("size",pin["bytes"]))==pin["bytes"] and FOLDER in a.get("parents",[FOLDER]),"UPLOAD_UNCERTAIN")
+    need(re.fullmatch(r"[\w-]{10,}",a.get("id","")) and a.get("name")==path.name
+         and a.get("sha256Checksum")==pin["sha256"] and int(a.get("size",-1))==pin["bytes"]
+         and a.get("parents")==[FOLDER],"UPLOAD_UNCERTAIN")
     save(path.with_name(path.name+".ack.json"),{**pin,"id":a["id"]})
     return a["id"]
 
@@ -259,14 +304,18 @@ def collect(folder, cfg, slot, instant, dry):
         # Preserve immutable evidence even when the first Drive request fails.
         save(folder/(prefix+".local.receipt.json"),dict(report,delivery="PENDING"))
         dest=preflight(prefix,cfg)
-        send=upload if dest is None else lambda path,pin:sync_upload(path,pin,dest)
         report["transport"]="GWS" if dest is None else "DriveFS"
-        report["uploads"]={f["name"]:send(folder/f["name"],f) for f in files
-                           if f["name"] not in [p["localOnly"] for p in pages if "localOnly" in p]}
+        excluded={p["localOnly"] for p in pages if "localOnly" in p}
+        entries=[(folder/f["name"],f) for f in files if f["name"] not in excluded]
+        report["uploads"]=({path.name:upload(path,pin) for path,pin in entries}
+                           if dest is None else sync_batch(entries,dest))
     marker=folder/(prefix+".receipt.json")
     save(marker,report)
     if not dry:
-        send(marker,describe(marker))
+        if dest is None:
+            upload(marker,describe(marker))
+        else:
+            sync_upload(marker,describe(marker),dest)
     return dict(status="CAPTURED",receipt=describe(marker),business=report["business"])
 
 def main():
