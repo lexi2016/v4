@@ -1,0 +1,157 @@
+--- a/main.py
++++ b/main.py
+@@ -29,6 +29,25 @@
+     return proof, pin, source_root
+ 
+ 
++def _witness_files(ledger_root, source, proof, compact, slot):
++    """Attach just the original completion, receipt, and input publication to the hourly capsule."""
++    completion = proof["completion_witness"]
++    ledger = SafeRoot(ledger_root)
++    refs = {
++        "dispatch": (ledger, completion["receipt_ref"], completion["receipt_sha256"]),
++        "receipt": (source, proof["receipt_ref"], proof["receipt_sha256"]),
++        "input_publication": (source, f"research/incoming/{compact}/{slot}.json.publication.json",
++                              proof["input_publication_sha256"]),
++    }
++    evidence = {}
++    for name, (reader, relative, digest) in refs.items():
++        raw = reader.read_bytes(relative, max_bytes=2 * 1024 * 1024)
++        if sha256(raw).hexdigest() != digest:
++            raise ValueError("FORMAL_HOURLY_WITNESS_CHANGED")
++        evidence[name] = raw.decode("utf-8")
++    return evidence
++
++
+ def deliver_for_completion(request, ledger_root, source_root, run_id):
+     """Called only after a successful hour-specific dispatch receipt is committed."""
+     root = os.environ.get("V4_R21_FORMAL_HOURLY_ARCHIVE_HOME")
+@@ -52,6 +71,8 @@
+     archive = source.read_bytes(proof["artifact_ref"], max_bytes=MAX_ARCHIVE)
+     payload = build_handoff(proof, json.loads(incoming)["source_manifest"], archive,
+                             day=day, slot=slot, owner_manifest_sha=pin, now=_now())
++    payload["owner_evidence"] = _witness_files(ledger_root, source, proof, compact, slot)
++    payload["owner_evidence"]["source_manifest"] = json.loads(incoming)["source_manifest"]
+     unsigned = (json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode()
+     payload["handoff_payload_sha256"] = sha256(unsigned).hexdigest()
+     raw = (json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode()
+--- a/entry.py
++++ b/entry.py
+@@ -185,7 +185,8 @@
+             def paths(base):
+                 return {"data_root": str(base / "data"), "ledger_root": str(base / "dispatcher")}
+             if roots == paths(retired):
+-                if digest != "f1ce5e65810f6e6681b72a2eba0ebc60eae30e7b60bcb8b3d85d5dd39f611745":
++                if digest not in {"f1ce5e65810f6e6681b72a2eba0ebc60eae30e7b60bcb8b3d85d5dd39f611745",
++                                  "f65aaf77693529bdbb39472b812e22a4e25417471632c9e363c3019071da9aa1"}:
+                     raise ValueError("R21_RETIRED_ORIGIN_NOT_REGISTERED")
+             elif roots != paths(current):
+                 raise ValueError("R21_HANDOFF_PRODUCER_ROOT_INVALID")
+@@ -198,6 +199,8 @@
+                         "release_id": enrolled["producer_release_id"], **roots,
+                         "materializer_sha256": members["ops/run_hourly_research.py"]["sha256"],
+                         "publication_writer_sha256": members["infrastructure/manager_input_attestation.py"]["sha256"]}
++            if digest == "f65aaf77693529bdbb39472b812e22a4e25417471632c9e363c3019071da9aa1":
++                contract["delivery_manifest_sha256"] = _producer_manifest_sha(token, role)
+             return {**profile, "current_owner_effective_at": cutover,
+                     "current_owner_contract": contract, "historical_handoff_sha256": historical}
+         return {**profile, "current_owner_effective_at": cutover,
+--- a/hourly.py
++++ b/hourly.py
+@@ -122,10 +122,17 @@
+ def _attested_overnight(contract, value, day, slot, overnight):
+     if not overnight or day != "2026-12-14":
+         return False
+-    if contract["role_sha256"] != "f1ce5e65810f6e6681b72a2eba0ebc60eae30e7b60bcb8b3d85d5dd39f611745":
++    if contract["role_sha256"] not in {"f1ce5e65810f6e6681b72a2eba0ebc60eae30e7b60bcb8b3d85d5dd39f611745",
++                                          "f65aaf77693529bdbb39472b812e22a4e25417471632c9e363c3019071da9aa1"}:
+         return False
+     raw = (json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode()
+     return sha256(raw).hexdigest() == _ATTESTED_ARCHIVES.get(slot)
++
++
++def _delivered_file(evidence, key, expected):
++    raw = evidence[key].encode("utf-8")
++    _require(0 < len(raw) <= 2 * 1024 * 1024 and sha256(raw).hexdigest() == expected, "ORIGINAL_SHA_MISMATCH")
++    return json.loads(raw)
+ 
+ 
+ def _verify_original_publication(contract, handoff, proof, day, slot):
+@@ -136,11 +143,17 @@
+     _require(completion["release_id"] == release_id
+              and proof["materializer_sha256"] == contract["materializer_sha256"],
+              "ORIGINAL_ROLE_MISMATCH")
+-    current = Path.home() / "Library/Application Support/com.lexi.v4.local/state"
+-    _require(contract["data_root"] == str(current / "data")
+-             and contract["ledger_root"] == str(current / "dispatcher"), "V4_ORIGINALS_NOT_BOUND")
+-    dispatch = _original_file(contract["ledger_root"], completion["receipt_ref"],
+-                              completion["receipt_sha256"], 16 * 1024 * 1024, decode=True)
++    delivered = "delivery_manifest_sha256" in contract
++    if delivered:
++        _require(handoff["owner_manifest_sha256"] == contract["delivery_manifest_sha256"], "ORIGINAL_ROLE_MISMATCH")
++        evidence = handoff["owner_evidence"]
++        dispatch = _delivered_file(evidence, "dispatch", completion["receipt_sha256"])
++    else:
++        current = Path.home() / "Library/Application Support/com.lexi.v4.local/state"
++        _require(contract["data_root"] == str(current / "data")
++                 and contract["ledger_root"] == str(current / "dispatcher"), "V4_ORIGINALS_NOT_BOUND")
++        dispatch = _original_file(contract["ledger_root"], completion["receipt_ref"],
++                                  completion["receipt_sha256"], 16 * 1024 * 1024, decode=True)
+     _require(isinstance(dispatch, dict), "ORIGINAL_DISPATCH_UNBOUND")
+     signed = {key: item for key, item in dispatch.items() if key != "ledger_sha256"}
+     _require(dispatch.get("schema_version") == "v3_5.dispatch.v1" and _safe(dispatch)
+@@ -166,20 +179,32 @@
+              and authority.get("payload_path") == proof["artifact_ref"]
+              and authority.get("external_source_sha256") == proof["source_input_sha256"],
+              "ORIGINAL_WORKLOAD_UNBOUND")
+-    source = contract["data_root"]
+-    _original_file(source, f"research/hourly/publication/live/{day}/{slot}.json",
+-                   sha256(_compact(publication) + b"\n").hexdigest(), 1024 * 1024)
+-    _original_file(source, proof["receipt_ref"], proof["receipt_sha256"], 2 * 1024 * 1024)
+-    _original_file(source, proof["artifact_ref"], proof["artifact_sha256"], MAX_ARCHIVE)
+-    incoming = f"research/incoming/{day}/{slot}.json"
+-    input_publication = _original_file(source, incoming + ".publication.json", proof["input_publication_sha256"],
+-                                      2 * 1024 * 1024, decode=True)
++    if delivered:
++        receipt = _delivered_file(evidence, "receipt", proof["receipt_sha256"])
++        _require(_safe(receipt) and receipt["archive_date"] == day and receipt["slot"] == slot
++                 and receipt["payload_sha256"] == proof["artifact_sha256"]
++                 and receipt["source_input_sha256"] == proof["source_input_sha256"], "ORIGINAL_RECEIPT_UNBOUND")
++        manifest = evidence["source_manifest"]
++        input_publication = _delivered_file(evidence, "input_publication", proof["input_publication_sha256"])
++        _require(_safe(input_publication) and input_publication["artifact_sha256"] == proof["source_input_sha256"]
++                 and input_publication["trade_date"] == day and input_publication["slot"] == slot,
++                 "ORIGINAL_INPUT_UNBOUND")
++    else:
++        source = contract["data_root"]
++        _original_file(source, f"research/hourly/publication/live/{day}/{slot}.json",
++                       sha256(_compact(publication) + b"\n").hexdigest(), 1024 * 1024)
++        _original_file(source, proof["receipt_ref"], proof["receipt_sha256"], 2 * 1024 * 1024)
++        _original_file(source, proof["artifact_ref"], proof["artifact_sha256"], MAX_ARCHIVE)
++        incoming = f"research/incoming/{day}/{slot}.json"
++        input_publication = _original_file(source, incoming + ".publication.json", proof["input_publication_sha256"],
++                                          2 * 1024 * 1024, decode=True)
+     _require(isinstance(input_publication, dict)
+              and input_publication.get("owner_code", {}).get("publication_writer_sha256")
+              == contract["publication_writer_sha256"], "ORIGINAL_ROLE_MISMATCH")
+-    original_input = _original_file(source, incoming, proof["source_input_sha256"],
+-                                    16 * 1024 * 1024, decode=True)
+-    manifest = original_input.get("source_manifest")
++    if not delivered:
++        original_input = _original_file(source, incoming, proof["source_input_sha256"],
++                                        16 * 1024 * 1024, decode=True)
++        manifest = original_input.get("source_manifest")
+     _require(isinstance(manifest, dict)
+              and manifest.get("trade_date") in {day, handoff["trade_date"]}
+              and manifest.get("hourly_slot") == slot
+@@ -361,8 +386,9 @@
+     if role <= scope.keys():
+         contract = scope["current_owner_contract"]
+         _require(isinstance(contract, dict)
+-                 and set(contract) == {"role", "version", "role_sha256", "release_id", "data_root", "ledger_root",
++                 and set(contract) - {"delivery_manifest_sha256"} == {"role", "version", "role_sha256", "release_id", "data_root", "ledger_root",
+                                        "materializer_sha256", "publication_writer_sha256"}
++                 and ("delivery_manifest_sha256" not in contract or _sha(contract["delivery_manifest_sha256"]))
+                  and contract["role"] == _ROLE and type(contract["version"]) is int and contract["version"] == 1
+                  and isinstance(contract["release_id"], str) and bool(contract["release_id"])
+                  and all(_sha(contract[key]) for key in ("role_sha256", "materializer_sha256", "publication_writer_sha256"))

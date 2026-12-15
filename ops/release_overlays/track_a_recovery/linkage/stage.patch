@@ -1,0 +1,207 @@
+--- a/delivery.py
++++ b/delivery.py
+@@ -4,11 +4,104 @@
+ import json
+ import os
+ from pathlib import Path
++import re
++import stat
++from .stage_a_shared_handoff import _require, _sha, _safe
+ 
+ from infrastructure.owned_io import SafeRoot
+ from stage_center.raw_store import RawStore
+ 
+ from .stage_a_shared_handoff import MAX_ARTIFACT, MAX_PACKET, STAGES, ZONE, build_stage_packet, relative_path
++
++
++def _bound_json(path, digest):
++    _require(_sha(digest) and path.is_absolute() and path.resolve(strict=True) == path, "SCOPE_PATH")
++    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
++        info = os.fstat(handle.fileno())
++        _require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
++                 and not info.st_mode & 0o022 and 0 < info.st_size <= MAX_PACKET, "SCOPE_FILE")
++        raw = handle.read(MAX_PACKET + 1)
++    _require(len(raw) == info.st_size and sha256(raw).hexdigest() == digest, "SCOPE_SHA")
++    doc = json.loads(raw)
++    _require(isinstance(doc, dict) and _safe(doc), "SCOPE_SAFETY")
++    return doc
++
++
++def _stage_scope(config, packet, day, stage, proof):
++    """Bind to the strict execution roster actually used by this natural collector."""
++    compact = day.replace("-", "")
++    dispatch = _bound_json(Path(config["receipt_root"]) / compact / stage / "receipt.json", proof["dispatch_sha256"])
++    claimed = packet["owner_dispatch"]
++    _require(all(dispatch.get(k) == v for k, v in claimed.items() if k != "end_to_end_deadline")
++             and dispatch["trade_date"] == compact and dispatch["stage_id"] == stage
++             and dispatch["dispatch_mode"] == "NATURAL" and dispatch["RESEARCH_ONLY"] is True
++             and dispatch["write_performed"] is True and dispatch["bundle_id"] == proof["bundle_id"]
++             and dispatch["markets"]["A_SHARE"]["raw_artifact_sha256"] == proof["raw_artifact_sha256"],
++             "SCOPE_DISPATCH")
++    timing = dispatch["end_to_end_deadline"]
++    trace = claimed["end_to_end_deadline"]
++    wake = [v for v in timing["events"] if v["phase"] == "SCHEDULER_WAKE"]
++    raw = [v for v in timing["events"] if v["phase"] == "RAW_PUBLISH_COMPLETED" and v.get("market") == "A_SHARE"]
++    _require(len(wake) == len(raw) == 1 and raw[0]["wall_time_utc"] == trace["a_raw_available_at"]
++             and all(wake[0][k] == v for k, v in trace["original_wake"].items())
++             and timing["final_receipt"]["receipt_durable"] is True
++             and all(timing[k] is trace[k] for k in ("deadline_met", "natural_verified")), "SCOPE_TRACE")
++    root = Path(config["candidate_acquisition_root"])
++    role = "A_SHARE_STAGE_ACQUISITION_UNIVERSE_V3"
++    pin = dispatch["candidate_current_sha256"]
++    path = root / "current" / compact / role / "current.json"
++    current = _bound_json(path, pin)
++    run = dispatch["candidate_run_id"]
++    _require(current["schema_version"] == "v3_5.stage_acquisition_universe.current.v3"
++             and current["role"] == role and current["status"] == "READY"
++             and current["trade_date"] == compact and current["run_id"] == run
++             and re.fullmatch(compact + r"-a_share_stage_acquisition_universe_v3-[0-9a-f]{12}", run)
++             and current["artifact_relative"] == f"runs/{compact}/{role}/{run}/artifact.json",
++             "SCOPE_CURRENT")
++    artifact = _bound_json(root / current["artifact_relative"], current["artifact_bytes_sha256"])
++    codes = artifact["codes"]
++    provenance = artifact["source_pool_provenance_sha256"]
++    _require(artifact["schema_version"] == "v3_5.stage_acquisition_universe.artifact.v3"
++             and artifact["authority"] == "STRICT_PHYSICAL_POOL_SNAPSHOT" and artifact["artifact_role"] == role
++             and artifact["status"] == "READY" and artifact["trade_date"] == compact
++             and artifact["source_merge_role"] == "STAGE_ACQUISITION_INPUT"
++             and artifact["stage_selection_eligible"] is True and _sha(provenance)
++             and provenance == current["source_pool_provenance_sha256"]
++             and isinstance(codes, list) and 0 < len(codes) <= 8192
++             and len(set(codes)) == len(codes) == current["row_count"] == artifact["row_count"]
++             and set(artifact["code_sources"]) == set(codes)
++             and 0 < proof["shared_requested_rows"] <= len(codes)
++             and dispatch["markets"]["A_SHARE"]["requested_rows"] == proof["shared_requested_rows"]
++             and all(isinstance(tags, list) and tags and all(isinstance(t, str) and t.strip() for t in tags)
++                     for tags in artifact["code_sources"].values())
++             and all(re.fullmatch(r"A\.[0-9]{6}", code) and artifact["code_sources"][code] for code in codes)
++             and current["codes_sha256"] == artifact["codes_sha256"] ==
++                 sha256(json.dumps(codes, separators=(",", ":")).encode()).hexdigest(), "SCOPE_ARTIFACT")
++    _bound_json(path, pin)
++    reports = [json.loads(v.partition("=")[2]) for v in dispatch["markets"]["A_SHARE"]["source_evidence"]
++               if v.startswith("a_share_membership=")]
++    _require(len(reports) == 1, "SCOPE_INVENTORY")
++    member = reports[0]
++    excluded = {v["code"] for v in member["quarantined"]}
++    _require(member["schema"] == "stage_center.a_share_membership.v1" and member["trade_date"] == compact
++             and member["candidate_current_sha256"] == pin and member["candidate_run_id"] == run
++             and excluded <= set(codes) and len(excluded) == len(member["quarantined"])
++             and member["original_requested_rows"] == len(codes)
++             and member["effective_requested_rows"] == len(codes) - len(excluded) == proof["shared_requested_rows"],
++             "SCOPE_INVENTORY")
++    active = {k: v for k, v in artifact["code_sources"].items() if k not in excluded}
++    return active, {"stage_candidate_sha256": pin, "stage_candidate_run_id": run,
++            "stage_candidate_rows": len(codes), "stage_provenance_sha256": provenance}
++
++
++
++def _roster(config, packet, day, stage):
++    raw = packet["raw_receipt"]
++    proof = {"dispatch_sha256": packet["owner_dispatch_sha256"],
++             "bundle_id": packet["owner_dispatch"]["bundle_id"],
++             "raw_artifact_sha256": raw["artifact_sha256"], "shared_requested_rows": raw["requested_rows"]}
++    active, binding = _stage_scope(config, packet, day, stage, proof)
++    return {**proof, **binding, "active": active, "trade_date": day, "stage_id": stage}
+ 
+ 
+ def deliver_stage_a(config, compact, stage):
+@@ -39,6 +132,11 @@
+     packet = build_stage_packet(json.loads(dispatch), json.loads(receipt), sha256(dispatch).hexdigest(),
+         raw["receipt_sha256"], artifact, bundle["receipt"], bundle["receipt_sha256"], day=day, stage=stage,
+         owner_manifest_sha=pin, now=datetime.now(ZONE))
++    # Read producer files here. Native is confined to the existing mailbox.
++    try:
++        packet["stage_roster"] = _roster(config, packet, day, stage)
++    except (LookupError, OSError, TypeError, ValueError, AttributeError, RuntimeError) as exc:
++        packet["roster_gap"] = str(exc) if str(exc).startswith("STAGE_A_HANDOFF_SCOPE_") else "STAGE_A_HANDOFF_SCOPE_UNBOUND"
+     unsigned = (json.dumps(packet, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode()
+     packet["handoff_payload_sha256"] = sha256(unsigned).hexdigest()
+     payload = (json.dumps(packet, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode()
+--- a/stage_a_shared_handoff.py
++++ b/stage_a_shared_handoff.py
+@@ -206,17 +206,63 @@
+     return packet
+ 
+ 
++def _stage_scope(packet, day, stage, proof):
++    # Trusted StageCenter delivery hashes the minimal A-only projection as part of its
++    # registered handoff. Never fetch a second candidate from a display or a live path.
++    roster = packet["stage_roster"]
++    active = roster["active"]
++    _require(not packet.get("roster_gap") and roster["trade_date"] == day and roster["stage_id"] == stage
++             and all(roster[key] == proof[key] for key in
++                     ("dispatch_sha256", "bundle_id", "raw_artifact_sha256", "shared_requested_rows"))
++             and _sha(roster["stage_candidate_sha256"]) and _sha(roster["stage_provenance_sha256"])
++             and re.fullmatch(day.replace("-", "") + r"-a_share_stage_acquisition_universe_v3-[0-9a-f]{12}",
++                              roster["stage_candidate_run_id"])
++             and isinstance(active, dict) and 0 < len(active) == proof["shared_requested_rows"]
++             <= roster["stage_candidate_rows"] <= 8192
++             and all(re.fullmatch(r"A\.[0-9]{6}", code) and isinstance(tags, list) and tags
++                     and all(isinstance(t, str) and t.strip() for t in tags) for code, tags in active.items()),
++             "SCOPE_MEMBERSHIP")
++    return active, {k: roster[k] for k in ("stage_candidate_sha256", "stage_candidate_run_id",
++                                          "stage_candidate_rows", "stage_provenance_sha256")}
++
++
++def _a_key(symbol):
++    code, exchange = symbol.split(".")
++    allowed = {"SH": ("60", "68"), "SZ": ("00", "30"), "BJ": ("43", "83", "87", "88", "92")}
++    _require(code.startswith(allowed[exchange]), "SCOPE_EXCHANGE")
++    return "A." + code
++
++
+ def stage_group_for_d1(packet, *, day, stage, owner_manifest_sha, now, d1):
+     accepted, proof = _verify(packet, day, stage, owner_manifest_sha, now)
+-    rows = []
++    rows, gaps, sources = [], [], None
++    expected = len(d1)
++    if owner_pin(day, stage) == owner_manifest_sha:
++        try:
++            scope, binding = _stage_scope(packet, day, stage, proof)
++            keys = [_a_key(v["symbol"]) for v in accepted]
++            _require(len(keys) == len(set(keys)) and set(keys) <= scope.keys()
++                     and len(keys) <= proof["shared_requested_rows"], "SCOPE_MEMBERSHIP")
++        except (LookupError, OSError, TypeError, ValueError, AttributeError, RecursionError, RuntimeError) as exc:
++            # Only the older, independently bound subset can survive loss of the wider authority.
++            reason = str(exc) if str(exc).startswith("STAGE_A_HANDOFF_SCOPE_") else "STAGE_A_HANDOFF_SCOPE_UNBOUND"
++            gaps.append(reason)
++        else:
++            proof.update(binding)
++            sources = scope
++            expected = proof["shared_requested_rows"]
+     for value in accepted:
+-        original = d1.get(value["symbol"])
+-        if original:
+-            rows.append({**value, "name": original.get("name"), "pool_score": original.get("pool_score"),
+-                         "pool_rank": original.get("pool_rank")})
++        original = d1.get(value["symbol"]) or {}
++        if sources is not None or original:
++            row = {**value, "name": original.get("name"), "pool_score": original.get("pool_score"),
++                   "pool_rank": original.get("pool_rank")}
++            if sources is not None:
++                row["stage_pool_ids"] = sources[_a_key(value["symbol"])]
++            rows.append(row)
+     if not rows:
+         raise ValueError("STAGE_A_HANDOFF_D1_OVERLAP_EMPTY")
+-    gaps = [] if len(rows) == len(d1) else [f"STAGE_A_HANDOFF_NATIVE_D1_COVERAGE:{len(rows)}/{len(d1)}"]
++    if len(rows) != expected:
++        gaps.append(f"STAGE_A_HANDOFF_NATIVE_D1_COVERAGE:{len(rows)}/{expected}")
+     if not proof["shared_aggregate_pit"]:
+         gaps.append("STAGE_A_HANDOFF_SHARED_AGGREGATE_PARTIAL")
+     return {"status": "PARTIAL_WITH_ROWS" if gaps else "READY", "candidate_rows": rows,
+--- a/native_capture.py
++++ b/native_capture.py
+@@ -1139,10 +1139,11 @@
+             except (LookupError, OSError, TypeError, ValueError) as exc:
+                 shared_a = {"status": "CANNOT_CONFIRM", "reason": bounded_error_reason(exc)}
+             else:
+-                if not a_scope or "A" in markets:
++                if (not a_scope and not proof.get("stage_candidate_sha256")) or "A" in markets:
+                     raise ValueError("STAGE_A_HANDOFF_NATIVE_D1_AUTHORITY_UNBOUND")
+                 markets["A"] = group
+-                counts["A"] = {"eligible_d1_rows": len(a_scope), "same_window_verified": len(group["candidate_rows"])}
++                eligible = proof["shared_requested_rows"] if proof.get("stage_candidate_sha256") else len(a_scope)
++                counts["A"] = {"eligible_d1_rows": eligible, "same_window_verified": len(group["candidate_rows"])}
+                 shared_a = {"status": group["status"], **proof}
+             base["shared_stage_a"] = shared_a
+         base["capture_performed"] = bool(batches or (shared_a and shared_a.get("raw_artifact_sha256")))
