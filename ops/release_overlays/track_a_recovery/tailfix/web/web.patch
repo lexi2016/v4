@@ -1,0 +1,666 @@
+diff --git a/apps/web/public/research-panel/display-terms.js b/apps/web/public/research-panel/display-terms.js
+index 28f9408..8ac8a1c 100644
+--- a/apps/web/public/research-panel/display-terms.js
++++ b/apps/web/public/research-panel/display-terms.js
+@@ -118,3 +118,94 @@
+   calendar.addEventListener("change",update);
+   update();
+ })();
++
++// A separate observation-day roster never supplies formula groups or scores.
++(() => {
++  const root = document.getElementById("aRoster"), input = document.getElementById("researchCalendar");
++  if (!root || !input) return;
++  const status = document.getElementById("researchDateStatus");
++  let controller, current = "", valid = false, retry;
++  function node(tag, text, parent = root) {
++    const el = document.createElement(tag);
++    el.textContent = text;
++    parent.append(el);
++    return el;
++  }
++  async function refresh(force = false) {
++    const day = input.value.replaceAll("-", "");
++    if (!force && day === current) return;
++    clearTimeout(retry);
++    current = day;
++    valid = false;
++    controller?.abort();
++    const request = controller = new AbortController();
++    root.replaceChildren();
++    root.hidden = !/^\d{8}$/.test(day);
++    if (root.hidden) return;
++    const exact = () => request === controller && day === input.value.replaceAll("-", "");
++    const get = async url => {
++      const res = await fetch(url,{signal:request.signal,cache:"no-store",redirect:"error"});
++      if (!res.ok) throw Error();
++      return res.json();
++    };
++    try {
++      const report = await get("/api/v4/readonly/a-stage-roster?date="+day);
++      if (!exact()) return;
++      if (report.day !== day || report.available !== true || report.market !== "A" ||
++          report.display_only !== true || report.stage_selection_eligible !== false ||
++          report.orders_sent !== false || !Array.isArray(report.rows) || !report.rows.length ||
++          !/^[a-f0-9]{64}$/.test(report.roster_sha256)) throw Error();
++      const rows = report.rows;
++      valid = true;
++      node("strong",input.value+" · A 股阶段输入　"+rows.length+" 只");
++      node("span","　已核名称 "+rows.filter(r=>r.name).length+" 只　·　来源 "+report.roster_sha256.slice(0,12));
++      const desc = node("div","前一交易日 "+report.source_day+"　·　正在核查公式交付");
++      const links = node("div","");
++      const link = (text, href) => { const a=node("a",text,links); a.href=href; };
++      for (const stage of ["0925","0930_0935","0935_0940","0940_0945","0945_1030","1300_1315","1445_1500"])
++        link(stage.slice(-4).replace(/(..)(..)/,"$1:$2"),"/?date="+day+"&stage=STAGE_"+stage);
++      link("收盘 Top200","/?date="+day+"&view=a-top200");
++      link("研报决策台","/?date="+day+"&view=research");
++      link("错题整改","/?date="+day+"&view=cross-line");
++      const search = node("input","");
++      search.type="search";search.placeholder="查找名称或代码";search.setAttribute("aria-label","查找阶段输入股票");
++      const prev=node("button","上一页"), next=node("button","下一页"), caption=node("span","");
++      const list=node("div","");list.className="roster-grid";
++      let page=0;
++      function render(){
++        const q=search.value.trim().toUpperCase();
++        const shown=rows.filter(r=>(r.symbol+" "+(r.name||"")).toUpperCase().includes(q));
++        list.replaceChildren();
++        for (const r of shown.slice(page*8,page*8+8)) {
++          const cell=node("div","",list);
++          node("b",r.name||"名称待核",cell);
++          node("span","　"+r.symbol,cell);
++          const labels=r.sources.map(k=>({a_share_research_recommendation_pool:"研究推荐",a_d1_premarket_pool:"主预选"})[k]||k);
++          node("small",labels.join(" · ")+"　"+(r.name_source||""),cell);
++        }
++        caption.textContent="　"+shown.length+" 只"+(shown.length?"　"+(page+1)+" / "+Math.ceil(shown.length/8):" · 无匹配");
++        prev.disabled=page===0;next.disabled=(page+1)*8>=shown.length;
++      }
++      search.oninput=()=>{page=0;render()};prev.onclick=()=>{--page;render()};next.onclick=()=>{++page;render()};
++      render();
++      const source = await get("/api/v4/research/workbench/days/"+report.source_day).catch(()=>null);
++      if (!exact()) return;
++      const verified=source?.source_date===report.source_day && source?.observation_date===input.value &&
++        source?.formula_groups?.status==="READY" && source?.numeric_manifest?.sha256;
++      desc.textContent=report.source_day+" 收盘 → "+input.value+" 观察　·　"+
++        (verified?"原式候选请查下方冻结区":"正式公式交付待核，192 与回测候选未确认。阶段名单仅供复盘。");
++    } catch {
++      if (exact()) {
++        valid = false;
++        root.replaceChildren();
++        node("span",input.value+" · A 股阶段名单缺件或验签未通过。页面可见时每分钟复核。");
++        retry = setTimeout(()=>{if(exact() && !document.hidden) refresh(true)},60000);
++      }
++    }
++  }
++  window.addEventListener("pagehide",()=>{clearTimeout(retry);controller?.abort();controller=null;});
++  if (status) new MutationObserver(()=>refresh()).observe(status,{childList:true,subtree:true,characterData:true});
++  input.addEventListener("change",()=>refresh());
++  document.addEventListener("visibilitychange",()=>{if(!document.hidden)refresh(!valid)});
++  refresh();
++})();
+diff --git a/apps/web/public/research-panel/workbench.html b/apps/web/public/research-panel/workbench.html
+index 480f927..0b6a50d 100644
+--- a/apps/web/public/research-panel/workbench.html
++++ b/apps/web/public/research-panel/workbench.html
+@@ -5,12 +5,18 @@
+   block-size: 100dvh;
+   overflow-y: auto;
+ }
++#aRoster{padding:14px 18px;background:#082537;font-size:14px;line-height:1.8;border-block:1px solid #20546b}
++#aRoster strong{font-size:17px}#aRoster span,#aRoster small{color:#bad0dc}#aRoster a{display:inline-block;color:#68e5dd;margin-right:17px;padding:5px 0}#aRoster input,#aRoster button{margin:4px 6px 6px 0;padding:5px 9px}
++#aRoster .roster-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:6px}
++#aRoster .roster-grid>div{background:#0c3045;border-radius:5px;padding:6px 10px}
++#aRoster small{display:block}
+ </style><script defer src="/research-panel/display-terms.js"></script></head><body>
+ <div id="workbenchScrollViewport" role="region" aria-label="研究看板内容" tabindex="0">
+ <header class="mast"><div class="brand">跨市场观察工作台<small>原公式研究 · 原图优先</small></div><nav><a id="macLegacyStockPage" href="legacy-daily.html">旧版单股归档</a><span class="subtle">原式个股模块已接入</span><span class="subtle">更新入口由可信宿主提供</span><span class="private-badge">Mac本地 · 同源只读</span><span id="previewBadge" hidden>本地预览</span></nav></header>
+ <section id="pairCoverage" aria-live="polite" style="padding:12px 16px;line-height:1.65;overflow-wrap:anywhere;border-bottom:1px solid currentColor" hidden></section>
+ <section class="stage-strip" aria-label="日期与计划阶段"><div class="stage-date"><label for="researchCalendar">观察日期（日历）</label><input id="researchCalendar" type="date" aria-label="观察日期"><button id="researchLatest" type="button">最新已物化</button><select id="date" aria-label="研究来源与版本" hidden></select><small id="researchDateStatus" role="status"></small><small id="phaseNow">计划时段待核</small></div><nav id="stageTimeline" class="stage-timeline" aria-label="研究计划阶段"><button data-stage="0"><small>01</small><strong>夜间研究</strong><span>材料 / 产业 / 原图</span></button><button data-stage="1"><small>02</small><strong>海外验证</strong><span>来源时点分开</span></button><button data-stage="2"><small>03</small><strong>盘前交付</strong><span>交付节点由宿主配置</span></button><button data-stage="3"><small>04</small><strong>盘中观察</strong><span>观测节奏由宿主配置</span></button><button data-stage="4"><small>05</small><strong>收盘复盘</strong><span>复盘节点由宿主配置</span></button></nav></section>
+ <section class="market-strip" aria-label="跨市场来源状态"><div id="marketCards" class="market-cards"><span>跨市场来源待核</span></div></section>
++<section id="aRoster" aria-label="A 股阶段输入及复盘" hidden></section>
+ <div class="layout"><aside class="sidebar"><div class="sidebar-title"><strong>冻结数值候选</strong><span class="subtle">四组数值候选 · 风险待核另列</span></div><section class="scope-options" aria-label="范围与研究分组"><strong class="scope-heading">范围 / 分组</strong><label for="scope">显示范围</label><select id="scope" aria-label="显示范围"><option value="candidates">数值候选 · 待绑定</option><option value="all">全范围 · 待绑定</option></select><div id="groupFilters" class="filter-row group-tabs" aria-label="研究分组"></div></section><label for="query" class="sr-only">查找股票</label><input id="query" type="search" placeholder="名称或代码" aria-label="查找股票"><div class="sort-row"><label for="stockSort" class="sr-only">股票栏排序（不改变四组数值候选 · 风险待核另列）</label><select id="stockSort" hidden aria-hidden="true" tabindex="-1"><option value="d2_asc">d2</option><option value="d2_desc">d2</option><option value="d5_asc">d5</option><option value="d5_desc">d5</option><option value="original_groups">原分组</option><option value="name_asc">名称 ↑</option><option value="name_desc">名称 ↓</option><option value="price_desc">股价 ↓</option><option value="price_asc">股价 ↑</option><option value="amount_desc">累计成交额 ↓</option><option value="amount_asc">累计成交额 ↑</option><option value="percent_change_desc">涨幅 ↓</option><option value="percent_change_asc">涨幅 ↑</option><option value="cumulative_volume_desc">累计量 ↓</option><option value="cumulative_volume_asc">累计量 ↑</option></select><button id="refreshObservations" title="只读取站内已保存快照，不发起行情采集">刷新已存</button></div><div id="observationMini" class="observation-mini">当日快照待接入</div><details class="classification-filter"><summary>行业 / 多标签筛选</summary><input id="classificationQuery" type="search" placeholder="主营 / 官方大类 / 题材 / 催化剂" aria-label="分类检索"><div><label><input type="checkbox" data-classification-label value="机器人">机器人</label><label><input type="checkbox" data-classification-label value="芯片">芯片</label><label><input type="checkbox" data-classification-label value="商业航天">商业航天</label></div><small>多选取并集；每股只显示一次，来源UNKNOWN不推断。</small></details><p id="listCount" class="counts" aria-live="polite"></p><div class="stock-grid-controls" aria-label="股票横向浏览"><button id="showStockNames" type="button" aria-controls="stockGridViewport">← 名称</button><span>横向查看</span><button id="showStockRates" type="button" aria-controls="stockGridViewport">D+2 / D+5 →</button></div><div id="stockGridViewport" tabindex="0" role="region" aria-label="股票六列，可横向滚动；表头与列表同步"><div id="stockGridTable"><div class="stock-grid-head" aria-label="股票六列排序"><button data-stock-sort="name">股票名称</button><button data-stock-sort="price">股价</button><button data-stock-sort="percent_change">涨幅</button><button data-stock-sort="amount">成交额</button><button data-stock-sort="d2">D+2</button><button data-stock-sort="d5">D+5</button></div><nav id="stockList" aria-label="股票列表"></nav></div></div><div class="list-pager"><button id="prevList">上一页</button><span id="listPage"></span><button id="nextList">下一页</button></div><details class="source-note"><summary>快照来源与量单位</summary><p id="observationSummary" aria-live="polite">当日观察待接入</p></details></aside><main><p id="loadingState" role="status" aria-live="polite">正在读取研究资料…</p><section id="kbSingleResearch" class="chart-card kb-single" hidden><div class="kb-single-head"><div><span class="eyebrow">11/2观察看板 · 指定单股研究</span><h2><span id="kbSingleName">钧达股份</span> <small id="kbSingleCode">002865.SZ</small></h2><span class="kb-single-meta">数据截至 2026-10-30 收盘 · 不改变原有候选名单</span></div><div><button id="kbSingleOpen" type="button">钧达股份</button> <button id="kbSingleGold" type="button">金鹰重工</button> <button id="kbSingleEdan" type="button">理邦仪器</button> <button id="kbSingleBack" type="button">返回候选列表</button></div></div><p id="kbSingleStatus" role="status" class="field-note">正在读取单股研究…</p><button id="kbSingleVersionLatest" type="button" hidden>查看最新版本</button><div id="kbSingleBody" hidden><section class="panel"><p id="kbSingleScore" class="kb-score"></p><div id="kbSingleActions" class="kb-actions" aria-live="polite"></div><p class="field-note">按有仓、无仓两种情境分别展示；研究参考，不代表实际持仓或交易指令。</p><details id="kbSingleExplain"><summary>信号与依据 · <span id="kbSingleSelected"></span></summary><div id="kbSingleActionReasons"></div><p>当日已确认命中</p><div id="kbSingleChips" class="kb-chip-row"></div><p id="kbSingleVolume" class="field-note"></p><div id="kbSingleSignalReasons"></div><div id="kbSingleScoreItems"></div><section id="kbSingleUnknown" hidden><h4 id="kbSingleUnknownSummary"></h4><div id="kbSingleUnknownItems"></div></section><p class="field-note">原式与KB按各自定义展示；滴滴·双阴阶梯为日K形态，14:55是另一个执行版本；评分和信号仅供研究。</p><h4>57 项 KB 字段及定义</h4><div id="kbSingleGroups" class="kb-group-grid"></div></details></section><div class="section-head"><h3>原式图与KB事件</h3><label>交易日 <input id="kbSingleDate" type="date" aria-label="单股交易日"></label><button id="kbSingleLatest" type="button">最新交易日</button></div><p id="kbSingleDateStatus" role="status" class="field-note"></p><div class="chart-toolbar"><button type="button" data-kb-window="60">近60根</button><button type="button" data-kb-window="120">近120根</button><button type="button" data-kb-window="all">全部历史</button></div><iframe id="kbSingleChart" class="kb-single-chart" title="钧达股份原式研究图"></iframe><p class="field-note">青色标记为KB当日事件，原式22项绘图保留；点击K线选择日期，悬停只查看。</p><section class="panel"><h3>历史同买点与相同位置研究</h3><div id="kbSingleHistory">正在核对同股资料…</div></section><div class="summary-grid"><section class="panel"><h3>主营与公司资料</h3><div id="kbSingleCompany">正在核对同股资料…</div></section><section class="panel"><h3>财务与股东线索</h3><div id="kbSingleFinancial">正在核对同股资料…</div></section></div><details class="evidence-panel" id="relatedReports" data-hide-empty="true" hidden><summary>V4已有相关研报</summary><p id="relatedReportsState"></p><button id="relatedReportsRefresh" type="button">继续读取</button><div id="relatedReportsOutput"></div></details><p class="field-note">原式显示、KB新计算和图形均为研究候选；历史PIT与图审尚未认证。</p></div></section><div id="content" hidden><div class="identity"><div><div id="selectedGroup" class="eyebrow"></div><h1><span id="stockName"></span><small id="stockCode"></small><span id="selectedPrice" class="selected-price">—</span></h1><div id="dates" class="meta-line"></div></div><div class="identity-quote"><span class="review-badge">原式待审 · 研究展示</span><span id="selectedAmount">累计成交额 —</span><small id="selectedQuoteTime">源时点待核</small></div></div><section class="chart-card" id="interactivePanel"><div class="section-head"><h2>原式图</h2><span id="projectionStatus">同源完整数据待读取</span></div><div id="interactiveChart" hidden><div class="chart-toolbar"><button data-full-window="60">近60根</button><button data-full-window="120">近120根</button><button data-full-window="all">全部缓存</button><button id="resetInteractive">复位至最近120根</button><label for="fullDateSelect">定位交易日</label><select id="fullDateSelect"></select></div><div class="interactive-scroll"><canvas id="fullPrice" height="360" aria-label="原式主图，可滚轮缩放和拖动"></canvas><canvas id="fullVolume" height="100" aria-label="源成交量"></canvas><canvas id="fullKdj" height="100" aria-label="原式KDJ"></canvas></div><p id="fullReadout" class="readout" aria-live="polite"></p><div class="chart-nav"><button id="fullPrev">← 更早</button><input id="fullPanRange" type="range" min="0" value="0" aria-label="移动图表日期窗口"><button id="fullNext">更近 →</button></div><p class="field-note">滚轮缩放 · 按住拖动横移 · 指针查看当日数值 · 复位返回最近120根。复用既有绘图函数和冻结51/22原值，不重算公式；图审仍待完成。</p><details><summary>完整原值及数据覆盖</summary><p id="fullCoverage"></p><pre id="exactValues"></pre></details></div></section><details class="evidence-panel" id="originalScreenshot"><summary>原始截图参考（静态PNG，不替代交互图）</summary><section class="chart-card"><div class="section-head"><div><span class="eyebrow">沿用已有原式绘图</span><h2>原式图 · 结构与量价</h2></div><span id="chartCoverage"></span></div><div class="chart-toolbar"><button id="prevStock">← 上一只</button><button id="nextStock">下一只 →</button><button id="focusChart">图表区域</button><button id="fitChart">完整原图</button><button id="nativeChart">原始尺寸</button><a id="openOriginal" class="button" target="_blank" rel="noopener" hidden>打开原图</a></div><p id="chartCaption" class="field-note"></p><div id="chartShell" class="chart-image-shell"><p id="chartEmpty" class="chart-empty">正在核对本股图源…</p><img id="originalChart" alt="" hidden></div><p class="field-note">静态原PNG，图内下拉菜单等控件不可操作；请用上方按钮切换显示方式。来源与审图边界见下方展开详情。</p></section></details><details class="evidence-panel"><summary>当日快照与研究边界</summary><p id="selectedObservation" class="selected-observation"></p><div id="groupChips" class="chips"></div><p class="scope-banner">数值命中 ≠ 图审通过 ≠ 监测激活 ≠ 买点确认。完整公式独审仍待完成；仅供研究，不下单。</p></details><details class="evidence-panel"><summary>主营行业 / 官方大类 / 交易题材 / 催化剂</summary><div id="classificationSummary"></div></details><div class="summary-grid"><section class="panel"><div class="section-head"><h2>主营与公司资料</h2><span class="status">解释层</span></div><div id="companySummary">点击股票后按需加载。</div></section><section class="panel"><div class="section-head"><h2>财务与股东线索</h2><span class="status">非评分</span></div><div id="companyMetrics"></div></section></div><details class="evidence-panel"><summary>分组核验、原始三态与来源</summary><p>以下是核验详情，不是新增买入或卖出指令。</p><div id="stateLabels"></div><pre id="numericDetails"></pre><pre id="chartDetails"></pre></details><details class="evidence-panel"><summary>公司原始声明、时间边界与隔离证据</summary><div id="companyEvidence"></div></details><details class="evidence-panel"><summary>工作进度、原件及备份</summary><div class="secondary-grid"><section><h3>工作节点</h3><ol id="workflow"></ol></section><section><h3>资料入口</h3><ul id="materials"></ul></section></div><pre id="sourceDetails"></pre></details><footer>同一固定入口，按日期追加资料并保留历史。图审待完成，不把原图展示或资料入库等同于研究通过。</footer></div></main><aside id="workflowDrawer" class="workflow-rail" aria-label="全天计划及反证"><div class="rail-tabs"><button id="showSchedule" class="active" aria-pressed="true">全天计划</button><button id="showEvidence" aria-pressed="false">关联与反证</button></div><section id="schedulePanel"><div class="rail-status"><span id="phaseNext">计划不等于执行</span><button id="openWorkflow" title="定位当前计划阶段">当前阶段</button></div><ol id="fullTimetable"></ol><div class="rail-foot">固定节点提前30分钟准备 / 提前10分钟查缺<br>计划不等于执行完成</div></section><section id="evidencePanel" hidden><p class="evidence-intro">海外资料仅解释环境与风险，不改四组数值候选 · 风险待核另列、评分或资格。原式数值命中 ≠ 图审通过 ≠ 买点。</p><section id="marketEvidence"></section><p id="scheduleContractRef"></p></section><button id="closeWorkflow" hidden>关闭</button></aside></div><div class="app-foot">源时间各市场当地口径 · 实际采集以原记录为准 · 研究展示，不执行交易</div>
+ </div>
+ <!-- External individual-stock renderer intentionally not bundled. --><script src="related-reports.js"></script><script type="module" src="workbench-host/bootstrap.mjs?v=workbench-archive-binding-v1"></script></body></html>
+diff --git a/apps/web/src/App.vue b/apps/web/src/App.vue
+index 8b3810a..7230b01 100644
+--- a/apps/web/src/App.vue
++++ b/apps/web/src/App.vue
+@@ -370,12 +370,27 @@ const hkSnapshotScope = computed(() => {
+   return `合格 ${source?.source_rows ?? "待核"} 只`;
+ });
+ 
++const rosterNames = ref(new Map<string,string>());
++watch(selectedDate, async (date, _, cleanup) => {
++  rosterNames.value = new Map();
++  if(!/^\d{8}$/.test(date))return;
++  const request=new AbortController();
++  cleanup(()=>request.abort());
++  try {
++    const response=await fetch("/api/v4/readonly/a-stage-roster?date="+date,{signal:request.signal,cache:"no-store"});
++    if(!response.ok)return;
++    const r=await response.json();
++    if(request.signal.aborted || selectedDate.value!==date || r.day!==date || r.market!=="A" ||
++       r.display_only!==true || r.stage_selection_eligible!==false || !Array.isArray(r.rows)) return;
++    rosterNames.value = new Map(r.rows.filter((v:{name:string})=>v.name).map((v:{symbol:string;name:string})=>[v.symbol,v.name]));
++  } catch { /* No replacement names without the bound receipt. */ }
++},{immediate:true});
+ function aCardName(row: StageRow) {
+   const alias = row.display_alias;
+   if (!row.name && !row.stock_name && alias?.display_only && alias.target_date === sameDayStage.value?.trade_date) {
+     return alias.name + "（" + alias.source + "名称）";
+   }
+-  return rowName(row) === rowCode(row) ? "名称待核" : rowName(row);
++  return rowName(row) === rowCode(row) ? (rosterNames.value.get(rowCode(row)) || "名称待核") : rowName(row);
+ }
+ 
+ function hkReturn(value?: number) {
+@@ -405,7 +420,7 @@ function hkReturn(value?: number) {
+         <button @click="openTaskStatus()">任务状态</button><button @click="openSop()">操作指南</button>
+         <a href="http://127.0.0.1:8910/a-share/review" target="_blank" rel="noopener noreferrer">原版 Vibe · 8910</a>
+       </div></details>
+-      <a class="board-entry" href="/?view=cross-line">全线任务分解与错题整改</a>
++      <a class="board-entry" :href="'/?view=cross-line&date='+selectedDate" >全线任务分解与错题整改</a>
+     </nav>
+     <nav v-if="selectedDate && !sopActive && !taskStatusActive" class="q-sub" aria-label="栏目">
+       <template v-if="researchActive"><a :href="link('/daily-research-command/')">全天研究指挥台</a><button @click="loadCloseReview('research')">研究复盘</button></template>
+@@ -666,7 +681,7 @@ function hkReturn(value?: number) {
+           </template>
+           <article v-for="row in aRows" :key="rowCode(row)" class="candidate-card">
+             <a v-if="sameDayStage && strategyLink(rowCode(row))" :href="strategyLink(rowCode(row))">另看当日策略记录 · 不参与阶段排序</a>
+-            <div class="candidate-head"><div><button class="q-stock" @click="showQuick(row,rowCode(row),rowName(row),'阶段选股')">{{ aCardName(row) }}</button><span>{{ rowCode(row) }} · 排名 {{ rowRank(row) }}</span></div><b>{{ row.stage_display_decision || "观察" }}</b></div>
++            <div class="candidate-head"><div><button class="q-stock" @click="showQuick(row,rowCode(row),aCardName(row),'阶段选股')">{{ aCardName(row) }}</button><span>{{ rowCode(row) }} · 排名 {{ rowRank(row) }}</span></div><b>{{ row.stage_display_decision || "观察" }}</b></div>
+             <dl>
+               <div><dt>涨幅</dt><dd>{{ formatPercent(aShareChangePct(row)) }}</dd></div>
+               <div><dt>阶段分</dt><dd>{{ rowScore(row) }}</dd></div>
+@@ -889,7 +904,7 @@ function hkReturn(value?: number) {
+               <thead><tr><th>池内排名</th><th>代码</th><th>名称</th><th>来源/状态</th><th>信号日</th><th>池评分</th></tr></thead>
+               <tbody>
+                 <tr v-for="row in poolRows(group)" :key="`${group.pool_id}-${poolRowCode(row)}-${row.pool_rank ?? 0}`">
+-                  <td>{{ row.pool_rank ?? "-" }}</td><td>{{ poolRowCode(row) }}</td><td><button class="q-stock" @click="showQuick(row,poolRowCode(row),poolRowName(row),group.display_name||group.pool_id,poolRowSignalDate(row))">{{ poolRowName(row) }}</button></td>
++                  <td>{{ row.pool_rank ?? "-" }}</td><td>{{ poolRowCode(row) }}</td><td><button class="q-stock" @click="showQuick(row,poolRowCode(row),poolRowName(row),group.display_name||group.pool_id,poolRowSignalDate(row))">{{ group.pool_id==='a_all_pool_summary' && poolRowName(row)===poolRowCode(row) ? (rosterNames.get(poolRowCode(row)) || "名称待核") : poolRowName(row) }}</button></td>
+                   <td :title="poolRowSourceLane(row)">{{ poolRowSource(row, group) }}</td><td>{{ poolRowSignalDate(row) }}</td><td>{{ formatFixed(row.pool_score, 4) }}</td>
+                 </tr>
+                 <tr v-if="!poolRows(group).length && group.status !== 'BLOCKED_NON_R1'"><td colspan="6">该池当前无可确认行；保留原池边界，不与其他池合并。</td></tr>
+diff --git a/apps/web/src/app_shell/useAppShell.ts b/apps/web/src/app_shell/useAppShell.ts
+index 0a336f1..ca2e908 100644
+--- a/apps/web/src/app_shell/useAppShell.ts
++++ b/apps/web/src/app_shell/useAppShell.ts
+@@ -677,6 +677,14 @@ async function loadStageTimeline(
+           : { date, loading: false, error: "阶段时间轴读取失败" };
+       }
+       stageSnapshots.value = next;
++      if (ownerLiveToday.value && !userStageIntentVersion && !new URLSearchParams(location.search).has("stage")
++          && !researchActive.value && !closeReviewActive.value && !taskStatusActive.value && !sopActive.value && !aTop200Active.value) {
++        const latest = stageDefinitions.slice(0,7).reverse().find(({id}) => {
++          const v=next[id]?.payload;
++          return v?.trade_date===date && v?.stage?.stage_id===id && Number(v.selected_a_rows)>0;
++        });
++        if (latest && stageDefinitions.indexOf(latest)>stageDefinitions.findIndex(v=>v.id===currentStage)) void loadStage(latest.id,false,false);
++      }
+     }
+   } catch (reason) {
+     if (version === stageTimelineRequestVersion && date === selectedDate.value && pin === viewPublicationId.value) {
+@@ -1037,7 +1045,10 @@ let restoringDate = false;
+ let navigationRequestVersion = 0;
+ let navigationReady = false;
+ async function refreshNavigationDate(force = false) {
+-  if (!navigationReady || (!force && fixedDate.value) || (!force && restoringDate) || document.visibilityState === "hidden") return;
++  // An explicit date locks the day. A publication can still advance on that day.
++  const onCurrentDay = fixedDate.value && ownerLiveToday.value && !aTop200Active.value &&
++    !closeReviewActive.value && !taskStatusActive.value && !sopActive.value;
++  if (!navigationReady || (!force && fixedDate.value && !onCurrentDay) || (!force && restoringDate) || document.visibilityState === "hidden") return;
+   restoringDate = true;
+   const version = ++navigationRequestVersion;
+   const intent = userDateIntentVersion;
+@@ -1045,7 +1056,8 @@ async function refreshNavigationDate(force = false) {
+     const response = await fetch("/api/v1/runs/date-list", { cache: "no-store" });
+     if (!response.ok) return;
+     const result: DateResponse = await response.json();
+-    if (version !== navigationRequestVersion || intent !== userDateIntentVersion || fixedDate.value) return;
++    if (version !== navigationRequestVersion || intent !== userDateIntentVersion || (fixedDate.value && !onCurrentDay)) return;
++    if (onCurrentDay && (selectedDate.value !== result.system_date || stageLoading.value || loading.value)) return;
+     const previousPin = viewPublicationId.value;
+     const navigationChanged = dateData.value.navigation_date !== result.navigation_date ||
+       dateData.value.calendar_generation !== result.calendar_generation ||
+@@ -1055,12 +1067,12 @@ async function refreshNavigationDate(force = false) {
+     dateData.value = nextPin === undefined
+       ? { ...result, research_dates: [...new Set([...(result.research_dates ?? []), ...(dateData.value.research_dates ?? [])])] }
+       : result;
+-    const date = researchActive.value ? defaultResearchDate.value : defaultTradingDate.value;
++    const date = onCurrentDay ? selectedDate.value : (researchActive.value ? defaultResearchDate.value : defaultTradingDate.value);
+     if (!/^\d{8}$/.test(date)) return;
+     const changed = selectedDate.value !== date || previousPin !== nextPin || navigationChanged;
+     selectedDate.value = date;
+     writeSelectedDateToUrl(date);
+-    if (changed || force) await onDateChange();
++    if (changed || force) await onDateChange(false);
+   } catch { /* Keep the visible date and its gaps when the calendar is unavailable. */ }
+   finally { if (version === navigationRequestVersion) restoringDate = false; }
+ }
+diff --git a/apps/web/src/views/DailyResearchCommandView.vue b/apps/web/src/views/DailyResearchCommandView.vue
+index 12979cc..0ae77be 100644
+--- a/apps/web/src/views/DailyResearchCommandView.vue
++++ b/apps/web/src/views/DailyResearchCommandView.vue
+@@ -1,5 +1,5 @@
+ <script setup lang="ts">
+-import { onMounted, onBeforeUnmount, ref } from "vue";
++import { computed, onMounted, onBeforeUnmount, ref } from "vue";
+ import { assertPublicationPin, loadPublicationCatalog, pinnedUrl, publicationPin, type PublicationCatalog } from "../api/publicationPin";
+ 
+ import { validateResearchDayResponse } from "../api/research_lane";
+@@ -35,6 +35,16 @@ const payload = ref<DailyResearchPayload | null>(null);
+ const safetyFlags = ref<DailyResearchSafetyValues | null>(null);
+ const errorMessage = ref<string | null>(null);
+ const requestSequence = ref(0);
++type VerifiedHours = { archive_date:string;publication_id:string;selection_eligible:boolean;authoritative:boolean;
++  verified_slots:Record<string,{exact:number;new_evidence:number;archive_sha256:string;excluded:number}>;
++  missing_slots:string[];exact_rows:number;source_rows:number;symbols:number;unique_evidence:number };
++const hours = computed(() => {
++  const p=payload.value as (DailyResearchPayload & {hourly_recovery_inventory?:VerifiedHours;publication_id?:string})|null;
++  const h=p?.hourly_recovery_inventory;
++  return h && p && p.status==='NOT_MATERIALIZED' && h.archive_date===requestedDate.value &&
++    h.publication_id===p.publication_id && !h.authoritative && !h.selection_eligible &&
++    Object.keys(h.verified_slots).length>0 ? h : undefined;
++});
+ let sawComposite = false;
+ 
+ function isCalendarDate(value: string): boolean {
+@@ -329,9 +339,19 @@ onBeforeUnmount(() => {
+           <p>正式日档未发布。下列数据来自同日八个已核验时段，未进入选股。高优先级名录缺失。</p>
+         </section>
+         <p v-else-if="payload.hourly_projection_status" role="status">小时来源未通过核验，暂不显示汇总。</p>
++        <section v-if="hours" class="daily-research-command__section" data-testid="verified-recovery">
++          <h2>同日小时归档 · {{Object.keys(hours.verified_slots).length}} / 8</h2>
++          <p>原始 {{hours.source_rows}} 行 · 同日有效 {{hours.exact_rows}} 行 · 按股票、发布时间、标题与证据句去重后 {{hours.unique_evidence}} 条，关联 {{hours.symbols}} 只。</p>
++          <p>缺少 {{hours.missing_slots.join('、') || '正式日档签发'}}。未计入正式日档或选股。</p>
++          <div v-for="(v,key) in hours.verified_slots" :key="key" style="padding:8px 0;border-bottom:1px solid #8795a42b">
++            {{String(key).slice(0,2)}}:00　有效 {{v.exact}}　新增 {{v.new_evidence}}　排除 {{v.excluded}}　来源 {{v.archive_sha256.slice(0,12)}}
++          </div>
++        </section>
++        <template v-else>
+         <DailyResearchMetrics :payload="payload.hourly_projection ?? payload" />
+         <DailyResearchSlotMatrix :payload="payload.hourly_projection ?? payload" />
+         <DailyResearchPools :payload="payload.hourly_projection ?? payload" />
++        </template>
+       </template>
+     </div>
+ 
+diff --git a/apps/web/src/views/LineBoard.vue b/apps/web/src/views/LineBoard.vue
+index 98533ae..da3b833 100644
+--- a/apps/web/src/views/LineBoard.vue
++++ b/apps/web/src/views/LineBoard.vue
+@@ -7,7 +7,9 @@ type Stock={code:string;name:string;rank:number;bucket:string|null;source_reason
+ type Board={trade_date:string;as_of:string;view_binding:string;line_health:Line[];task_breakdown:Task[];
+  errorbook_sync:{A_SHARE:Issue[];CROSS_INFRA:Issue[];HK:{status:string};coverage:string};
+  top200_five_buckets:{assigned:number;counts:Record<string,number>;other_count:number;total:number;rows:Stock[];notes:string;source_basis:string}};
+-const path=ref('~/Desktop/学习/agents调试/_active_runs/TOP200_HUB/01_ACTIVE_DELIVERABLES/TOP200_CROSS_LINE_BOARD_20261214.json');
++const rawDay = new URLSearchParams(location.search).get('date') ?? new Date(Date.now()+28800000).toISOString().slice(0,10).replaceAll('-','');
++const boardDay = rawDay.replace(/^(\d{4})(\d{2})(\d{2})$/,'$1-$2-$3');
++const path=ref('~/Desktop/学习/agents调试/_active_runs/TOP200_HUB/01_ACTIVE_DELIVERABLES/TOP200_CROSS_LINE_BOARD_'+rawDay+'.json');
+ const record=shallowRef<Board>(),digest=ref(''),stamp=ref(''),size=ref(0);
+ const busy=ref(false),message=ref(''),filter=ref(''),line=ref('');
+ const states=['OPEN','IN_PROGRESS','VERIFIED_FIXED'];
+@@ -32,7 +34,7 @@ async function refresh(){
+  const timer=window.setTimeout(()=>ctl.abort(),2400);
+  busy.value=true;record.value=undefined;message.value='';filter.value='';line.value='';bucket.value='';page.value=1;
+  try{
+-  const r=await fetch('/api/v4/readonly/cross-line-board',{signal:ctl.signal,cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'});
++  const r=await fetch('/api/v4/readonly/cross-line-board?date='+encodeURIComponent(rawDay),{signal:ctl.signal,cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'});
+   if(!r.ok)throw Error();
+   const bytes=await r.arrayBuffer();
+   if(bytes.byteLength>2097152)throw Error();
+@@ -40,16 +42,16 @@ async function refresh(){
+   if(!obj||typeof obj!=="object")throw Error();
+   const hash=r.headers.get('x-source-sha256');
+   if(!hash){
+-   if(obj.available!==false||obj.day!=='2026-12-14'||typeof obj.path!=='string'||!obj.path.endsWith(path.value.slice(path.value.indexOf('/Desktop/'))))throw Error();
++   if(obj.available!==false||obj.day!==boardDay||typeof obj.path!=='string'||!obj.path.endsWith(path.value.slice(path.value.indexOf('/Desktop/'))))throw Error();
+    path.value=obj.path;
+-   message.value=obj.reason==='WAITING'?'等待 Top200 Hub 落盘':obj.reason==='TIMEOUT'||obj.reason==='BUSY'?'读取超时或繁忙，请手动刷新':'原件未通过核验，暂不展示';
++   message.value=obj.reason==='NO_APPROVED_RECEIPT'?'缺当日已核准的来源回执，不沿用其他日期':obj.reason==='WAITING'?'当日看板未交付，未沿用其他日期':obj.reason==='TIMEOUT'||obj.reason==='BUSY'?'读取超时或繁忙，请手动刷新':'原件未通过核验，暂不展示';
+    return;
+   }
+   const actual=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),n=>n.toString(16).padStart(2,'0')).join('');
+   const at=r.headers.get('x-modified-at');
+   if(ctl.signal.aborted||actual!==hash||String(bytes.byteLength)!==r.headers.get('x-source-bytes')||
+-    r.headers.get('x-board-date')!=='2026-12-14'||!at||!Number.isFinite(Date.parse(at)))throw Error();
+-  if(obj.trade_date!=='2026-12-14'||obj.read_only!==true||obj.RESEARCH_ONLY!==true)throw Error();
++    r.headers.get('x-board-date')!==boardDay||!at||!Number.isFinite(Date.parse(at)))throw Error();
++  if(obj.trade_date!==boardDay||obj.read_only!==true||obj.RESEARCH_ONLY!==true)throw Error();
+   digest.value=hash;size.value=bytes.byteLength;stamp.value=at;record.value=obj;
+  }catch{message.value=ctl.signal.aborted?'读取超时，请手动刷新':'原件未通过核验，暂不展示';}
+  finally{clearTimeout(timer);busy.value=false;}
+@@ -59,12 +61,12 @@ onBeforeUnmount(()=>pending?.abort());
+ </script>
+ <template>
+ <main class="cross">
+- <div class="mast"><a href="/?date=20261214">← 阶段选股</a><span>仅供研究 · 只读　RESEARCH_ONLY / READ_ONLY</span></div>
+- <header><div><small>2026 年 12 月 14 日　/　跨线协作</small><h1>全线任务分解与错题整改</h1></div>
++ <div class="mast"><a :href="'/?date='+encodeURIComponent(rawDay)" >← 阶段选股</a><span>仅供研究 · 只读　RESEARCH_ONLY / READ_ONLY</span></div>
++ <header><div><small>{{boardDay}}　/　跨线协作</small><h1>全线任务分解与错题整改</h1></div>
+  <button :disabled="busy" @click="refresh">{{busy?'读取中…':'刷新看板'}}</button></header>
+  <div class="source" v-if="record">原件 {{size}} B　·　修改时间 {{stamp}}　·　SHA-256 {{digest.slice(0,12)}}</div>
+  <div v-else-if="!busy" class="waiting" role="status"><strong>{{message}}</strong>
+- <p>只读取 12 月 14 日原件。文件到齐后点击「刷新看板」，不引用其他日期。</p><code>{{path}}</code></div>
++ <p>只读取 {{boardDay}} 原件。文件到齐后点击「刷新看板」，不引用其他日期。</p><code>{{path}}</code></div>
+  <section><h2>五条线红绿灯总览</h2>
+  <div v-if="record" class="lights">
+   <article v-for="r in record.line_health" :key="r.line" :class="{hk:r.market_scope==='HK'}">
+diff --git a/r16_v4_core/v4_core/api/app.py b/r16_v4_core/v4_core/api/app.py
+index 4e53768..548625b 100644
+--- a/r16_v4_core/v4_core/api/app.py
++++ b/r16_v4_core/v4_core/api/app.py
+@@ -79,6 +79,10 @@ class _ArchiveReadBudget:
+                     await send(message)
+ 
+             path = scope["path"]
++            if path == "/api/v4/readonly/a-stage-roster":
++                from .panel_coverage import roster_handle
++                async with self.budget:
++                    return await roster_handle(scope, receive, archive_send)
+             if path == "/api/v4/readonly/a-panel-coverage":
+                 from .panel_coverage import handle
+                 async with self.budget:
+diff --git a/r16_v4_core/v4_core/api/cross_line_board.py b/r16_v4_core/v4_core/api/cross_line_board.py
+index a6491c0..8da5849 100644
+--- a/r16_v4_core/v4_core/api/cross_line_board.py
++++ b/r16_v4_core/v4_core/api/cross_line_board.py
+@@ -1,4 +1,4 @@
+-"""Single fixed, same-day Hub export. No discovery, redirects, caching or writeback."""
++"""Exact-date, same-day Hub export. No discovery, redirects, caching or writeback."""
+ import asyncio
+ from datetime import datetime, timedelta, timezone
+ import hashlib
+@@ -13,8 +13,9 @@ import threading
+ from starlette.responses import JSONResponse, Response
+ 
+ ROUTE = "/api/v4/readonly/cross-line-board"
+-DAY = "2026-12-14"
+-FILE = Path.home() / "Desktop/学习/agents调试/_active_runs/TOP200_HUB/01_ACTIVE_DELIVERABLES/TOP200_CROSS_LINE_BOARD_20261214.json"
++ROOT = Path.home() / "Desktop/学习/agents调试/_active_runs/TOP200_HUB/01_ACTIVE_DELIVERABLES"
++# Only independently verified owner receipts may enter this map.
++BOARD_RECEIPTS = {"2026-12-14": (87096, "825200bfdf9bab6fa0646aaada879452211beefad1aa785bd27ebe9deda9628e")}
+ LIMIT = 2 * 1024 * 1024
+ LOCK = threading.Lock()
+ HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+@@ -27,7 +28,7 @@ def strict_object(items):
+     return data
+ 
+ 
+-def validate(raw):
++def validate(raw, DAY):
+     data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=strict_object)
+     if not isinstance(data, dict) or not data:
+         raise ValueError("document")
+@@ -118,7 +119,7 @@ def identity(s):
+     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+ 
+ 
+-def snapshot():
++def snapshot(DAY, FILE):
+     # openat for every component prevents redirects even during concurrent rename.
+     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+     fd = os.open("/", flags)
+@@ -134,9 +135,9 @@ def snapshot():
+             raw = src.read(LIMIT + 1)
+             if len(raw) != s.st_size or identity(s) != identity(os.fstat(src.fileno())):
+                 raise ValueError("changing")
+-            if len(raw) != 87096 or hashlib.sha256(raw).hexdigest() != "825200bfdf9bab6fa0646aaada879452211beefad1aa785bd27ebe9deda9628e":
++            if (len(raw), hashlib.sha256(raw).hexdigest()) != BOARD_RECEIPTS[DAY]:
+                 raise ValueError("BOARD_REFERENCE_CHANGED")
+-            validate(raw)
++            validate(raw, DAY)
+             if identity(s) != identity(os.stat(FILE, follow_symlinks=False)) or FILE.resolve(strict=True) != FILE:
+                 raise ValueError("replaced")
+         stamp = datetime.fromtimestamp(s.st_mtime, timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+@@ -147,29 +148,43 @@ def snapshot():
+         os.close(fd)
+ 
+ 
+-def read_one():
++def read_one(DAY, FILE):
++    if DAY not in BOARD_RECEIPTS:
++        return gap(DAY, FILE, "NO_APPROVED_RECEIPT")
+     if not LOCK.acquire(blocking=False):
+-        return gap("BUSY")
++        return gap(DAY, FILE, "BUSY")
+     try:
+-        return snapshot()
++        return snapshot(DAY, FILE)
+     except FileNotFoundError:
+-        return gap("WAITING")
++        return gap(DAY, FILE, "WAITING")
+     except (OSError, ValueError, OverflowError, RecursionError, KeyError, TypeError, AttributeError):
+-        return gap("UNVERIFIED")
++        return gap(DAY, FILE, "UNVERIFIED")
+     finally:
+         LOCK.release()
+ 
+ 
+-def gap(reason, status=200):
++def gap(DAY, FILE, reason, status=200):
+     return JSONResponse(dict(available=False, reason=reason, day=DAY, path=str(FILE)),
+                         status_code=status, headers=HEADERS)
+ 
+ 
+ async def handle(scope, receive, send):
+-    if scope["method"] != "GET" or scope["query_string"] or scope.get("raw_path", b"") != ROUTE.encode():
+-        return await gap("INVALID", 400)(scope, receive, send)
++    raw = scope.get("query_string",b"")
+     try:
+-        response = await asyncio.wait_for(asyncio.to_thread(read_one), timeout=1.5)
++        if scope["method"]!="GET" or scope.get("raw_path") != ROUTE.encode():
++            raise ValueError
++        if raw:
++            match = re.fullmatch(rb"date=([0-9]{8})",raw)
++            if not match:
++                raise ValueError
++            day = datetime.strptime(match[1].decode("ascii"),"%Y%m%d").date()
++        else:
++            day = datetime.now(timezone(timedelta(hours=8))).date()
++    except ValueError:
++        return await gap(None, "", "INVALID",400)(scope,receive,send)
++    path = ROOT / ("TOP200_CROSS_LINE_BOARD_"+day.isoformat().replace("-","")+".json")
++    try:
++        response = await asyncio.wait_for(asyncio.to_thread(read_one,day.isoformat(),path), timeout=1.5)
+     except TimeoutError:
+-        response = gap("TIMEOUT")
++        response = gap(day.isoformat(),path,"TIMEOUT")
+     return await response(scope, receive, send)
+diff --git a/r16_v4_core/v4_core/api/panel_coverage.py b/r16_v4_core/v4_core/api/panel_coverage.py
+index 59b150c..a5b3656 100644
+--- a/r16_v4_core/v4_core/api/panel_coverage.py
++++ b/r16_v4_core/v4_core/api/panel_coverage.py
+@@ -74,3 +74,88 @@ async def handle(scope, receive, send):
+     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
+         body = dict(available=False, reason="EXACT_PAIR_COVERAGE_UNVERIFIED", **SAFE)
+     await JSONResponse(body, headers={"Cache-Control": "no-store"})(scope, receive, send)
++
++
++_NAME_BINDING = "29a673d925a60e00100006b19be31a3493c223cb8e7803fa529fa36474523b1c"
++_ROLE = "A_SHARE_STAGE_ACQUISITION_UNIVERSE_V3"
++_READ_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError)
++
++
++def display_roster(day):
++    """Resolve only the A acquisition owner. Never publish membership or ranks from display data."""
++    from hashlib import sha256
++    from .five_observation import CODE
++    from .wechat_observation import CAL, PIN, SessionCalendar
++
++    date = datetime.strptime(day, "%Y%m%d").date().isoformat()
++    calendar = SessionCalendar.from_bytes(read(CAL, PIN), PIN, require_v2=True)
++    require(calendar.session("A", date))
++    source = calendar.previous_session("A", date).date
++    base = STATE / "data"
++    path = base / "current" / day / _ROLE / "current.json"
++    wire = read(path, limit=16384)
++    head = decode(wire)
++    run = head["run_id"]
++    require(re.fullmatch(day + "-a_share_stage_acquisition_universe_v3-[a-f0-9]{12}", run))
++    files = {}
++    for kind in ("commit_marker", "receipt", "manifest", "artifact"):
++        name = "commit" if kind == "commit_marker" else kind
++        file = f"runs/{day}/{_ROLE}/{run}/{name}.json"
++        digest = head[kind+"_bytes_sha256"]
++        require(head[kind+"_relative"] == file and SHA.fullmatch(digest))
++        files[kind] = decode(read(base / file, digest, limit=4*1024*1024))
++    commit = files["commit_marker"]
++    require(commit["commit_id"] == head["commit_id"] and SHA.fullmatch(head["commit_id"]))
++    for kind, record in {"current":head, **files}.items():
++        require(record["trade_date"] == day and record["lane_id"] == "A_SHARE_STAGE_ACQUISITION"
++                and record["owner_id"] == "V3_5_STAGE_CENTER"
++                and all(record[k] is False for k in ("orders_sent","production_allowed","buy_gate_updated"))
++                and record["status"] == ("COMMITTED" if kind == "commit_marker" else "READY")
++                and (kind == "artifact" or record["run_id"] == run))
++        if kind != "commit_marker":
++            require(all(record[k] == head[k] for k in ("row_count","codes_sha256","source_pool_provenance_sha256")))
++        for ref in ("receipt","manifest","artifact"):
++            k = ref + "_bytes_sha256"
++            if kind == "commit_marker" or k in record:
++                require(record[k] == head[k])
++    doc = files["artifact"]
++    codes = doc["codes"]
++    require(doc["authority"] == "STRICT_PHYSICAL_POOL_SNAPSHOT" and doc["artifact_role"] == _ROLE
++            and doc["source_merge_role"] == "STAGE_ACQUISITION_INPUT" and doc["stage_selection_eligible"] is True
++            and 0 < len(codes) == len(set(codes)) == head["row_count"] <= 8192
++            and sha256(json.dumps(codes,separators=(",",":")).encode()).hexdigest() == head["codes_sha256"]
++            and set(doc["code_sources"]) == set(codes))
++    pin = sha256(wire).hexdigest()
++    names = {}
++    try:
++        labels = decode(read(STATE / "research/a_model_observation" / (day+".names.json"), _NAME_BINDING))
++        require(labels["market"] == "A" and labels["day"] == day and labels["display_only"] is True
++                and labels["roster_sha256"] == pin)
++        names = labels["names"]
++    except _READ_ERRORS:
++        pass
++    rows = []
++    for code in codes:
++        require(re.fullmatch(r"A\.[0-9]{6}",code))
++        symbol = code[2:]+("." + ("BJ" if code.startswith(("A.4","A.8","A.92")) else
++                                 "SH" if code.startswith("A.6") else "SZ"))
++        lanes = doc["code_sources"][code]
++        require(CODE.fullmatch(symbol) and type(lanes) is list and lanes
++                and all(isinstance(t,str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,96}",t) for t in lanes))
++        label = names.get(symbol)
++        rows.append(dict(symbol=symbol, name=label, sources=lanes,
++                         name_source=("北交所公告" if symbol.endswith(".BJ") else "富途快照") if label else None))
++    require(read(path,limit=16384)==wire)
++    return dict(available=True, day=day, source_day=source, market="A", display_only=True, rows=rows,
++                receipt_sha256=head["receipt_bytes_sha256"], roster_sha256=pin,
++                name_sha256=_NAME_BINDING if names else None, **SAFE)
++
++
++async def roster_handle(scope, receive, send):
++    match = re.fullmatch(rb"date=([0-9]{8})",scope["query_string"])
++    try:
++        require(match and scope["method"]=="GET")
++        result = await asyncio.to_thread(display_roster, match[1].decode("ascii"))
++    except _READ_ERRORS:
++        result = dict(available=False, reason="A_ROSTER_NOT_VERIFIED", **SAFE)
++    await JSONResponse(result, headers={"Cache-Control":"no-store"})(scope,receive,send)
+diff --git a/r16_v4_core/v4_core/api/registered_lane.py b/r16_v4_core/v4_core/api/registered_lane.py
+index ce3b9b1..face5c4 100644
+--- a/r16_v4_core/v4_core/api/registered_lane.py
++++ b/r16_v4_core/v4_core/api/registered_lane.py
+@@ -100,12 +100,42 @@ def registered_lane(reads, payload, root):
+ 
+ 
+ def recovery_inventory(reads, root, slots):
+-    """A next-session checkpoint can verify hours. It cannot certify the day role."""
+-    verified, missing = {}, []
++    """Bind a partial reading separately from the full-day publication contract."""
++    from datetime import datetime, timedelta, timezone
++    import re
++    verified, missing, unique, stocks = {}, [], set(), set()
++    zone = timezone(timedelta(hours=8))
+     for slot in slots:
+         try:
+             data, binding = _registered(reads, root, slot)
+-            verified[slot] = dict(binding, articles=len(data["articles"]), stocks=len(data["stock_pool"]))
++            valid, excluded = [], 0
++            stock_set = set()
++            for row in data["articles"]:
++                try:
++                    pub = datetime.fromisoformat(row["published_at"])
++                    collected = datetime.fromisoformat(row["collected_at"])
++                    code = row["stock_code"]
++                    require(pub.utcoffset() is not None and collected.utcoffset() is not None
++                            and pub.astimezone(zone).date().isoformat() == reads.day
++                            and pub <= collected <= datetime.fromisoformat(binding["verified_at"])
++                            and collected.astimezone(zone).date().isoformat() == reads.day
++                            and re.fullmatch(r"(?:60[0-9]|68[89]|00[0-9]|30[01]|920|[48][0-9]{2})[0-9]{3}",code)
++                            and all(isinstance(row[k],str) and row[k].strip()
++                                    for k in ("article_id","source_title","evidence_sentence")))
++                    key = (code,pub.isoformat(),row["source_title"].strip(),row["evidence_sentence"].strip())
++                    valid.append(sha256(json.dumps(key,ensure_ascii=False).encode()).hexdigest())
++                    stock_set.add(code)
++                except (ValueError,TypeError,KeyError,OverflowError,AttributeError):
++                    excluded += 1
++            verified[slot] = dict(binding, articles=len(data["articles"]), stocks=len(data["stock_pool"]),
++                                  exact=len(valid), excluded=excluded, symbols=len(stock_set),
++                                  new_evidence=len(set(valid)-unique))
++            unique.update(valid)
++            stocks.update(stock_set)
+         except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, OSError, LookupError):
+             missing.append(slot)
+-    return dict(verified_slots=verified, missing_slots=missing, authoritative=False, selection_eligible=False)
++    return dict(verified_slots=verified, missing_slots=missing, authoritative=False, selection_eligible=False,
++                archive_date=reads.compact, publication_id=reads.snapshot.publication_id,
++                status="PARTIAL" if missing else "VERIFIED_HOURS_ONLY", unique_evidence=len(unique),
++                source_rows=sum(v["articles"] for v in verified.values()),
++                exact_rows=sum(v["exact"] for v in verified.values()), symbols=len(stocks))
+diff --git a/r16_v4_core/v4_core/api/routes_stage.py b/r16_v4_core/v4_core/api/routes_stage.py
+index 90e3ed7..e690266 100644
+--- a/r16_v4_core/v4_core/api/routes_stage.py
++++ b/r16_v4_core/v4_core/api/routes_stage.py
+@@ -325,6 +325,13 @@ def _a_card_names(reads, payload, live_view=None):
+                       preview["signal_date"])
+     except five.ERRORS:
+         pass
++    from .panel_coverage import display_roster, _READ_ERRORS
++    try:
++        directory = display_roster(reads.compact)
++        for item in directory["rows"]:
++            offer(item["symbol"], item["name"], item["name_source"], directory["name_sha256"], reads.compact)
++    except _READ_ERRORS:
++        pass
+     for rows in (group.get("rows", []), payload.get("unified_rows", []), payload.get("rows", [])):
+         for row in rows:
+             aliases = candidates.get(row.get("symbol"), {})
+diff --git a/r16_v4_core/v4_core/api/routes_workbench.py b/r16_v4_core/v4_core/api/routes_workbench.py
+index 72efb83..1595623 100644
+--- a/r16_v4_core/v4_core/api/routes_workbench.py
++++ b/r16_v4_core/v4_core/api/routes_workbench.py
+@@ -533,7 +533,30 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
+                 dates = [day for day in store.list_workbench_dates()
+                          if _canonical_source_date(day) and day <= shanghai_request_date().isoformat()]
+                 source_date = max(dates, default=shanghai_request_date().isoformat())
+-            binding = composite_binding(source_date, revision)
++            try:
++                binding = composite_binding(source_date, revision)
++            except HTTPException as exc:
++                # Only an absent, unpinned source may show a distinct observation
++                # receipt. A malformed publication or explicit revision stays closed.
++                if (revision is not None or exc.status_code != 404
++                        or str(exc.__cause__) != "NATIVE_COMPOSITE_WORKBENCH_DATE_UNBOUND"):
++                    raise
++                from .panel_coverage import display_roster, _READ_ERRORS, SAFE
++                from .wechat_observation import CAL, PIN, SessionCalendar, read
++                try:
++                    cal = SessionCalendar.from_bytes(read(CAL, PIN), PIN, require_v2=True)
++                    target = cal.next_session("A", source_date).date
++                    roster = display_roster(target.replace("-", ""))
++                    if roster["source_day"] != source_date:
++                        raise ValueError("WORKBENCH_DATE_MISMATCH")
++                except _READ_ERRORS:
++                    raise exc
++                return {"schema":"v4.workbench_observation_only.v1","status":"PARTIAL",
++                        "source_date":source_date,"observation_date":target,
++                        "observation_roster":roster,"formal_workbench_available":False,
++                        "cannot_confirm":["WORKBENCH_REVISION_NOT_MATERIALIZED"],
++                        "formula_groups": {"status":"CANNOT_CONFIRM_NOT_MATERIALIZED"},
++                        **SAFE}
+         day = workbench_day(source_date, revision, binding)
+         if (shared_pattern_root is not None or "authority_panel" in day) and day.get("source_date") and day.get("observation_date"):
+             return {**day, "materials": [*day["materials"], pattern_material(day, binding, revision)]}

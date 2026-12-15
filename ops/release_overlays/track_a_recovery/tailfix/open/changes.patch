@@ -1,0 +1,221 @@
+--- a/infrastructure/a_auction_final.py
++++ b/infrastructure/a_auction_final.py
+@@ -199,6 +199,119 @@
+     return f"final_opening/{trade_date}/STAGE_0925/receipt.json"
+ 
+ 
++# This is a derived opening print. The scheduled edge is the clearing bucket,
++# never a rewrite of the quote provider's clock or a provider-issued final flag.
++_COMBO = "FUTU_WAITING_OPEN_TWO_PRINTS"
++_FIELDS = ("code", "name", "update_time", "sec_status", "suspension", "open_price",
++           "high_price", "low_price", "last_price", "volume", "turnover",
++           "prev_close_price", "ask_price", "bid_price")
++
++
++def _print(packet, edge, code, observed):
++    if packet.get("phase") != "WAITING_OPEN":
++        raise ValueError("AUCTION_PHASE_UNVERIFIED")
++    before, start, end = (_clock(packet[k]) for k in ("phase_at", "start", "end"))
++    if not edge <= before <= start <= end <= observed <= edge + timedelta(seconds=18):
++        raise ValueError("AUCTION_CLOCK_UNVERIFIED")
++    item = packet["quote"]
++    if (item["code"] != code or item["sec_status"] != "NORMAL" or item["suspension"] is not False
++            or item.get("is_virtual", False) is not False or ("is_final_auction_match" in item and item["is_final_auction_match"] is not True)):
++        raise ValueError("AUCTION_INACTIVE_OR_VIRTUAL")
++    stamp = item["update_time"]
++    if stamp != edge.replace(minute=30).strftime("%Y-%m-%d %H:%M:%S"):
++        event = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=SHANGHAI)
++        if not edge <= event <= end:
++            raise ValueError("AUCTION_QUOTE_DATE_OR_CLOCK")
++    def number(key):
++        v = item[key]
++        if type(v) not in (float, int) or not math.isfinite(v) or v < 0:
++            raise ValueError("AUCTION_BAD_NUMBER")
++        return Decimal(str(v))
++    price, prev, volume, amount = map(number, ("open_price","prev_close_price","volume","turnover"))
++    if (min(price, prev, volume, amount) <= 0 or volume != int(volume)
++            or any(number(k) != price for k in ("last_price","high_price","low_price"))
++            or abs(price * volume - amount) > Decimal("0.01")):
++        raise ValueError("AUCTION_NO_SINGLE_CLEARING_PRINT")
++    bid, ask = number("bid_price"), number("ask_price")
++    if not (bid or ask) or (bid and ask and bid >= ask):
++        raise ValueError("AUCTION_BOOK_UNCONFIRMED")
++    return price, prev, volume, amount
++
++
++def _rebuild(proof, codes, edge, observed):
++    expected = {_A_EXCHANGE[k[2:4]] + "." + k[2:]: k for k in codes}
++    if set(proof) != set(expected) or len(expected) != len(codes):
++        raise ValueError("AUCTION_PRINT_ROSTER_MISMATCH")
++    rows, denied = [], []
++    for symbol, k in expected.items():
++        try:
++            one, two = proof[symbol]
++            fields = _print(one, edge, symbol, observed)
++            if (_print(two, edge, symbol, observed) != fields
++                    or _clock(two["phase_at"]) < _clock(one["end"]) + timedelta(milliseconds=500)):
++                raise ValueError("AUCTION_PRINT_NOT_STABLE")
++        except (ValueError, KeyError, TypeError, ArithmeticError, AttributeError) as exc:
++            reason = str(exc) if str(exc).startswith("AUCTION_") else "AUCTION_PROOF_MISSING"
++            denied.append(dict(code=k, reason=reason))
++            continue
++        price, prev, volume, amount = fields
++        rows.append(dict(code=k, ts_code=k[2:]+"."+symbol[:2], trade_date=edge.strftime("%Y%m%d"),
++                         market_event_time=edge.isoformat(), event_time_basis="SCHEDULED_CLEARING_BUCKET",
++                         snapshot_ts_bjt=two["end"], data_available_at=two["end"],
++                         match_basis=_COMBO,
++                         name=two["quote"]["name"], auction_price_0925=float(price), preclose=float(prev),
++                         auction_volume_shares=int(volume), auction_amount_rmb=float(amount),
++                         auction_open_gap_pct=float(100*(price/prev-1))))
++    if not rows:
++        raise ValueError("AUCTION_NO_CONFIRMED_PRINT")
++    return rows, denied
++
++
++def _opening_prints(client, clock, codes, edge, deadline):
++    from time import sleep
++    symbols = [_A_EXCHANGE[k[2:4]]+"."+k[2:] for k in codes]
++    proof = {s: [] for s in symbols}
++    ctx = client._prepared_context
++    # Two bounded rounds. No subscriptions, historical RPCs, or extra retries.
++    for turn in range(2):
++        if turn:
++            sleep(0.6)
++        elif (delay := (edge + timedelta(seconds=2) - clock()).total_seconds()) > 0:
++            sleep(delay)
++        for i in range(0,len(symbols),100):
++            if not edge <= clock() < deadline:
++                raise ValueError("AUCTION_WINDOW_EXPIRED")
++            chunk = symbols[i:i+100]
++            rc, states = ctx.get_market_state(chunk)
++            phase_at = clock()
++            if rc or phase_at >= deadline:
++                raise ValueError("AUCTION_MARKET_STATE_UNAVAILABLE")
++            phases = {r["code"]:r["market_state"] for r in states.to_dict("records")}
++            if len(phases) != len(states) or not set(phases) <= set(chunk):
++                raise ValueError("AUCTION_BAD_PHASE_COVERAGE")
++            started = clock()
++            rc, frame = ctx.get_market_snapshot(chunk)
++            ended = clock()
++            if rc or ended >= deadline:
++                raise ValueError("AUCTION_SNAPSHOT_UNAVAILABLE")
++            quotes = {r["code"]:r for r in frame.to_dict("records")}
++            if len(quotes) != len(frame) or not set(quotes) <= set(chunk):
++                raise ValueError("AUCTION_BAD_QUOTE_COVERAGE")
++            for symbol in chunk:
++                raw = quotes.get(symbol,{})
++                if (raw.get("is_virtual",False) is not False
++                        or ("is_final_auction_match" in raw and raw["is_final_auction_match"] is not True)):
++                    raw = {}
++                quote = {k: v if type(v) in (str, bool, int) or type(v) is float and math.isfinite(v)
++                         else None for k in _FIELDS for v in (raw.get(k),)}
++                proof[symbol].append(dict(phase=phases.get(symbol), phase_at=phase_at.isoformat(),
++                                          start=started.isoformat(), end=ended.isoformat(), quote=quote))
++    rows, denied = _rebuild(proof,codes,edge,clock())
++    return dict(rows=rows, quarantined=denied, print_proof=proof, provider="FUTU", market="A_SHARE",
++                trade_date=edge.strftime("%Y%m%d"), source_authority=_COMBO,
++                provider_batch_id="V4_EVIDENCE_SHA256:"+sha256(_canonical(proof)).hexdigest())
++
++
+ def _validate_batch(batch, scope, edge, available):
+     if (not isinstance(batch, Mapping) or batch.get("trade_date") != scope["trade_date"]
+             or batch.get("market") != "A_SHARE" or batch.get("provider") not in ENDPOINTS
+@@ -206,12 +319,24 @@
+             or not isinstance(batch.get("provider_batch_id"), str) or not batch["provider_batch_id"].strip()
+             or not isinstance(batch.get("rows"), list)):
+         raise ValueError("AUCTION_FINAL_PROVIDER_BINDING_INVALID")
++    if batch["source_authority"] == _COMBO:
++        proof = batch.get("print_proof")
++        if not isinstance(proof, dict) or batch["provider"] != "FUTU":
++            raise ValueError("AUCTION_BAD_PROOF_PROVIDER")
++        rebuilt, excluded = _rebuild(proof,scope["requested_codes"],edge,available)
++        if (_canonical(rebuilt) != _canonical(batch["rows"]) or excluded != batch.get("quarantined")
++                or batch["provider_batch_id"] != "V4_EVIDENCE_SHA256:"+sha256(_canonical(proof)).hexdigest()):
++            raise ValueError("AUCTION_BAD_PROOF_BINDING")
++        scope = dict(scope, requested_codes=[row["code"] for row in rebuilt])
++    elif any(k in batch for k in ("print_proof","quarantined")) or any(
++            "match_basis" in row for row in batch["rows"]):
++        raise ValueError("AUCTION_PROOF_SOURCE_MISMATCH")
+     seen = set()
+     for row in batch["rows"]:
+         if (not isinstance(row, Mapping) or row.get("code") not in scope["requested_codes"]
+                 or row["code"] in seen or row.get("trade_date") != scope["trade_date"]
+                 or row.get("market", "A_SHARE") != "A_SHARE"
+-                or row.get("is_final_auction_match") is not True
++                or (batch["source_authority"] != _COMBO and row.get("is_final_auction_match") is not True)
+                 or _clock(row.get("market_event_time")) != edge
+                 or not edge <= _clock(row.get("data_available_at")) <= available):
+             raise ValueError("AUCTION_FINAL_ROW_IDENTITY_OR_CLOCK_INVALID")
+@@ -498,9 +623,13 @@
+     if entered > deadline:
+         return blocked("AUCTION_STAGE_NEW_RUN_AFTER_DEADLINE", *evidence)
+     excluded = tuple(r["code"] for r in owner.get("exchange_partition", {}).get("quarantined", ()))
++    rejected = owner["batch"].get("quarantined", ())
++    reasons = (("BJ_FINAL_AUCTION_PROVIDER_UNSUPPORTED",) if excluded else ())
++    excluded += tuple(r["code"] for r in rejected)
++    reasons += tuple(sorted({r["reason"] for r in rejected}))
+     return SourceResult("a_share_final_auction", "PARTIAL_WITH_ROWS" if excluded else "READY",
+                         rows=_stage_rows(owner, edge), requested_rows=len(codes), missing_symbols=excluded,
+-                        cannot_confirm=("BJ_FINAL_AUCTION_PROVIDER_UNSUPPORTED",) if excluded else (),
++                        cannot_confirm=reasons,
+                         source_evidence=(*evidence, f"a_auction_batch_sha256={owner['batch_sha256']}"))
+ 
+ 
+@@ -550,7 +679,7 @@
+         raise ValueError(BLIND) from error
+     _, _, hub_deadline = auction_clocks(candidate.trade_date)
+     consumed = _clock(observed_at())
+-    if (owner is None or owner.get("exchange_partition", {}).get("quarantined")
++    if (owner is None or owner["batch"].get("quarantined") or owner.get("exchange_partition", {}).get("quarantined")
+             or not _clock(observation["v4_committed_at"]) <= consumed <= hub_deadline):
+         raise ValueError(BLIND)
+     return dict(trade_date=candidate.trade_date, market="A_SHARE", status=READY,
+@@ -575,6 +704,8 @@
+         cutoff = min(deadline, edge + timedelta(seconds=5)) if self.name == "TDX" else deadline
+         if not 1 <= len(codes) <= 400 or edge.weekday() >= 5:
+             raise ValueError("AUCTION_SCOPE_OR_CALENDAR")
++        if self.name == "FUTU":
++            return _opening_prints(self.client, self.clock, codes, edge, deadline)
+         rows, batch_ids = [], set()
+         for start in range(0, len(codes), 200):
+             chunk = codes[start:start+200]
+--- a/ops/r21_stage_a_delivery.py
++++ b/ops/r21_stage_a_delivery.py
+@@ -218,7 +218,7 @@
+              and sha256(artifact).hexdigest() == raw["artifact_sha256"] == lane["raw_artifact_sha256"]
+              and _sha(lane["algorithm_sha256"]), "AUCTION_SOURCE")
+     proof = {row["code"]:row for row in owner["batch"]["rows"]}
+-    excluded = owner["exchange_partition"]["quarantined"]
++    excluded = owner["exchange_partition"]["quarantined"] + owner["batch"].get("quarantined", [])
+     missing = {r["code"] for r in excluded}
+     raw_rows = list(csv.DictReader(io.StringIO(artifact.decode("utf-8-sig"))))
+     _require({r["code"] for r in raw_rows} == set(proof)
+--- a/stage_center/_live_collectors_parts/a_minute.py
++++ b/stage_center/_live_collectors_parts/a_minute.py
+@@ -61,6 +61,17 @@
+         sleep(5 - lag)
+ 
+     def collect(batch):
++        import logging
++        started = monotonic()
++        try:
++            return timed_batch(batch)
++        finally:
++            logging.getLogger(__name__).info(
++                "A_MINUTE_BATCH day=%s stage=%s exchange=%s count=%d elapsed_ms=%d",
++                trade_date, stage_id, "BJ" if batch[0].startswith("BJ.") else "SH_SZ",
++                len(batch), round((monotonic() - started) * 1000))
++
++    def timed_batch(batch):
+         remaining = deadline - monotonic()
+         if remaining <= 0.5:
+             return module._failure("READ_FAILED", error="STAGE_A_BATCH_BUDGET_EXHAUSTED",
+@@ -69,7 +80,7 @@
+         return _close_batch(module, python_path, trade_date, stage_id, batch, process_runner, remaining)
+ 
+     # Preserve append-only collector request context separately for every child.
+-    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="stage-a-hq") as workers:
++    with ThreadPoolExecutor(max_workers=min(6, max(1, len(batches))), thread_name_prefix="stage-a-hq") as workers:
+         futures = [workers.submit(copy_context().run, collect, batch) for batch in batches]
+         results = [job.result() for job in futures]
+     for batch, result in zip(batches, results, strict=True):
