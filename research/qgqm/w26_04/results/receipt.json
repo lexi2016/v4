@@ -1,0 +1,184 @@
+{
+  "gates": {
+    "net_30": false,
+    "drawdown": true,
+    "loss": true,
+    "years": false,
+    "drop_one": false,
+    "net_50": false
+  },
+  "decision": "HOLD",
+  "tests": {
+    "30": {
+      "equal_count": {
+        "median": 0.07352315851599012,
+        "q05": 0.06150137523184727,
+        "q95": 0.08588265168843359,
+        "median_dd": -0.015958985174948093,
+        "median_exposure": 0.040969702568700236,
+        "median_boost": 44.0,
+        "upper": 0.93
+      },
+      "shuffle": {
+        "median": 0.0620184378459363,
+        "q05": 0.04368599927727499,
+        "q95": 0.07765593832848187,
+        "median_dd": -0.020849874308146665,
+        "median_exposure": 0.04116138248970785,
+        "median_boost": 45.0,
+        "upper": 0.495
+      },
+      "vs_R": {
+        "observed_mean": -2.964812968879689e-05,
+        "p_one_sided": 0.7479,
+        "p_studentized_one_sided": 0.7384,
+        "t_obs": -0.627625752752133,
+        "se_obs": 4.7238548703252096e-05,
+        "se_floor": 2.361927435162605e-06,
+        "ci_95": [
+          -0.00011367466705368498,
+          5.961484094430592e-05
+        ],
+        "block_len": 20,
+        "n_resamples": 9999
+      },
+      "vs_G": {
+        "observed_mean": -2.690308696099659e-05,
+        "p_one_sided": 0.7741,
+        "p_studentized_one_sided": 0.7556,
+        "t_obs": -0.6939749142139637,
+        "se_obs": 3.8766656272393635e-05,
+        "se_floor": 1.9383328136196817e-06,
+        "ci_95": [
+          -9.485292920813952e-05,
+          4.536697082158298e-05
+        ],
+        "block_len": 20,
+        "n_resamples": 9999
+      },
+      "vs_res": {
+        "observed_mean": 2.925093236607603e-06,
+        "p_one_sided": 0.3386,
+        "p_studentized_one_sided": 0.3425,
+        "t_obs": 0.3462017726057292,
+        "se_obs": 8.449099536930552e-06,
+        "se_floor": 4.224549768465276e-07,
+        "ci_95": [
+          -1.4835878091081894e-05,
+          1.795235646174039e-05
+        ],
+        "block_len": 20,
+        "n_resamples": 9999
+      },
+      "worst_drop_one_pp": -2.7423138898260806,
+      "max_name": "300160.SZ",
+      "max_positive_pp": 0.4576757499299019
+    },
+    "50": {
+      "equal_count": {
+        "median": 0.05921364034610965,
+        "q05": 0.04734676369899038,
+        "q95": 0.07144446553991775,
+        "median_dd": -0.021451532084222236,
+        "median_exposure": 0.040877016995847816,
+        "median_boost": 44.0,
+        "upper": 0.93
+      },
+      "shuffle": {
+        "median": 0.047911334247133563,
+        "q05": 0.029689044677685163,
+        "q95": 0.06322858870537233,
+        "median_dd": -0.026270950963268147,
+        "median_exposure": 0.04108124092023219,
+        "median_boost": 45.0,
+        "upper": 0.5
+      },
+      "vs_R": {
+        "observed_mean": -3.086785322259306e-05,
+        "p_one_sided": 0.7532,
+        "p_studentized_one_sided": 0.7455,
+        "t_obs": -0.6439116030362199,
+        "se_obs": 4.793802919071914e-05,
+        "se_floor": 2.396901459535957e-06,
+        "ci_95": [
+          -0.00011631187549927992,
+          6.0281135245303584e-05
+        ],
+        "block_len": 20,
+        "n_resamples": 9999
+      },
+      "vs_G": {
+        "observed_mean": -3.153460190816742e-05,
+        "p_one_sided": 0.808,
+        "p_studentized_one_sided": 0.7916,
+        "t_obs": -0.8033325491055932,
+        "se_obs": 3.925472949313098e-05,
+        "se_floor": 1.962736474656549e-06,
+        "ci_95": [
+          -9.994735656567164e-05,
+          4.1301579195441435e-05
+        ],
+        "block_len": 20,
+        "n_resamples": 9999
+      },
+      "vs_res": {
+        "observed_mean": -8.406257270401195e-07,
+        "p_one_sided": 0.523,
+        "p_studentized_one_sided": 0.5194,
+        "t_obs": -0.09918498783215642,
+        "se_obs": 8.47533225958196e-06,
+        "se_floor": 4.23766612979098e-07,
+        "ci_95": [
+          -1.861918050151706e-05,
+          1.435767871812399e-05
+        ],
+        "block_len": 20,
+        "n_resamples": 9999
+      },
+      "worst_drop_one_pp": -2.761380850098324,
+      "max_name": "300160.SZ",
+      "max_positive_pp": 0.41091358871320055
+    }
+  },
+  "inputs": {
+    "plan": "63a2d65de6c393f6d9051c678b44c095feb23852b0662b159b3523ed0ac4601d",
+    "summary.csv": "4a235809247aae20d5e8a6b7918ed13a32e06485256593c1ff39e6aed3711204",
+    "trades.csv": "7389cddb47bccc57a7b2a0bf79a68ba2f6cb8f94c64765b343d12fb207c02c59",
+    "checks.json": "5e1e9d702835b62564b237d665e04c16ba574135dc46be4de6358c68cada11d1"
+  },
+  "code": {
+    "capital.py": "d40cb7c30f304928f0616636685fafb40e84ac7df40aa390003aabc817e9e434",
+    "run04.py": "3e1f66cd2229c8e53b1abedbee89087686246e13b7f241877c914fa637e61892",
+    "pathways.py": "ec100b0b9ebe3d27e629a6daef0ba96972d5ab683d7264d437da4b22fb6dfcbd",
+    "mechanism.py": "48d7cfbec1ad3f83209af91733d8adeebd42de30fb37e31d116e3dcb3fb0d5f5",
+    "test_w2604.py": "5c923cdac40554286f773d4115b6b9440fd13789db8961e62fbcf92131771b93"
+  },
+  "checks": [
+    "W25 five arms",
+    "four canaries",
+    "old turnover & E/R/G fills",
+    "E II attribution",
+    "next open",
+    "preopen cash including rejects",
+    "fixed initial amounts",
+    "permutation counts"
+  ],
+  "summary": {
+    "turn_trades.csv": "829263fe2f563baae968bd105b94cbc8715c61cc643ec5b7dc72cdd64ada099a",
+    "fixed.csv": "915fae69d6daa93f605749c83721612ccb73a33db20c992e48456bfb2ba789fa",
+    "portfolio.csv": "413448b6179f0a5512a321d9ff52949b3a67c3cdbb3d7182dfd8459875929e2a",
+    "entry.csv": "b47ed4ed2018c89e06f5c2ebd448ad9a9bbae514e58bf7fe541031432c89ec41",
+    "weak_trades.csv": "884d33099d6b77a3d1e04eb5283c7195aa589e4deaeff0ca8d617eb2f452152d",
+    "random_draws.csv": "64cd7f9603ba8ab680e9410902aa266cdeea82c695d4298ccb7f451449e30caf",
+    "positions.csv": "83f4a1ec387b07cef7ac7d2bfac3e62cf2c669b1fa916e492bc54717a9af8f92",
+    "weak_days.csv": "ec856c0923a049e8e759b0d8cf61b08a1070c94c13631c3a4f54f204fde0b1cf"
+  },
+  "python": "3.14.6 (main, Jul 18 2026, 17:05:49) [Clang 22.1.3 ]",
+  "grid": 0,
+  "strict_pit": false,
+  "parent": "6896a785c5a3bc065624608be0b8c56e33fcd6a3",
+  "holdout_run": false,
+  "production_allowed": false,
+  "buy_gate_updated": false,
+  "orders_sent": false
+}
