@@ -1,0 +1,171 @@
+--- original/workflow_owner.py
++++ updated/workflow_owner.py
+@@ -96,6 +96,69 @@
+     if not isinstance(value, list):
+         raise ValueError(error)
+     return value
++
++
++def _late_hourly_material(record, day, slot, cutoff):
++    """Only use a committed, checked original archive from its real intake time onward."""
++    if not record or record.get("execution_mode") != "RECOVERY":
++        return None
++    body = record["payload"]
++    if body.get("source_mode") != "VERIFIED_LATE_HOURLY_RESEARCH":
++        return None
++    actual = timestamp(record["observed_at"], day)
++    if actual > cutoff:
++        return None
++    from v4_core.runner.formal_hourly_archive import _compact, _registration
++
++    src = body["shared_publication"]
++    compact = day.replace("-", "")
++    start = timestamp(f"{day}T{slot[:2]}:{slot[2:]}:00+08:00", day)
++    published = timestamp(body["source_observed_at"], day)
++    end = timestamp(body["source_cutoff_at"], day)
++    contract = (_registration() or {}).get("current_owner_contract") or {}
++    if not (record["trade_date"] == day and record["slot"] == src["slot"] == slot
++            and record["kind"] == "research" and slot in HOURLY_RESEARCH_SLOTS
++            and body["source_dispatch_slot"] == ("0833" if slot == "0830" else slot)
++            and body["source_origin"] == "ORIGINAL_SLOT" and body["status"] == "PARTIAL"
++            and body["recommendation_status"] == "RESEARCH_ONLY" and body["write_policy"] == "read_only"
++            and body["archive_scope"] == "HOURLY_RESEARCH_ONLY_NO_STAGE_SELECTION"
++            and all(body[k] is False for k in ("selection_eligible", "native_stage_eligible", "natural_execution_verified"))
++            and all(obj[k] is False for obj in (record, src, body) for k in SAFE)
++            and src["mode"] == "LIVE" and src["RESEARCH_ONLY"] is True
++            and src["schema_version"] == "v4.hourly_research_publication.v1"
++            and src["trade_date"] == body["archive_date"] == compact
++            and src["artifact_ref"] == f"research/hourly/live/{compact}/{slot}.json"
++            and src["receipt_ref"] == "receipts/" + src["artifact_ref"]
++            and src["materializer_sha256"] == contract["materializer_sha256"]
++            and record["input_sha256"] == src["artifact_sha256"] == body["raw_collector_sha256"]
++            and src["source_input_sha256"] == body["source_input_sha256"]
++            and all(SHA256.fullmatch(v) and v not in {"0" * 64, sha256(b"").hexdigest()}
++                    for v in (record["publication_id"], record["input_sha256"], src["source_input_sha256"],
++                              body["source_dispatch_sha256"], body["source_ledger_sha256"],
++                              src["receipt_sha256"], src["input_publication_sha256"]))
++            and record["observed_at"] == body["decision_available_at"] == body["recovery_executed_at"]
++            and start <= end < start + timedelta(minutes=1)
++            and start <= timestamp(body["source_generated_at"], day) <= timestamp(src["input_available_at"], day)
++            <= timestamp(src["available_at"], day) <= published <= actual
++            and body["cannot_confirm"][-1] == {"module": "hourly", "reason": "LATE_RECOVERY_NOT_ORIGINAL_SLOT"}):
++        raise ValueError("LATE_RESEARCH_BINDING_INVALID")
++    fields = ("archive_date", "article_count", "articles", "dedupe_key_fields", "recommendation_status",
++              "schema_version", "source_counts", "source_generated_at", "source_input_sha256", "source_schema_version",
++              "stock_pool", "stock_pool_count", "timezone", "write_policy", *SAFE)
++    original = {**{k: body[k] for k in fields}, "status": body["source_status"],
++                "cannot_confirm": body["cannot_confirm"][:-1]}
++    articles = original["articles"]
++    if not (sha256(_compact(original)).hexdigest() == record["input_sha256"]
++            and original["schema_version"] == "v3_5.research_archive.v1"
++            and original["status"] in {"READY", "PARTIAL_WITH_ROWS"}
++            and len(articles) == body["article_count"] == len({a["article_id"] for a in articles}) > 0
++            and all(a["archive_date"] == compact and a["recommendation_status"] == "RESEARCH_ONLY"
++                    and SHA256.fullmatch(a["article_id"]) and safe_record(a)
++                    and aware_timestamp(a["published_at"]) <= start
++                    and aware_timestamp(a["published_at"]) <= aware_timestamp(a["first_seen_at"])
++                    <= aware_timestamp(a["collected_at"]) <= min(end, published) for a in articles)):
++        raise ValueError("LATE_RESEARCH_ARCHIVE_INVALID")
++    return {**record, "payload": {**body, "original_handoff_at": actual.isoformat()}}
+ 
+ 
+ def _selection(row: dict, day: str, market: str) -> dict:
+@@ -674,6 +737,59 @@
+         payload["workbench_source_sha256s"] = {k: record["input_sha256"] for k, record in dependencies.items()}
+         return payload
+ 
++    def _attach_late_research(self, source, payload, day, stage, asof):
++        """Join A-only evidence to the exact candidate scope after ranking, never change a score."""
++        evidence = source.get("upstream_evidence", {})
++        pin = evidence.get("d1_composite_id")
++        group = source["markets"].get("A", {})
++        if not pin or not group.get("candidate_rows") or "A" not in payload["markets"]:
++            return
++        errors = (PublicationUnavailable, OSError, TypeError, ValueError, KeyError, AttributeError, IndexError,
++                  OverflowError, RecursionError)
++        context = {"scope": "RESEARCH_ONLY", "selection_eligible": False, "score_updated": False,
++                   "manifest_sha256": pin, "sources": [], "rejected_slots": [], **SAFE}
++        try:
++            snapshot = self.publications.manifests.resolve(pin)
++            bound = self.publications.read_pinned(snapshot, day, "pool", "d1")
++            if not bound or bound["publication_id"] != evidence["d1_publication_id"]:
++                raise ValueError("STAGE_RESEARCH_D1_PIN_MISMATCH")
++            cutoff = min(asof, timestamp(source["observed_at"], day),
++                         timestamp(f"{day}T{STAGE_CLOCKS[stage]}:00+08:00", day))
++            candidates = {symbol(item["symbol"], "A") for item in group["candidate_rows"]}
++            ranked = {x["symbol"] for x in payload["markets"]["A"]["rows"]}
++            context["cutoff_at"] = cutoff.isoformat()
++        except errors:
++            context["rejected_slots"].append("STAGE_RESEARCH_SCOPE_UNBOUND")
++        else:
++            for slot in sorted(HOURLY_RESEARCH_SLOTS):
++                if f"{day}/research/{slot}" not in snapshot.references:
++                    continue
++                try:
++                    record = self.publications.read_pinned(snapshot, day, "research", slot)
++                    item = _late_hourly_material(record, day, slot, cutoff)
++                    if item is None:
++                        continue
++                    linked = defaultdict(list)
++                    for article in item["payload"]["articles"]:
++                        code = article["stock_code"]
++                        if (not isinstance(code, str) or not code.isascii() or not code.isdigit()
++                                or len(code) != 6 or a_share_instrument_rejection(code, article)
++                                or not str(article.get("evidence_sentence") or "").strip()):
++                            continue
++                        venue = "SH" if code.startswith(("60", "68")) else "SZ" if code.startswith(("00", "30")) else "BJ"
++                        key = f"{code}.{venue}"
++                        if key in candidates:
++                            linked[key].append(article["article_id"])
++                    context["sources"].append({
++                        "slot": slot, "publication_id": item["publication_id"], "input_sha256": item["input_sha256"],
++                        "available_at": item["observed_at"], "execution_mode": "RECOVERY",
++                        "matched_candidates": len(linked), "matched_articles": sum(map(len, linked.values())),
++                        "selected_evidence": {k: linked[k] for k in sorted(ranked.intersection(linked))}})
++                except errors:
++                    context["rejected_slots"].append(slot)
++        if context["sources"] or context["rejected_slots"]:
++            payload["markets"]["A"]["late_research"] = context
++
+     def _project(self, day: str, role: str, binding: dict, asof: datetime, *,
+                  require_stage7_raw: bool = False,
+                  calendar: SessionCalendar | None = None, a_daily_require_managed: bool = False,
+@@ -695,6 +811,8 @@
+                                                          historical_replay=historical_replay)
+         elif kind in {"stage", "observation"}:
+             payload = _stage(day, slot, source, asof, afterfact=kind == "observation")
++            if kind == "stage" and not historical_replay:
++                self._attach_late_research(source, payload, day, slot, asof)
+         elif kind == "pool" and slot == "d1":
+             if source.get("native_d1_inputs") is not None:
+                 if source.get("pools"):
+@@ -974,6 +1092,8 @@
+                 if not record:
+                     continue
+                 payload = record["payload"]
++                if payload.get("source_mode") == "VERIFIED_LATE_HOURLY_RESEARCH":
++                    continue  # This source has evidence authority only.
+                 retrospect = record["execution_mode"] == "BACKFILL" and payload.get("source_cutoff_at")
+                 available = timestamp(retrospect or record["observed_at"], archive)
+                 if available > end:
+@@ -1640,6 +1760,10 @@
+         record = self._available_overnight_product(source_day, "research", slot, cutoff)
+         if record and record["payload"].get("articles"):
+             return record, False
++        current = self.publications.read(source_day, "research", slot)
++        recovery = _late_hourly_material(current, source_day, slot, cutoff)
++        if recovery is not None:
++            return recovery, True
+         if source_day >= cutoff.date().isoformat():
+             return record, False
+         pin = enabled_owner_pin(source_day, slot)
+@@ -1672,7 +1796,8 @@
+                     continue
+                 body = record["payload"]
+                 publication_id, input_sha = record.get("publication_id"), record.get("input_sha256")
+-                formal = body.get("source_mode") in {"ATTESTED_SHARED_SAME_HOUR_ARCHIVE", "OVERNIGHT_ORIGINAL_HANDOFF"}
++                formal = body.get("source_mode") in {"ATTESTED_SHARED_SAME_HOUR_ARCHIVE", "OVERNIGHT_ORIGINAL_HANDOFF",
++                                                     "VERIFIED_LATE_HOURLY_RESEARCH"}
+                 if late:
+                     gaps.append(f"OVERNIGHT_HANDOFF_ONLY:{owner}")
+                 if (not all(isinstance(value, str) and SHA256.fullmatch(value) and value != empty_digest
