@@ -1,0 +1,49 @@
+--- a/ops/research_panel_formula_groups_daily.py
++++ b/ops/research_panel_formula_groups_daily.py
+@@ -239,10 +239,30 @@
+              "FORMULA_SPAWN_PROJECT_MODULE_DRIFT")
+     project.DATE = int(day)
+     project.PROGRAMS = programs
+ 
+ 
++def _verified_main_manifest(scheduler_env: dict) -> Path:
++    """Use either the static pin or the digest verified by the role-bound Main daemon."""
++    manifest = _absolute(Path(scheduler_env["V4_RELEASE_MANIFEST_PATH"]))
++    role = scheduler_env.get("V4_MAIN_CURRENT_ROLE_PIN")
++    expected = scheduler_env.get("V4_RELEASE_MANIFEST_SHA256")
++    _require(bool(role) != bool(expected), "FORMULA_MAIN_BINDING_AMBIGUOUS")
++    if role:
++        # launchd pins the role. Main sets the digest in its environment only
++        # after checking the manifest, role inventory and every loaded member.
++        app = _absolute(Path(scheduler_env["V4_APP_ROOT"]))
++        keys = ("V4_MAIN_CURRENT_ROLE_PIN", "V4_APP_ROOT", "V4_RELEASE_ID", "V4_RELEASE_MANIFEST_PATH")
++        _require(app == Path(__file__).resolve().parents[1]
++                 and manifest == app.parent / "startup-manifest.json"
++                 and all(scheduler_env.get(k) and scheduler_env[k] == os.environ.get(k) for k in keys),
++                 "FORMULA_MAIN_RUNTIME_BINDING_DRIFT")
++        expected = os.environ.get("V4_RELEASE_MANIFEST_SHA256")
++    _require(bool(expected) and _sha(manifest) == expected, "FORMULA_MAIN_RELEASE_MANIFEST_SHA_DRIFT")
++    return manifest
++
++
+ def _run_projection(day: str, source: dict, scheduler_env: dict, formula_assets: dict,
+                     stage: Path, workers: int) -> Path:
+     for name, expected in ASSET_SHA256.items():
+         path = PARTS / name
+         _require(_sha(path) == expected, "FORMULA_CODE_ASSET_SHA_DRIFT:" + name)
+@@ -258,14 +278,11 @@
+         project = _load_module("project", PROJECT_PATH)
+         # resolve_names imports the project module by its historical import name.
+         project.OUT = stage
+         project.DATE = int(day)
+         project.MAIN = _absolute(Path(scheduler_env["V4_APP_ROOT"]))
+-        manifest = _absolute(Path(scheduler_env["V4_RELEASE_MANIFEST_PATH"]))
+-        _require(_sha(manifest) == scheduler_env["V4_RELEASE_MANIFEST_SHA256"],
+-                 "FORMULA_MAIN_RELEASE_MANIFEST_SHA_DRIFT")
+-        project.MAIN_MANIFEST = manifest
++        project.MAIN_MANIFEST = _verified_main_manifest(scheduler_env)
+         project.FORMULAS = {
+             slug: (formula_assets[slug], expected)
+             for slug, expected in FORMULA_SHA256.items()
+         }
+ 
