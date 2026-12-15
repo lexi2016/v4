@@ -4,9 +4,6 @@ import io
 import numpy as np
 import pandas as pd
 
-from binding import PACK, checked, digest, quotes, read, save
-from second_inputs import KEY, LOCK, U, V, Y, sources
-
 EVENTS = '181c6bfe983a6d4ec7ead5c46c2c7a548417816dd79aec2a9605527d84943bc4'
 VR = '5dc1f643ada7ef9b73e4b30d5cd6be7f870f668e0e74fa970debbae86af39af8'
 SCORES = 'dbd8da28cc3c1d5c9d7a9a3726167d70484dce2c05fd6bc326925ecbf08c389e'
@@ -34,6 +31,8 @@ def returns(calendar, prices, r):
 
 
 def link():
+    from binding import PACK, checked, digest, quotes, read
+    from second_inputs import KEY, LOCK, U, V, Y, sources
     cfg = read(Y/'screen.json')
     assert cfg['rules']==LOCK and cfg['signal_sha256']==SCORES
     assert all(digest(k)==v for k,v in cfg['code'].items())
@@ -122,6 +121,8 @@ def assess(x):
 
 
 if __name__=='__main__':
+    from binding import digest, save
+    from second_inputs import Y
     events = link()
     day, metrics = assess(events)
     files = {'events':events,'daily':day,'metrics':metrics}

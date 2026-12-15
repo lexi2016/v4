@@ -5,9 +5,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from binding import digest, save
-from second_inputs import COHORT, EXTRA, GEN, KEY, LOCK, QUERY, SOURCES, Y, prepare
-
+KEY = ['signal_date', 'ts_code']
 STAGES = ['收复区','主升强','主升回踩','黄线下','资料待核']
 GATES = ['valid','has_key','support','no_s1','pulled','shrunk','above_y']
 REASONS = ['窗口或指标待核','前15日无关键阳线','收盘破关键低','关键日起有S1',
@@ -75,12 +73,15 @@ def screen(q, stock, days):
 
 
 def run(canary):
-    q, stock, days, hashes = prepare(canary)
+    from binding import digest, save
+    from second_inputs import COHORT, EXTRA, GEN, LOCK, QUERY, SOURCES, Y, prepare, enrich
+    q, bars, days, hashes = prepare(canary)
+    stock = enrich(bars)
     x = screen(q, stock, days)
     print('signal count',len(x),'stocks',len(stock),'invalid',x.data_note.value_counts().to_dict())
-    for day in [days[-22],days[-12],days[-2]]:
+    for day in days[-22:-1]:
         subset = q.loc[q.signal_date==day]
-        partial = {c: stock[c].loc[stock[c].day<=day] for c in subset.ts_code}
+        partial = enrich(bars.loc[bars.day.le(day) & bars.code.isin(subset.ts_code)])
         y = screen(subset,partial,days[:days.index(day)+1])
         pd.testing.assert_frame_equal(x[x.signal_date==day].reset_index(drop=True),y,
                                       check_dtype=False,check_exact=True)
@@ -90,7 +91,7 @@ def run(canary):
         save(Y/'screen.json',dict(signal_sha256=digest(fname),rules=LOCK,cohort=COHORT,
             generation=GEN,extra=EXTRA,query=QUERY,sources=SOURCES,official=hashes,
             code={p.name:digest(p) for p in map(Path,['second.py','second_inputs.py','binding.py','patterns.py'])},
-            truncation_days=[days[-22],days[-12],days[-2]],rows=len(x)))
+            truncation_days=days[-22:-1],rows=len(x)))
         print(digest(fname))
     print(x.groupby(x.signal_date.eq(days[-1]))[['valid','has_key','eligible','chosen']].sum())
 

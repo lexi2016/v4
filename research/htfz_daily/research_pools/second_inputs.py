@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 
 from binding import (PACK, ROOT, S, checked, definitions, digest, quotes, read)
 from patterns import original
+from second import KEY
 
 LOCK = '02366eac0efd1894be5771ce8bf6eed5bd727953f92a552b0071d2447f6d164e'
 COHORT = '79ecb626b29354892930e780ff2828d422c641d96bf5d29aaaffdb1cd5745790'
@@ -23,7 +24,6 @@ GEN = '6ce49a674f461c389108ab85af8ff4158d28feb88f0e0cd967a7b513a78d9b7f'
 U = Path(os.environ['U'])
 V = Path(os.environ['I']) / 'audit/v2'
 Y = Path(os.environ['Y'])
-KEY = ['signal_date', 'ts_code']
 
 
 def sources():
@@ -90,7 +90,12 @@ def prepare(canary=False):
     bars = pd.concat([bars, quotes(extra_day,pool)],ignore_index=True)
     assert bars.day.max() == extra_day and not bars.duplicated(['code','day']).any()
     assert set(bars.code) <= pool
-    ns = original(extra_day)
+    return q.drop(columns='_merge'), bars, days, hashes | {extra_day: PACK[extra_day]}
+
+
+def enrich(bars):
+    # The signed function uses only the raw bars provided here.
+    ns = original('20261214')
     ns['packages'] = lambda universe: bars['code day prev o h l c v m'.split()].itertuples(
         index=False,name=None)
-    return q.drop(columns='_merge'), ns['enrich'](pool), days, hashes | {extra_day: PACK[extra_day]}
+    return ns['enrich'](set(bars.code))
