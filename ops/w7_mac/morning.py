@@ -139,7 +139,27 @@ def announcement_slot(folder,day,slot):
                              'FRESH_AS_OBSERVED' if result['status']=='OBSERVED' else 'PARTIAL'))
 
 
+def optional_side(folder,slot,stage,fn):
+    try:
+        return fn()
+    except Exception as exc:
+        code=type(exc).__name__
+        if not code.isidentifier() or len(code)>64:
+            code='UNCLASSIFIED'
+        try:
+            save(folder/f'jygs_{slot}_{stage}.failure.json',
+                 dict(**POLICY,status='SIDE_FAILED',stage=stage,error=code,at=now().isoformat()))
+        except Exception:
+            pass  # Evidence failure must not alter the primary result.
+        return None
+
+
 def prepare_slot(folder,day,slot):
+    if slot in ('0815','0824'):
+        def launch_side():
+            from .jygs_ann import morning_sidecar
+            morning_sidecar(day.strftime('%Y%m%d'),slot)
+        optional_side(folder,slot,'late',launch_side)
     from . import preopen
     from .notices import reason
     master,packet,errors=None,None,[]
@@ -160,6 +180,11 @@ def prepare_slot(folder,day,slot):
     obj=dict(**POLICY,trade_date=str(day),slot=slot,observed_at=now().isoformat(),
              master=master,news=payload,errors=errors)
     original=save(folder/'morning_research.json',obj)
+    if slot in ('0815','0824'):
+        def save_side():
+            from .jygs_ann import morning_evidence
+            morning_evidence(day.strftime('%Y%m%d'),slot,(payload or {}).get('articles',[]))
+        optional_side(folder,slot,'morning',save_side)
     if errors:
         return outcome(folder,'FAIL_CLOSED',slot=slot,reason='INCOMPLETE_MORNING_RESEARCH',errors=errors)
     from .w7_channel import publish_research

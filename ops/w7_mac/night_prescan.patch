@@ -1,0 +1,17 @@
+--- a/night_prescan.py
++++ b/night_prescan.py
+@@ -927,4 +927,13 @@
+     if args.run_night_preview:
+         out_dir = Path(args.out_dir) if args.out_dir else (V5_216_HOME / "runs" / now_bjt().strftime("%Y%m%d"))
++        if args.scheduled_2130:
++            try:
++                import runpy
++                runpy.run_path(str(Path(__file__).with_name('jygs_ann.py')))['night_sidecar']()
++            except Exception:
++                try:
++                    print('JYGS_SIDE_LOAD_FAILED',file=sys.stderr)
++                except Exception:
++                    pass
+         res = build_night_preview(out_dir, publish_drivefs=args.publish_drivefs, scheduled_2130=args.scheduled_2130)
+         print(json.dumps(res, ensure_ascii=False, indent=2))
+         return 0
