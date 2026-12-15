@@ -1,0 +1,214 @@
+diff --git a/apps/web/src/components/research/FiveObservation.vue b/apps/web/src/components/research/FiveObservation.vue
+index 871f341..9efebe3 100644
+--- a/apps/web/src/components/research/FiveObservation.vue
++++ b/apps/web/src/components/research/FiveObservation.vue
+@@ -11,11 +11,20 @@ const list=['B1-60','OLD28_R1','真193','航天发展A','航天发展B'];
+ const active=ref('');
+ const label=(key:string)=>key==='OLD28_R1'?'OLD28':key;
+ const result=ref<Result>(),busy=ref(false);
++const input=ref<{signal_date:string; generation:string; symbols:number}>();
++const recovery=ref<{observed_at:string; regime:string; above:number; valid:number; rows:{code:string;name:string}[]}>();
+ watch(()=>props.target,async(target,_,cleanup)=>{
+- active.value="";const ctrl=new AbortController();cleanup(()=>ctrl.abort());result.value=undefined;busy.value=true;
++ active.value="";input.value=undefined;recovery.value=undefined;const ctrl=new AbortController();cleanup(()=>ctrl.abort());result.value=undefined;busy.value=true;
+  try {
+   const r=await fetch('/api/v4/readonly/a-model-observation?date='+encodeURIComponent(target),{cache:'no-store',signal:ctrl.signal,redirect:'error'});
+   const v=await r.json();
++  const base=v.current_input;
++  if(!ctrl.signal.aborted && r.ok && base?.market==='A' && base.target_date===target &&
++     base.status==='PAIR_ONLY' && base.stage_selection_eligible===false) {
++    input.value=base;
++    const ret=v.verified_recovery;
++    if(ret?.mode==='RECOVERY' && ret.stage_selection_eligible===false && Array.isArray(ret.rows)) recovery.value=ret;
++  }
+   if(!ctrl.signal.aborted&&r.ok&&v.available===true&&v.market==='A'&&v.target_date===target&&v.stage_selection_eligible===false&&
+      v.mode==='OFFLINE_REPLAY'&&list.every(name=>Array.isArray(v.groups?.[name]?.rows)))result.value=v;
+  } catch { /* date-scoped gap */ } finally {if(!ctrl.signal.aborted)busy.value=false;}
+@@ -24,6 +33,14 @@ watch(()=>props.target,async(target,_,cleanup)=>{
+ <template>
+ <section class="five" data-testid="five-pools" aria-label="A 股模型观察">
+  <h3>A 股模型观察</h3>
++ <div v-if="input" class="scope" data-testid="verified-model-input">
++  <b>{{input.signal_date}} 已验签复权底座 · {{input.symbols}} 只 · 代次 {{input.generation.slice(0,12)}}</b>
++  <p v-if="recovery">市况 {{recovery.regime}}，站上 MA60 {{recovery.above}} / {{recovery.valid}} 只。已核增量摘要，正式签发需另验回执。</p>
++  <p v-else>当日复权已配对，模型结果和签名增量尚待核验。</p>
++  <p v-if="recovery">B1-60 迟到补算 {{recovery.rows.length}} 只 · {{recovery.observed_at.slice(11,19)}} 核验 · 仅供研究，未计入盘前冻结。OLD28_R1 未激活。</p>
++  <p v-if="recovery">{{recovery.rows.map(row=>row.name+' '+row.code).join('、')}}</p>
++  <p v-if="result && result.generation!==input.generation">以下五池为旧代次留档，不能代表新底座的选股结果。</p>
++ </div>
+  <div class="lane-list" aria-label="五个独立预选池">
+   <button v-for="n in list" type="button" :key="n" :aria-pressed="active===n" @click="active=active===n?'':n">
+    <strong>{{label(n)}}</strong>
+diff --git a/r16_v4_core/v4_core/api/five_observation.py b/r16_v4_core/v4_core/api/five_observation.py
+index a8adfc8..af8bc16 100644
+--- a/r16_v4_core/v4_core/api/five_observation.py
++++ b/r16_v4_core/v4_core/api/five_observation.py
+@@ -101,6 +101,29 @@ def project(target):
+                 five_complete=all(v["count"] is not None for v in groups.values()))
+ 
+ 
++
++def _bound_input(target):
++    from .panel_coverage import project as panel
++    calendar = SessionCalendar.from_bytes(read(CAL, PIN), PIN, require_v2=True)
++    day = datetime.strptime(target, "%Y%m%d").date().isoformat()
++    require(calendar.session("A", day))
++    signal = calendar.previous_session("A", day).date
++    current = panel(signal.replace("-", ""))
++    return dict(current, target_date=target, signal_date=signal, status="PAIR_ONLY")
++
++
++def _verified_recovery(binding):
++    # Historical evidence has its own immutable, independently reviewed digest.
++    path = STATE / "research/a_model_observation" / (binding["target_date"] + ".recovery.json")
++    proof = parse(read(path, "f7ff8dd15b0f19ae139405b3e6d367cd15821825cb27b48c9139095ed2cd0f72", limit=8192))
++    current, rec = proof["binding"], proof["recovery"]
++    same(current, dict(binding, status="SIGNED_INPUT_ONLY"))
++    same(rec, dict(SAFE, mode="RECOVERY"))
++    require(current["regime"] != "R1" and _bound_input(binding["target_date"]) == binding)
++    return dict(rec, regime=current["regime"], above=current["above"], valid=current["valid"],
++                index_sha256=current["index_sha256"], increment_sha256=current["increment_sha256"])
++
++
+ async def handle(scope, receive, send):
+     match = re.fullmatch(rb"date=([0-9]{8})", scope["query_string"])
+     try:
+@@ -108,4 +131,11 @@ async def handle(scope, receive, send):
+         result = dict(available=True, **await asyncio.to_thread(project, match[1].decode("ascii")))
+     except ERRORS:
+         result = dict(available=False, reason="NO_VERIFIED_OBSERVATION", **SAFE)
++    if match:
++        try:
++            binding = await asyncio.to_thread(_bound_input, match[1].decode("ascii"))
++            result["current_input"] = binding
++            result["verified_recovery"] = await asyncio.to_thread(_verified_recovery, binding)
++        except ERRORS:
++            pass  # A missing recovery receipt never disables the committed preview or another lane.
+     await JSONResponse(result, headers={"Cache-Control": "no-store"})(scope, receive, send)
+diff --git a/r16_v4_core/v4_core/api/registered_lane.py b/r16_v4_core/v4_core/api/registered_lane.py
+index 3215c3c..ce3b9b1 100644
+--- a/r16_v4_core/v4_core/api/registered_lane.py
++++ b/r16_v4_core/v4_core/api/registered_lane.py
+@@ -97,3 +97,15 @@ def registered_lane(reads, payload, root):
+                 "cannot_confirm": list(dict.fromkeys([note, *payload["cannot_confirm"], *result["cannot_confirm"]]))}
+     except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, OSError):
+         return {**payload, "cannot_confirm": [*payload["cannot_confirm"], "同日小时归档缺失或验签失败，无法确认数量。"]}
++
++
++def recovery_inventory(reads, root, slots):
++    """A next-session checkpoint can verify hours. It cannot certify the day role."""
++    verified, missing = {}, []
++    for slot in slots:
++        try:
++            data, binding = _registered(reads, root, slot)
++            verified[slot] = dict(binding, articles=len(data["articles"]), stocks=len(data["stock_pool"]))
++        except (ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, OSError, LookupError):
++            missing.append(slot)
++    return dict(verified_slots=verified, missing_slots=missing, authoritative=False, selection_eligible=False)
+diff --git a/r16_v4_core/v4_core/api/routes_research.py b/r16_v4_core/v4_core/api/routes_research.py
+index 50dc8a9..1edf4b9 100644
+--- a/r16_v4_core/v4_core/api/routes_research.py
++++ b/r16_v4_core/v4_core/api/routes_research.py
+@@ -1315,6 +1315,18 @@ def build_research_router(
+                 "write_policy": "read_only", "recommendation_status": "RESEARCH_ONLY"}
+ 
+         display = day_projection(reads) if not record and mode == "EXACT" else {}
++        if not display and not record and mode == "EXACT" and reads and reads.snapshot and native:
++            root = (getattr(publication_index, "data", None)
++                    or getattr(getattr(publication_index, "native", None), "root", None)
++                    or getattr(getattr(publication_index, "native", None), "data", None))
++            if root is not None:
++                from .registered_lane import recovery_inventory
++                inventory = recovery_inventory(reads, root, slots)
++                gap_view["hourly_recovery_inventory"] = inventory
++                if inventory["verified_slots"]:
++                    gap_view["cannot_confirm"].append(
++                        f"日档尚未签发。已验签小时回传 {len(inventory['verified_slots'])}/{len(slots)}，"
++                        f"缺件或未通过验签 {', '.join(inventory['missing_slots']) or '无'}。仅供研究回看。")
+         return ResearchLaneResponse.for_payload({**gap_view, **display}) if display else gap_view
+ 
+     @router.get("/research/evidence-search")
+diff --git a/r16_v4_core/v4_core/publication_index.py b/r16_v4_core/v4_core/publication_index.py
+index 286ef9c..e008afb 100644
+--- a/r16_v4_core/v4_core/publication_index.py
++++ b/r16_v4_core/v4_core/publication_index.py
+@@ -390,6 +390,36 @@ def _native_archive_feed(day, archive, binding, hourly):
+             gaps, sorted(hourly_slots))
+ 
+ 
++def _hourly_identity(day, row):
++    """An article id may change on every poll. Do not collapse incomplete evidence."""
++    stock = row.get("stock_code")
++    published = row.get("published_at")
++    title = row.get("source_title") or row.get("title")
++    body = row.get("body_text") or row.get("evidence_sentence")
++    if (all(isinstance(v, str) and v.strip() for v in (stock, published, title, body))
++            and row.get("archive_date") == day.replace("-", "")):
++        return canonical([day, row.get("market"), stock, published, title, canonical(body)])
++    return canonical([day, row.get("stock_code"), row["article_id"], published, title, body])
++
++
++def _index_hourly(day, hourly):
++    # Sort by true publication availability, not a retrospective slot label.
++    index = {}
++    for row, ref in sorted(hourly, key=lambda pair: aware_timestamp(pair[1]["observed_at"])):
++        key = _hourly_identity(day, row)
++        if key not in index:
++            index[key] = dict(row, content_fingerprint=key, first_ingested_at=ref["observed_at"],
++                              batch_origins=[])
++        entry = index[key]
++        origin = {"slot": ref["slot"], "article_id": row["article_id"], "publication_id": ref["payload_sha256"],
++                  "source_type": row.get("source_type"), "source_name": row.get("source_name"),
++                  "source_url_sha256": canonical(row.get("url") or row.get("source_url")),
++                  "source_path_sha256": row.get("source_path_sha256"), "source_row_sha256": canonical(row)}
++        if origin not in entry["batch_origins"]:
++            entry["batch_origins"].append(origin)
++    return index
++
++
+ def _native_research(records: dict, day: str) -> tuple[tuple | None, dict | None]:
+     daily_record = records.get("day")
+     archive = bound_daily_archive(daily_record, day)
+@@ -402,7 +432,6 @@ def _native_research(records: dict, day: str) -> tuple[tuple | None, dict | None
+         ref = _research_binding(slot, record)
+         for article in product.get("articles", []):
+             if isinstance(article, dict) and isinstance(article.get("article_id"), str):
+-                articles[article["article_id"]] = article
+                 hourly.append((article, ref))
+         stocks.update({row["stock_code"]: row for row in product.get("stock_pool", [])
+                        if isinstance(row, dict) and "stock_code" in row})
+@@ -414,12 +443,18 @@ def _native_research(records: dict, day: str) -> tuple[tuple | None, dict | None
+                       if isinstance(item, dict) and (item.get("card_id") or item.get("document_id"))})
+         gaps.extend(product.get("cannot_confirm", []))
+         slots.append(ref)
++    articles = _index_hourly(day, hourly) if archive is None else {}
+     latest = records[slots[-1]["slot"]] if slots else None
+     data = {
+         **(latest["payload"] if latest else {}), "articles": list(articles.values()), "stock_pool": list(stocks.values()),
+         "machine_cards": list(cards.values()), "source_counts": dict(Counter(
+             row.get("source_type", "UNKNOWN") for row in articles.values())),
+     }
++    if archive is None:
++        data["hourly_source_counts"] = dict(Counter(
++            row.get("source_type", "UNKNOWN") for row, _ in hourly))
++        data.update(article_count=len(articles), stock_pool_count=len(stocks),
++                    hourly_raw_count=len(hourly), duplicate_count=len(hourly) - len(articles))
+     daily_binding = _research_binding("day", daily_record) if archive is not None else None
+     if archive is not None:
+         feed, topics, counts, feed_gaps, zsxq_slots = _native_archive_feed(day, archive, daily_binding, hourly)
+diff --git a/r16_v4_core/v4_core/read_models/vertical.py b/r16_v4_core/v4_core/read_models/vertical.py
+index 011cc3d..b519005 100644
+--- a/r16_v4_core/v4_core/read_models/vertical.py
++++ b/r16_v4_core/v4_core/read_models/vertical.py
+@@ -207,6 +207,11 @@ class VerticalReads:
+                             "slot_count": len(payload.get("zsxq_feed_slots", slots)) if known else None,
+                             **({"source_scope": "EXACT_DAILY_ARCHIVE_WITH_BOUND_HOURLY_ZSXQ"} if native_archive else {})},
+             "research_quality_summary": {"source_counts": payload.get("source_counts", {}),
++                                         **({"raw_item_count": payload["hourly_raw_count"],
++                                             "duplicate_count": payload["duplicate_count"],
++                                             "raw_source_counts": payload["hourly_source_counts"],
++                                             "research_item_count": len(articles), "stock_evidence_count": len(timeline),
++                                             "stock_daily_count": len(eligible)} if "hourly_raw_count" in payload else {}),
+                                          **({"source_count_basis": "DEDUPLICATED_SOURCE_ARTICLE",
+                                               "archive_counts": daily["counts"]} if native_archive else {})},
+             "cannot_confirm": list(dict.fromkeys(gaps)),

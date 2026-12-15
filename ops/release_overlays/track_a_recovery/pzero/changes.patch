@@ -1,0 +1,380 @@
+--- a/ops/stage_a_shared_handoff.py
++++ b/ops/stage_a_shared_handoff.py
+@@ -68,7 +68,7 @@
+             first, last, stamp = (_time(item[field], row=True) for field in ("window_start", "window_end", "update_time"))
+             actual = int(item["bar_count"])
+             complete = last == upper and actual == expected
+-            right_open = partial and last == upper - timedelta(minutes=1) and actual == expected - 1
++            right_open = False  # Never certify an unfinished minute as a completed window.
+             _require(first == lower + timedelta(minutes=1) and last == stamp and (complete or right_open),
+                      "ROW_PIT_UNVERIFIED")
+             exchange, code = identity.groups()
+@@ -105,11 +105,20 @@
+     _require(packet.get("schema") == SCHEMA and packet.get("trade_date") == day and packet.get("stage_id") == stage
+              and _sha(owner_manifest_sha) and packet.get("owner_manifest_sha256") == owner_manifest_sha
+              and _safe(packet) and packet.get("RESEARCH_ONLY") is True, "SCOPE_INVALID")
++    single = dispatch.get("bundle_id", False) is None
++    if single:
++        # An independent A receipt is admissible only when StageCenter signed no joint bundle.
++        direct = packet.get("a_owner_binding")
++        _require(isinstance(direct, dict) and direct == {
++            "dispatch_sha256": packet["owner_dispatch_sha256"],
++            "manifest_sha256": raw["manifest_sha256"], "artifact_sha256": raw["artifact_sha256"],
++            "run_id": raw["run_id"], "raw_receipt_sha256": packet["raw_receipt_sha256"]},
++            "A_OWNER_UNBOUND")
+     _require(_safe(dispatch) and dispatch.get("RESEARCH_ONLY") is True
+              and dispatch["schema_version"] == "stage_center.runner.receipt.v1" and dispatch["runner"] == "stage_center"
+              and dispatch["trade_date"] == compact and dispatch["stage_id"] == stage
+              and dispatch["dispatch_mode"] == "NATURAL" and dispatch.get("write_performed") is True
+-             and bool(dispatch["bundle_id"]) and _sha(packet.get("owner_dispatch_sha256")), "DISPATCH_INVALID")
++             and (single or bool(dispatch["bundle_id"])) and _sha(packet.get("owner_dispatch_sha256")), "DISPATCH_INVALID")
+     provided = _time(packet["provided_at"])
+     _require(upper <= _time(dispatch["recorded_at"]) <= provided <= now < upper + NATIVE_CLAIM,
+              "TIMING_INVALID")
+@@ -132,10 +141,11 @@
+              and _sha(raw["manifest_sha256"]) and _sha(packet.get("raw_receipt_sha256")),
+              "RAW_PIT_UNVERIFIED")
+     _require(0 < len(artifact) <= MAX_ARTIFACT and sha256(artifact).hexdigest() == raw["artifact_sha256"]
+-             and packet["bundle_binding"]["artifact_sha256"] == raw["artifact_sha256"]
+-             and packet["bundle_binding"]["raw_receipt_sha256"] == packet["raw_receipt_sha256"]
+-             and packet["bundle_binding"]["run_id"] == raw["run_id"]
+-             and _sha(packet["bundle_binding"]["bundle_receipt_sha256"]),
++             and ((single and packet["bundle_binding"] is None)
++                  or (not single and packet["bundle_binding"]["artifact_sha256"] == raw["artifact_sha256"]
++                      and packet["bundle_binding"]["raw_receipt_sha256"] == packet["raw_receipt_sha256"]
++                      and packet["bundle_binding"]["run_id"] == raw["run_id"]
++                      and _sha(packet["bundle_binding"]["bundle_receipt_sha256"]))),
+              "ARTIFACT_SHA_MISMATCH")
+     rows, rejected = _market_rows(artifact, day, lower, upper, partial=partial)
+     _require(0 < len(rows) <= len(rows) + rejected == raw["row_count"] <= raw["requested_rows"] <= 8192
+@@ -168,7 +178,8 @@
+                   "manifest_sha256": raw["manifest_sha256"], "dispatch_sha256": packet["owner_dispatch_sha256"],
+                   "raw_run_id": raw["run_id"], "source_owner_manifest_sha256": owner_manifest_sha,
+                   "bundle_id": dispatch["bundle_id"], "capture_through": upper.isoformat(),
+-                  "bundle_receipt_sha256": packet["bundle_binding"]["bundle_receipt_sha256"],
++                  "bundle_receipt_sha256": None if single else packet["bundle_binding"]["bundle_receipt_sha256"],
++                  "a_owner_only": single,
+                   "source_declared_cutoff": declared_cutoff.isoformat(), "raw_available_at": a_raw.isoformat(),
+                   "shared_aggregate_pit": raw["temporal_cutoff_safe"], "rejected_rows": rejected,
+                   "shared_requested_rows": raw["requested_rows"], "shared_raw_rows": raw["row_count"],
+@@ -182,10 +193,22 @@
+     timing = dispatch["end_to_end_deadline"]
+     original = {key: dispatch[key] for key in ("trade_date", "stage_id", "runner", "schema_version", "dispatch_mode",
+                 "recorded_at", "RESEARCH_ONLY", "write_performed", "bundle_id", *SAFE)}
+-    _require(_safe(bundle) and bundle["owner"] == "stage_center" and bundle["trade_date"] == day.replace("-", "")
+-             and bundle["stage_id"] == stage and bundle["bundle_id"] == dispatch["bundle_id"], "BUNDLE_IDENTITY_INVALID")
+-    binding = bundle["markets"]["A_SHARE"]
+-    _require(binding["manifest_sha256"] == raw["manifest_sha256"], "BUNDLE_MANIFEST_UNBOUND")
++    direct = None
++    if dispatch["bundle_id"] is None:
++        lane = dispatch["markets"]["A_SHARE"]
++        _require(bundle is None and bundle_sha is None and _safe(lane) and lane["trade_date"] == day.replace("-", "")
++                 and lane["market"] == "A_SHARE" and lane["stage_id"] == stage
++                 and lane["raw_artifact_sha256"] == raw["artifact_sha256"]
++                 and lane["source_rows"] == raw["row_count"] and lane["requested_rows"] == raw["requested_rows"],
++                 "A_OWNER_DISPATCH_INVALID")
++        direct = {"dispatch_sha256": original_dispatch_sha, "manifest_sha256": raw["manifest_sha256"],
++                  "artifact_sha256": raw["artifact_sha256"], "run_id": raw["run_id"],
++                  "raw_receipt_sha256": raw_receipt_sha}
++    else:
++        _require(_safe(bundle) and bundle["owner"] == "stage_center" and bundle["trade_date"] == day.replace("-", "")
++                 and bundle["stage_id"] == stage and bundle["bundle_id"] == dispatch["bundle_id"], "BUNDLE_IDENTITY_INVALID")
++        binding = bundle["markets"]["A_SHARE"]
++        _require(binding["manifest_sha256"] == raw["manifest_sha256"], "BUNDLE_MANIFEST_UNBOUND")
+     original["end_to_end_deadline"] = {key: timing[key] for key in ("deadline_met", "natural_verified")}
+     original["end_to_end_deadline"]["final_receipt"] = {"receipt_durable": timing["final_receipt"]["receipt_durable"]}
+     if raw["status"] == "READY" and timing["deadline_met"] is False:
+@@ -208,7 +231,8 @@
+               "owner_manifest_sha256": owner_manifest_sha, "provided_at": now.isoformat(), "owner_dispatch": original,
+               "owner_dispatch_sha256": original_dispatch_sha, "raw_receipt_sha256": raw_receipt_sha,
+                "raw_receipt": {key: raw[key] for key in raw_keys}, "artifact_raw": artifact.decode("utf-8"),
+-              "bundle_binding": {"artifact_sha256": binding["artifact_sha256"], "run_id": binding["run_id"],
++              "a_owner_binding": direct,
++              "bundle_binding": None if direct else {"artifact_sha256": binding["artifact_sha256"], "run_id": binding["run_id"],
+                                  "raw_receipt_sha256": binding["receipt_sha256"], "bundle_receipt_sha256": bundle_sha}}
+     _verify(packet, day, stage, owner_manifest_sha, now)
+     return packet
+--- a/ops/r21_stage_a_delivery.py
++++ b/ops/r21_stage_a_delivery.py
+@@ -121,7 +121,6 @@
+     raw_root = Path(config["raw_root"])
+     owner = RawStore(raw_root)
+     raw = owner.verify_latest(compact, stage, "A_SHARE")["verified"]
+-    bundle = owner.read_verified_bundle(compact, stage)
+     files = SafeRoot(raw_root)
+     receipt = files.read_bytes(raw["receipt_relative"], max_bytes=2 * 1024 * 1024)
+     if sha256(receipt).hexdigest() != raw["receipt_file_sha256"]:
+@@ -129,19 +128,45 @@
+     artifact = files.read_bytes(raw["artifact_relative"], max_bytes=MAX_ARTIFACT)
+     dispatch = SafeRoot(config["receipt_root"]).read_bytes(f"{compact}/{stage}/receipt.json", max_bytes=2 * 1024 * 1024)
+     day = date.fromisoformat(compact).isoformat()
++    original = json.loads(dispatch)
++    bundle = owner.read_verified_bundle(compact, stage) if original["bundle_id"] is not None else None
+     packet = build_stage_packet(json.loads(dispatch), json.loads(receipt), sha256(dispatch).hexdigest(),
+-        raw["receipt_sha256"], artifact, bundle["receipt"], bundle["receipt_sha256"], day=day, stage=stage,
++        raw["receipt_sha256"], artifact, bundle and bundle["receipt"], bundle and bundle["receipt_sha256"],
++        day=day, stage=stage,
+         owner_manifest_sha=pin, now=datetime.now(ZONE))
+     # Read producer files here. Native is confined to the existing mailbox.
+-    try:
+-        packet["stage_roster"] = _roster(config, packet, day, stage)
+-    except (LookupError, OSError, TypeError, ValueError, AttributeError, RuntimeError) as exc:
+-        packet["roster_gap"] = str(exc) if str(exc).startswith("STAGE_A_HANDOFF_SCOPE_") else "STAGE_A_HANDOFF_SCOPE_UNBOUND"
++    packet["stage_roster"] = _roster(config, packet, day, stage)
+     unsigned = (json.dumps(packet, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode()
+     packet["handoff_payload_sha256"] = sha256(unsigned).hexdigest()
+     payload = (json.dumps(packet, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode()
+     if len(payload) > MAX_PACKET:
+         raise ValueError("STAGE_A_DELIVERY_PACKET_TOO_LARGE")
+-    SafeRoot(home / "data").write_bytes(relative_path(day, stage), payload, require_absent=True)
++    _publish_once(SafeRoot(home / "data"), relative_path(day, stage), payload)
+     return {"status": "DELIVERED", "stage_id": stage, "raw_artifact_sha256": raw["artifact_sha256"],
+             "capsule_sha256": sha256(payload).hexdigest()}
++
++def _publish_once(store, relative, payload):
++    """A single Darwin exclusive rename prevents transient double links and overwrites."""
++    import ctypes
++    import uuid
++    with store.parent(relative, create=True) as (parent, name):
++        rename = ctypes.CDLL(None, use_errno=True).renameatx_np
++        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
++        rename.restype = ctypes.c_int
++        temp = "." + uuid.uuid4().hex + ".tmp"
++        fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=parent)
++        try:
++            with os.fdopen(fd, "wb") as out:
++                out.write(payload)
++                out.flush()
++                os.fsync(out.fileno())
++            if rename(parent, os.fsencode(temp), parent, os.fsencode(name), 4):  # RENAME_EXCL
++                err = ctypes.get_errno()
++                raise OSError(err, os.strerror(err))
++            os.fsync(parent)
++        finally:
++            try:
++                os.unlink(temp, dir_fd=parent)
++            except FileNotFoundError:
++                pass
++    _require(store.read_bytes(relative, max_bytes=MAX_PACKET) == payload, "MAILBOX_READBACK")
+--- a/ops/run_stage_center_nodes.py
++++ b/ops/run_stage_center_nodes.py
+@@ -381,7 +381,9 @@
+     """Run prep and/or serial due nodes, returning a bounded typed receipt."""
+     from ops._run_stage_center_nodes_parts.node_entry import _run_nodes_body as _v4_impl
+     result = _v4_impl(globals(), config, trade_date=trade_date, evaluated_at=evaluated_at, explicit_node=explicit_node, materializer=materializer, runner=runner, sleep=sleep, clock=clock)
+-    if (explicit_node is None and materializer is None and runner is None and clock is not None
++    supervised_close = (explicit_node == "STAGE_1445_1500"
++                        and os.environ.get("XPC_SERVICE_NAME") == "com.lexi.stage-center.scheduler")
++    if ((explicit_node is None or supervised_close) and materializer is None and runner is None and clock is not None
+             and os.environ.get("V4_R21_STAGE_A_HOME")):
+         from ops.r21_stage_a_delivery import deliver_stage_a
+ 
+@@ -397,6 +399,9 @@
+                 handoffs.append({"status": "CANNOT_CONFIRM", "stage_id": stage, "reason": str(exc)[:160]})
+         if handoffs:
+             result["r21_stage_a_delivery"] = handoffs
++            # The launchd JSON envelope may omit fields beyond 4095 bytes.
++            print(json.dumps({"trade_date": trade_date, "r21_stage_a_delivery": handoffs},
++                             sort_keys=True), file=sys.stderr)
+     return result
+ 
+ 
+--- a/stage_center/_live_collectors_parts/a_minute.py
++++ b/stage_center/_live_collectors_parts/a_minute.py
+@@ -50,6 +50,15 @@
+     batches = [group[i:i + 32] for i in range(0, max(len(bj), len(other)), 32)
+                for group in (bj, other) if i < len(group)]
+     deadline = monotonic() + 90.0
++    # One bounded wait before HQ fan-out. No extra market request, no change to the event cutoff.
++    from datetime import datetime
++    from time import sleep
++    from zoneinfo import ZoneInfo
++    zone = ZoneInfo("Asia/Shanghai")
++    edge = datetime.strptime(_window_labels(trade_date, stage_id)[-1], "%Y-%m-%d %H:%M:%S").replace(tzinfo=zone)
++    lag = (datetime.now(zone) - edge).total_seconds()
++    if 0 <= lag < 5:
++        sleep(5 - lag)
+ 
+     def collect(batch):
+         remaining = deadline - monotonic()
+@@ -57,9 +66,7 @@
+             return module._failure("READ_FAILED", error="STAGE_A_BATCH_BUDGET_EXHAUSTED",
+                                    cannot_confirm=["STAGE_A_BATCH_NOT_REQUESTED"],
+                                    requested=len(batch), no_data_codes=batch)
+-        return module.collect_pytdx_hq_minute(
+-            python_path, trade_date, stage_id, batch, market="A_SHARE",
+-            process_runner=process_runner, timeout_seconds=min(remaining, 25.0))
++        return _close_batch(module, python_path, trade_date, stage_id, batch, process_runner, remaining)
+ 
+     # Preserve append-only collector request context separately for every child.
+     with ThreadPoolExecutor(max_workers=3, thread_name_prefix="stage-a-hq") as workers:
+@@ -70,3 +77,73 @@
+         if len(set(actual)) != len(actual) or not set(actual) <= set(batch):
+             raise ValueError("STAGE_A_BATCH_RETURNED_OUT_OF_SCOPE")
+     return module._merge_batch_results(results, wanted)
++
++
++def _window_labels(trade_date, stage_id):
++    from datetime import datetime, timedelta
++    start, end = stage_id.removeprefix("STAGE_").split("_")
++    lower, upper = [datetime.strptime(trade_date + clock, "%Y%m%d%H%M") for clock in (start, end)]
++    return tuple((lower + timedelta(minutes=n)).strftime("%Y-%m-%d %H:%M:%S")
++                 for n in range(1, (upper - lower) // timedelta(minutes=1) + 1))
++
++
++def _close_batch(module, python_path, trade_date, stage_id, batch, process_runner, remaining):
++    """Read the original single HQ reply. The generic half-open aggregator drops an exact :00 end."""
++    from math import isfinite
++
++    labels = _window_labels(trade_date, stage_id)
++    wanted = frozenset(labels)
++    samples = {code: {} for code in batch}
++    invalid = set()
++
++    def observed(*args, **kwargs):
++        proc = process_runner(*args, **kwargs)
++        if proc.returncode == 0:
++            try:
++                raw = module._parse_payload(proc.stdout)["raw_rows"]
++                for item in module._bind_unstamped_rows(trade_date, raw):
++                    code, stamp = item["code"], item["time_key"]
++                    if code in samples and stamp in wanted:
++                        if stamp in samples[code]:
++                            invalid.add(code)
++                        samples[code][stamp] = item
++            except (KeyError, ValueError, TypeError, AttributeError):
++                invalid.update(batch)
++        return proc
++
++    result = module.collect_pytdx_hq_minute(
++        python_path, trade_date, stage_id, batch, market="A_SHARE",
++        process_runner=observed, timeout_seconds=min(remaining, 25.0))
++    accepted = []
++    for row in result.rows:
++        code = row["code"]
++        if code not in samples:
++            raise ValueError("STAGE_A_BATCH_RETURNED_OUT_OF_SCOPE")
++        if code in invalid or set(samples[code]) != wanted or row["window_start"] != labels[0]:
++            continue
++        if row["window_end"] == labels[-1] and row["bar_count"] == len(labels):
++            accepted.append(row)
++            continue
++        if row["window_end"] != labels[-2] or row["bar_count"] != len(labels) - 1:
++            continue
++        last = samples[code][labels[-1]]
++        try:
++            price, high, low, volume = (float(last[k]) for k in ("close", "high", "low", "volume"))
++            amount = None if last.get("turnover") in (None, "") else float(last["turnover"])
++            if (not all(isfinite(v) for v in (price, high, low, volume)) or not 0 < low <= price <= high
++                    or volume < 0 or amount is not None and (not isfinite(amount) or amount < 0)):
++                continue
++            accepted.append(dict(row, window_end=labels[-1], update_time=labels[-1], bar_count=len(labels),
++                                 high_price=max(row["high_price"], high), low_price=min(row["low_price"], low),
++                                 last_price=price, volume=row["volume"] + volume,
++                                 turnover=None if amount is None else row["turnover"] + amount))
++        except (KeyError, ValueError, TypeError, OverflowError):
++            continue
++    missing = [code for code in batch if code not in {r["code"] for r in accepted}]
++    reasons = list(result.cannot_confirm)
++    if missing:
++        reasons.append("STAGE_A_WATERMARK_NOT_PROVEN:" + labels[-1] + ":" + ",".join(missing))
++    return module._failure("READ_OK" if result.status == "READ_OK" and not reasons else
++                           "DATA_PARTIAL" if accepted else "READ_FAILED", error=result.error,
++                           cannot_confirm=reasons, rows=accepted, requested=len(batch),
++                           completed=len(accepted), no_data_codes=missing)
+--- a/v4_core/runner/stage_a_shared_handoff.py
++++ b/v4_core/runner/stage_a_shared_handoff.py
+@@ -68,7 +68,7 @@
+             first, last, stamp = (_time(item[field], row=True) for field in ("window_start", "window_end", "update_time"))
+             actual = int(item["bar_count"])
+             complete = last == upper and actual == expected
+-            right_open = partial and last == upper - timedelta(minutes=1) and actual == expected - 1
++            right_open = False  # Never certify an unfinished minute as a completed window.
+             _require(first == lower + timedelta(minutes=1) and last == stamp and (complete or right_open),
+                      "ROW_PIT_UNVERIFIED")
+             exchange, code = identity.groups()
+@@ -123,11 +123,20 @@
+     _require(packet.get("schema") == SCHEMA and packet.get("trade_date") == day and packet.get("stage_id") == stage
+              and _sha(owner_manifest_sha) and packet.get("owner_manifest_sha256") == owner_manifest_sha
+              and _safe(packet) and packet.get("RESEARCH_ONLY") is True, "SCOPE_INVALID")
++    single = dispatch.get("bundle_id", False) is None
++    if single:
++        # An independent A receipt is admissible only when StageCenter signed no joint bundle.
++        direct = packet.get("a_owner_binding")
++        _require(isinstance(direct, dict) and direct == {
++            "dispatch_sha256": packet["owner_dispatch_sha256"],
++            "manifest_sha256": raw["manifest_sha256"], "artifact_sha256": raw["artifact_sha256"],
++            "run_id": raw["run_id"], "raw_receipt_sha256": packet["raw_receipt_sha256"]},
++            "A_OWNER_UNBOUND")
+     _require(_safe(dispatch) and dispatch.get("RESEARCH_ONLY") is True
+              and dispatch["schema_version"] == "stage_center.runner.receipt.v1" and dispatch["runner"] == "stage_center"
+              and dispatch["trade_date"] == compact and dispatch["stage_id"] == stage
+              and dispatch["dispatch_mode"] == "NATURAL" and dispatch.get("write_performed") is True
+-             and bool(dispatch["bundle_id"]) and _sha(packet.get("owner_dispatch_sha256")), "DISPATCH_INVALID")
++             and (single or bool(dispatch["bundle_id"])) and _sha(packet.get("owner_dispatch_sha256")), "DISPATCH_INVALID")
+     provided = _time(packet["provided_at"])
+     _require(upper <= _time(dispatch["recorded_at"]) <= provided <= now < upper + NATIVE_CLAIM,
+              "TIMING_INVALID")
+@@ -150,10 +159,11 @@
+              and _sha(raw["manifest_sha256"]) and _sha(packet.get("raw_receipt_sha256")),
+              "RAW_PIT_UNVERIFIED")
+     _require(0 < len(artifact) <= MAX_ARTIFACT and sha256(artifact).hexdigest() == raw["artifact_sha256"]
+-             and packet["bundle_binding"]["artifact_sha256"] == raw["artifact_sha256"]
+-             and packet["bundle_binding"]["raw_receipt_sha256"] == packet["raw_receipt_sha256"]
+-             and packet["bundle_binding"]["run_id"] == raw["run_id"]
+-             and _sha(packet["bundle_binding"]["bundle_receipt_sha256"]),
++             and ((single and packet["bundle_binding"] is None)
++                  or (not single and packet["bundle_binding"]["artifact_sha256"] == raw["artifact_sha256"]
++                      and packet["bundle_binding"]["raw_receipt_sha256"] == packet["raw_receipt_sha256"]
++                      and packet["bundle_binding"]["run_id"] == raw["run_id"]
++                      and _sha(packet["bundle_binding"]["bundle_receipt_sha256"]))),
+              "ARTIFACT_SHA_MISMATCH")
+     rows, rejected = _market_rows(artifact, day, lower, upper, partial=partial)
+     _require(0 < len(rows) <= len(rows) + rejected == raw["row_count"] <= raw["requested_rows"] <= 8192
+@@ -186,7 +196,8 @@
+                   "manifest_sha256": raw["manifest_sha256"], "dispatch_sha256": packet["owner_dispatch_sha256"],
+                   "raw_run_id": raw["run_id"], "source_owner_manifest_sha256": owner_manifest_sha,
+                   "bundle_id": dispatch["bundle_id"], "capture_through": upper.isoformat(),
+-                  "bundle_receipt_sha256": packet["bundle_binding"]["bundle_receipt_sha256"],
++                  "bundle_receipt_sha256": None if single else packet["bundle_binding"]["bundle_receipt_sha256"],
++                  "a_owner_only": single,
+                   "source_declared_cutoff": declared_cutoff.isoformat(), "raw_available_at": a_raw.isoformat(),
+                   "shared_aggregate_pit": raw["temporal_cutoff_safe"], "rejected_rows": rejected,
+                   "shared_requested_rows": raw["requested_rows"], "shared_raw_rows": raw["row_count"],
+@@ -200,10 +211,22 @@
+     timing = dispatch["end_to_end_deadline"]
+     original = {key: dispatch[key] for key in ("trade_date", "stage_id", "runner", "schema_version", "dispatch_mode",
+                 "recorded_at", "RESEARCH_ONLY", "write_performed", "bundle_id", *SAFE)}
+-    _require(_safe(bundle) and bundle["owner"] == "stage_center" and bundle["trade_date"] == day.replace("-", "")
+-             and bundle["stage_id"] == stage and bundle["bundle_id"] == dispatch["bundle_id"], "BUNDLE_IDENTITY_INVALID")
+-    binding = bundle["markets"]["A_SHARE"]
+-    _require(binding["manifest_sha256"] == raw["manifest_sha256"], "BUNDLE_MANIFEST_UNBOUND")
++    direct = None
++    if dispatch["bundle_id"] is None:
++        lane = dispatch["markets"]["A_SHARE"]
++        _require(bundle is None and bundle_sha is None and _safe(lane) and lane["trade_date"] == day.replace("-", "")
++                 and lane["market"] == "A_SHARE" and lane["stage_id"] == stage
++                 and lane["raw_artifact_sha256"] == raw["artifact_sha256"]
++                 and lane["source_rows"] == raw["row_count"] and lane["requested_rows"] == raw["requested_rows"],
++                 "A_OWNER_DISPATCH_INVALID")
++        direct = {"dispatch_sha256": original_dispatch_sha, "manifest_sha256": raw["manifest_sha256"],
++                  "artifact_sha256": raw["artifact_sha256"], "run_id": raw["run_id"],
++                  "raw_receipt_sha256": raw_receipt_sha}
++    else:
++        _require(_safe(bundle) and bundle["owner"] == "stage_center" and bundle["trade_date"] == day.replace("-", "")
++                 and bundle["stage_id"] == stage and bundle["bundle_id"] == dispatch["bundle_id"], "BUNDLE_IDENTITY_INVALID")
++        binding = bundle["markets"]["A_SHARE"]
++        _require(binding["manifest_sha256"] == raw["manifest_sha256"], "BUNDLE_MANIFEST_UNBOUND")
+     original["end_to_end_deadline"] = {key: timing[key] for key in ("deadline_met", "natural_verified")}
+     original["end_to_end_deadline"]["final_receipt"] = {"receipt_durable": timing["final_receipt"]["receipt_durable"]}
+     if raw["status"] == "READY" and timing["deadline_met"] is False:
+@@ -226,7 +249,8 @@
+               "owner_manifest_sha256": owner_manifest_sha, "provided_at": now.isoformat(), "owner_dispatch": original,
+               "owner_dispatch_sha256": original_dispatch_sha, "raw_receipt_sha256": raw_receipt_sha,
+                "raw_receipt": {key: raw[key] for key in raw_keys}, "artifact_raw": artifact.decode("utf-8"),
+-              "bundle_binding": {"artifact_sha256": binding["artifact_sha256"], "run_id": binding["run_id"],
++              "a_owner_binding": direct,
++              "bundle_binding": None if direct else {"artifact_sha256": binding["artifact_sha256"], "run_id": binding["run_id"],
+                                  "raw_receipt_sha256": binding["receipt_sha256"], "bundle_receipt_sha256": bundle_sha}}
+     _verify(packet, day, stage, owner_manifest_sha, now)
+     return packet

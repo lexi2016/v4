@@ -1,0 +1,96 @@
+diff --git a/r16_v4_core/v4_core/read_models/natural_selection.py b/r16_v4_core/v4_core/read_models/natural_selection.py
+index 25b390d..df6a787 100644
+--- a/r16_v4_core/v4_core/read_models/natural_selection.py
++++ b/r16_v4_core/v4_core/read_models/natural_selection.py
+@@ -17,7 +17,8 @@ def display(reads, root, stage, market, limit, *, publication=None):
+         return None
+     groups = dict(pub.owned_stages.get(stage, {}))
+     index = dict(pub.source_index)
+-    if use_a:
++    delivery = _native_a(pub, day, stage) if use_a else None
++    if use_a and delivery is None:
+         groups.pop("A", None)
+         index.pop(f"A/{stage}", None)
+     bound = {}
+@@ -47,6 +48,10 @@ def display(reads, root, stage, market, limit, *, publication=None):
+         except (ValueError, OSError, KeyError, TypeError, AttributeError):
+             continue
+         bound[key] = entry
++        if key == "A" and delivery is not None:
++            material_a = rows
++            # Never replace the native score or order with a second ranking.
++            continue
+         index[f"{key}/{stage}"] = entry
+         groups[key] = dict(rows=rows, data_completeness=material["status"], gaps=gaps)
+     if not use_a and not bound:
+@@ -56,6 +61,8 @@ def display(reads, root, stage, market, limit, *, publication=None):
+     if use_a:
+         result["natural_selection_scope"] = "A"
+     for key, entry in bound.items():
++        if key == "A" and delivery is not None:
++            continue
+         result["markets"][key]["source_evidence"].extend([
+             f"natural receipt sha256={receipt.sha256}",
+             "selection artifact sha256=" + entry["artifact_sha256"]])
+@@ -66,7 +73,32 @@ def display(reads, root, stage, market, limit, *, publication=None):
+     if not use_a:
+         return result
+     group = result["markets"]["A"]
+-    if "A" not in bound:
++    if delivery is not None:
++        product, proof = delivery
++        group["requested_rows"] = proof["shared_requested_rows"]
++        group["source_evidence"].extend([
++            "Native A 股阶段原始排名 · " + product["observed_at"],
++            "Native SHA-256 " + product["publication_id"],
++            "StageCenter SHA-256 " + proof["dispatch_sha256"]])
++        if "A" in bound and receipt.sha256 == proof["dispatch_sha256"]:
++            # Owner annotations can be joined only to the identical dispatch.
++            group["stage_center_comparison"] = {
++                "receipt_sha256": receipt.sha256,
++                "scores": {r["symbol"]: r.get("stage_score") for r in material_a},
++                "display_only": True,
++            }
++            annotations = {r["symbol"]: r for r in material_a}
++            for row in group["rows"]:
++                other = annotations.get(row["symbol"], {})
++                for field in ("support", "pressure", "invalidation", "support_primary_price",
++                              "pressure_price", "invalidation_price", "current_change_pct",
++                              "source_last_bar_time", "next_validation_time"):
++                    if row.get(field) is None and other.get(field) is not None:
++                        row[field] = other[field]
++    elif "A" in bound:
++        group["source_evidence"].append("StageCenter 原始记录 · 未核实 Native 同阶段交接，仅供对照")
++        group["cannot_confirm"] = [*group["cannot_confirm"], "NATIVE_STAGE_A_DELIVERY_UNCONFIRMED"]
++    else:
+         group["cannot_confirm"] = ["NATURAL_SELECTION_UNVERIFIED"]
+         return result
+     dates = (k.split("/", 1)[0] for k in snap.references if k.endswith("/workbench/daily"))
+@@ -139,3 +171,27 @@ def historical_aliases(ref, day, missing, *, root):
+         return aliases
+     except (OSError, KeyError, ValueError, TypeError, AttributeError, csv.Error):
+         return {}
++
++
++def _native_a(pub, day, stage):
++    """Return only a dated, attested Native A lane from the selected publication."""
++    product = pub.owned.get("stage", {}).get(stage) if pub.owned else None
++    entry = pub.source_index.get("A/" + stage, {})
++    if not product or product.get("execution_mode") != "NATURAL":
++        return None
++    data = product.get("payload") or {}
++    proof = data.get("shared_a_source") or {}
++    lane = data.get("markets", {}).get("A") or {}
++    sha = product.get("publication_id")
++    if (product.get("trade_date") == day and data.get("stage") == stage
++            and product.get("slot") == stage and lane.get("data_origin") == "NATIVE_RAW_RANKED"
++            and lane == pub.owned_stages.get(stage, {}).get("A") and lane.get("rows")
++            and entry.get("product_publication_id") == sha == entry.get("artifact_sha256")
++            and all(isinstance(x, str) and re.fullmatch("[0-9a-f]{64}", x)
++                    for x in (sha, proof.get("dispatch_sha256"), proof.get("raw_artifact_sha256")))
++            and type(proof.get("shared_requested_rows")) is int
++            and 0 < lane["source_rows"] <= proof["shared_requested_rows"]
++            and all(r["trade_date"] == day and r["market"] == "A" and r["stage_id"] == stage
++                    and r.get("formal_eligible") is False for r in lane["rows"])):
++        return product, proof
++    return None

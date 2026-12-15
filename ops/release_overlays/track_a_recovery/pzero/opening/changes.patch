@@ -1,0 +1,245 @@
+--- a/infrastructure/a_auction_final.py
++++ b/infrastructure/a_auction_final.py
+@@ -178,6 +178,20 @@
+     return dict(trade_date=trade_date, market="A_SHARE", stage_id="STAGE_0925",
+                 candidate_current_sha256=candidate.current_sha256, candidate_run_id=candidate.run_id,
+                 requested_codes=list(codes))
++
++
++def _partition(scope):
++    """Bind exclusions to the complete signed roster, never a provider's response."""
++    effective, rejected = [], []
++    for code in scope["requested_codes"]:
++        venue = _A_EXCHANGE.get(code[2:4])
++        if venue == "BJ":
++            rejected.append({"code": code, "reason": "BJ_FINAL_AUCTION_PROVIDER_UNSUPPORTED"})
++        elif venue in {"SH", "SZ"}:
++            effective.append(code)
++        else:
++            raise ValueError("AUCTION_CANDIDATE_EXCHANGE_UNKNOWN")
++    return {"effective_codes": effective, "quarantined": rejected}
+ 
+ 
+ def _receipt_relative(trade_date):
+@@ -247,6 +261,13 @@
+             or _clock(record.get("v4_deadline_at")) != deadline
+             or _clock(record.get("hub_deadline_at")) != hub_deadline):
+         raise ValueError("AUCTION_FINAL_RECEIPT_BINDING_INVALID")
++    # Historical full-scope seals remain valid. New seals bind the partition bytes.
++    if "exchange_partition" in record:
++        if record["exchange_partition"] != _partition(scope):
++            raise ValueError("AUCTION_EXCHANGE_PARTITION_UNBOUND")
++        scope = dict(scope, requested_codes=record["exchange_partition"]["effective_codes"])
++        if not scope["requested_codes"] and record.get("status") == READY:
++            raise ValueError("AUCTION_NO_SUPPORTED_EXCHANGE")
+     available = _clock(record.get("data_available_at"))
+     if record.get("status") == READY:
+         if not edge <= available <= deadline:
+@@ -307,18 +328,22 @@
+         sleep(delay)
+     errors = []
+     batch = None
+-    for name, adapter in (providers or ()):
++    partition = _partition(scope)
++    supported = tuple(partition["effective_codes"])
++    if not supported:
++        errors.append("AUCTION_NO_SUPPORTED_EXCHANGE")
++    for name, adapter in ((providers or ()) if supported else ()):
+         try:
+             if _clock(clock()) >= deadline:
+                 break
+             if name not in ENDPOINTS:
+                 raise ValueError("AUCTION_FINAL_PROVIDER_NOT_RECOGNIZED")
+-            proposal = adapter.final_auction_batch(tuple(candidate.codes), trade_date=trade_date,
++            proposal = adapter.final_auction_batch(supported, trade_date=trade_date,
+                                                     market_event_time=edge, deadline=deadline)
+             received = _clock(clock())
+             if received > deadline or proposal.get("provider") != name:
+                 raise ValueError("AUCTION_FINAL_PROVIDER_LATE_OR_MISMATCHED")
+-            _validate_batch(proposal, scope, edge, received)
++            _validate_batch(proposal, dict(scope, requested_codes=supported), edge, received)
+         except (ArithmeticError, AttributeError, OSError, TypeError, ValueError) as error:
+             errors.append(f"{name}:{type(error).__name__}:{error}")
+         else:
+@@ -326,7 +351,8 @@
+             break
+     read_candidate_input(candidates, trade_date, expected_current_sha256=candidate.current_sha256)
+     available = _clock(clock())
+-    record = dict(schema=SCHEMA, market_event_time=edge.isoformat(), v4_deadline_at=deadline.isoformat(),
++    record = dict(schema=SCHEMA, exchange_partition=partition, market_event_time=edge.isoformat(),
++                  v4_deadline_at=deadline.isoformat(),
+                   hub_deadline_at=hub_deadline.isoformat(), data_available_at=available.isoformat(),
+                   **scope, **FLAGS)
+     if batch is not None and edge <= available <= deadline:
+@@ -346,7 +372,7 @@
+                     owner_receipt_sha256=sha256(_canonical(record) + b"\n").hexdigest())
+         finished = _publish_seal(store, relative + ".seal.json", seal, clock, deadline)
+         if finished is None:
+-            late = dict(schema=SCHEMA, market_event_time=edge.isoformat(), v4_deadline_at=deadline.isoformat(),
++            late = dict(schema=SCHEMA, exchange_partition=partition, market_event_time=edge.isoformat(), v4_deadline_at=deadline.isoformat(),
+                         hub_deadline_at=hub_deadline.isoformat(), data_available_at=_clock(clock()).isoformat(),
+                         status=BLIND, reason="AUCTION_FINAL_DURABLE_COMMIT_AFTER_DEADLINE", **scope, **FLAGS)
+             _write_new(store, relative + ".late.json", late)
+@@ -471,7 +497,10 @@
+         return blocked(str(observation["reason"]), *evidence)
+     if entered > deadline:
+         return blocked("AUCTION_STAGE_NEW_RUN_AFTER_DEADLINE", *evidence)
+-    return SourceResult("a_share_final_auction", "READY", rows=_stage_rows(owner, edge), requested_rows=len(codes),
++    excluded = tuple(r["code"] for r in owner.get("exchange_partition", {}).get("quarantined", ()))
++    return SourceResult("a_share_final_auction", "PARTIAL_WITH_ROWS" if excluded else "READY",
++                        rows=_stage_rows(owner, edge), requested_rows=len(codes), missing_symbols=excluded,
++                        cannot_confirm=("BJ_FINAL_AUCTION_PROVIDER_UNSUPPORTED",) if excluded else (),
+                         source_evidence=(*evidence, f"a_auction_batch_sha256={owner['batch_sha256']}"))
+ 
+ 
+@@ -521,7 +550,8 @@
+         raise ValueError(BLIND) from error
+     _, _, hub_deadline = auction_clocks(candidate.trade_date)
+     consumed = _clock(observed_at())
+-    if (owner is None or not _clock(observation["v4_committed_at"]) <= consumed <= hub_deadline):
++    if (owner is None or owner.get("exchange_partition", {}).get("quarantined")
++            or not _clock(observation["v4_committed_at"]) <= consumed <= hub_deadline):
+         raise ValueError(BLIND)
+     return dict(trade_date=candidate.trade_date, market="A_SHARE", status=READY,
+                 market_event_time=owner["market_event_time"], data_available_at=owner["data_available_at"],
+--- a/ops/r21_stage_a_delivery.py
++++ b/ops/r21_stage_a_delivery.py
+@@ -106,7 +106,7 @@
+ 
+ def deliver_stage_a(config, compact, stage):
+     root = os.environ.get("V4_R21_STAGE_A_HOME")
+-    if not root or stage not in STAGES:
++    if not root or stage not in STAGES | {"STAGE_0925"}:
+         return None
+     home = Path(root)
+     if not home.is_absolute() or home.resolve() != home or not (home / "data").is_dir():
+@@ -116,7 +116,7 @@
+     app = Path(__file__).resolve().parents[1]
+     pin = os.environ.get("V4_RELEASE_MANIFEST_SHA256", "")
+     _release_manifest(app, os.environ.get("V4_RELEASE_ID", ""), pin, (*_STAGE_RESEARCH_FILES,
+-        "ops/run_stage_center_nodes.py", "ops/r21_stage_a_delivery.py", "ops/stage_a_shared_handoff.py"),
++        "infrastructure/a_auction_final.py", "ops/run_stage_center_nodes.py", "ops/r21_stage_a_delivery.py", "ops/stage_a_shared_handoff.py"),
+         manifest_path=os.environ.get("V4_RELEASE_MANIFEST_PATH"))
+     raw_root = Path(config["raw_root"])
+     owner = RawStore(raw_root)
+@@ -128,6 +128,17 @@
+     artifact = files.read_bytes(raw["artifact_relative"], max_bytes=MAX_ARTIFACT)
+     dispatch = SafeRoot(config["receipt_root"]).read_bytes(f"{compact}/{stage}/receipt.json", max_bytes=2 * 1024 * 1024)
+     day = date.fromisoformat(compact).isoformat()
++    if stage == "STAGE_0925":
++        from stage_center.selection import SelectionStore
++        record = json.loads(dispatch)
++        lane = record["markets"]["A_SHARE"]
++        verified = SelectionStore(config["selection_root"])._verify_run(compact, stage, "A_SHARE", lane["run_id"])
++        binding = record["selection_artifacts"]["A_SHARE"]
++        _require(all(lane.get(k) == v for k,v in verified["envelope"].items())
++                 and verified["artifact_sha256"] == binding["artifact_bytes_sha256"]
++                 and verified["receipt_sha256"] == binding["receipt_canonical_sha256"]
++                 and verified["manifest_sha256"] == binding["manifest_canonical_sha256"], "AUCTION_SELECTION")
++        return _opening_drop(config, home, dispatch, receipt, artifact, pin)
+     original = json.loads(dispatch)
+     bundle = owner.read_verified_bundle(compact, stage) if original["bundle_id"] is not None else None
+     packet = build_stage_packet(json.loads(dispatch), json.loads(receipt), sha256(dispatch).hexdigest(),
+@@ -170,3 +181,102 @@
+             except FileNotFoundError:
+                 pass
+     _require(store.read_bytes(relative, max_bytes=MAX_PACKET) == payload, "MAILBOX_READBACK")
++
++def _opening_drop(config, home, dispatch, receipt, artifact, pin):
++    """A only. Publish an index last, after checking the two original 09:25 seals."""
++    from datetime import timedelta
++    from infrastructure.a_auction_final import auction_clocks, stage_admission, evidence_matches_admission
++    from stage_center.candidate_input import read_candidate_input
++    from .stage_a_shared_handoff import _time
++    import csv,io
++    event, raw = json.loads(dispatch), json.loads(receipt)
++    compact = event["trade_date"]
++    stage = "STAGE_0925"
++    edge, _, _ = auction_clocks(compact)
++    day = edge.date().isoformat()
++    lane = event["markets"]["A_SHARE"]
++    candidate = read_candidate_input(Path(config["candidate_acquisition_root"]), compact)
++    root = config["a_auction_root"]
++    observation, owner = stage_admission(root, candidate)
++    _require("candidate_current_sha256="+candidate.current_sha256 in lane["source_evidence"]
++             and "candidate_run_id="+candidate.run_id in lane["source_evidence"], "AUCTION_ROSTER")
++    _require(owner is not None and owner.get("exchange_partition") and
++             evidence_matches_admission(root, candidate, raw["source_evidence"]), "AUCTION_SEALS")
++    now = datetime.now(ZONE)
++    timing = event["end_to_end_deadline"]
++    _require(_sha(pin) and event["schema_version"] == "stage_center.runner.receipt.v1"
++             and event["runner"] == "stage_center" and event["dispatch_mode"] == "NATURAL"
++             and event["RESEARCH_ONLY"] is True and event["write_performed"] is True
++             and timing["original_wake"]["evaluated_at_is_synthetic"] is False
++             and timing["original_wake"]["trade_date"] == compact
++             and timing["final_receipt"]["receipt_durable"] is True
++             and edge <= _time(observation["v4_committed_at"]) <= _time(event["recorded_at"])
++             <= now < edge + timedelta(seconds=118), "AUCTION_CLOCK")
++    _require(all(_safe(x) and x["trade_date"] == compact and x["stage_id"] == stage
++                 for x in (event, raw, lane)) and lane["market"] == raw["market"] == "A_SHARE"
++             and raw["owner"] == "stage_center" and raw["source_id"] == "a_share_final_auction"
++             and sha256(artifact).hexdigest() == raw["artifact_sha256"] == lane["raw_artifact_sha256"]
++             and _sha(lane["algorithm_sha256"]), "AUCTION_SOURCE")
++    proof = {row["code"]:row for row in owner["batch"]["rows"]}
++    excluded = owner["exchange_partition"]["quarantined"]
++    missing = {r["code"] for r in excluded}
++    raw_rows = list(csv.DictReader(io.StringIO(artifact.decode("utf-8-sig"))))
++    _require({r["code"] for r in raw_rows} == set(proof)
++             and len(proof) == len(raw_rows) == raw["row_count"] == lane["source_rows"]
++             and len(candidate.codes) == raw["requested_rows"] == lane["requested_rows"]
++             and set(lane["missing_symbols"]) == set(raw["missing_symbols"]) == missing
++             and lane["selection_status"] in {"READY","PARTIAL_WITH_ROWS"}
++             and 0 < len(lane["rows"]) == lane["selected_rows"] <= 10, "AUCTION_COUNTS")
++    for row in raw_rows:
++        match = proof[row["code"]]
++        _require(float(row["last_price"]) == match["auction_price_0925"]
++                 and float(row["prev_close_price"]) == match["preclose"]
++                 and float(row["turnover"]) == match["auction_amount_rmb"]
++                 and float(row["volume"]) == match["auction_volume_shares"], "AUCTION_PRICES")
++    rows, seen = [], set()
++    for rank, row in enumerate(lane["rows"],1):
++        code = row["code"]
++        match = proof[code]
++        _require(code not in seen and row["rank"] == rank and row["formal_eligible"] is False
++                 and row["source_mode"] == "A_SHARE_AUCTION_TRANSACTION_STAGE_0925"
++                 and row["last_price"] == match["auction_price_0925"]
++                 and row["trade_status"] == "WATCH_ONLY" and row["action_level"] == "NO_BUY", "AUCTION_ROW")
++        seen.add(code)
++        rows.append(dict(symbol=match["ts_code"], market="A", trade_date=day, name=row.get("name"),
++                         available_at=match["data_available_at"], decision_available_at=now.isoformat(),
++                         stage_id=stage, recommendation_status="WATCH_ONLY", formal_eligible=False,
++                         stage_score=row["stage_score"], current_change_pct=row["current_change_pct"],
++                         last_price=row["last_price"], quote_source=owner["batch"]["provider"], **FLAGS_A))
++    gaps = list(lane["cannot_confirm"])
++    if timing.get("deadline_met") is not True or timing.get("natural_verified") is not True:
++        gaps.append("AUCTION_LATE_WATCH_ONLY")
++    provenance = dict(dispatch_sha256=sha256(dispatch).hexdigest(),manifest_sha256=pin,
++                      receipt_sha256=sha256(receipt).hexdigest(),artifact_sha256=raw["artifact_sha256"],
++                      candidate_sha256=candidate.current_sha256, owner_sha256=owner["receipt_sha256"],
++                      stage_seal_sha256=observation["stage_seal_sha256"], batch_sha256=owner["batch_sha256"],
++                      source_rows=len(proof),requested_rows=len(candidate.codes),quarantined=excluded)
++    scope = dict(trade_date=day,capture_mode="REAL_OBSERVATION",**FLAGS_A)
++    role = "stage/"+stage
++    group = dict(rows=rows,cutoff_at=edge.isoformat(),gaps=gaps,
++                 status="PARTIAL" if gaps or missing or lane["selection_status"]!="READY" else "READY",**FLAGS_A)
++    member = dict(role=role,observed_at=now.isoformat(),source_timestamp=edge.isoformat(),
++                  markets={"A":group},upstream_evidence={"auction_owner":provenance},**scope)
++    def wire(x):
++        return (json.dumps(x,sort_keys=True,ensure_ascii=False,allow_nan=False)+"\n").encode()
++    folder = "native_inputs/"+day+"/staged/"
++    store = SafeRoot(home/"data")
++    body = wire(member)
++    digest = sha256(body).hexdigest()
++    name = "a_opening/STAGE_0925.json"
++    index = wire(dict(schema="v4.native_capture_staging.v1",capture_owner="stage_center.final_opening",
++                      sources={role:dict(path=name,sha256=digest)},**scope))
++    final = sha256(index).hexdigest()
++    with store.kernel_lock(folder+"a_opening.lock",timeout=0.5):
++        _publish_once(store, folder+name, body)
++        _require(datetime.now(ZONE)<edge+timedelta(seconds=118),"AUCTION_LATE")
++        _publish_once(store, folder+final+".json", index)
++    return dict(stage_id=stage,status="DELIVERED",capsule_sha256=final,source_rows=len(proof),
++                selected_rows=len(rows),quarantined=len(missing))
++
++
++FLAGS_A = {"production_allowed":False,"buy_gate_updated":False,"orders_sent":False,"RESEARCH_ONLY":True}
