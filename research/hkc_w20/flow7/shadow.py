@@ -1,15 +1,16 @@
 """R07 shadow. Reads R06 sources and receipt, publishes a segregated research card."""
 
+import json
 import re
 import subprocess
 import sys
-from datetime import date,timedelta
+from datetime import date,datetime,timedelta
 from pathlib import Path
 
 from cases import publish, sha
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'flow6'))
 from daily import files, load, now, window, inputs_for_day, dump
-from hkc_stage import stage,inventory
+from hkc_stage import stage,inventory,locate
 from card import build,ipo_check
 
 CATALYST_TITLE=r'正面盈利預告|盈喜|盈利預增|收到.{0,10}補貼|中標|簽訂.{0,12}銷售合同|接獲.{0,10}訂單|购回报告|購回報告|翌日披露報表'
@@ -46,6 +47,65 @@ def choose(technical, titles):
     ordered=sorted(rows,key=lambda r:(r['code'][3:] not in qualified,r['rank']))
     return ordered, no_full_range
 
+def require_shadow_root(home, relative, root, prior):
+    if not home.is_absolute() or home.resolve()!=home or not home.is_dir():
+        raise ValueError("invalid shadow root")
+    for other in (relative, root, prior):
+        parent=other.resolve()
+        if home==parent or home in parent.parents or parent in home.parents:
+            raise ValueError("overlapping shadow root")
+    cache=home/'pdf'
+    if cache.is_symlink() or cache.resolve()!=cache:
+        raise ValueError("invalid shadow cache")
+
+def prepare_verified_pdfs(staged, relative, cache, root, prior, w):
+    """Resolve only frozen HK earnings references skipped by the public PDF fetcher."""
+    def check_path(p):
+        if not p.is_absolute() or p.is_symlink() or p.resolve()!=p:
+            raise ValueError("unsafe HKC evidence path")
+        if p.exists() and (not p.is_file() or p.stat().st_nlink!=1):
+            raise ValueError("non-exclusive HKC evidence")
+        return p
+
+    require_shadow_root(cache.parent,relative,root,prior)
+    if cache.name!='pdf' or not cache.is_dir():
+        raise ValueError("invalid shadow cache")
+    freeze=check_path(relative/'freeze.json').read_bytes()
+    if sha(freeze)!=FROZEN:
+        raise ValueError("R06 evidence seal")
+    pins=check_path(relative/'verified_income.json').read_bytes()
+    if sha(pins)!=json.loads(freeze)['earnings']:
+        raise ValueError("earnings seal")
+    approved=json.loads(pins)
+    if (w.target.year!=2026 or staged['start']!=w.start.isoformat()
+            or staged['cutoff']!=w.cutoff.isoformat() or len(staged['files'])>35):
+        raise ValueError("wrong shadow window")
+    restored=[]
+    for pack in staged['files']:
+        code=pack['code']
+        for doc in pack['fundamental']:
+            if not doc.get('verified'):
+                continue
+            name=doc['filename']
+            when=datetime.fromisoformat(doc['publish_time'])
+            if (not re.fullmatch(r'[0-9]{5}',code) or doc!=approved.get(code)
+                    or doc['issuer']!=code or not re.fullmatch(r'2026[0-9]+_c\.pdf',name)
+                    or when.year!=2026 or when.utcoffset()!=timedelta(hours=8) or when>=w.start):
+                raise ValueError("unbound earnings reference")
+            base=check_path(locate(root,prior,name))
+            dest=base if base.exists() else check_path(cache/name)
+            source=dest if dest.exists() else check_path(relative/'pdf'/name)
+            body=source.read_bytes()
+            if not body.startswith(b'%PDF') or sha(body)!=doc['sha']:
+                raise ValueError("earnings PDF digest mismatch")
+            if source!=dest:
+                with dest.open('xb') as handle:
+                    handle.write(body)
+                if sha(check_path(dest).read_bytes())!=doc['sha']:
+                    raise ValueError("shadow PDF write mismatch")
+                restored.append(name)
+    return restored
+
 def run(home, relative):
     clock=now()
     w=window(clock.date())
@@ -53,6 +113,8 @@ def run(home, relative):
         print('NOOP_OUTSIDE_SHADOW_SLOT',clock.isoformat())
         return
     cfg=seal(w,relative)
+    root, prior, model=map(Path,[cfg['root'],cfg['prior'],cfg['model']])
+    require_shadow_root(home,relative,root,prior)
     live=home/w.stamp
     live.mkdir(exist_ok=True)
     dest=live/'shadow'
@@ -68,13 +130,13 @@ def run(home, relative):
         r['selected']=list(bounded)
         dump(staging/'technical.json',r)
         dump(staging/'inventory.json',dict(cutoff=w.cutoff.isoformat(),rows=titles,proof=proof))
-        root, prior, model=map(Path,[cfg['root'],cfg['prior'],cfg['model']])
         cache=home/'pdf'
         earnings=relative/'verified_income.json'
         if not (home/'verified_income.json').exists():
             (home/'verified_income.json').write_bytes(earnings.read_bytes())
         assert sha((home/'verified_income.json').read_bytes())==load(relative/'freeze.json')['earnings']
         stage(w,r,root,prior,staging,cache,replay=staging/'inventory.json')
+        prepare_verified_pdfs(load(staging/'staged.json'),relative,cache,root,prior,w)
         cmd=['/usr/bin/sandbox-exec','-p','(version 1)(allow default)(deny network*)',cfg['cpu'],'-B',
              str(Path(__file__).resolve().parents[1]/'flow6/offline_gate.py'),str(staging),str(root),str(prior),str(cache),str(model)]
         timeout=int((w.deadline-timedelta(minutes=9)-now()).total_seconds())
