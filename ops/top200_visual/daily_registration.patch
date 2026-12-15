@@ -1,0 +1,11 @@
+--- a/daily.py
++++ b/daily.py
+@@ -133,7 +133,7 @@
+     need(stage in ('close','retryclose') and home==Path.home()/'Library/Application Support/com.top200.hub.research/review-w8r04','owner')
+     label='com.top200.hub.research.w8r04.daily.'+stage
+     service='gui/'+str(os.getuid())+'/'+label
+-    plist=Path(cfg['lane'])/'plist'/(label+'.plist')
++    plist=home/'plist'/(label+'.plist')
+     info=subprocess.check_output(['/bin/launchctl','print',service],text=True,timeout=5)
+     need('path = '+str(plist)+'\n' in info and str(home/'daily.py') in info
+          and re.search(r'(?m)^\s*pid = '+str(os.getpid())+'$',info),'not own process')

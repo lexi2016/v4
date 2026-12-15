@@ -201,6 +201,25 @@ def evidence(slot, day, dry):
             rows.append(["盘后补跑", "补件未通过校验，不改变原门禁"])
     return rows,sources
 
+def cache_binding(conf):
+    # Single private OAuth cache per visual installation. No secret bytes are copied.
+    cache=ROOT/"gws-cache"
+    cache.mkdir(mode=0o700,exist_ok=True)
+    st=cache.lstat()
+    need(cache.resolve()==cache and stat.S_ISDIR(st.st_mode) and st.st_uid==os.getuid()
+         and not st.st_mode&0o077,"GWS_CACHE")
+    link=cache/"credentials.enc"
+    if not link.is_symlink():
+        link.symlink_to(conf/link.name)
+    need(link.is_symlink() and link.resolve()==conf/link.name,"GWS_BINDING")
+    for name in ("token_cache.json","sa_token_cache.json"):
+        item=cache/name
+        if os.path.lexists(item):
+            t=item.lstat()
+            need(stat.S_ISREG(t.st_mode) and t.st_uid==os.getuid() and t.st_nlink==1
+                 and not t.st_mode&0o077,"GWS_CACHE_FILE")
+    return cache
+
 def gws_command():
     # MAC35B: gws 0.22.5 may unlink the live store on keyring lookup failure.
     account=pwd.getpwuid(os.getuid())
@@ -218,9 +237,11 @@ def gws_command():
     deny=" ".join("(literal "+json.dumps(str(conf/name))+")" for name in
                   ("credentials.enc","token_cache.json","sa_token_cache.json"))
     profile="(version 1) (allow default) (deny file-write-unlink "+deny+")"
+    cache=cache_binding(conf)
+    profile+=' (deny file-write* (subpath '+json.dumps(str(conf))+') (literal '+json.dumps(str(cache/"credentials.enc"))+'))'
     env=dict(HOME=str(home),USER=account.pw_name,LOGNAME=account.pw_name,
              PATH="/usr/bin:/bin:/usr/sbin:/sbin",GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND="keyring",
-             GOOGLE_WORKSPACE_CLI_CONFIG_DIR=str(conf))
+             GOOGLE_WORKSPACE_CLI_CONFIG_DIR=str(cache))
     return ["/usr/bin/sandbox-exec","-p",profile,str(CLI)],env
 
 def gws(resource, op, params, args=(), cwd=None):
@@ -249,14 +270,63 @@ def desktop(config):
          and drive_id(dest)==FOLDER,"DRIVE_DESTINATION")
     return dest
 
-def sync_batch(entries,dest):
+RECOVERY_SLOTS={"0846","1136","1525"}
+
+STAGING_ID="11zYu7oH7hXyBgXz9tSR4jEk4lTVE40We"
+
+def staging_for(dest):
+    stage=dest.parent/"03_ISOLATED_STAGING"
+    need(stage.resolve()==stage and drive_id(stage)==STAGING_ID and
+         stage.stat().st_dev==dest.stat().st_dev,"BAD_STAGING")
+    return stage
+
+def promote(source,dest,item):
+    # Darwin RENAME_EXCL prevents replacing a concurrent writer, even after preflight.
+    import ctypes
+    need(drive_id(dest.parent)==FOLDER and drive_id(source)==item,"MOVE_ID_DRIFT")
+    rename=ctypes.CDLL(None,use_errno=True).renamex_np
+    rename.argtypes=[ctypes.c_char_p,ctypes.c_char_p,ctypes.c_uint]
+    if rename(os.fsencode(source),os.fsencode(dest),4)!=0:
+        raise OSError(ctypes.get_errno(),"PROMOTION_FAILED")
+    need(drive_id(dest)==item,"PROMOTION_UNCERTAIN")
+
+def resolve_timeout(path,pin,target,cfg):
+    need(target.parent.name=="03_ISOLATED_STAGING" and drive_id(target.parent)==STAGING_ID,
+         "BAD_STAGING")
+    need(identity()==cfg["account_sha256"],"WRONG_ACCOUNT")
+    need(re.fullmatch(r"[A-Za-z0-9_.-]+",path.name),"BAD_NAME")
+    query=f"'{FOLDER}' in parents and trashed=false and name = '{path.name}'"
+    for pause in (0,4):
+        if pause:
+            time.sleep(pause)
+        page=gws("files","list",dict(q=query,pageSize=2,
+                 fields="nextPageToken,incompleteSearch,files(id,name,parents,size,sha256Checksum)"))
+        files=page["files"]
+        need(not page.get("incompleteSearch") and not page.get("nextPageToken") and len(files)<=1,
+             "REMOTE_COLLISION")
+        need(describe(path)==pin and not target.is_symlink() and describe(target)==pin,"DRIFT")
+        if files:
+            item=files[0]
+            need(item["name"]==path.name and item["parents"]==[FOLDER]
+                 and item.get("sha256Checksum")==pin["sha256"] and int(item["size"])==pin["bytes"]
+                 and re.fullmatch(r"[A-Za-z0-9_-]{10,}",item["id"]),"REMOTE_COLLISION")
+            fsid=item["id"]
+            save(path.with_name(path.name+".ack.json"),{**pin,"id":fsid,"via":"DriveFS_RECONCILED"})
+            return fsid
+    # Successful creates are never queried or retried. Preserve ambiguous failures.
+    return upload(path,pin)
+
+def sync_batch(entries,dest,recovery=None):
     # Queue every eligible image before waiting for slow File Provider acknowledgements.
     pending={}
+    stage=staging_for(dest) if recovery is not None else dest
     for path,pin in entries:
         need(drive_id(dest)==FOLDER and dest.resolve()==dest,"DRIVE_DESTINATION")
         raw=path.read_bytes()
         need(0<len(raw)<=9_000_000 and pin==dict(name=path.name,bytes=len(raw),sha256=sha(raw)),"DRIFT")
-        target=dest/path.name
+        target=stage/path.name
+        if recovery is not None:
+            need(not os.path.lexists(dest/path.name),"REMOTE_COLLISION")
         with target.open("xb") as stream:
             stream.write(raw)
             stream.flush()
@@ -264,16 +334,34 @@ def sync_batch(entries,dest):
         pending[path.name]=(path,pin,target)
     deadline=time.monotonic()+75
     ids={}
+    delay=1
     while pending and time.monotonic()<deadline:
         for name,(path,pin,target) in list(pending.items()):
             item=drive_id(target)
             if re.fullmatch(r"1[A-Za-z0-9_-]{25,80}",item) and item!=FOLDER:
                 need(item not in ids.values(),"DUPLICATE_ID")
+                if recovery is not None:
+                    promote(target,dest/name,item)
                 save(path.with_name(name+".ack.json"),{**pin,"id":item,"via":"DriveFS"})
                 ids[name]=item
                 del pending[name]
         if pending:
-            time.sleep(1)
+            time.sleep(delay)
+            if recovery is not None:
+                delay=min(8,delay*2)
+    if pending and recovery is not None:
+        for name,(path,pin,target) in list(pending.items()):
+            try:
+                save(path.with_name(name+".staged.json"),dict(at=now().isoformat(),
+                     staged=STAGING_ID,**pin,action="ISOLATED_DO_NOT_PROMOTE",review_after_days=3))
+                result=resolve_timeout(path,pin,target,recovery)
+                need(result not in ids.values(),"DUPLICATE_ID")
+            except Exception as error:
+                save(path.with_name(name+".pending.json"),dict(at=now().isoformat(),unconfirmed=list(pending),
+                     acknowledged=ids,delivery="INCOMPLETE",transport="GWS_FALLBACK",reason=type(error).__name__))
+                raise
+            ids[name]=result
+            del pending[name]
     if pending:
         path=next(iter(pending.values()))[0]
         save(path.with_name(path.name+".pending.json"),dict(at=now().isoformat(),unconfirmed=list(pending),
@@ -307,7 +395,7 @@ def upload(path, pin):
     need(re.fullmatch(r"[\w-]{10,}",a.get("id","")) and a.get("name")==path.name
          and a.get("sha256Checksum")==pin["sha256"] and int(a.get("size",-1))==pin["bytes"]
          and a.get("parents")==[FOLDER],"UPLOAD_UNCERTAIN")
-    save(path.with_name(path.name+".ack.json"),{**pin,"id":a["id"]})
+    save(path.with_name(path.name+".ack.json"),{**pin,"id":a["id"],"via":"GWS"})
     return a["id"]
 
 def shot(folder, cfg, request):
@@ -360,18 +448,19 @@ def collect(folder, cfg, slot, instant, dry):
         # Preserve immutable evidence even when the first Drive request fails.
         save(folder/(prefix+".local.receipt.json"),dict(report,delivery="PENDING"))
         dest=preflight(prefix,cfg)
-        report["transport"]="GWS" if dest is None else "DriveFS"
+        recovery=cfg if slot in RECOVERY_SLOTS else None
+        report["transport"]="GWS" if dest is None else ("DriveFS+GWS_FALLBACK" if recovery is not None else "DriveFS")
         excluded={p["localOnly"] for p in pages if "localOnly" in p}
         entries=[(folder/f["name"],f) for f in files if f["name"] not in excluded]
         report["uploads"]=({path.name:upload(path,pin) for path,pin in entries}
-                           if dest is None else sync_batch(entries,dest))
+                           if dest is None else sync_batch(entries,dest,recovery))
     marker=folder/(prefix+".receipt.json")
     save(marker,report)
     if not dry:
         if dest is None:
             upload(marker,describe(marker))
         else:
-            sync_upload(marker,describe(marker),dest)
+            sync_batch([(marker,describe(marker))],dest,recovery)
     return dict(status="CAPTURED",receipt=describe(marker),business=report["business"])
 
 def main():
