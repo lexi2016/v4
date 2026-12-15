@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>V4 · 盘面速览</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0b111a;color:#edf3fa;font:16px/1.45 "PingFang SC","Helvetica Neue",sans-serif;-webkit-text-size-adjust:100%}
+main{max-width:1320px;margin:auto;padding:20px 22px}
+header,.line{display:table;width:100%}
+header>div,.line>div{display:table-cell;vertical-align:middle}
+.right{text-align:right}
+h1,h2,p{margin:0}h1{font-size:24px}h2{font-size:19px}
+.brand{display:inline-block;background:#92e4d3;color:#112632;font:bold 20px/34px Helvetica;padding:0 9px;border-radius:9px;margin-right:12px;vertical-align:2px}
+small,.muted,footer{font-size:13px;color:#9bafc5}
+#read{margin-right:12px}
+button{font:inherit;font-weight:600;border:0;color:#b4c5d9;background:#202e40;min-height:44px;padding:0 18px;border-radius:10px;cursor:pointer;-webkit-appearance:none}
+button[aria-pressed=true]{background:#92e4d3;color:#0e2931}
+button:disabled{opacity:.6}
+#alert{padding:10px 14px;background:#422d21;color:#ffd6a5;border-radius:9px;margin-top:14px}
+.columns{margin-top:18px;overflow:hidden}
+.panel{background:#131e2d;border:1px solid #263449;border-radius:16px;overflow:hidden}
+.market{width:56%;float:left}.wire{width:42.5%;float:right}
+.line{padding:14px 16px;height:74px}
+#partial{color:#f1c47f;font-size:13px}
+table{width:100%;border-collapse:collapse;table-layout:fixed}
+th,td{font-variant-numeric:tabular-nums;text-align:right;padding:0 12px;color:#e7eef6}
+th{height:32px;background:#1c293b;font-weight:400;font-size:13px;color:#a6b8cd}
+th:first-child,td:first-child{text-align:left;width:37%;padding-left:16px}
+th:last-child,td:last-child{width:19%;padding-right:16px}
+td{height:55px;border-bottom:1px solid #223044;font-size:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+td small{display:block;font-size:12px}
+.up{color:#ff827c}.down{color:#57dca4}
+#items{overflow-y:auto;-webkit-overflow-scrolling:touch;height:472px;border-top:1px solid #263449}
+article{padding:13px 16px 14px 76px;position:relative;border-bottom:1px solid #263449;word-break:break-word;font-size:16px;line-height:1.55}
+article span{position:absolute;left:16px;top:16px;color:#92e4d3;font:15px Helvetica}
+.badge{font-size:13px;color:#91e2d0;background:#193836;border-radius:7px;padding:6px 9px}
+.empty{padding:34px 18px;text-align:center;color:#e9c793}
+footer{padding-top:14px}
+@media(max-width:900px){main{padding:14px}.market,.wire{width:100%;float:none}.wire{margin-top:14px}#items{height:auto}#read{display:block}h1{font-size:21px}}
+@media(max-width:580px){main{padding:8px}h1{font-size:17px}.brand{margin-right:6px;font-size:16px}#read{font-size:11px;margin:0}button{padding:0 12px}th,td{padding:0 4px;font-size:14px}td:first-child,th:first-child{padding-left:8px;width:32%}td:last-child,th:last-child{padding-right:8px}.line{padding:10px}h2{font-size:17px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div><h1><span class="brand">V4</span>盘面速览</h1><small id="date">只读研究 · 上海时间</small></div>
+<div class="right"><small id="read"></small><button id="refresh">刷新</button></div>
+</header>
+<div id="alert" role="status">正在连接 Mac…</div>
+<div class="columns">
+<section class="market panel">
+<div class="line"><div><h2>阶段快照</h2><div id="partial">14:45–15:00</div></div>
+<div class="right"><button id="A" aria-pressed="true">A 股</button> <button id="HK" aria-pressed="false">港股</button></div></div>
+<table><thead><tr><th>证券</th><th id="unit">价格 / 元</th><th>涨跌幅</th><th>数据时间</th></tr></thead><tbody id="rows"></tbody></table>
+<div id="missing" class="empty">等待数据</div>
+</section>
+<section class="wire panel">
+<div class="line"><div><h2>研究快讯</h2><small>知识星球 · 按发布时间</small></div><div class="right"><span class="badge" id="slot">小时汇总</span></div></div>
+<div id="items"></div>
+</section>
+</div>
+<footer>V4 研究预览　·　阶段行情，非实时行情　·　每 2 分钟检查更新　·　仅供研究</footer>
+</main>
+<script>
+(function () {
+    'use strict';
+    var data, market = 'A', busy = false, last = 0;
+    function el(id) { return document.getElementById(id); }
+    function text(id, value) { el(id).textContent = value; }
+    function add(parent, tag, value, cls) {
+        var node = document.createElement(tag);
+        node.textContent = value;
+        if (cls) { node.className = cls; }
+        parent.appendChild(node);
+        return node;
+    }
+    function warn(message) {
+        text('alert', message);
+        el('alert').style.display = message ? 'block' : 'none';
+    }
+    function showMarket(id) {
+        market = id;
+        el('A').setAttribute('aria-pressed', String(id === 'A'));
+        el('HK').setAttribute('aria-pressed', String(id === 'HK'));
+        text('unit', id === 'A' ? '价格 / 元' : '价格 / 港元');
+        var part = data && data.quotes && data.quotes[id];
+        var rows = part ? part.rows : [], body = el('rows');
+        body.textContent = '';
+        text('partial', '14:45–15:00' + (part && part.partial ? ' · 部分覆盖' : ''));
+        el('missing').style.display = rows.length ? 'none' : 'block';
+        text('missing', '该市场今日暂无可核验数据');
+        rows.forEach(function (r) {
+            var tr = add(body, 'tr', ''), cell = add(tr, 'td', r.name || r.code);
+            var c = r.change;
+            if (r.name) { add(cell, 'small', r.code); }
+            add(tr, 'td', r.price === null ? '—' : String(r.price));
+            add(tr, 'td', c === null ? '—' : (c > 0 ? '+' : '') + c.toFixed(2) + '%',
+                c > 0 ? 'up' : c < 0 ? 'down' : '');
+            add(tr, 'td', r.time, 'muted');
+        });
+    }
+    function render(next) {
+        var previous = data && data.news, list = el('items');
+        data = next;
+        text('date', data.day + ' · 上海时间');
+        text('read', 'Mac 读取 ' + data.read);
+        showMarket(market);
+        text('slot', data.news ? data.news.slot + ' 批次' : '暂无批次');
+        if (!previous || JSON.stringify(previous) !== JSON.stringify(data.news)) {
+            list.textContent = '';
+            if (!data.news || !data.news.rows.length) {
+                add(list, 'p', '今日暂无可核验快讯', 'empty');
+            } else {
+                data.news.rows.forEach(function (r) {
+                    add(add(list, 'article', r[1]), 'span', r[0]);
+                });
+            }
+        }
+        warn(!data.quotes && !data.news ? 'V4 数据暂不可用，稍后自动重试。' : '');
+    }
+    function offline() {
+        warn(data ? '连接中断 · 显示上次快照，请留意数据时间' : '暂时连不上 Mac，请检查 Wi-Fi 和预览是否已结束。');
+    }
+    function refresh() {
+        if (busy || document.hidden) { return; }
+        busy = true;
+        el('refresh').disabled = true;
+        var req = new XMLHttpRequest();
+        function finish() { busy = false; el('refresh').disabled = false; }
+        req.onload = function () {
+            finish();
+            if (req.status !== 200) { offline(); return; }
+            try { render(JSON.parse(req.responseText)); last = Date.now(); }
+            catch (error) { offline(); }
+        };
+        req.onerror = req.ontimeout = function () { finish(); offline(); };
+        req.open('GET', '/snapshot', true);
+        req.timeout = 12000;
+        req.send();
+    }
+    el('A').onclick = function () { showMarket('A'); };
+    el('HK').onclick = function () { showMarket('HK'); };
+    el('refresh').onclick = refresh;
+    window.addEventListener('offline', offline);
+    window.addEventListener('online', refresh);
+    document.addEventListener('visibilitychange', function () {
+        if (!document.hidden && Date.now() - last > 120000) { offline(); refresh(); }
+    });
+    window.setInterval(refresh, 120000);
+    refresh();
+}());
+</script>
+</body>
+</html>
