@@ -1,0 +1,249 @@
+{
+  "run": "LEGACY60_DEV_ONLY",
+  "fit": 0,
+  "calendar": [
+    "2014-01-02",
+    "2016-12-30",
+    733
+  ],
+  "frozen": "62b2d92901ccbd4fdeef862ac4863a6b9442fd35252ec7ec4486f95e6176cdda",
+  "upstream": "36fd30d8fb2e41f4bc39b810cc9fb9028b5c5cc15c10c2b869a12ed7f57a4e6a",
+  "events": 15166,
+  "replicates": 199,
+  "RESEARCH_ONLY": true,
+  "production_allowed": false,
+  "buy_gate_updated": false,
+  "orders_sent": false,
+  "stage_B": "NOT_RUN",
+  "decision": "HOLD",
+  "sample_reused": true,
+  "definitions": "Returns and exposure are fractions. Contributions are percentage points. Fixed exit differences are basis points.",
+  "result_sha256": {
+    "accounts.csv": "3c37f87f6f42d53eb5a452a32e30c9233dc080c052f39720bea949348bffb929",
+    "events.csv": "26f324d3cb8acb966e0e0aa06fb3d5c20423048c78681641b064171e56d5cbcc",
+    "questions.csv": "c5291dca1bcc4ed40b86c3293547bf6cdf3de9639298d268c2f66b63ea098db3",
+    "fixed_sales.csv": "128bd1850e71ad6c755a06548970f32e1616b0bb702f233ae87b5f17ef4a6f4d",
+    "trades.csv": "1df3d724b7a7318d0ed312c6cf3ea0ce2c71f84ef8607fc7d6b4cde96169f90b",
+    "profiles.csv": "5d86fe6900847653a5c0e4aa0b5d5d34b60c2d5fedbae0e2a076c442884c7c6a",
+    "permutations.csv": "ebcc3562dd2d4365c0319b5f2632e857b12943eba7b99349e2db1f70c5b851a2"
+  },
+  "primary": [
+    {
+      "arm": "B1_old",
+      "horizon": "T2",
+      "signals": 160,
+      "net": -0.0036575950522002,
+      "drawdown": -0.0073944403235518,
+      "exposure": 0.0065369316578661,
+      "entries": 143,
+      "closed": 143
+    },
+    {
+      "arm": "B1_old",
+      "horizon": "SWING",
+      "signals": 160,
+      "net": 0.0018349566148267,
+      "drawdown": -0.0413982694584033,
+      "exposure": 0.0410895566099353,
+      "entries": 127,
+      "closed": 127
+    },
+    {
+      "arm": "W25_01B",
+      "horizon": "T2",
+      "signals": 204,
+      "net": 0.0103965714589162,
+      "drawdown": -0.0070595431337679,
+      "exposure": 0.0083484831397087,
+      "entries": 183,
+      "closed": 183
+    },
+    {
+      "arm": "W25_01B",
+      "horizon": "SWING",
+      "signals": 204,
+      "net": 0.0493725320892803,
+      "drawdown": -0.0283832176991682,
+      "exposure": 0.0495893351539429,
+      "entries": 151,
+      "closed": 151
+    },
+    {
+      "arm": "Raw",
+      "horizon": "T2",
+      "signals": 6145,
+      "net": -0.2289049327154722,
+      "drawdown": -0.2749780814393888,
+      "exposure": 0.1680728599113821,
+      "entries": 3407,
+      "closed": 3397
+    },
+    {
+      "arm": "Raw",
+      "horizon": "SWING",
+      "signals": 6145,
+      "net": -0.0917731889991285,
+      "drawdown": -0.4072175400444153,
+      "exposure": 0.3798908351435842,
+      "entries": 2940,
+      "closed": 2929
+    },
+    {
+      "arm": "All_Unified",
+      "horizon": "T2",
+      "signals": 300,
+      "net": 0.003906160500539,
+      "drawdown": -0.0102145780992136,
+      "exposure": 0.0119005094576016,
+      "entries": 262,
+      "closed": 262
+    },
+    {
+      "arm": "All_Unified",
+      "horizon": "SWING",
+      "signals": 300,
+      "net": 0.0112279504570698,
+      "drawdown": -0.0655015174295056,
+      "exposure": 0.0637593423233801,
+      "entries": 212,
+      "closed": 211
+    },
+    {
+      "arm": "C_match",
+      "horizon": "T2",
+      "signals": 298,
+      "net": 0.0039841531389064,
+      "drawdown": -0.0101610676018558,
+      "exposure": 0.0118581505192554,
+      "entries": 260,
+      "closed": 260
+    },
+    {
+      "arm": "C_match",
+      "horizon": "SWING",
+      "signals": 298,
+      "net": 0.016089826702162,
+      "drawdown": -0.0645544914617667,
+      "exposure": 0.0634570268671078,
+      "entries": 212,
+      "closed": 211
+    },
+    {
+      "arm": "C_anti",
+      "horizon": "T2",
+      "signals": 298,
+      "net": 0.0039798287509373,
+      "drawdown": -0.0101517329087228,
+      "exposure": 0.0119071752156181,
+      "entries": 262,
+      "closed": 262
+    },
+    {
+      "arm": "C_anti",
+      "horizon": "SWING",
+      "signals": 298,
+      "net": 0.0109315434163064,
+      "drawdown": -0.0648559537873313,
+      "exposure": 0.0646137988266771,
+      "entries": 214,
+      "closed": 213
+    }
+  ],
+  "checks": {
+    "scope": "legacy60 only",
+    "accounts_checked": 24,
+    "exit_books": 16,
+    "max_wealth_error": 2.963957454471533e-09,
+    "max_nav_error": 9.93129189996722e-17,
+    "paired_trades": 212,
+    "donor_sets": 2388,
+    "placement": {
+      "T2": {
+        "own": 0.0039841531389064,
+        "at_least": 37,
+        "linear_q95": 0.0052905599024489795
+      },
+      "SWING": {
+        "own": 0.016089826702162,
+        "at_least": 41,
+        "linear_q95": 0.02070684110994801
+      }
+    },
+    "all_b3_preheld": true,
+    "delta_ex_top2_same_denominator_pp": -0.1612965019694882,
+    "changed_stocks": 13,
+    "attribution_sha256": "69b4ac06996931088240b5af6f899972f7c5ac89f017348cdc8498c2e82f87b2"
+  },
+  "funnel": [
+    {
+      "kind": "b1_near_yl",
+      "raw": 4765,
+      "eligible": 75,
+      "common": 72,
+      "personal": 72,
+      "changed": 0,
+      "entries": 43,
+      "pp": 0.929504731614625
+    },
+    {
+      "kind": "b2_ignite",
+      "raw": 6,
+      "eligible": 5,
+      "common": 5,
+      "personal": 5,
+      "changed": 0,
+      "entries": 1,
+      "pp": 0.0439821267994698
+    },
+    {
+      "kind": "b3_relay",
+      "raw": 5,
+      "eligible": 5,
+      "common": 5,
+      "personal": 5,
+      "changed": 0,
+      "entries": 0,
+      "pp": 0.0
+    },
+    {
+      "kind": "breakout_keyk",
+      "raw": 387,
+      "eligible": 209,
+      "common": 82,
+      "personal": 80,
+      "changed": 12,
+      "entries": 72,
+      "pp": -0.0341061690142493
+    },
+    {
+      "kind": "brick_19",
+      "raw": 436,
+      "eligible": 64,
+      "common": 63,
+      "personal": 63,
+      "changed": 0,
+      "entries": 49,
+      "pp": -1.6943543751255048
+    },
+    {
+      "kind": "trend_push",
+      "raw": 546,
+      "eligible": 76,
+      "common": 73,
+      "personal": 73,
+      "changed": 2,
+      "entries": 47,
+      "pp": 1.8777687133336352
+    }
+  ],
+  "fixed_exit_bp": {
+    "CHOP3": -28.053959204956733,
+    "DEFENSIVE": 42.17246349896666,
+    "FOUR4": 38.50296858214176,
+    "FULL": 44.855140895891495,
+    "NATIVE": 0.0,
+    "OWN_TOP": 43.34121393177172,
+    "REGIME": 0.1005671597715611,
+    "RUNNER": 60.310305130597406
+  }
+}

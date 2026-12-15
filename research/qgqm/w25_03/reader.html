@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>当时看得到什么 · 千股千面 W25-03</title>
+<style>
+*{box-sizing:border-box}body{background:#edf1ef;color:#192e37;margin:0;font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1170px;margin:auto;padding:24px}header,.line,.legend,nav{display:flex;align-items:center;flex-wrap:wrap;gap:10px}header,.line{justify-content:space-between}small,.legend,footer{color:#4e6669;font-size:13px}h1,h2,p{margin:4px 0}h1{font-size:28px}h2{font-size:21px}
+button{border:1px solid #b6c8c6;border-radius:7px;cursor:pointer;padding:9px 12px;background:white;font:inherit;color:inherit}
+button[aria-pressed=true],#show{background:#135a55;color:white;border-color:#135a55}nav{display:grid;grid-template-columns:repeat(8,1fr);margin:18px 0;gap:6px}nav button{font-size:14px;line-height:1.45;font-weight:600}nav span{display:block;font-size:12px;font-weight:400}
+article{padding:18px 22px;background:white;border:1px solid #d4dedb;border-radius:14px}.mini{font-size:13px;font-weight:500;border-radius:5px;padding:4px 8px;background:#e5f2ec;color:#17564e}.legend{padding:8px 0}
+#info{font-size:14px;padding:7px 12px;background:#233943;color:#eff6f2;border-radius:6px 6px 0 0}
+#plot{display:block;width:100%;background:#11232e;touch-action:pan-y;border-radius:0 0 6px 6px;cursor:crosshair}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:16px}.cols div,#reveal{border-left:3px solid #398979;padding:5px 14px;background:#f5f8f6}
+#reveal{background:#fff6e4;border-color:#ac7524;margin-top:14px}footer{margin:14px 2px}strong{color:#134e49}
+@media(max-width:800px){main{padding:12px}article{padding:12px}nav{grid-template-columns:repeat(4,1fr)}.cols{grid-template-columns:1fr}h1{font-size:23px}header small{font-size:12px}.scroll{overflow-x:auto}#plot{min-width:735px}#info{font-size:12px}}
+</style>
+<main>
+<header><div><small>千股千面　/　W25-03　/　历史开发样本</small><h1>遮住后面的 K 线，模型看到了什么？</h1></div><small>60 股 · 2014–2016 · 研究复盘</small></header>
+<nav id="tabs" aria-label="八个历史案例"></nav>
+<article>
+<div class="line"><h2 id="title"></h2><div class="mini" id="which"></div><button id="show" aria-pressed="false">揭晓后续走势</button></div>
+<div class="legend">红涨绿跌　白线 / 黄线　<span>蓝色虚线为先前异动低点</span>　异＝放量启动　警＝抛压警告　砖＝金砖　｜　移动指针或按左右方向键查价</div>
+<div id="info"></div><div class="scroll"><svg viewBox="0 0 1080 430" id="plot" tabindex="0" role="img" aria-label="信号日以前的价格及成交量"></svg></div>
+<section class="cols"><div><strong>当时的判断</strong><p id="note"></p></div><div><strong>怎样验证或推翻</strong><p id="evidence"></p></div></section>
+<div id="reveal" hidden><strong>后续验证 · 假设单独买入与组合实际持有分开看</strong><p id="after"></p><p id="real"></p></div>
+</article>
+<footer>先前异动为事后统一追溯的最近 30 个有效日内合格启动阳，追溯只用当时可见的历史。模型可能已提前清除它。价格采用因果复权口径，量柱只在同图内比较。事件按次日可买开盘计入，持有 5 或 20 个市场日后开盘退出，卖出受阻顺延。单边成本 30 个基点。案例为定向选例，展示不构成独立盲测。切换个股会重新遮住未来。</footer>
+</main>
+<script>
+const cards=/*DATA*/;
+const $=id=>document.getElementById(id), money=v=>v==null?'—':v.toFixed(3),
+ pct=v=>(v>0?'+':'')+(100*v).toFixed(2)+'%', yes=b=>b?'通过':'拒绝';
+let chosen=0, show=false, mark=0, n=0, step=0;
+const plot=$('plot'), x=i=>22+(i+.5)*step;
+function info(i){
+ const a=cards[chosen], b=a.bars[i], tags=['异动','警告','B1','B2','B3','金砖'].filter((v,k)=>a.flags[i][k]);
+ mark=i;
+ $('info').textContent=a.dates[i]+'　开 '+money(b[0])+'　高 '+money(b[1])+'　低 '+money(b[2])+'　收 '+money(b[3])+'　白 '+money(b[5])+'　黄 '+money(b[6])+'　'+tags.join(' / ');
+ const cross=$('guide');
+ if(cross) cross.setAttribute('x1',x(i)),cross.setAttribute('x2',x(i));
+}
+function chart(a,d){
+ n=show?a.bars.length:d+1;step=975/n;
+ const bars=a.bars.slice(0,n), limit=Math.max(...bars.map(b=>b[4]))||1;
+ const values=bars.flatMap(b=>[b[1],b[2],b[5],b[6]]).filter(Number.isFinite);
+ if(a.anchor_low!=null)values.push(a.anchor_low);
+ const low=Math.min(...values),high=Math.max(...values),y=p=>311-246*(p-low)/(high-low||1);
+ let v='';
+ function line(x1,y1,x2,y2,color,dash=''){
+   v+='<line x1="'+x1+'" x2="'+x2+'" y1="'+y1+'" y2="'+y2+'" stroke="'+color+'" stroke-dasharray="'+dash+'"/>';
+ }
+ function text(xx,yy,t,color='#aec2cd',size=13){
+   v+='<text x="'+xx+'" y="'+yy+'" fill="'+color+'" text-anchor="middle" font-size="'+size+'">'+t+'</text>';
+ }
+ for(let j=0;j<5;j++){
+   const p=low+j*(high-low)/4;line(18,y(p),1000,y(p),'#2a424e');text(1038,y(p)+4,money(p));
+ }
+ if(show)v+='<rect x="'+(x(d)+step/2)+'" y="0" width="'+Math.max(0,(n-1-d)*step)+'" height="405" fill="#8a9aad" opacity=".09"/>';
+ line(x(d),29,x(d),404,'#f8c674','4 4');text(Math.min(x(d),970),21,'信号日','#f8c674');
+ if(a.anchor_low!=null)line(x(a.dates.indexOf(a.impulse)),y(a.anchor_low),x(d),y(a.anchor_low),'#61c4ff','6 4');
+ line(18,333,1000,333,'#47616a');text(1036,377,'成交量');
+ bars.forEach((b,i)=>{
+   const [o,h,l,c,vol]=b,clr=c>=o?'#fb7778':'#3cc5a0',w=step*.63;
+   line(x(i),y(h),x(i),y(l),clr);
+   v+='<rect x="'+(x(i)-w/2)+'" y="'+y(Math.max(o,c))+'" width="'+w+'" height="'+Math.max(1,Math.abs(y(c)-y(o)))+'" fill="'+clr+'"/>';
+   v+='<rect x="'+(x(i)-w/2)+'" y="'+(397-58*vol/limit)+'" width="'+w+'" height="'+(58*vol/limit)+'" fill="'+clr+'" opacity=".77"/>';
+   const f=a.flags[i], strong=f[4]?'B3':f[3]?'B2':f[2]?'B1':f[5]?'砖':f[1]?'警':f[0]?'异':'';
+   if(strong)text(x(i),y(h)-(i%2?10:25),strong,f[1]?'#ff9b80':'#b9dbf6',12);
+   if(i%Math.ceil(n/8)===0&&i<n-3||i===n-1)text(x(i),419,a.dates[i].slice(5));
+ });
+ for(const k of [5,6]) for(let i=1;i<n;i++) if(bars[i][k]!=null&&bars[i-1][k]!=null)
+  line(x(i-1),y(bars[i-1][k]),x(i),y(bars[i][k]),k===5?'#f7fbff':'#facf52');
+ plot.innerHTML=v+'<line id="guide" y1="30" y2="400" stroke="#cde2ee" stroke-opacity=".45"/>';
+ plot.setAttribute('aria-label',a.code+' 截至 '+a.dates[n-1]+' 的价格及成交量');info(d);
+}
+function draw(){
+ const a=cards[chosen], d=a.dates.indexOf(a.date);
+ Array.from($('tabs').children).forEach((b,i)=>b.setAttribute('aria-pressed',String(i===chosen)));
+ $('title').textContent=a.code+'　'+a.date+'　'+a.kind;
+ $('which').textContent='统一 '+yes(a.common)+'　个股 '+yes(a.own)+(a.held?'　已有持仓':'　当日空仓');
+ $('note').textContent=a.note+'　'+(a.path||'');
+ $('evidence').textContent=(a.impulse?a.impulse+' 异动低点 '+money(a.anchor_low)+'，后续至信号日最低收盘 '+money(a.min_close)+'（'+pct(a.close_margin)+'）。'+(a.first_breach?'首次失守 '+a.first_breach+'。':'收盘跌破才算失守。'):'无前序锚可核对。若收盘跌破当日低点，关键阳的支撑假设受到挑战。')+' 信号锚 '+money(a.anchor)+'，当日 J 值 '+a.j+'，量比 '+a.vr+'。';
+ $('show').textContent=show?'重新遮住后续':'揭晓后续走势';
+ $('show').setAttribute('aria-pressed',String(show));$('reveal').hidden=!show;
+ $('after').textContent=show?'独立事件费后　5 日 '+pct(a.net5)+'　20 日 '+pct(a.net20):'';
+ $('real').textContent=show?'统一组合波段　'+a.trade:'';
+ chart(a,d);
+}
+cards.forEach((a,i)=>{
+ const btn=document.createElement('button');
+ btn.innerHTML=a.code.slice(0,6)+'<span>'+a.date+'</span>';
+ btn.onclick=()=>{chosen=i;show=false;draw()};$('tabs').appendChild(btn);
+});
+$('show').onclick=()=>{show=!show;draw()};
+plot.onpointermove=e=>{
+ const b=plot.getBoundingClientRect();
+ info(Math.min(n-1,Math.max(0,Math.floor(((e.clientX-b.left)/b.width*1080-22)/step))));
+};
+plot.onkeydown=e=>{
+ if(!['ArrowRight','ArrowLeft'].includes(e.key))return;
+ e.preventDefault();info(Math.min(n-1,Math.max(0,mark+(e.key==='ArrowRight'?1:-1))));
+};
+draw();
+</script></html>
