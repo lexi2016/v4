@@ -1,0 +1,48 @@
+--- a/v5_hk_catalyst.py
++++ b/v5_hk_catalyst.py
+@@ -573,6 +573,36 @@
+         raise FAIL("HK_REMOTE_RECEIPT_ORDER_UNVERIFIED", marker["name"])
+
+
++
++def commit_hkc(root, window, csvs, report):
++    """Publish a complete HK-only pair with one final atomic marker."""
++    _require_complete(report)
++    if (report["status"]!="FINAL" or report["date"]!=window.target.isoformat()
++            or report["market"]!="HK" or set(csvs)!=set(names(window)[:2])
++            or not window.cutoff<=datetime.now(HKT)<window.deadline
++            or report["run_origin"] not in ("natural_slot","late_slot")
++            or report["scheduler_evidence"].get("scheduled_flag") is not True
++            or report["scheduler_evidence"].get("launchd_parent_pid_1") is not True):
++        raise FAIL("HK_LOCAL_SCOPE",window.stamp)
++    marker=root/names(window)[2]
++    copies={}
++    for name,raw in csvs.items():
++        p=root/name
++        if (p.resolve()!=p or p.stat().st_nlink!=1 or _read_payload(p)!=raw
++                or any(report["artifacts"][name][k]!=v for k,v in authority.measured(raw).items())):
++            raise FAIL("HK_LOCAL_CSV_CHANGED",name)
++        copies[name]=dict(bytes=len(raw),sha256=custody.sha256_bytes(raw),
++                          modified_ns=p.stat().st_mtime_ns)
++    commit=report | {"local_csv_copies":copies,"delivery_status":"LOCAL_ONLY_BACKUP_PENDING",
++                     "local_schema":"HKC_PAIR_V1"}
++    if marker.is_symlink() or marker.resolve()!=marker:
++        raise FAIL("HK_LOCAL_PATH",marker.name)
++    custody.write_immutable(marker,_json(commit))
++    if max(marker.stat().st_ctime,marker.stat().st_mtime)>=window.deadline.timestamp():
++        raise FAIL("HK_LOCAL_MARKER_LATE",marker.name)
++    return {"status":"LOCAL_COMMITTED","marker_sha256":custody.sha256_bytes(_json(commit)),
++            "archive_status":"PENDING"}
++
+ def main():
+     p = argparse.ArgumentParser(description=__doc__)
+     p.add_argument("--scheduled", action="store_true", help="Natural label entrypoint, 08:30–08:39 HKT")
+@@ -624,6 +654,8 @@
+                 path = root / "local_receipt" / marker_name
+                 custody.write_immutable(path, _json(local))
+                 delivered = {"status": "LOCAL_REPLAY", "receipt": str(path)}
++            elif args.scheduled:
++                delivered = commit_hkc(root, window, csvs, report)
+             else:
+                 delivered = publish(root, window, csvs, report)
+             print(json.dumps({**custody.RESEARCH_FLAGS, "market": "HK", "date": target.isoformat(),

@@ -8,7 +8,7 @@ import slots
 
 class CloseReceipt(unittest.TestCase):
     def setUp(self):
-        self.clock = datetime.fromisoformat("2026-12-15T16:31:00+08:00")
+        self.clock = datetime.fromisoformat("2026-12-15T16:36:00+08:00")
         self.w = SimpleNamespace(target=self.clock.date(), stamp="20261215")
         self.rows = [dict(symbol=f"{i:05d}", changepercent=20-i, lasttrade=1,
                           ticktime="2026/12/15 16:08:50") for i in range(1, 21)]
@@ -20,17 +20,17 @@ class CloseReceipt(unittest.TestCase):
         return slots.close_receipt(src | changes, body, self.w, self.clock)
 
     def test_slot_edges_and_incident(self):
-        for t in ("16:15:00", "16:19:59", "16:20:01.037963", "16:29:59.999999"):
+        for t in ("16:10:00", "16:35:00", "16:15:00", "16:19:59", "16:20:01.037963", "16:29:59.999999"):
             self.assertEqual(len(self.check("2026-12-15T"+t+"+08:00")), 20)
         self.assertEqual(len(self.check(server="Tue, 15 Dec 2026 08:20:01 GMT")),20)
 
     def test_invalid_clocks(self):
-        for stamp in ("2026-12-15T16:14:59+08:00", "2026-12-15T16:30:00+08:00",
+        for stamp in ("2026-12-15T16:09:59+08:00", "2026-12-15T16:35:00.000001+08:00",
                       "2026-12-14T16:15:02+08:00", "2026-12-15T16:20:01+00:00",
                       "2026-12-15T16:20:01"):
             with self.subTest(stamp=stamp), self.assertRaises(ValueError):
                 self.check(stamp)
-        self.clock -= timedelta(minutes=12)
+        self.clock -= timedelta(minutes=19)
         with self.assertRaises(ValueError):
             self.check()
 
@@ -63,3 +63,34 @@ class CloseReceipt(unittest.TestCase):
         row=entry['sectors']['AUTO']['rows'][0]
         self.assertIsNone(row['from_session_high_pct'])
         self.assertIsNone(row['S1_at_close'])
+
+    def test_run_gate(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        for stamp,legal in [('16:09:59',False),('16:10:00',True),('16:31:00',True),
+                            ('16:35:00',True),('16:35:00.000001',False)]:
+            instant=datetime.fromisoformat('2026-12-15T'+stamp+'+08:00')
+            with TemporaryDirectory() as tmp, patch.object(slots,'now',return_value=instant), patch.object(
+                    slots,'window',return_value=self.w),patch.object(slots,'finish',side_effect=ValueError('fixture')) as finish:
+                root=Path(tmp).resolve()
+                (root/'source'/self.w.stamp/'1615').mkdir(parents=True)
+                (root/'home').mkdir()
+                if legal:
+                    with self.assertRaisesRegex(ValueError,'fixture'):
+                        slots.run(root/'home',root/'source','1615')
+                    finish.assert_called_once()
+                else:
+                    slots.run(root/'home',root/'source','1615')
+                    finish.assert_not_called()
+
+    def test_shadow_release(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve()
+            for i,version in enumerate([None,'invalid',slots.SOP_SHA]):
+                stamp='2026121'+str(i+6)
+                p=root/stamp/'shadow';p.mkdir(parents=True)
+                pin=slots.dump(p/'card.json',dict(kind='SHADOW_V2_2_RESEARCH',day=stamp,watch=[]))
+                slots.dump(p/'result.json',dict(status='COMPLETE',freeze=slots.FROZEN,card_sha=pin,sop_sha256=version))
+                self.assertEqual(slots.shadow(root,stamp) is not None,i==2)

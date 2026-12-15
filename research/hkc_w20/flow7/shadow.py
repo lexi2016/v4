@@ -9,7 +9,7 @@ from pathlib import Path
 
 from cases import publish, sha
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'flow6'))
-from daily import files, load, now, window, inputs_for_day, dump
+from daily import engine_ok, load, now, window, inputs_for_day, dump
 from hkc_stage import stage,inventory,locate
 from card import build,ipo_check
 
@@ -20,9 +20,14 @@ AUTO=('00175','02333','01211','09868','02015','09863','02238','00425')
 JEWELS=('01929','0116','00590','00417','06181')
 INTEREST={'AUTO':AUTO,'JEWELRY':tuple(k.zfill(5) for k in JEWELS)}
 
+SOP_SHA='66e419ca85038dea193df2855c3137bd1fe7c39de76746c62367f2fad0748ade'
+
 def seal(w,relative):
+    module=Path(__file__).with_name('sop22.py')
+    if module.resolve()!=module or sha(module.read_bytes())!=SOP_SHA:
+        raise ValueError("shadow SOP 2.2 digest mismatch")
     path=relative/'freeze.json'
-    if sha(path.read_bytes())!=FROZEN or load(path)['scripts']!=files():
+    if sha(path.read_bytes())!=FROZEN or not engine_ok(load(path)):
         raise ValueError("R06 integrity")
     cfg=relative/'config.json'
     if sha(cfg.read_bytes())!=load(path)['config']:
@@ -123,7 +128,11 @@ def run(home, relative):
     try:
         r=inputs_for_day(w,cfg,staging)
         titles,proof=inventory(w,{i['code'][3:]:{} for i in r['rows']})
-        choices,no_range=choose(r,titles)
+        import sop22, funnel
+        codes,cube,idx,sep,pins,_=funnel.source(Path(cfg['base']),w)
+        if pins!=r['price_pins']:raise ValueError('shadow price pins changed')
+        sop22.decorate(r,codes,cube,idx,sep)
+        choices,no_range=sop22.choices(r,titles,CATALYST_TITLE)
         selected=choices[:35]
         bounded={row['code']:row for row in selected}
         r['rows']=[bounded.get(row['code'],row) for row in r['rows']]
@@ -158,13 +167,13 @@ def run(home, relative):
             if x['positive_only'] and not eligible:row['reasons'].append('CATALYST_MATERIALITY_UNCONFIRMED')
         dump(staging/'derived_facts.json',fact)
         ipo=ipo_check(w,r['selected'])
-        c=build(r,fact,w.cutoff.isoformat(),'SHADOW_V2_RESEARCH',ipo)
+        c=build(r,fact,w.cutoff.isoformat(),'SHADOW_V2_2_RESEARCH',ipo)
         for x in c['watch']:
             if x['positive_only'] and x['tier']!='A':raise ValueError("positive-only leaked to B")
         if now()>=w.deadline-timedelta(minutes=9):raise TimeoutError("outside shadow morning slot")
         dump(staging/'card.json',dict(**c,shadow_status='COMPLETE',candidates=len(choices),processed=len(selected),
               low_missing_52w=no_range,coverage_52w='INCOMPLETE',policy_source=POLICY_URL))
-        dump(staging/'result.json',dict(status='COMPLETE',freeze=FROZEN,closed_at=now().isoformat(),
+        dump(staging/'result.json',dict(status='COMPLETE',freeze=FROZEN,sop_sha256=SOP_SHA,closed_at=now().isoformat(),
                                          card_sha=sha((staging/'card.json').read_bytes())))
         staging.rename(dest)
     except Exception as error:

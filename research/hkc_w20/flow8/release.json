@@ -1,0 +1,38 @@
+{
+  "digests": {
+    "flow6.sha256": "e36de42ef5a64aee1c19aeda689ceb8ccacebb6c293ae6087d5f417bb813fc2c",
+    "flow7.sha256": "c28eef13a13a7d7f2f54f845bdada03aba55be5968b1d7efddda3723806e4597",
+    "installed.sha256": "6d71110aa014a7771873660419e88a4c6bd04499d9054ec568ea133a4382b232",
+    "freeze.json": "767b91704329619a474dd84cf46d390109cc2bce9e85e38e3afbb7eeed8dd716",
+    "daily.py": "ee4954ec50074cea53e1348a56325d7544880555ce80f12660bbad002bbb0461",
+    "slots.py": "e52904d4263d2631a2bebe2b3800d3ddfbafbea6d53ac24572b9a8a3290cf449",
+    "shadow.py": "c1fe471c2081b4244e393b1c61dcd29815258fd046f42e498e1192849c167792",
+    "sop22.py": "66e419ca85038dea193df2855c3137bd1fe7c39de76746c62367f2fad0748ade",
+    "backup.py": "87c6e905d939f061506da99d99ced6bfc4bf11e861a0c80738eb2317a98032c3",
+    "hk057_live_job.py": "815e7a43a8cbc8066c12fb43be1d1078d585a70e7bad7bc44b92f7a76ad05919",
+    "hk_premarket_independent_merger.py": "b7ab9dda0a3c44ab64eb817389323f68d3dc9e1465450e1c40f085131f4020fe",
+    "v5_hk_catalyst.py": "b6b8a18c62c555a34e3bf420040848bc63ded2dd259943c5bc5f479d2e16a01c"
+  },
+  "tests": {
+    "flow6": 6,
+    "flow7": 20,
+    "flow8": 8
+  },
+  "active_tasks": 8,
+  "baseline": "47c4375f2da9fdd7d315fc0a6891d4db45ea2991",
+  "branch": "codex/hkc-w20-r08",
+  "R06_parameters_changed": false,
+  "NO_GO": true,
+  "WATCH_ONLY": true,
+  "RESEARCH_ONLY": true,
+  "FIT": 0,
+  "orders_sent": false,
+  "production_allowed": false,
+  "buy_gate_updated": false,
+  "OOS_2022_2025_BYTES_READ": 0,
+  "OOS_BACKTEST_RUNS": 0,
+  "TOUCH_2026_PLUS_HIST": 0,
+  "natural_credit": 0,
+  "scope": "R08 actions only",
+  "natural_next_session": "NOT_RUN"
+}

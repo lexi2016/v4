@@ -1,0 +1,11 @@
+--- a/hk_premarket_independent_merger.py
++++ b/hk_premarket_independent_merger.py
+@@ -105,7 +105,7 @@
+         artifacts = proof["artifacts"]
+         names = {f"LINE_HK_CATALYST_PREMARKET_{target:%Y%m%d}.csv", f"HK_SWEEP_{target:%Y%m%d}.csv"}
+         if (type(group_count) is not int or group_count < 0 or set(artifacts) != names
+-                or marker["source"] != "HK_DRIVE_FOLDER" or type(marker["bytes"]) is not int or marker["bytes"] <= 0
++                or marker["source"] not in ("HK_DRIVE_FOLDER","HKC_LOCAL_PAIR") or type(marker["bytes"]) is not int or marker["bytes"] <= 0
+                 or re.fullmatch(r"[0-9a-f]{64}", marker["sha256"]) is None):
+             return False
+         for field in ("window_start_exclusive_hkt", "business_cutoff_hkt", "scan_started_hkt", "scan_finished_hkt",

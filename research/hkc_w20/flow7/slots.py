@@ -4,8 +4,8 @@ from pathlib import Path
 import sys
 
 from cases import publish, sha, build, raw, v4_rows
-from shadow import INTEREST,POLICY_URL,FROZEN
-from daily import load, now, radar, window, validate, dump, SLOTS
+from shadow import INTEREST,POLICY_URL,FROZEN,SOP_SHA
+from daily import load, now, radar, window, validate, dump
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlencode
 import math
@@ -27,8 +27,10 @@ def shadow(home,stamp):
     if not (path/'result.json').exists():return None
     rec=load(path/'result.json')
     assert rec['status']=='COMPLETE' and rec['freeze']==FROZEN
+    if rec.get('sop_sha256')!=SOP_SHA:return None
     assert rec['card_sha']==sha((path/'card.json').read_bytes())
     c=load(path/'card.json')
+    assert c['kind']=='SHADOW_V2_2_RESEARCH'
     assert len(c['watch'])<=18 and c['day'].replace('-','')==stamp
     return c
 
@@ -82,15 +84,17 @@ def returns(home,source,w):
                           n=len(vals),denominator=len(universe) if card is not None else None,price_pins=pins)
     return result
 
+def in_close_slot(clock):
+    start=clock.replace(hour=16,minute=10,second=0,microsecond=0)
+    return clock.utcoffset()==timedelta(hours=8) and start<=clock<=start+timedelta(minutes=25)
+
 def close_receipt(src, content, w, clock):
-    """Require the actual HKT receipt minute in the producer's inclusive slot."""
+    """Require the actual HKT receipt minute in the approved inclusive recovery window."""
     expected=journal.URL+'?'+urlencode(dict(page=1,num=20,sort='changepercent',asc=0,node='sgt_hk'))
     if src['url']!=expected or sha(content)!=src['sha']:
         raise ValueError('wrong close source or digest')
     received=datetime.fromisoformat(src['received'])
-    lo,hi=SLOTS['1615']
-    if (received.utcoffset()!=timedelta(hours=8) or received.date()!=w.target
-            or not lo<=received.hour*100+received.minute<=hi or received>clock):
+    if not in_close_slot(received) or received.date()!=w.target or received>clock:
         raise ValueError('close receipt outside HKT slot')
     if src.get('server'):
         server=parsedate_to_datetime(src['server'])
@@ -189,11 +193,23 @@ def run(home,source,slot):
     clock=now(); s=clock.strftime('%H%M')
     w=window(clock.date())
     if not w or w.target.year!=2026:return
-    windows={'1130':('1130','1139'),'1430':('1430','1439'),'1615':('1615','1629')}
-    if not windows[slot][0]<=s<=windows[slot][1]:return
+    windows={'1130':('1130','1139'),'1430':('1430','1439')}
+    if slot=='1615':
+        if not in_close_slot(clock):return
+        # Wait only for the scheduled R06 atomic handoff. Never request a second snapshot.
+        import time
+        owner=source/w.stamp
+        deadline=clock.replace(hour=16,minute=35,second=0,microsecond=0)
+        while not any((owner/x).is_dir() for x in ('1615','.1615-failed')):
+            remaining=(deadline-now()).total_seconds()
+            if remaining<=0:break
+            time.sleep(min(5,remaining))
+    elif not windows[slot][0]<=s<=windows[slot][1]:return
     day=home/w.stamp
     day.mkdir(exist_ok=True)
     kind='close' if slot=='1615' else 'watch_'+slot
+    if (day/kind).exists() or (day/('.'+kind+'-failed')).exists():
+        raise FileExistsError('immutable slot already recorded')
     stage=day/('.'+kind+'-staging')
     stage.mkdir()
     try:
@@ -213,7 +229,7 @@ def run(home,source,slot):
             publish(export,'postmarket',tradeday,dict(rows=v4_rows(rows),comparison=cmp),recorded)
             if main or alt:
                 profiles=[dict(**r,trade_date=tradeday,card=label,chart_ref=None)
-                          for c,label in ((main,'MAIN'),(alt,'SHADOW_V2')) if c for r in c['watch']]
+                          for c,label in ((main,'MAIN'),(alt,'SHADOW_V2_2')) if c for r in c['watch']]
                 publish(export,'premarket',tradeday,dict(rows=profiles,main=main,shadow=alt),recorded)
         dump(stage/'result.json',dict(status='COMPLETE',slot=slot,at=recorded))
         stage.rename(day/kind)

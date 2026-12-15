@@ -1,0 +1,162 @@
+--- a/hk057_live_job.py
++++ b/hk057_live_job.py
+@@ -175,6 +175,11 @@
+     """Check that a local success receipt still binds this exact frozen output set."""
+     delivery = receipt.get("delivery") if isinstance(receipt, dict) else None
+     status = receipt.get("status") if isinstance(receipt, dict) else None
++    if isinstance(receipt,dict) and receipt.get("delivery_mode")=="HKC_LOCAL":
++        return (status in SECURITIES_SUCCESS and receipt.get("trade_date")==target.isoformat()
++                and receipt.get("destination_folder_id")==HK_FOLDER and delivery=={}
++                and validate_output_bundle(target,paths,expected_status=status)
++                and receipt.get("local_outputs")==local_outputs(paths))
+     return (isinstance(delivery, dict)
+             and isinstance(receipt, dict)
+             and status in SECURITIES_SUCCESS
+@@ -361,13 +366,56 @@
+     return record
+
+
++
++HKC_PAIR_ROOT = Path.home() / "Library/Application Support/com.lexi.v5.hk-catalyst/natural"
++
++
++def local_scan(root, target, cutoff):
++    """Require the same-session commit. Never combine incomplete pairs or transports."""
++    folder = HKC_PAIR_ROOT / target.strftime("%Y%m%d")
++    marker = v5_scan_marker_name(target)
++    names = (*upstream_names(target)[1:], marker)
++    files = {}
++    data = {}
++    for name in names:
++        p = folder / name
++        if not p.is_file() or p.resolve()!=p or p.is_symlink():
++            files[name] = {"source":"UNVERIFIED" if p.is_symlink() else "MISSING_AT_0839"}
++            continue
++        before = p.stat()
++        require(before.st_uid==os.getuid() and before.st_nlink==1 and not before.st_mode & 0o022
++                and 0<before.st_size<=FILE_LIMIT, "unsafe local issuer bundle")
++        blob = source_bytes(p)
++        after = p.stat()
++        require((before.st_dev,before.st_ino,before.st_ctime_ns,before.st_mtime_ns,before.st_size)==
++                (after.st_dev,after.st_ino,after.st_ctime_ns,after.st_mtime_ns,len(blob)),
++                "unstable local scan")
++        stamp = datetime.fromtimestamp(before.st_mtime,HK_TZ)
++        received = datetime.fromtimestamp(max(before.st_mtime,before.st_ctime),HK_TZ)
++        if stamp.date()!=target or received>=cutoff:
++            files[name] = {"source":"LATE_AT_CUTOFF" if received>=cutoff else "UNVERIFIED"}
++            continue
++        seal = source_seal(blob)
++        files[name] = dict(source="HKC_LOCAL_PAIR",id="local:"+name,modified_ns=before.st_mtime_ns,
++                           created_at=stamp.isoformat(),modified_at=received.isoformat(),
++                           arrival_hkt=received.isoformat(),**seal)
++        data[name] = blob
++    for name, blob in data.items():
++        output_bytes(root/name,blob)
++    return files
++
++
++def local_outputs(paths):
++    return {p.name:source_seal(source_bytes(p)) for p in paths}
++
+ def stage_upstreams(drive, root, local, target, cutoff):
+     strict = target >= P0_ACTIVE_FROM
+     names = staged_names(target)
+-    result = {}
++    result = local_scan(root, target, cutoff) if strict and drive is None else {}
+     for name in names:
++        if name in result:continue
+         destination = root / name
+-        # V5 is committed to Drive as a pair. An arbitrary local CSV never stands in for that commit.
++        # Only the independent radar may be read as an unpaired local CSV.
+         local_file = local / name if local is not None and (not strict or name == names[0]) else None
+         if local_file is not None and (local_file.exists() or local_file.is_symlink()):
+             require(local_file.is_file() and not local_file.is_symlink(), "unsafe local HK upstream file")
+@@ -383,6 +431,9 @@
+                 if strict:
+                     result[name]["arrival_hkt"] = datetime.fromtimestamp(stat.st_mtime, HK_TZ).isoformat()
+                 continue
++        if drive is None:
++            result[name] = {"source":"LATE_AT_CUTOFF" if local_file and local_file.exists() else "MISSING_AT_0839"}
++            continue
+         try:
+             result[name] = drive_intake(drive, root, name, cutoff, strict)
+             if strict and local_file is not None and local_file.exists() and result[name]["source"] == "MISSING_AT_0839":
+@@ -477,7 +528,10 @@
+             and all(record["gaps"] == [] and record["attempt_errors"] == [] for record in audit),
+             "unverified candidate original coverage")
+     pair = set(upstream_names(target)[1:])
+-    require(set(payload["artifacts"]) == set(payload["drive_csv_copies"]) == pair,
++    local = marker["source"]=="HKC_LOCAL_PAIR"
++    if local:
++        require(payload.get("local_schema")=="HKC_PAIR_V1" and payload.get("delivery_status")=="LOCAL_ONLY_BACKUP_PENDING" and "drive_csv_copies" not in payload, "unbound local marker")
++    require(set(payload["artifacts"]) == set(payload["local_csv_copies" if local else "drive_csv_copies"]) == pair,
+             "V5 marker must commit the catalyst and SWEEP files together")
+     issuer_events = payload["verified_evidence"]
+     require(isinstance(issuer_events, dict), "V5 signed issuer event ledger unavailable")
+@@ -499,10 +553,17 @@
+ def bind_scan_csv(payload, name, actual, blob, chronology, source):
+     window_start, business_cutoff, _, prepared, marker_created, groups, _ = chronology
+     expected = payload["artifacts"][name]
+-    uploaded = payload["drive_csv_copies"][name]
++    local = actual["source"]=="HKC_LOCAL_PAIR"
++    uploaded = payload["local_csv_copies" if local else "drive_csv_copies"][name]
+     created, modified = metadata_times(actual)
+     header, rows = csv_rows(blob)
+-    require(uploaded["name"] == name and uploaded["parents"] == [HK_FOLDER]
++    if local:
++        require(uploaded=={k:actual[k] for k in ("bytes","sha256","modified_ns")}
++                and source_seal(blob)=={k:expected[k] for k in ("bytes","sha256")}
++                and actual["sha256"]==expected["sha256"] and actual["bytes"]==len(blob)
++                and prepared<=created<=modified<=marker_created, "bad local CSV binding")
++    else:
++        require(uploaded["name"] == name and uploaded["parents"] == [HK_FOLDER]
+             and uploaded["file_id"] == actual["id"] and DRIVE_ID.fullmatch(actual["id"])
+             and actual["source"] == "HK_DRIVE_FOLDER"
+             and uploaded["bytes"] == actual["bytes"] == expected["bytes"]
+@@ -544,7 +605,7 @@
+         raise SecuritiesInputError("FAIL_MISSING_SWEEP_BLOCKED", "same-day SWEEP absent or unverified")
+     if not has_catalyst:
+         raise SecuritiesInputError("FAIL_CATALYST_COVERAGE", "same-day catalyst absent or unverified")
+-    if marker["source"] != "HK_DRIVE_FOLDER":
++    if marker["source"] not in ("HK_DRIVE_FOLDER","HKC_LOCAL_PAIR") or any(x["source"]!=marker["source"] for x in (sweep,catalyst)):
+         raise SecuritiesInputError("FAIL_CATALYST_COVERAGE", "missing verified V5 paired scan completion commitment")
+
+     try:
+@@ -758,7 +819,7 @@
+                 previous = json.loads(source_bytes(process_report))
+                 require(isinstance(previous, dict), "malformed prior HK job receipt")
+             stage = "upstream"
+-            drive = GoogleDrive(config["gws_executable"])
++            drive = None if strict and not isolated_preflight else GoogleDrive(config["gws_executable"])
+             local = Path(config["local_upstream_dir"]) if config.get("local_upstream_dir") else None
+             if local is not None:
+                 require(local.is_absolute(), "local HK outbox must be an absolute path")
+@@ -795,10 +856,14 @@
+             stage = "publish"
+             require(validate_output_bundle(target, paths, expected_status=receipt["status"]),
+                     "empty, malformed, or internally inconsistent output bundle")
+-            report["delivery"] = drive.publish(paths)
+-            require(isinstance(report["delivery"], dict)
+-                    and validate_output_bundle(target, paths, report["delivery"], expected_status=receipt["status"]),
+-                    "invalid or incomplete output bundle or Drive acknowledgements")
++            if drive is None:
++                report.update(delivery={},delivery_mode="HKC_LOCAL",archive_status="PENDING",
++                              local_outputs=local_outputs(paths),local_committed_at_hkt=datetime.now(HK_TZ).isoformat())
++            else:
++                report["delivery"] = drive.publish(paths)
++                require(isinstance(report["delivery"], dict)
++                        and validate_output_bundle(target, paths, report["delivery"], expected_status=receipt["status"]),
++                        "invalid or incomplete output bundle or Drive acknowledgements")
+             report.update(status=receipt["status"], rc=0, upstream_status=receipt["upstream_status"],
+                           ranked_codes=receipt["ranked_codes"], tier1_codes=receipt["tier1_codes"],
+                           futu_codes=receipt["futu_codes"], lockup_demoted_codes=receipt["lockup_demoted_codes"],
+@@ -814,7 +879,8 @@
+                     if not receipt["ranked_codes"] else
+                     "All ranked candidates remain in the sorted CSV as lockup risk-watch rows and were demoted from FUTU."
+                 )
+-            report["uploaded_at_hkt"] = datetime.now(HK_TZ).isoformat()
++            if drive is not None:
++                report["uploaded_at_hkt"] = datetime.now(HK_TZ).isoformat()
+             write_invocation_audit(root, report, started_monotonic, trigger)
+             emit(report, process_report)
+     except (OSError, ValueError, TypeError, KeyError, csv.Error, subprocess.SubprocessError) as exc:

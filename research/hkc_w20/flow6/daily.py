@@ -7,9 +7,9 @@ from hkc_stage import stage
 import card,journal
 if not __debug__:raise RuntimeError('checks required')
 SLOTS={'0820':(820,825),'0842':(839,859),'1130':(1130,1140),'1430':(1430,1440),'1615':(1615,1629)}
-PINS={'hk057_live_job.py':'cd01a3e13ff981ecb419f6e016096700306a17d7fb362942ead67f8946fc0117',
+PINS={'hk057_live_job.py':'815e7a43a8cbc8066c12fb43be1d1078d585a70e7bad7bc44b92f7a76ad05919',
       'hk057_official_evidence.py':'dbc485c667161895ae0985598662db1c98384ecb3147daa386b42199e5a84701',
-      'hk_premarket_independent_merger.py':'47fc58748ab9825fda7b5491ca7e9eeefac53ca39047708f54fa3a58fbd533cd'}
+      'hk_premarket_independent_merger.py':'b7ab9dda0a3c44ab64eb817389323f68d3dc9e1465450e1c40f085131f4020fe'}
 def witness(w):
     u=radar.APP/'state/_live_premarket_2026'/w.stamp
     job=load(u/'job_receipt.json')
@@ -38,6 +38,10 @@ def witness(w):
         assert not entry.is_symlink() and x['source'] not in ('MISSING_AT_0839','LATE_AT_CUTOFF','UNVERIFIED')
         raw=entry.read_bytes()
         assert len(raw)==x['bytes'] and sha(raw)==x['sha256']
+    import hk057_live_job as live
+    paths=[u/'outputs'/name for name in live.output_name_mapping(w.target).values()]
+    assert job.get('delivery_mode')=='HKC_LOCAL' and live.valid_success_receipt(job,w.target,paths)
+    assert all(x['source']=='HKC_LOCAL_PAIR' for n,x in commit['files'].items() if not n.startswith('LINE_HK_PREMARKET_'))
     return dict(commit=key,job=sha((u/'job_receipt.json').read_bytes()),invocation_id=inv,status=job['status'])
 def bindings(folder):
     return {k:sha((folder/k).read_bytes()) for k in
@@ -63,6 +67,17 @@ def files():
     for module in ('v5_freeze_pack_uploader','hk_premarket_independent_merger','hk057_official_evidence'):
         pins['external/'+module+'.py']=sha(Path(sys.modules[module].__file__).read_bytes())
     return pins
+def engine_ok(lock):
+    # The strategy seal stays immutable. Only these two reviewed bindings migrate.
+    changes=load(ROOT/'flow8/engine_pins.json')
+    if set(changes)!={'flow6/daily.py','external/hk_premarket_independent_merger.py'}:
+        return False
+    expected=lock['scripts'].copy()
+    for name,pin in changes.items():
+        if expected.get(name) not in (pin['before'],pin['after']):return False
+        expected[name]=pin['after']
+    return files()==expected and all(sha((radar.APP/'app'/k).read_bytes())==h for k,h in PINS.items())
+
 def freeze(home):
     if now()>=datetime(2026,12,15,8,20,tzinfo=HK):raise ValueError('late freeze')
     return dump(home/'freeze.json',dict(timestamp=now().isoformat(),scripts=files(),slots=SLOTS,
@@ -143,7 +158,7 @@ def main(home,slot,expected):
     lock=load(pin)
     mode=policy(lock,clock)
     if sha((home/'verified_income.json').read_bytes())!=lock['earnings']:raise ValueError('earnings seal')
-    if files()!=lock['scripts'] or sha((home/'config.json').read_bytes())!=lock['config']:raise ValueError('changed code/config')
+    if not engine_ok(lock) or sha((home/'config.json').read_bytes())!=lock['config']:raise ValueError('changed code/config')
     cfg=load(home/'config.json')
     day=home/w.stamp;out=day/slot
     day.mkdir(exist_ok=True)
