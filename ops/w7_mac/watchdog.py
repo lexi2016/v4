@@ -176,13 +176,13 @@ class Backend:
                 switch_before_write('DRIVEFS_PREFLIGHT_OFFLINE_TRANSPORT_GWS')
         via=self.channel.via
         try:
-            ref=self.channel.send(path,wait=4)
+            ref=self.channel.send(path,wait=14)
         except Fault as exc:
             if not self.channel.root or str(exc)!='DRIVEFS_STOPPED_BEFORE_WRITE':
                 raise
             switch_before_write('DRIVEFS_STOPPED_BEFORE_WRITE_TRANSPORT_GWS')
             via=self.channel.via
-            ref=self.channel.send(path,wait=4)
+            ref=self.channel.send(path,wait=14)
         event=dict(via=via,preflight_fallback=bool(self.events and via=='GWS'))
         try:
             save(path.with_name(path.name+'.transport.json'),event)
@@ -693,7 +693,7 @@ def main(args,clock=now,base=BASE):
         if folder.exists():
             return 1  # Existing artifacts belong to the earlier attempt.
         folder.mkdir(parents=True)
-        error,tail=bounded(['--work',str(n.date())],max(0,remaining()-9))
+        error,tail=bounded(['--work',str(n.date())],max(0,remaining()-16))
         decision={}
         if not error:
             try:

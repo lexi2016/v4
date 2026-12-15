@@ -329,6 +329,41 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(w.Fault,'RESEARCH_DELIVERY_UNRESOLVED'):
             w.run_checks(DAY.date(),DAY,self.base,self.fake,lambda *a:self.fail('collect'))
         self.assertEqual(len(self.fake.sent),before)
+    def test_delayed_drivefs_id_within_original_channel_wait(self):
+        from ops.w7_mac import w7_channel as c
+        class Channel:
+            root=Path('/fake')
+            via='DriveFS'
+            calls=0
+            def send(self,path,wait):
+                self.calls+=1
+                self.elapsed=9.2
+                if self.elapsed>wait:
+                    raise w.Fault('DRIVEFS_PENDING')
+                return dict(file_id='1'+'a'*30,file_name=path.name,parent=w.W7,
+                            bytes=path.stat().st_size,sha256=w.digest(path.read_bytes()))
+        ch=Channel()
+        backend=w.Backend.__new__(w.Backend);backend.channel=ch;backend.events=[]
+        p=put(self.base/'delayed.json',{'a':1})
+        with patch.object(c,'validate'), patch.object(c,'require_new_names'), \
+             patch.object(c,'drive_running',return_value=True):
+            ref=backend.send(p)
+        self.assertTrue(w.ref_ok(ref,p.name,p.read_bytes()))
+        self.assertEqual(ch.calls,1)
+        self.assertEqual(ch.elapsed,9.2)
+        self.assertEqual(w.read(p.with_name(p.name+'.transport.json'))[0]['via'],'DriveFS')
+    def test_total_budget_reserves_sixteen_seconds(self):
+        calls=[]
+        def child(args,seconds):
+            calls.append(seconds)
+            if args[0]=='--work':
+                put(w.slot_folder(DAY.date(),self.base)/'decision.json',dict(status='PASS',evidence={}))
+            return None,[]
+        with patch.object(w.monotime,'monotonic',return_value=1000), patch.object(w,'bounded',side_effect=child):
+            self.assertEqual(w.main([],clock=lambda:DAY,base=self.base),0)
+        self.assertEqual(calls[0],74)
+        self.assertAlmostEqual(calls[1],89.7)
+        self.assertEqual((w.deadline(DAY)-DAY).total_seconds(),90)
     def test_pending_no_retry(self):
         p=put(self.base/'a.json',{'a':1})
         self.fake.pending=True
