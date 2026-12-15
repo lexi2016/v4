@@ -1,0 +1,18 @@
+{
+  "gates": {
+    "stability": false,
+    "pure": false,
+    "increment": false,
+    "distribution": false,
+    "coverage": false
+  },
+  "rmse": {
+    "A": 0.13172577820361098,
+    "C3": 0.13204774344508843,
+    "peer": 0.11028458415116198,
+    "self": 0.13274244618631872
+  },
+  "status": "HOLD_NEGATIVE",
+  "cross_stratum": 0,
+  "fixed_points": 3666
+}
