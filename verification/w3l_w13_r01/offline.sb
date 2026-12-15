@@ -1,0 +1,7 @@
+(version 1)
+(allow default)
+(deny network*)
+(deny file-write*)
+(allow file-write* (subpath (param "OUT")))
+(deny file-write* (regex #"\.pyc$"))
+(deny file-read* (regex #"(?i)(/[^/]*(htfz|hkconnect|hkc|港股|VAL12|VAULT)[^/]*/|/\.ssh/|/\.env$|/(HK|HKEX|HKC|HKCONNECT|HTFZ)(/|[._]|-))"))
