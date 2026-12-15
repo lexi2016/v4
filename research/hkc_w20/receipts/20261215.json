@@ -1,0 +1,81 @@
+{
+  "task": "HKC-W20-R06 / HK-065",
+  "trade_date": "2026-12-15",
+  "observed_at_hkt": "2026-12-15T09:06:16.595673+08:00",
+  "status": "FAIL_NATURAL_UPSTREAM",
+  "evidence_status": "INCOMPLETE",
+  "title": "12月15日自然首验失败及缺证摘要",
+  "decision": "WATCH_ONLY / NO_GO",
+  "formal_card": "WITHHELD",
+  "formal_watch_count": null,
+  "reason": "08:30 发布端 Drive 认证失败。08:39 接收端核实雷达文件，SWEEP、催化和发布回执三件均无法验签。08:42 自动验签任务拒绝放行。",
+  "scheduled_first_attempt": {
+    "started": "2026-12-15T08:39:05.139468+08:00",
+    "finished": "2026-12-15T08:39:07.360266+08:00",
+    "status": "FAIL_MISSING_SWEEP_BLOCKED",
+    "rc": 2,
+    "upstream_stage": "upstream"
+  },
+  "publisher": {
+    "started": "2026-12-15T08:30:04.411838+08:00",
+    "prepared": "2026-12-15T08:30:11.207678+08:00",
+    "error": "DRIVE_AUTH_ERROR",
+    "marker_present": false,
+    "local_csv_evidence": {
+      "HK_SWEEP_20261215.csv": {
+        "rows": 0,
+        "sha_match": true,
+        "bytes_match": true
+      },
+      "LINE_HK_CATALYST_PREMARKET_20261215.csv": {
+        "rows": 1,
+        "sha_match": true,
+        "bytes_match": true
+      }
+    },
+    "sweep_conclusion": "UNKNOWN"
+  },
+  "observations": {
+    "radar_arrival_hkt": "2026-12-15T08:31:19.846945+08:00",
+    "radar_rows": 5,
+    "native_universe_date": "2026-12-15",
+    "native_roster": "ISOLATED",
+    "acceptance_slot": "08:42",
+    "actual_acceptance_check": "2026-12-15T08:44:27.597765+08:00",
+    "acceptance": "FAILED",
+    "review_slot": "08:52",
+    "reviewed": "2026-12-15T08:53:00.882345+08:00",
+    "primary_r3": "NOT_RUN_DATE_BOUND_1214"
+  },
+  "isolated_evidence": {
+    "universe_date": "2026-12-14",
+    "event_start": "2026-12-14T16:00:00+08:00",
+    "event_cutoff": "2026-12-15T08:20:00+08:00",
+    "sealed_at": "2026-12-15T08:23:30.277175+08:00",
+    "constraints": "PASS",
+    "sealed_inputs_verified": 7,
+    "card_sha256": "e58ef825cf97222b31148ffbfb809c771776ead75fd3fdd7895ae59bba587a30",
+    "freeze_sha256": "767b91704329619a474dd84cf46d390109cc2bce9e85e38e3afbb7eeed8dd716"
+  },
+  "streak": {
+    "credit": false,
+    "consecutive_passes": 0,
+    "required": 5
+  },
+  "business_evidence": {
+    "same_session": "PARTIAL",
+    "southbound": "UNKNOWN",
+    "sfc": "UNKNOWN",
+    "suspension_sell_only": "UNKNOWN",
+    "sweep": "FAIL",
+    "receipt_clock": "FAIL"
+  },
+  "safety_attestation": "CANNOT_CONFIRM_FULL_CHAIN",
+  "custody": "UNKNOWN_EXTERNAL_PRE_POST_REQUIRED",
+  "observation_sha256": {
+    "0831": "1a38b876ccf0805d7165a53347415382d8c89ebc08cf01347105cce002769323",
+    "0839": "1169e742e8c0d62527763f8fb988e19997abae1e51c16dc04e8b526c04e664d9",
+    "0852": "d2640e403bbd2ff817a91306ad8990e86b16ada820d7461295cc177fb77af1c5"
+  },
+  "follow_up": "16:30 HKT 盘后核查发布端及接收端 Drive 授权环境"
+}
