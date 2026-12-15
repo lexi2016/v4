@@ -82,6 +82,53 @@ def read_local(path):
     need(path.resolve() == path and path.is_file() and path.stat().st_size <= 2_000_000, "BAD_SOURCE")
     return path.read_bytes()
 
+
+TABLES = ("01_selection_top200", "02_sector_rotation", "03_catalyst_notice",
+          "04_backup_anomalies", "05_mistakes_pending")
+
+def close_review(day):
+    """Validate a separate late review. It cannot change a natural close or release a gate."""
+    root = HUB / "review-w8r04" / "days" / day
+    marker = root / "receipt.json"
+    if not marker.exists():
+        return None
+    proof = json.loads(read_local(marker))
+    if "late_review" not in proof:
+        return None
+
+    def bound(path, pin):
+        raw = read_local(path)
+        need(len(raw) == pin["bytes"] and sha(raw) == pin["sha256"], "REVIEW_DIGEST")
+        obj = json.loads(raw)
+        need(obj["trade_date"] == day and obj["market"] == "A"
+             and obj["RESEARCH_ONLY"] is True and obj["orders_sent"] is False
+             and obj["production_allowed"] is False and obj["buy_gate_updated"] is False
+             and obj["FIT"] == 0 and obj["NO_CUTOVER_POLICY"] == "ACTIVE", "REVIEW_SCOPE")
+        return obj
+
+    need(proof["trade_date"] == day and proof["market"] == "A" and proof["natural"] is False
+         and set(proof["outputs"]) == set(TABLES), "REVIEW_TABLES")
+    for name in TABLES:
+        table = bound(root / (name + ".json"), proof["outputs"][name])
+        need(table["table"] == name, "REVIEW_NAME")
+    pin = proof["late_review"]
+    review = bound(root / "close_review.json", pin)
+    stamp = datetime.fromisoformat(review["as_of"])
+    need(stamp.date().isoformat() == day and stamp.utcoffset() == now().utcoffset()
+         and stamp <= now() and review["natural"] is False
+         and review["execution_eligible"] is False and review["tables"] == proof["outputs"],
+         "REVIEW_CLOCK_OR_TABLES")
+    d = day.replace("-", "")
+    source = bound(HUB / "v5-209/archive" / d / "1730" /
+                   ("MAC_POSTMARKET_MOVERS_DRIVERS_" + d + ".json"), review["source"])
+    ranks = {r["code"]:r["rank"] for r in source["rows"] if "TOP200" in r["pools"]}
+    actual = review["rows"]
+    need(source["slot"] == "1730" and source["count"] == len(source["rows"])
+         and sorted(ranks.values()) == list(range(1,201)) and len(actual) == 200
+         and {r["code"]:r["rank"] for r in actual} == ranks, "REVIEW_ROSTER")
+    return dict(name="close_review.json", sha256=pin["sha256"], bytes=pin["bytes"],
+                status="LATE_RESEARCH_ONLY", source_status=source["status"], count=source["count"])
+
 def evidence(slot, day, dry):
     """Show source states, not interpretations of missing data or formal authorization."""
     d = day.replace("-", "")
@@ -143,6 +190,15 @@ def evidence(slot, day, dry):
         sources.append(dict(name="hub_18874_readonly_view.json",sha256=sha(raw),bytes=len(raw),node=key,status=status))
     except (OSError,ValueError,KeyError,TypeError,StopIteration):
         rows.append(["Hub 当日视图","演练未读业务文件" if dry else "当日节点未验签，不能确认"])
+    if slot == "1805" and not dry:
+        try:
+            extra = close_review(day)
+            if extra:
+                sources.append(extra)
+                rows.append(["盘后补跑 · 仅研究",
+                             f"五表已核 · 200 股归因 · 异动 {extra['count']} 条 · 原门禁不变"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            rows.append(["盘后补跑", "补件未通过校验，不改变原门禁"])
     return rows,sources
 
 def gws_command():

@@ -1,0 +1,9 @@
+--- a/runtime/hub_plan_daily.py
++++ b/runtime/hub_plan_daily.py
+@@ -5,5 +5,5 @@
+ sys.path.insert(0,str(HUB/'runtime'))
+ import hub_receipts as receipts,w6_contract as c,v2_card_inputs as inputs,w8_morning as w8,hub_workflow as flow
+-IN=NS/'inputs'
++IN=HUB/HUB.name/'inputs'
+ CAL_SHA='097ff7a35e55dc41a8bc205d4da64b91cd4bfc529c40e5459ce67c1871f4c54e'
+ EXTERNAL={'sweep','theme_heat_map','industry_stock_master','industry_vocabulary','issuer_events'}

@@ -21,3 +21,9 @@ Before any upload, if the local CLI cannot supply its identity, the observer may
 ### Transport guard
 
 The CLI runs under the current macOS account with USER and LOGNAME derived from its UID, a pinned executable, the original keyring and configuration directory, and a sandbox rule denying removal of credentials and caches. Never invoke the unguarded CLI for a minimal-environment test. Select the pre-authorized DriveFS profile only on a pre-write transport failure. A mismatched account, name collision, uncertain create or pending ID never permits a second write. The fallback queues eligible images before waiting up to 75 seconds for their initial IDs, records partial progress and queues the final receipt only after all image IDs arrive. Exit 2 on incomplete delivery. Successful preflight does not certify a future slot.
+
+### MAC-34 · 盘后研究补件
+
+18:05 视觉摘要可读取 Hub 的 review-w8r04/days 日期目录。只在带有 late_review 的回执、五张表、收盘补件、17:30 原件及二百只股票的代码与排名都一致时，追加一行补件说明。盘前门禁、原始收盘事件与自然交付状态保持不变。文件不存在时沿用原摘要，损坏时显示未验签。用项目 Python 执行 unittest test_visual test_late_review，另用原 Node 环境执行 test_capture.cjs。
+
+Hub 独立研究运行目录的 hub_plan_daily.patch 仅改变共同写入路径。Hub 的四个读取任务、双核检查器与计划生成器都使用 Hub 根目录下同名的命名空间，两个文件监听器指向其 inputs。旧登记只供回滚保存。原 V2 与签名数据仍由其各自上游提供，本次不迁移。16 个 Python 回归用例通过，真实时槽仍需另验。
