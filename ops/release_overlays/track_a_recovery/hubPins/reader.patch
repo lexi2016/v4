@@ -1,0 +1,14 @@
+--- a/runtime/w6_v4_readers.json
++++ b/runtime/w6_v4_readers.json
+@@ -1,3 +1,3 @@
+ {
+-  "bridge_sha256": "b7862622af20f8f2ce2dba21f7df82cfa668391c7270b4df66acf6e29c88e072",
++  "bridge_sha256": "08608adb60d87df19ea2e4e51adebc29c61bc2aa31098064473c45ec7b8e2552",
+   "candidate_sha256": "096c7662fd0852856edf9355a4acb689d4d278501b59bdcdd013cb14c1981f27",
+--- a/runtime/hub_e1_sources.py
++++ b/runtime/hub_e1_sources.py
+@@ -19,3 +19,3 @@
+ # Release anchor covers both reader paths and their expected byte digests.
+-READER_PIN = "7a2b32cbbb7462e8c8a8d1f506c81fa15f98dd6ffa333c2f6c0fb7f7c3f7016a"
++READER_PIN = "1a85cffd1e14fc0645730050e8b9a51caedb68f49848d032f246b8bbb2993bbd"
+ READERS = load(HUB / "w6_v4_readers.json", READER_PIN)
