@@ -1,0 +1,182 @@
+diff --git a/apps/web/public/research-panel/display-terms.js b/apps/web/public/research-panel/display-terms.js
+index f9b7d85..28f9408 100644
+--- a/apps/web/public/research-panel/display-terms.js
++++ b/apps/web/public/research-panel/display-terms.js
+@@ -74,3 +74,47 @@
+     refresh()
+   }).observe(document.body,{subtree:true,childList:true,characterData:true});
+ })();
++
++// Daily coverage is independent of the observation day's strategy snapshot.
++(() => {
++  const panel = document.getElementById("pairCoverage");
++  const calendar = document.getElementById("researchCalendar");
++  const status = document.getElementById("researchDateStatus");
++  if (!panel || !calendar || !status) return;
++  let request;
++  async function update() {
++    request?.abort();
++    const current = request = new AbortController();
++    const date = calendar.value;
++    panel.hidden = !date;
++    panel.textContent = "";
++    if (!date) return;
++    const day = date.replaceAll("-", "");
++    const missing = date + " · A 股复权覆盖待核。未取得该日现行配对回执，未借用其他日期。";
++    panel.textContent = date + " · 正在核对 A 股复权回执…";
++    try {
++      const res = await fetch("/api/v4/readonly/a-panel-coverage?date=" + encodeURIComponent(day),
++        {cache:"no-store", signal:current.signal});
++      const v = res.ok && await res.json();
++      if (current !== request || calendar.value !== date) return;
++      if (!v.available || v.day !== day || v.market !== "A" || v.basis !== "QFQ_ASOF") {
++        panel.textContent = missing;
++        return;
++      }
++      const title = document.createElement("strong");
++      title.textContent = date + " · A 股前复权　选股 " + v.symbols + " 只　回测 " + v.symbols + " 只　原始隔离 " + v.quarantined + " 只";
++      const info = document.createElement("div");
++      info.textContent = "仅核对现行复权覆盖，不能据此确认当时可用、收盘交付、阶段选股或买点资格。";
++      const details = document.createElement("details");
++      const summary = document.createElement("summary");
++      summary.textContent = "查看配对来源 · " + v.pair.slice(0,12);
++      details.append(summary, "数据代次 " + v.generation + "　配对 " + v.pair + "　原生产者回执 SHA-256 " + v.receipt_sha256);
++      panel.replaceChildren(title, info, details);
++    } catch {
++      if (current === request && calendar.value === date) panel.textContent = missing;
++    }
++  }
++  new MutationObserver(update).observe(status,{childList:true,subtree:true,characterData:true});
++  calendar.addEventListener("change",update);
++  update();
++})();
+diff --git a/apps/web/public/research-panel/workbench.html b/apps/web/public/research-panel/workbench.html
+index fb32f2e..480f927 100644
+--- a/apps/web/public/research-panel/workbench.html
++++ b/apps/web/public/research-panel/workbench.html
+@@ -8,6 +8,7 @@
+ </style><script defer src="/research-panel/display-terms.js"></script></head><body>
+ <div id="workbenchScrollViewport" role="region" aria-label="研究看板内容" tabindex="0">
+ <header class="mast"><div class="brand">跨市场观察工作台<small>原公式研究 · 原图优先</small></div><nav><a id="macLegacyStockPage" href="legacy-daily.html">旧版单股归档</a><span class="subtle">原式个股模块已接入</span><span class="subtle">更新入口由可信宿主提供</span><span class="private-badge">Mac本地 · 同源只读</span><span id="previewBadge" hidden>本地预览</span></nav></header>
++<section id="pairCoverage" aria-live="polite" style="padding:12px 16px;line-height:1.65;overflow-wrap:anywhere;border-bottom:1px solid currentColor" hidden></section>
+ <section class="stage-strip" aria-label="日期与计划阶段"><div class="stage-date"><label for="researchCalendar">观察日期（日历）</label><input id="researchCalendar" type="date" aria-label="观察日期"><button id="researchLatest" type="button">最新已物化</button><select id="date" aria-label="研究来源与版本" hidden></select><small id="researchDateStatus" role="status"></small><small id="phaseNow">计划时段待核</small></div><nav id="stageTimeline" class="stage-timeline" aria-label="研究计划阶段"><button data-stage="0"><small>01</small><strong>夜间研究</strong><span>材料 / 产业 / 原图</span></button><button data-stage="1"><small>02</small><strong>海外验证</strong><span>来源时点分开</span></button><button data-stage="2"><small>03</small><strong>盘前交付</strong><span>交付节点由宿主配置</span></button><button data-stage="3"><small>04</small><strong>盘中观察</strong><span>观测节奏由宿主配置</span></button><button data-stage="4"><small>05</small><strong>收盘复盘</strong><span>复盘节点由宿主配置</span></button></nav></section>
+ <section class="market-strip" aria-label="跨市场来源状态"><div id="marketCards" class="market-cards"><span>跨市场来源待核</span></div></section>
+ <div class="layout"><aside class="sidebar"><div class="sidebar-title"><strong>冻结数值候选</strong><span class="subtle">四组数值候选 · 风险待核另列</span></div><section class="scope-options" aria-label="范围与研究分组"><strong class="scope-heading">范围 / 分组</strong><label for="scope">显示范围</label><select id="scope" aria-label="显示范围"><option value="candidates">数值候选 · 待绑定</option><option value="all">全范围 · 待绑定</option></select><div id="groupFilters" class="filter-row group-tabs" aria-label="研究分组"></div></section><label for="query" class="sr-only">查找股票</label><input id="query" type="search" placeholder="名称或代码" aria-label="查找股票"><div class="sort-row"><label for="stockSort" class="sr-only">股票栏排序（不改变四组数值候选 · 风险待核另列）</label><select id="stockSort" hidden aria-hidden="true" tabindex="-1"><option value="d2_asc">d2</option><option value="d2_desc">d2</option><option value="d5_asc">d5</option><option value="d5_desc">d5</option><option value="original_groups">原分组</option><option value="name_asc">名称 ↑</option><option value="name_desc">名称 ↓</option><option value="price_desc">股价 ↓</option><option value="price_asc">股价 ↑</option><option value="amount_desc">累计成交额 ↓</option><option value="amount_asc">累计成交额 ↑</option><option value="percent_change_desc">涨幅 ↓</option><option value="percent_change_asc">涨幅 ↑</option><option value="cumulative_volume_desc">累计量 ↓</option><option value="cumulative_volume_asc">累计量 ↑</option></select><button id="refreshObservations" title="只读取站内已保存快照，不发起行情采集">刷新已存</button></div><div id="observationMini" class="observation-mini">当日快照待接入</div><details class="classification-filter"><summary>行业 / 多标签筛选</summary><input id="classificationQuery" type="search" placeholder="主营 / 官方大类 / 题材 / 催化剂" aria-label="分类检索"><div><label><input type="checkbox" data-classification-label value="机器人">机器人</label><label><input type="checkbox" data-classification-label value="芯片">芯片</label><label><input type="checkbox" data-classification-label value="商业航天">商业航天</label></div><small>多选取并集；每股只显示一次，来源UNKNOWN不推断。</small></details><p id="listCount" class="counts" aria-live="polite"></p><div class="stock-grid-controls" aria-label="股票横向浏览"><button id="showStockNames" type="button" aria-controls="stockGridViewport">← 名称</button><span>横向查看</span><button id="showStockRates" type="button" aria-controls="stockGridViewport">D+2 / D+5 →</button></div><div id="stockGridViewport" tabindex="0" role="region" aria-label="股票六列，可横向滚动；表头与列表同步"><div id="stockGridTable"><div class="stock-grid-head" aria-label="股票六列排序"><button data-stock-sort="name">股票名称</button><button data-stock-sort="price">股价</button><button data-stock-sort="percent_change">涨幅</button><button data-stock-sort="amount">成交额</button><button data-stock-sort="d2">D+2</button><button data-stock-sort="d5">D+5</button></div><nav id="stockList" aria-label="股票列表"></nav></div></div><div class="list-pager"><button id="prevList">上一页</button><span id="listPage"></span><button id="nextList">下一页</button></div><details class="source-note"><summary>快照来源与量单位</summary><p id="observationSummary" aria-live="polite">当日观察待接入</p></details></aside><main><p id="loadingState" role="status" aria-live="polite">正在读取研究资料…</p><section id="kbSingleResearch" class="chart-card kb-single" hidden><div class="kb-single-head"><div><span class="eyebrow">11/2观察看板 · 指定单股研究</span><h2><span id="kbSingleName">钧达股份</span> <small id="kbSingleCode">002865.SZ</small></h2><span class="kb-single-meta">数据截至 2026-10-30 收盘 · 不改变原有候选名单</span></div><div><button id="kbSingleOpen" type="button">钧达股份</button> <button id="kbSingleGold" type="button">金鹰重工</button> <button id="kbSingleEdan" type="button">理邦仪器</button> <button id="kbSingleBack" type="button">返回候选列表</button></div></div><p id="kbSingleStatus" role="status" class="field-note">正在读取单股研究…</p><button id="kbSingleVersionLatest" type="button" hidden>查看最新版本</button><div id="kbSingleBody" hidden><section class="panel"><p id="kbSingleScore" class="kb-score"></p><div id="kbSingleActions" class="kb-actions" aria-live="polite"></div><p class="field-note">按有仓、无仓两种情境分别展示；研究参考，不代表实际持仓或交易指令。</p><details id="kbSingleExplain"><summary>信号与依据 · <span id="kbSingleSelected"></span></summary><div id="kbSingleActionReasons"></div><p>当日已确认命中</p><div id="kbSingleChips" class="kb-chip-row"></div><p id="kbSingleVolume" class="field-note"></p><div id="kbSingleSignalReasons"></div><div id="kbSingleScoreItems"></div><section id="kbSingleUnknown" hidden><h4 id="kbSingleUnknownSummary"></h4><div id="kbSingleUnknownItems"></div></section><p class="field-note">原式与KB按各自定义展示；滴滴·双阴阶梯为日K形态，14:55是另一个执行版本；评分和信号仅供研究。</p><h4>57 项 KB 字段及定义</h4><div id="kbSingleGroups" class="kb-group-grid"></div></details></section><div class="section-head"><h3>原式图与KB事件</h3><label>交易日 <input id="kbSingleDate" type="date" aria-label="单股交易日"></label><button id="kbSingleLatest" type="button">最新交易日</button></div><p id="kbSingleDateStatus" role="status" class="field-note"></p><div class="chart-toolbar"><button type="button" data-kb-window="60">近60根</button><button type="button" data-kb-window="120">近120根</button><button type="button" data-kb-window="all">全部历史</button></div><iframe id="kbSingleChart" class="kb-single-chart" title="钧达股份原式研究图"></iframe><p class="field-note">青色标记为KB当日事件，原式22项绘图保留；点击K线选择日期，悬停只查看。</p><section class="panel"><h3>历史同买点与相同位置研究</h3><div id="kbSingleHistory">正在核对同股资料…</div></section><div class="summary-grid"><section class="panel"><h3>主营与公司资料</h3><div id="kbSingleCompany">正在核对同股资料…</div></section><section class="panel"><h3>财务与股东线索</h3><div id="kbSingleFinancial">正在核对同股资料…</div></section></div><details class="evidence-panel" id="relatedReports" data-hide-empty="true" hidden><summary>V4已有相关研报</summary><p id="relatedReportsState"></p><button id="relatedReportsRefresh" type="button">继续读取</button><div id="relatedReportsOutput"></div></details><p class="field-note">原式显示、KB新计算和图形均为研究候选；历史PIT与图审尚未认证。</p></div></section><div id="content" hidden><div class="identity"><div><div id="selectedGroup" class="eyebrow"></div><h1><span id="stockName"></span><small id="stockCode"></small><span id="selectedPrice" class="selected-price">—</span></h1><div id="dates" class="meta-line"></div></div><div class="identity-quote"><span class="review-badge">原式待审 · 研究展示</span><span id="selectedAmount">累计成交额 —</span><small id="selectedQuoteTime">源时点待核</small></div></div><section class="chart-card" id="interactivePanel"><div class="section-head"><h2>原式图</h2><span id="projectionStatus">同源完整数据待读取</span></div><div id="interactiveChart" hidden><div class="chart-toolbar"><button data-full-window="60">近60根</button><button data-full-window="120">近120根</button><button data-full-window="all">全部缓存</button><button id="resetInteractive">复位至最近120根</button><label for="fullDateSelect">定位交易日</label><select id="fullDateSelect"></select></div><div class="interactive-scroll"><canvas id="fullPrice" height="360" aria-label="原式主图，可滚轮缩放和拖动"></canvas><canvas id="fullVolume" height="100" aria-label="源成交量"></canvas><canvas id="fullKdj" height="100" aria-label="原式KDJ"></canvas></div><p id="fullReadout" class="readout" aria-live="polite"></p><div class="chart-nav"><button id="fullPrev">← 更早</button><input id="fullPanRange" type="range" min="0" value="0" aria-label="移动图表日期窗口"><button id="fullNext">更近 →</button></div><p class="field-note">滚轮缩放 · 按住拖动横移 · 指针查看当日数值 · 复位返回最近120根。复用既有绘图函数和冻结51/22原值，不重算公式；图审仍待完成。</p><details><summary>完整原值及数据覆盖</summary><p id="fullCoverage"></p><pre id="exactValues"></pre></details></div></section><details class="evidence-panel" id="originalScreenshot"><summary>原始截图参考（静态PNG，不替代交互图）</summary><section class="chart-card"><div class="section-head"><div><span class="eyebrow">沿用已有原式绘图</span><h2>原式图 · 结构与量价</h2></div><span id="chartCoverage"></span></div><div class="chart-toolbar"><button id="prevStock">← 上一只</button><button id="nextStock">下一只 →</button><button id="focusChart">图表区域</button><button id="fitChart">完整原图</button><button id="nativeChart">原始尺寸</button><a id="openOriginal" class="button" target="_blank" rel="noopener" hidden>打开原图</a></div><p id="chartCaption" class="field-note"></p><div id="chartShell" class="chart-image-shell"><p id="chartEmpty" class="chart-empty">正在核对本股图源…</p><img id="originalChart" alt="" hidden></div><p class="field-note">静态原PNG，图内下拉菜单等控件不可操作；请用上方按钮切换显示方式。来源与审图边界见下方展开详情。</p></section></details><details class="evidence-panel"><summary>当日快照与研究边界</summary><p id="selectedObservation" class="selected-observation"></p><div id="groupChips" class="chips"></div><p class="scope-banner">数值命中 ≠ 图审通过 ≠ 监测激活 ≠ 买点确认。完整公式独审仍待完成；仅供研究，不下单。</p></details><details class="evidence-panel"><summary>主营行业 / 官方大类 / 交易题材 / 催化剂</summary><div id="classificationSummary"></div></details><div class="summary-grid"><section class="panel"><div class="section-head"><h2>主营与公司资料</h2><span class="status">解释层</span></div><div id="companySummary">点击股票后按需加载。</div></section><section class="panel"><div class="section-head"><h2>财务与股东线索</h2><span class="status">非评分</span></div><div id="companyMetrics"></div></section></div><details class="evidence-panel"><summary>分组核验、原始三态与来源</summary><p>以下是核验详情，不是新增买入或卖出指令。</p><div id="stateLabels"></div><pre id="numericDetails"></pre><pre id="chartDetails"></pre></details><details class="evidence-panel"><summary>公司原始声明、时间边界与隔离证据</summary><div id="companyEvidence"></div></details><details class="evidence-panel"><summary>工作进度、原件及备份</summary><div class="secondary-grid"><section><h3>工作节点</h3><ol id="workflow"></ol></section><section><h3>资料入口</h3><ul id="materials"></ul></section></div><pre id="sourceDetails"></pre></details><footer>同一固定入口，按日期追加资料并保留历史。图审待完成，不把原图展示或资料入库等同于研究通过。</footer></div></main><aside id="workflowDrawer" class="workflow-rail" aria-label="全天计划及反证"><div class="rail-tabs"><button id="showSchedule" class="active" aria-pressed="true">全天计划</button><button id="showEvidence" aria-pressed="false">关联与反证</button></div><section id="schedulePanel"><div class="rail-status"><span id="phaseNext">计划不等于执行</span><button id="openWorkflow" title="定位当前计划阶段">当前阶段</button></div><ol id="fullTimetable"></ol><div class="rail-foot">固定节点提前30分钟准备 / 提前10分钟查缺<br>计划不等于执行完成</div></section><section id="evidencePanel" hidden><p class="evidence-intro">海外资料仅解释环境与风险，不改四组数值候选 · 风险待核另列、评分或资格。原式数值命中 ≠ 图审通过 ≠ 买点。</p><section id="marketEvidence"></section><p id="scheduleContractRef"></p></section><button id="closeWorkflow" hidden>关闭</button></aside></div><div class="app-foot">源时间各市场当地口径 · 实际采集以原记录为准 · 研究展示，不执行交易</div>
+diff --git a/apps/web/src/App.vue b/apps/web/src/App.vue
+index f1d309a..d4fdea7 100644
+--- a/apps/web/src/App.vue
++++ b/apps/web/src/App.vue
+@@ -370,6 +370,7 @@ const stockGroups=computed(()=>preselectionGroups.value.filter(g=>poolTab.value!
+     <nav class="q-nav" aria-label="功能入口" @keydown.esc="resetDrawer">
+       <button :aria-current="inMain && !inPool" @click="goStage">阶段选股</button>
+       <button :aria-current="inPool" @click="goPool">D-1 预选池</button>
++      <a v-if="selectedDate" :href="'/research-panel/workbench.html?observation_date=' + formatDateInput(selectedDate)">数据面板</a>
+       <button :aria-current="researchActive" @click="resetDrawer();openResearch()">研报决策台</button>
+       <button :aria-current="aTop200Active||closeReviewActive" @click="goBoard">研究看板</button>
+       <details ref="more"><summary>更多功能 ▾</summary><div @click="resetDrawer">
+@@ -381,7 +382,7 @@ const stockGroups=computed(()=>preselectionGroups.value.filter(g=>poolTab.value!
+     <nav v-if="selectedDate && !sopActive && !taskStatusActive" class="q-sub" aria-label="栏目">
+       <template v-if="researchActive"><a :href="link('/daily-research-command/')">全天研究指挥台</a><button @click="loadCloseReview('research')">研究复盘</button></template>
+       <template v-else-if="aTop200Active || closeReviewActive">
+-        <a href="/research-panel/workbench.html?mode=current">研究数据</a><button @click="goBoard">Top200 历史</button>
++        <button @click="goBoard">Top200 历史</button>
+         <a :href="link('/v45/review/')">复盘验证</a><a :href="link('/v45/research/')">个股深度看图</a>
+         <button @click="loadCloseReview('A')">A股复盘</button><button @click="loadCloseReview('research')">研究复盘</button>
+       </template>
+diff --git a/r16_v4_core/v4_core/api/app.py b/r16_v4_core/v4_core/api/app.py
+index 791074e..4e53768 100644
+--- a/r16_v4_core/v4_core/api/app.py
++++ b/r16_v4_core/v4_core/api/app.py
+@@ -79,6 +79,10 @@ class _ArchiveReadBudget:
+                     await send(message)
+ 
+             path = scope["path"]
++            if path == "/api/v4/readonly/a-panel-coverage":
++                from .panel_coverage import handle
++                async with self.budget:
++                    return await handle(scope, receive, archive_send)
+             if path == "/api/v4/readonly/a-model-observation":
+                 from .five_observation import handle
+                 async with self.budget:
+diff --git a/r16_v4_core/v4_core/api/panel_coverage.py b/r16_v4_core/v4_core/api/panel_coverage.py
+new file mode 100644
+index 0000000..59b150c
+--- /dev/null
++++ b/r16_v4_core/v4_core/api/panel_coverage.py
+@@ -0,0 +1,76 @@
++"""Display the A-share producer's coverage for the current committed pair only."""
++import asyncio
++import json
++import re
++from datetime import datetime
++
++from starlette.responses import JSONResponse
++
++from .cross_line_board import strict_object
++from .verified_reader import read, require
++from .wechat_observation import V4
++
++STATE = V4 / "state"
++SHA = re.compile(r"[0-9a-f]{64}")
++SAFE = dict(RESEARCH_ONLY=True, production_allowed=False, orders_sent=False,
++            buy_gate_updated=False, stage_selection_eligible=False, pit_certified=False)
++
++
++def decode(data):
++    return json.loads(data, object_pairs_hook=strict_object)
++
++
++def project(day):
++    datetime.strptime(day, "%Y%m%d")
++    base = STATE / "storage_governance_v2/paired"
++    pointer = read(base / "current.json", limit=8192)
++    index = decode(pointer)
++    ref = index["current"]
++    require(index["schema"] == "v4.immutable_pair.v1" and SHA.fullmatch(ref["id"])
++            and SHA.fullmatch(ref["sha256"]))
++    path = base / "generations" / (ref["id"] + ".json")
++    require(str(path) == ref["path"])
++    pair = decode(read(path, ref["sha256"], limit=65536))
++    identity = pair["identity"]
++    require(pair["schema"] == index["schema"] and pair["id"] == ref["id"]
++            and identity["schema"] == "a_share_qfq_panel_v1"
++            and identity["asof_date"] == identity["market_basis"]["A"]["asof_date"] == int(day)
++            and identity["market_basis"]["A"]["price_basis"] == "QFQ_ASOF"
++            and SHA.fullmatch(identity["generation_id"]))
++    roles = pair["roles"]
++    receipt = roles["selector"]["producer_receipt"]
++    digest = receipt["sha256"]
++    require(receipt == roles["backtest"]["producer_receipt"] and SHA.fullmatch(digest))
++    q = decode(read(STATE / "research_panel_daily/receipts" / (digest + ".json"), digest))
++    coverage = q["daily_symbol_coverage"]
++    require(q["status"] == "CANDIDATE_READY" and q["RESEARCH_ONLY"] is True
++            and all(q[k] is False for k in ("production_allowed", "orders_sent", "buy_gate_updated"))
++            and q["generation_id"] == identity["generation_id"]
++            and q["input_sha256"] == identity["input_sha256"]
++            and q["asof_date"] == coverage["target_date"] == int(day)
++            and coverage["schema"] == "a_share_qfq_daily_symbol_coverage.v1")
++    accepted, excluded, isolated = (coverage[k] for k in (
++        "accepted_target_codes", "factor_excluded_target_codes", "raw_quarantined_target_codes"))
++    for codes in (accepted, excluded, isolated):
++        require(isinstance(codes, list) and len(codes) == len(set(codes))
++                and all(re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", c) for c in codes))
++    require(not set(accepted).intersection(isolated) and not excluded
++            and len(accepted) == coverage["raw_accepted_count"] > 0)
++    for role in ("selector", "backtest"):
++        require(SHA.fullmatch(roles[role]["sha256"])
++                and roles[role]["sha256"] == q["candidate_sha256"][role]
++                and q["counts"][role]["target_date_symbols"] == len(accepted))
++    require(read(base / "current.json", limit=8192) == pointer)
++    return dict(available=True, day=day, market="A", basis="QFQ_ASOF",
++                symbols=len(accepted), quarantined=len(isolated), pair=ref["id"],
++                generation=identity["generation_id"], receipt_sha256=digest, **SAFE)
++
++
++async def handle(scope, receive, send):
++    match = re.fullmatch(rb"date=([0-9]{8})", scope["query_string"])
++    try:
++        require(match)
++        body = await asyncio.to_thread(project, match[1].decode("ascii"))
++    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
++        body = dict(available=False, reason="EXACT_PAIR_COVERAGE_UNVERIFIED", **SAFE)
++    await JSONResponse(body, headers={"Cache-Control": "no-store"})(scope, receive, send)
