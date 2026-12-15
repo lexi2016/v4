@@ -1,0 +1,597 @@
+diff --git a/apps/web/public/research-panel/display-terms.js b/apps/web/public/research-panel/display-terms.js
+index 152d3a1..dbf0c46 100644
+--- a/apps/web/public/research-panel/display-terms.js
++++ b/apps/web/public/research-panel/display-terms.js
+@@ -226,3 +226,94 @@
+   document.addEventListener("visibilitychange",()=>{if(!document.hidden)refresh(!valid)});
+   refresh();
+ })();
++
++// Keep the two date axes explicit. The close product is not the strategy snapshot.
++(() => {
++  const input=document.getElementById("researchCalendar"), header=document.getElementById("pairCoverage");
++  if (!input || !header) return;
++  const panel=document.createElement("section");
++  panel.id="closeNumeric";
++  panel.style.cssText="padding:12px 16px;background:#082537;color:#eef7ff;line-height:1.65;overflow-wrap:anywhere";
++  header.after(panel);
++  const labels={original:"原式",nav_breakout:"突破",nav_pullback:"回调",nav_smallk:"小K"};
++  let controller, stamp="",timer;
++  function add(parent,tag,text) {
++    const el=document.createElement(tag);
++    el.textContent=text;
++    parent.append(el);
++    return el;
++  }
++  function draw(v) {
++    const key=[v.source_date,v.manifest_sha256,v.v192?.sha256].join("/");
++    if (key===stamp) return;
++    panel.replaceChildren();
++    add(panel,"strong",v.source_date+" 收盘 → "+v.observation_date+" 观察 · A 股正式数值交付　"+v.count+" 只去重候选");
++    add(panel,"div","复权 "+v.symbols+" 只 · 全量计算中有 "+v.unknown+" 只含待核项 · 仅研究。原式与 V192 分列，完整图表和策略回执另验。");
++    const tools=add(panel,"div",""), filter=add(tools,"select","");
++    filter.setAttribute("aria-label","收盘数值分组");
++    const option=(key,text)=>{add(filter,"option",text).value=key};
++    option("all","全部数值候选 "+v.count);
++    for(const [k,text] of Object.entries(labels))option(k,text+" "+v.groups[k]);
++    if (v.v192) option("v192","V192 独立名单 "+v.v192.symbols.length);
++    else add(panel,"small","同代 V192 回执未确认");
++    const search=add(tools,"input","");
++    search.type="search";search.placeholder="按名称或代码查找";search.setAttribute("aria-label","查找收盘候选");
++    const prev=add(tools,"button","上一页"),next=add(tools,"button","下一页"), info=add(tools,"span","");
++    for(const el of [filter,search,prev,next])el.style.cssText="font-size:14px;max-width:100%;border:1px solid #49808d;border-radius:5px;color:#e6f6ff;background:#0a3144;margin:5px 6px 5px 0;padding:6px";
++    const cards=add(panel,"div","");
++    cards.style.cssText="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,190px),1fr));gap:6px";
++    const byCode=new Map(v.rows.map(x=>[x.symbol,x]));
++    let page=0;
++    function render() {
++      const q=search.value.trim().toUpperCase(), group=filter.value;
++      const data=group==="v192"?v.v192.symbols.map(symbol=>byCode.get(symbol)||{symbol}):v.rows;
++      const shown=data.filter(r=>(group==="v192"||group==="all"||r.groups.includes(group))&&
++        (r.symbol+" "+(r.name||"")).toUpperCase().includes(q));
++      cards.replaceChildren();
++      for(const r of shown.slice(page*8,page*8+8)) {
++        const cell=add(cards,"div","");cell.style.cssText="background:#0c3045;padding:6px 10px;border-radius:5px";
++        add(cell,"b",r.name||"名称待核");add(cell,"span","　"+r.symbol);
++        const title=group==="v192"?"V192":r.groups.map(k=>labels[k]).join(" · ");
++        add(cell,"div",title+(r.pending?.length?"　另有待核项":""));
++      }
++      prev.disabled=!page;next.disabled=(page+1)*8>=shown.length;
++      info.textContent=shown.length+" 只"+(shown.length?"　"+(page+1)+" / "+Math.ceil(shown.length/8):"");
++    }
++    prev.onclick=()=>{--page;render()};next.onclick=()=>{++page;render()};
++    filter.onchange=search.oninput=()=>{page=0;render()};render();
++    const details=add(panel,"details","");add(details,"summary","核对来源与 SHA-256 · "+v.status);
++    add(details,"div","代次 "+v.generation+"　清单 "+v.manifest_sha256+"　原件 "+v.product_sha256+
++      (v.v192?"　V192 模块 "+v.v192.sha256+"　模型回执 "+v.v192.receipt_sha256:""));
++    stamp=key;
++  }
++  async function load() {
++    controller?.abort();
++    const req=controller=new AbortController(), day=input.value;
++    const current=()=>req===controller && day===input.value;
++    if(panel.dataset.day!==day){panel.dataset.day=day;stamp="";panel.textContent="正在核对收盘交付…"}
++    try {
++      if(!/^\d{4}-\d\d-\d\d$/.test(day))throw Error();
++      for(const basis of ["","?basis=observation"]) {
++        const r=await fetch("/api/v4/research/workbench/days/"+day+"/daily-numeric"+basis,
++          {cache:"no-store",redirect:"error",signal:req.signal});
++        if(!current())return;
++        if(r.status===404)continue;
++        if(!r.ok)throw Error();
++        const v=await r.json();
++        if(!current())return;
++        if((basis?v.observation_date:v.source_date)!==day || v.market!=="A" || v.stage_selection_eligible!==false ||
++           v.RESEARCH_ONLY!==true || v.orders_sent!==false || !Array.isArray(v.rows) || !v.count || v.count!==v.rows.length)throw Error();
++        draw(v);return;
++      }
++    } catch { /* Clear stale evidence on any failed read. */ }
++    if(current()){stamp="";panel.textContent=day+" · 未取得与所选收盘日或观察日配对的数值回执。"}
++  }
++  function start(){clearInterval(timer);load();timer=setInterval(()=>{if(!document.hidden)load()},60000)}
++  document.addEventListener("visibilitychange",()=>{if(!document.hidden)load()});
++  input.addEventListener("change",load);
++  const status=document.getElementById("researchDateStatus");
++  if(status)new MutationObserver(()=>{if(input.value!==panel.dataset.day)load()}).observe(status,{childList:true,subtree:true,characterData:true});
++  window.addEventListener("pagehide",()=>{clearInterval(timer);controller?.abort();controller=null});
++  window.addEventListener("pageshow",e=>{if(e.persisted)start()});
++  start();
++})();
+diff --git a/apps/web/src/components/research/FiveObservation.vue b/apps/web/src/components/research/FiveObservation.vue
+index 9efebe3..4aa8ded 100644
+--- a/apps/web/src/components/research/FiveObservation.vue
++++ b/apps/web/src/components/research/FiveObservation.vue
+@@ -4,8 +4,8 @@ type Stock={ts_code:string;name:string;position:number;basis:string;warning:stri
+ type Group={status:string;count:number|null;rows:Stock[];original_hits:number|null;reason:string;missing?:string;
+             regime?:string;above?:number;valid?:number;active?:boolean;strict?:string[];screened?:number;
+             ordering?:string;source_sha256?:string;evaluated?:number};
+-type Result={target_date:string;signal_date:string;generation:string;coverage:number;missing:number;
+-  groups:Record<string,Group>;observation_count:number|null;no_st_count:number;joint_known:string[];five_complete:boolean};
++type Result={mode:string;index_sha256?:string;increment_sha256?:string;target_date:string;signal_date:string;generation:string;coverage:number;missing:number;
++  groups:Record<string,Group>;observation_count:number|null;no_st_count:number|null;joint_known:string[];five_complete:boolean};
+ const props=defineProps<{target:string}>();
+ const list=['B1-60','OLD28_R1','真193','航天发展A','航天发展B'];
+ const active=ref('');
+@@ -13,11 +13,24 @@ const label=(key:string)=>key==='OLD28_R1'?'OLD28':key;
+ const result=ref<Result>(),busy=ref(false);
+ const input=ref<{signal_date:string; generation:string; symbols:number}>();
+ const recovery=ref<{observed_at:string; regime:string; above:number; valid:number; rows:{code:string;name:string}[]}>();
+-watch(()=>props.target,async(target,_,cleanup)=>{
+- active.value="";input.value=undefined;recovery.value=undefined;const ctrl=new AbortController();cleanup(()=>ctrl.abort());result.value=undefined;busy.value=true;
++const tick=ref(0);
++watch(()=>props.target,(_,__,cleanup)=>{
++ const resume=()=>{if(!document.hidden&&!busy.value)tick.value++};
++ const id=setInterval(resume,60000);
++ document.addEventListener("visibilitychange",resume);
++ cleanup(()=>{clearInterval(id);document.removeEventListener("visibilitychange",resume)});
++},{immediate:true});
++watch([()=>props.target,tick],async([target],old,cleanup)=>{
++ if(target!==old?.[0]){active.value="";input.value=undefined;recovery.value=undefined;result.value=undefined}
++ const ctrl=new AbortController();const limit=setTimeout(()=>ctrl.abort(),12000);
++ let disposed=false;
++ cleanup(()=>{disposed=true;clearTimeout(limit);ctrl.abort()});
++ busy.value=true;
+  try {
+   const r=await fetch('/api/v4/readonly/a-model-observation?date='+encodeURIComponent(target),{cache:'no-store',signal:ctrl.signal,redirect:'error'});
+   const v=await r.json();
++  if(ctrl.signal.aborted)return;
++  result.value=undefined;input.value=undefined;recovery.value=undefined;
+   const base=v.current_input;
+   if(!ctrl.signal.aborted && r.ok && base?.market==='A' && base.target_date===target &&
+      base.status==='PAIR_ONLY' && base.stage_selection_eligible===false) {
+@@ -26,8 +39,10 @@ watch(()=>props.target,async(target,_,cleanup)=>{
+     if(ret?.mode==='RECOVERY' && ret.stage_selection_eligible===false && Array.isArray(ret.rows)) recovery.value=ret;
+   }
+   if(!ctrl.signal.aborted&&r.ok&&v.available===true&&v.market==='A'&&v.target_date===target&&v.stage_selection_eligible===false&&
+-     v.mode==='OFFLINE_REPLAY'&&list.every(name=>Array.isArray(v.groups?.[name]?.rows)))result.value=v;
+- } catch { /* date-scoped gap */ } finally {if(!ctrl.signal.aborted)busy.value=false;}
++     (v.mode==='OFFLINE_REPLAY'||(v.mode==='NATURAL'&&v.generation===input.value?.generation))&&list.every(name=>Array.isArray(v.groups?.[name]?.rows)))result.value=v;
++ } catch {
++  if(!disposed){result.value=undefined;input.value=undefined;recovery.value=undefined}
++ } finally {clearTimeout(limit);if(!disposed)busy.value=false;}
+ },{immediate:true});
+ </script>
+ <template>
+@@ -36,6 +51,7 @@ watch(()=>props.target,async(target,_,cleanup)=>{
+  <div v-if="input" class="scope" data-testid="verified-model-input">
+   <b>{{input.signal_date}} 已验签复权底座 · {{input.symbols}} 只 · 代次 {{input.generation.slice(0,12)}}</b>
+   <p v-if="recovery">市况 {{recovery.regime}}，站上 MA60 {{recovery.above}} / {{recovery.valid}} 只。已核增量摘要，正式签发需另验回执。</p>
++  <p v-else-if="result?.mode==='NATURAL'&&result.index_sha256">已核签发索引 {{result.index_sha256?.slice(0,12)}} · 增量 {{result.increment_sha256?.slice(0,12)}}</p>
+   <p v-else>当日复权已配对，模型结果和签名增量尚待核验。</p>
+   <p v-if="recovery">B1-60 迟到补算 {{recovery.rows.length}} 只 · {{recovery.observed_at.slice(11,19)}} 核验 · 仅供研究，未计入盘前冻结。OLD28_R1 未激活。</p>
+   <p v-if="recovery">{{recovery.rows.map(row=>row.name+' '+row.code).join('、')}}</p>
+@@ -52,21 +68,21 @@ watch(()=>props.target,async(target,_,cleanup)=>{
+  <button v-if="active" type="button" class="reset" @click="active=''">显示全部五池</button>
+  <template v-if="result && result.target_date===target">
+   <div class="scope">
+-   <b>离线研究预览 · {{result.signal_date}} 收盘 → {{target}} 观察</b>
+-   <p>行情与复权配对 {{result.coverage}} 只，缺口 {{result.missing}} 只。<template v-if="result.observation_count!==null">已核观察去重 {{result.observation_count}} 只，剔除风险警示及状态不明后 {{result.no_st_count}} 只。已核池间重复 {{result.joint_known.length}} 只 {{result.joint_known.join('、')}}。</template><template v-else>全部待核。</template></p>
+-   <p>不进入正式池、阶段选股或买点。重复来源不代表独立确认。S1 未核股票全部隔离。</p>
++   <b>{{result.mode==='NATURAL'?'正式回执 · 逐池验签':'离线研究预览'}} · {{result.signal_date}} 收盘 → {{target}} 观察</b>
++   <p>行情与复权配对 {{result.coverage}} 只，缺口 {{result.missing}} 只。<template v-if="result.observation_count!==null">已核观察去重 {{result.observation_count}} 只<template v-if="result.no_st_count!==null">，剔除风险警示及状态不明后 {{result.no_st_count}} 只</template>。已核池间重复 {{result.joint_known.length}} 只 {{result.joint_known.join('、')}}。</template><template v-else>全部待核。</template></p>
++   <p>本页只读，不授予阶段选股或买点资格。重复来源不代表独立确认。S1 未核股票全部隔离。</p>
+    <details><summary>输入代次 {{result.generation.slice(0,12)}}</summary><code>{{result.generation}}</code></details>
+   </div>
+   <article v-for="name in (active?[active]:list)" :key="name">
+    <template v-for="g in [result.groups[name]]" :key="name">
+-    <h4>{{name==='OLD28_R1'?'OLD28':name}} · {{g.count===null?'未计算':('观察 '+g.count+' 只')}}</h4>
++    <h4>{{name==='OLD28_R1'?'OLD28':name}} · {{g.count===null?'未计算':((g.status==='NATURAL'?'正式签发 ':'观察 ')+g.count+' 只')}}</h4>
+     <p v-if="g.regime">实际市况 {{g.regime}} · 站上 MA60 {{g.above}} / {{g.valid}} · R1 {{g.active?'已激活':'未激活'}}</p>
+     <p v-if="g.strict">首次触发按原表顺序 · 严格 XG 命中 {{g.strict.length}} 只 {{g.strict.join('、')}}</p>
+     <p v-if="g.screened!==undefined">初筛 {{g.screened}} 只，冻结 {{g.count}} 只</p>
+     <p>{{g.reason}} {{g.missing}}</p>
+     <p v-if="g.original_hits!==null">原规则命中 {{g.original_hits}} 只 · {{g.ordering}}</p>
+     <details v-if="g.source_sha256"><summary>来源 SHA-256</summary><code>{{g.source_sha256}}</code></details>
+-    <ol v-if="g.rows.length">
++    <ol v-if="name!=='航天发展A' && g.rows.length">
+      <li v-for="row in g.rows" :key="row.ts_code" :class="{risk:row.st!==false}">
+       <b>{{row.name}} · {{row.ts_code}}</b><span>{{row.basis}}</span><small>{{row.warning}}</small>
+      </li>
+@@ -74,7 +90,7 @@ watch(()=>props.target,async(target,_,cleanup)=>{
+    </template>
+   </article>
+  </template>
+- <p v-else>{{busy?'正在验签…':'所选交易日无可核验的模型观察回执，数量待核。'}}</p>
++ <p v-else>{{busy?'正在验签…':'所选交易日未收到可核验的正式回执，数量待核。航天发展 A 保持关闭。'}}</p>
+ </section>
+ </template>
+ <style scoped>
+diff --git a/r16_v4_core/v4_core/api/five_observation.py b/r16_v4_core/v4_core/api/five_observation.py
+index af8bc16..c532942 100644
+--- a/r16_v4_core/v4_core/api/five_observation.py
++++ b/r16_v4_core/v4_core/api/five_observation.py
+@@ -1,6 +1,8 @@
+ """Five research groups. Exact A-session, independent artifacts, no stage writes."""
+ import asyncio
+-from datetime import datetime
++from datetime import datetime, timedelta
++from hashlib import sha256
++from .wechat_observation import ZONE
+ import json
+ import re
+ 
+@@ -47,7 +49,7 @@ def lane(folder, key, refs, expected, pin):
+         require(not rows and g["status"] in ("NOT_RUN", "ISOLATED"))
+     else:
+         require(type(count) is int and count == len(rows) and
+-                g["status"] == ("PREVIEW" if rows else "VERIFIED_EMPTY"))
++                g["status"] == (("NATURAL" if expected["mode"]=="NATURAL" else "PREVIEW") if rows else "VERIFIED_EMPTY"))
+         require(key != "航天发展A")  # Until the owner's T0 and Tk evidence is admitted.
+         require(count <= {"B1-60": 5, "OLD28_R1": 5, "航天发展B": 10}.get(key, 10000))
+         if key == "OLD28_R1":
+@@ -124,18 +126,196 @@ def _verified_recovery(binding):
+                 index_sha256=current["index_sha256"], increment_sha256=current["increment_sha256"])
+ 
+ 
+-async def handle(scope, receive, send):
+-    match = re.fullmatch(rb"date=([0-9]{8})", scope["query_string"])
++# The reviewed archive is a separate exhibit. Only the owner commit can supply live rows.
++CONFIG = "d3ea07d0e6f3c32e30d2023adf8550c1ef90ab1aaaaf456e9f31ce7e2165366c"
++OWNER = dict(market="A", FIT=0, RESEARCH_ONLY=True, orders_sent=False,
++             production_allowed=False, buy_gate_updated=False)
++
++
++def _digest(raw):
++    return sha256(raw.encode()).hexdigest()
++
++
++def _committed_leg(ref, doc, key, meta, regime, eligible, earliest):
++    raw = doc["receipts"][key]
++    receipt = parse(raw)
++    same(receipt, dict(meta, run_mode="NATURAL", contract_id=key, row_count=5,
++                       inputs_sha256=doc["inputs_sha256"], market_regime=regime))
++    stamp = datetime.fromisoformat(receipt["observed_at"])
++    require(stamp.utcoffset() == timedelta(hours=8) and stamp.date().isoformat() == meta["target_trade_date"]
++            and earliest <= stamp <= datetime.now(ZONE) and stamp.hour == 8 and stamp.minute < 30)
++    same(ref["receipt"], dict(bytes=len(raw.encode()), sha256=_digest(raw)))
++    require(re.fullmatch("[a-f0-9]{64}", receipt["scores_sha256"]))
++    members = doc["stocks"][key]
++    require(isinstance(members, list) and len(members) == 5)
++    rows = []
++    for n, item in enumerate(members, 1):
++        code, name = item["ts_code"], item["name"]
++        require(CODE.fullmatch(code) and not code.endswith(".BJ") and code in eligible
++                and isinstance(name, str) and 0 < len(name.strip()) <= 80)
++        rows.append(dict(ts_code=code, name=name, position=n, market="A", st=None, s1="UNKNOWN",
++                         trade_signal=False, stage_selection_eligible=False,
++                         basis="原池顺序 "+str(n), warning="风险与 S1 待核，仅展示签发结果"))
++    require(len({r["ts_code"] for r in rows}) == 5)
++    csv = "ts_code\n" + "".join(r["ts_code"]+"\n" for r in rows)
++    same(ref["artifact"], dict(bytes=len(csv.encode()), sha256=_digest(csv)))
++    same(receipt, dict(artifact_bytes=len(csv.encode()), artifact_sha256=_digest(csv)))
++    return dict(status="NATURAL", count=5, original_hits=5, rows=rows,
++                reason="Main 正式签发 "+stamp.strftime("%H:%M:%S"), source_sha256=_digest(raw))
++
++
++def natural(binding):
++    from .panel_coverage import _coverage
++    target, signal = binding["target_date"], binding["signal_date"]
++    folder = STATE / "research/a_model_observation"
++    path = folder / (target+".natural.json")
++    head = read(path, limit=512)
++    pin = parse(head)
++    require(pin["day"] == target and re.fullmatch("[a-f0-9]{64}", pin["sha256"]))
++    doc = parse(read(folder / "natural" / (pin["sha256"]+".json"), pin["sha256"], limit=262144))
++    same(doc, dict(schema="v4.main.dualcore.display.v1", date=target))
++    require(_digest(doc["owner_index"]) == doc["owner_index_sha256"]
++            and _digest(doc["increment"]) == doc["increment_sha256"]
++            and re.fullmatch("[a-f0-9]{64}", doc["inputs_sha256"]))
++    index, inc = parse(doc["owner_index"]), parse(doc["increment"])
++    day = datetime.strptime(target, "%Y%m%d").date().isoformat()
++    meta = dict(OWNER, owner="V4_MAIN_0800", signal_date=signal, target_trade_date=day, config_sha256=CONFIG)
++    same(index, meta)
++    same(inc, dict(OWNER, mode="DAILY_SIGNED", date=signal, source_verified=True, pit_certified=False,
++                   source_generation=binding["generation"], factor_exclusions=0,
++                   raw_key_failures_in_signed_set=0, NO_CUTOVER_POLICY=True))
++    require(inc["paired"]["id"] == binding["pair"] and inc["source"]["sha256"] == binding["receipt_sha256"])
++    stamp = datetime.fromisoformat(inc["observed_at"])
++    require(stamp.utcoffset() == timedelta(hours=8) and stamp.date().isoformat() == signal
++            and stamp <= datetime.now(ZONE))
++    market = inc["market_info"]
++    same(market, dict(trade_date=signal, universe_quote_rows=binding["symbols"]))
++    regime = market["market_regime"]
++    require(regime in ("R1","R2","R3","R4","R5")
++            and 0 <= market["above_ma60"] <= market["breadth_valid"] <= binding["symbols"]
++            and market["breadth_valid"] > 0)
++    current, q = _coverage(signal.replace("-",""))
++    require(dict(current, target_date=target, signal_date=signal, status="PAIR_ONLY") == binding)
++    eligible = set(q["daily_symbol_coverage"]["accepted_target_codes"])
++    refs = index["frozen_sources"]["pools"]
++    require(isinstance(refs, dict) and set(refs) <= {"B1-60", "OLD28_R1"})
++    groups = {}
++    for key in FILES:
++        gap = dict(count=None, original_hits=None, rows=[], status="ISOLATED", reason="缺同日同代正式回执，已隔离。")
++        groups[key] = gap
++        if key == "航天发展A":
++            gap.update(reason="双解锁凭证未齐，保持关闭。")
++        if key == "OLD28_R1":
++            gap.update(regime=regime, above=market["above_ma60"], valid=market["breadth_valid"], active=regime=="R1")
++            if regime != "R1":
++                if key not in refs:
++                    gap.update(status="NOT_RUN", reason="非 R1 市况，原规则未激活。")
++                continue
++        if key in refs:
++            try:
++                gap.update(_committed_leg(refs[key], doc, key, meta, regime, eligible, stamp))
++            except ERRORS:
++                gap.update(reason="原回执与名单、时间或摘要不一致，已隔离。")
++    codes = [r["ts_code"] for g in groups.values() for r in g["rows"]]
++    require(read(path, limit=512) == head and _bound_input(target) == binding)
++    return dict(SAFE, market="A", available=True, mode="NATURAL", target_date=target,
++                signal_date=signal, generation=binding["generation"], coverage=binding["symbols"],
++                missing=0, groups=groups, observation_count=len(set(codes)) if codes else None,
++                no_st_count=None, joint_known=sorted({c for c in codes if codes.count(c)>1}),
++                five_complete=False, current_input=binding, index_sha256=doc["owner_index_sha256"],
++                increment_sha256=doc["increment_sha256"])
++
++
++def owner_groups(binding):
++    """V4 observation owner, never the offline exhibit or the upstream work directory."""
++    from .panel_coverage import _coverage
++    target, signal = binding["target_date"], binding["signal_date"].replace("-", "")
++    marker = STATE / "research/a_model_observation" / (target+".json")
++    raw = read(marker, limit=16384)
++    doc = parse(raw)
++    expect = dict(SAFE, mode="NATURAL", market="A", target_date=target,
++                  signal_date=signal, generation=binding["generation"], panel_status="READY")
++    same(doc, dict(expect, coverage=binding["symbols"], missing=0, pair=binding["pair"],
++                   producer_receipt_sha256=binding["receipt_sha256"],
++                   calendar_sha256=PIN, NO_CUTOVER_POLICY="ACTIVE"))
++    digest = doc["manifest_sha256"]
++    require(re.fullmatch("[a-f0-9]{64}", digest))
++    folder = STATE / "data/research/a_model_observation" / target / digest
++    refs = parse(read(folder / "SHA256_MANIFEST.json", digest, limit=65536))
++    proof = refs["观察回执.json"]
++    require(proof["sha256"] == doc["observation_receipt_sha256"] and re.fullmatch("[a-f0-9]{64}", proof["sha256"]))
++    data = read(folder / "观察回执.json", proof["sha256"], limit=65536)
++    require(len(data) == proof["bytes"])
++    receipt = parse(data)
++    same(receipt, dict(expect, pair=binding["pair"], producer_receipt_sha256=binding["receipt_sha256"]))
++    _, q = _coverage(signal)
++    eligible = set(q["daily_symbol_coverage"]["accepted_target_codes"])
++    groups = {}
++    for key in ("真193","航天发展B"):
++        try:
++            source = doc["lane_sources"][key]
++            require(receipt["lane_sources"][key] == source)
++            g = lane(folder, key, refs, expect, source)
++            symbols = [row["ts_code"] for row in g["rows"]]
++            require(set(symbols) <= eligible and type(g["count"]) is int)
++            if key == "真193":
++                require(type(g["evaluated"]) is int and 0 < g["evaluated"] <= len(eligible)
++                        and isinstance(g["strict"],list) and len(set(g["strict"])) == len(g["strict"])
++                        and set(g["strict"]) <= set(symbols) and len(symbols) <= g["evaluated"])
++            else:
++                require(type(g["screened"]) is int and 0 <= g["screened"] <= len(eligible)
++                        and len(symbols) == min(g["screened"],10)
++                        and g["original_codes"] == symbols and g["original_hits"] == len(symbols))
++            groups[key] = g
++        except ERRORS:
++            continue
++    require(read(marker, limit=16384) == raw and _bound_input(target) == binding)
++    return groups
++
++
++def combined(binding):
+     try:
+-        require(match)
+-        result = dict(available=True, **await asyncio.to_thread(project, match[1].decode("ascii")))
++        extra = owner_groups(binding)
+     except ERRORS:
+-        result = dict(available=False, reason="NO_VERIFIED_OBSERVATION", **SAFE)
++        extra = {}
++    try:
++        result = natural(binding)
++    except ERRORS:
++        if not extra:
++            raise
++        groups = {key:dict(status="ISOLATED", count=None, original_hits=None, rows=[],
++                           reason="双解锁凭证未齐，保持关闭。" if key=="航天发展A" else "缺同日同代签发回执。")
++                  for key in FILES}
++        result = dict(SAFE, available=True, mode="NATURAL", market="A", current_input=binding,
++                      signal_date=binding["signal_date"], target_date=binding["target_date"],
++                      coverage=binding["symbols"], missing=0, generation=binding["generation"],
++                      groups=groups, five_complete=False, no_st_count=None)
++    result["groups"].update(extra)
++    occurrences = {}
++    for group in result["groups"].values():
++        for row in group["rows"]:
++            code = row["ts_code"]
++            occurrences[code] = occurrences.get(code, 0) + 1
++    result.update(observation_count=len(occurrences) if any(g["count"] is not None for g in result["groups"].values()) else None,
++                  joint_known=sorted(k for k,n in occurrences.items() if n>1))
++    require(_bound_input(binding["target_date"]) == binding)
++    return result
++
++
++async def handle(scope, receive, send):
++    match = re.fullmatch(rb"date=([0-9]{8})", scope["query_string"])
++    result = dict(available=False, reason="NO_VERIFIED_OBSERVATION", **SAFE)
+     if match:
++        target = match[1].decode("ascii")
+         try:
+-            binding = await asyncio.to_thread(_bound_input, match[1].decode("ascii"))
++            binding = await asyncio.to_thread(_bound_input, target)
+             result["current_input"] = binding
+-            result["verified_recovery"] = await asyncio.to_thread(_verified_recovery, binding)
++            result = await asyncio.to_thread(combined, binding)
+         except ERRORS:
+-            pass  # A missing recovery receipt never disables the committed preview or another lane.
+-    await JSONResponse(result, headers={"Cache-Control": "no-store"})(scope, receive, send)
++            try:
++                result.update(await asyncio.to_thread(project, target), available=True)
++                if "current_input" in result:
++                    result["verified_recovery"] = await asyncio.to_thread(_verified_recovery, result["current_input"])
++            except ERRORS:
++                result["natural_status"] = "NO_VERIFIED_NATURAL_RECEIPT"
++    await JSONResponse(result, headers={"Cache-Control":"no-store"})(scope, receive, send)
+diff --git a/r16_v4_core/v4_core/api/panel_coverage.py b/r16_v4_core/v4_core/api/panel_coverage.py
+index a5b3656..8ec72d0 100644
+--- a/r16_v4_core/v4_core/api/panel_coverage.py
++++ b/r16_v4_core/v4_core/api/panel_coverage.py
+@@ -20,7 +20,7 @@ def decode(data):
+     return json.loads(data, object_pairs_hook=strict_object)
+ 
+ 
+-def project(day):
++def _coverage(day):
+     datetime.strptime(day, "%Y%m%d")
+     base = STATE / "storage_governance_v2/paired"
+     pointer = read(base / "current.json", limit=8192)
+@@ -63,7 +63,11 @@ def project(day):
+     require(read(base / "current.json", limit=8192) == pointer)
+     return dict(available=True, day=day, market="A", basis="QFQ_ASOF",
+                 symbols=len(accepted), quarantined=len(isolated), pair=ref["id"],
+-                generation=identity["generation_id"], receipt_sha256=digest, **SAFE)
++                generation=identity["generation_id"], receipt_sha256=digest, **SAFE), q
++
++
++def project(day):
++    return _coverage(day)[0]
+ 
+ 
+ async def handle(scope, receive, send):
+@@ -159,3 +163,113 @@ async def roster_handle(scope, receive, send):
+     except _READ_ERRORS:
+         result = dict(available=False, reason="A_ROSTER_NOT_VERIFIED", **SAFE)
+     await JSONResponse(result, headers={"Cache-Control":"no-store"})(scope,receive,send)
++
++# Original Main numeric publication. Never read a path from the embedded reader history.
++from pathlib import Path
++import os
++from threading import Lock
++
++PRODUCT = Path(os.environ.get("V4_A_SHARE_DAILY_PRODUCT_ROOT", "")) / "daily_products/a_share"
++_CLOSE_LOCK = Lock()
++CATEGORIES = {"original", "nav_smallk", "nav_pullback", "nav_breakout"}
++
++
++def _exact(ref, path, limit):
++    require(SHA.fullmatch(ref["sha256"]) and str(path) == ref["path"])
++    return decode(read(path, ref["sha256"], limit=limit))
++
++
++def _active(source, day, binding):
++    require(source["data_date"] == day and source["source_generation"] == binding["generation"]
++            and source["RESEARCH_ONLY"] is True
++            and all(source[key] is False for key in ("production_allowed", "orders_sent", "buy_gate_updated")))
++
++
++def _model(index, ref, binding, selector, allowed, source, observation, members):
++    day = binding["day"]
++    v = index["v192_assets"][day]
++    pin = v["module"]["sha256"]
++    require(SHA.fullmatch(pin))
++    module = _exact(v["module"], PRODUCT / "v192_assets/manifests" / (pin + ".json"), 1048576)
++    for item in (v, module):
++        _active(item, day, binding)
++        require(item["numeric_manifest"] == ref and item["input_sha256"] == selector["input_sha256"]
++                and item["status"] == "READY")
++    codes = module["model_symbols"]
++    model = module["model_source"]
++    require(module["schema"] == "V4_WORKBENCH_V192_ASSETS_V1"
++            and module["source_date"] == source and module["observation_date"] == observation
++            and module["selector_sha256"] == selector["candidate_sha256"]["selector"]
++            and model["artifact_sha256"] == v["model_artifact_sha256"]
++            and all(SHA.fullmatch(model[k]) for k in ("artifact_sha256","manifest_sha256","receipt_sha256"))
++            and isinstance(codes, list) and len(codes) == len(set(codes)) and set(codes) <= allowed
++            and sorted(set(codes) - members) == sorted(module["scope_symbols"]) == sorted(module["completed_symbols"]))
++    return dict(symbols=codes, sha256=pin, receipt_sha256=model["receipt_sha256"])
++
++
++def daily_numeric(source_date):
++    with _CLOSE_LOCK:
++        return _committed_close(source_date)
++
++
++def _committed_close(source_date):
++    """Project the close publication independently of the later chart/strategy commit."""
++    from .wechat_observation import CAL, PIN, SessionCalendar
++    cal = SessionCalendar.from_bytes(read(CAL, PIN), PIN, require_v2=True)
++    require(cal.session("A", source_date))
++    target = cal.next_session("A", source_date).date
++    day = source_date.replace("-", "")
++    binding, q = _coverage(day)
++    allowed = set(q["daily_symbol_coverage"]["accepted_target_codes"])
++    path = PRODUCT / "index.json"
++    raw = read(path, limit=8 << 20)
++    idx = decode(raw)
++    ref = idx["dates"][day]
++    require(idx["schema_version"] == "v4.a_share.daily_product_index.v1"
++            and idx["latest_date"] == day and idx["latest"] == ref)
++    bundle = Path(ref["path"]).parent.name
++    require(SHA.fullmatch(bundle))
++    root = PRODUCT / "versions" / day / binding["generation"] / bundle
++    m = _exact(ref, root / "manifest.json", 65536)
++    a = _exact(m["artifact"], root / "product.json", 12 << 20)
++    origin = a["source_identity"]
++    require(m["schema_version"] == "v4.a_share.daily_product_manifest.v1"
++            and a["schema_version"] == "v4.a_share.daily_product.v1"
++            and m["status"] == a["status"] and m["status"] in {"PARTIAL_WITH_ROWS", "READY"}
++            and origin["generation"] == binding["generation"]
++            and origin["input_sha256"] == m["input_sha256"] == q["input_sha256"]
++            and origin["selector_artifact_sha256"] == q["candidate_sha256"]["selector"]
++            and origin["basis"]["price_basis"] == "QFQ_ASOF"
++            and origin["asof"] == origin["basis"]["asof_date"] == int(day)
++            and a["three_value_counts"] == m["counts"] and set(a["group_counts"]) == CATEGORIES)
++    for doc in (m, a):
++        _active(doc, day, binding)
++        require(doc["sample_only"] is False and doc["processed_count"] == doc["source_universe_count"]
++                == len(a["row_refs"]) and allowed <= a["row_refs"].keys())
++    seen, rows = set(), []
++    totals = dict.fromkeys(CATEGORIES, 0)
++    for item in a["rows"]:
++        symbol = item["symbol"]
++        groups = item["groups"].split("|")
++        pending = item["pending_groups"].split("|") if item["pending_groups"] else []
++        require(symbol in allowed and symbol not in seen and item["data_date"] == day
++                and (item["display_name"] is None or (isinstance(item["display_name"], str) and len(item["display_name"]) <= 80))
++                and set(groups + pending) <= CATEGORIES and len(groups + pending) == len(set(groups + pending))
++                and item["risk_clear"] in ("TRUE","FALSE","UNKNOWN"))
++        seen.add(symbol)
++        for group in groups:
++            totals[group] += 1
++        rows.append(dict(symbol=symbol, name=item["display_name"], groups=groups, pending=pending,
++                         risk_clear=item["risk_clear"]))
++    require(0 < len(rows) == a["unique_count"] and totals == a["group_counts"]
++            and all(totals[k] == m["counts"][k]["TRUE"] for k in totals)
++            and type(a["unknown_count"]) is int and 0 <= a["unknown_count"] <= m["processed_count"])
++    try:
++        v192 = _model(idx, ref, binding, q, allowed, source_date, target, seen)
++    except _READ_ERRORS:
++        v192 = None
++    require(read(path, limit=8 << 20) == raw and project(day) == binding)
++    return dict(schema="v4.a_share.daily_product.v1", source_date=source_date, observation_date=target,
++                status=a["status"], count=len(rows), rows=rows, unknown=a["unknown_count"], v192=v192,
++                groups=totals, manifest_sha256=ref["sha256"], product_sha256=m["artifact"]["sha256"],
++                formal_workbench_available=False, **binding)
+diff --git a/r16_v4_core/v4_core/api/routes_workbench.py b/r16_v4_core/v4_core/api/routes_workbench.py
+index 1595623..0c4f443 100644
+--- a/r16_v4_core/v4_core/api/routes_workbench.py
++++ b/r16_v4_core/v4_core/api/routes_workbench.py
+@@ -519,6 +519,25 @@ def build_workbench_router(store: V4Store, publication_index=None, *, native=Fal
+         product = pattern_publication(close, observation, binding, revision)
+         return perfect_pattern.publication_material(close, observation, product, binding.revision if binding else revision)
+ 
++    @router.get("/workbench/days/{source_date}/daily-numeric")
++    def get_close_numeric(source_date: str, request: Request):
++        from .panel_coverage import daily_numeric, _READ_ERRORS
++        from .wechat_observation import CAL, PIN, SessionCalendar, read
++        from fastapi.responses import JSONResponse
++        if not _canonical_source_date(source_date) or request.scope["query_string"] not in (b"", b"basis=observation"):
++            raise HTTPException(status_code=404, detail="EXACT_CLOSE_REQUIRED")
++        try:
++            day = source_date
++            if request.scope["query_string"]:
++                cal = SessionCalendar.from_bytes(read(CAL, PIN), PIN, require_v2=True)
++                day = cal.previous_session("A", source_date).date
++            result = daily_numeric(day)
++            if request.scope["query_string"] and result["observation_date"] != source_date:
++                raise ValueError("OBSERVATION_DATE_UNBOUND")
++        except _READ_ERRORS:
++            raise HTTPException(status_code=404, detail="DAILY_NUMERIC_UNVERIFIED") from None
++        return JSONResponse(result, headers={"Cache-Control": "no-store"})
++
+     @router.get("/workbench/days")
+     @router.get("/workbench/days/{source_date}")
+     def get_workbench_day(source_date: str | None = None, revision: str | None = Query(default=None)):

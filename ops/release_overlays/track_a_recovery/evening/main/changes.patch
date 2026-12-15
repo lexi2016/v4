@@ -1,0 +1,91 @@
+--- a/ops/dualcore_freeze.py
++++ b/ops/dualcore_freeze.py
+@@ -72,11 +72,12 @@
+         entry = json.loads(path.read_bytes())
+         files = {}
+         for key in ("receipt","bridge","base","pool","market"):
+             ref = entry["files"][key]
+             files[key] = dict(path=str(resolve(ref)), sha256=ref["sha256"])
+-        receipt = json.loads(Path(files["receipt"]["path"]).read_bytes())
++        increment = Path(files["receipt"]["path"]).read_bytes()
++        receipt = json.loads(increment)
+         if (entry["date"] != date or receipt["date"] != date or receipt["FIT"] != 0
+                 or any(files[k]["sha256"] not in json.dumps(receipt) for k in ("bridge","base","pool","market"))):
+             raise ValueError("SIGNED_INPUT_UNBOUND")
+         chain.append(dict(date=date, files=files))
+     with Path(chain[-1]["files"]["market"]["path"]).open(encoding="utf-8-sig") as stream:
+@@ -85,11 +86,11 @@
+         raise ValueError("INVALID_REGIME")
+     deps = {k:dict(path=str(resolve(v)),sha256=v["sha256"]) for k,v in config["core_dependencies"].items()}
+     bound = dict(signal_date=dates[-1], increments=chain, owner=str(resolve(config["owner"])),
+                  b157=str(Path(config["b157"]).expanduser()), base_pins=config["base_pins"], core_dependencies=deps)
+     return dict(status="BOUND", signal_date=dates[-1], regime=market["market_regime"], bound=bound,
+-                engine=str(resolve(config["engine"])), names=str(resolve(config["names"])))
++                increment=increment, engine=str(resolve(config["engine"])), names=str(resolve(config["names"])))
+ 
+ 
+ def validated(raw, leg, signal, names):
+     role, _, _, date_col, gate, score = leg
+     reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig")))
+@@ -135,11 +136,11 @@
+         manifest = wire(info["bound"])
+         root.write_bytes(run+"inputs.json",manifest, require_absent=True)
+         folder = Path(data_root)/run
+         with Path(info["names"]).open(encoding="utf-8-sig") as f:
+             names = {r["ts_code"]:r["name"].strip() for r in csv.DictReader(f)}
+-        result, pools = {}, {}
++        result, pools, receipts, stocks = {}, {}, {}, {}
+         index = prefix+day.isoformat()+".v2_sources.json"
+         if os.path.lexists(Path(data_root)/index):
+             raise ValueError("EXISTING_INDEX")
+         def ref(path, data):
+             if root.read_bytes(path,max_bytes=65536) != data:
+@@ -172,10 +173,12 @@
+                          observed_at=stamp.isoformat(), artifact_sha256=sha256(data).hexdigest(),
+                          artifact_bytes=len(data), inputs_sha256=sha256(manifest).hexdigest(),
+                          scores_sha256=sha256(raw).hexdigest(), run_mode="NATURAL")
+             root.write_bytes(receipt,wire(owner), require_absent=True)
+             pools[role] = dict(artifact=ref(artifact,data),receipt=ref(receipt,wire(owner)))
++            receipts[role] = wire(owner).decode()
++            stocks[role] = [dict(ts_code=c, name=names[c]) for c in data.decode().splitlines()[1:]]
+             result[role] = pools[role]["receipt"]["sha256"]
+         if inputs(day) != info or now() >= limit - timedelta(seconds=2):
+             raise ValueError("INDEX_LATE_OR_SOURCE_CHANGED")
+         payload = wire(dict(meta, frozen_sources=dict(pools=pools)))
+         pending = run+"index.pending"
+@@ -193,6 +196,34 @@
+             published = Path(data_root)/index
+             if (not published.is_symlink() and published.exists()
+                     and published.samefile(Path(data_root)/pending)):
+                 root.unlink_if_same(index,payload)
+             raise
+-        return dict(status="FROZEN" if info["regime"]=="R1" else "PARTIAL",legs=result,owner_sources=index_ref)
++        try:
++            display = _display(business_date, manifest, payload, index_ref, info["increment"], receipts, stocks)
++        except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
++            display = dict(status="DISPLAY_NOT_PUBLISHED", error=type(exc).__name__)
++        return dict(display=display, status="FROZEN" if info["regime"]=="R1" else "PARTIAL",legs=result,owner_sources=index_ref)
++
++def _display(day, manifest, index, index_ref, increment, receipts, stocks):
++    """Publish only after the owner's existing commit. No reads from the legacy store."""
++    state = Path.home() / "Library/Application Support/com.lexi.v4.local/state"
++    root = SafeRoot(state / "research/a_model_observation")
++    last = json.loads(manifest)["increments"][-1]
++    if (sha256(increment).hexdigest() != last["files"]["receipt"]["sha256"]
++            or index_ref["sha256"] != sha256(index).hexdigest()):
++        raise ValueError("DISPLAY_SOURCE_MOVED")
++    doc = dict(schema="v4.main.dualcore.display.v1", date=day, owner_index=index.decode(),
++               owner_index_sha256=index_ref["sha256"], inputs_sha256=sha256(manifest).hexdigest(),
++               increment=increment.decode(), increment_sha256=sha256(increment).hexdigest(),
++               receipts=receipts, stocks=stocks)
++    raw = wire(doc)
++    if len(raw) > 262144:
++        raise ValueError("DISPLAY_RECEIPT_LIMIT")
++    digest = sha256(raw).hexdigest()
++    marker = day + ".natural.json"
++    receipt = "natural/" + digest + ".json"
++    root.write_bytes(receipt, raw, require_absent=True)
++    if root.read_bytes(receipt, max_bytes=262144) != raw:
++        raise ValueError("DISPLAY_WRITE_FAILED")
++    root.write_bytes(marker, wire(dict(day=day, sha256=digest)), require_absent=True)
++    return dict(status="PUBLISHED", sha256=digest)
