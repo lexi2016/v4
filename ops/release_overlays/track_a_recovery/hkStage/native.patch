@@ -1,0 +1,109 @@
+--- a/native-addon/v4_core/runner/native_capture.py
++++ b/native-addon/v4_core/runner/native_capture.py
+@@ -794,6 +794,92 @@
+ 
+ 
+ 
++# The isolated child imports the sealed base collector. Keep its gates, original
++# response and request count intact. Inspect only the HK frame it already read.
++_HK_RECEIPT_HELPER = r'''
++def _hk_pull(pull, eligible, totals, day, cutoff, lower, *, clock, open_quote, ensure_budget):
++    if not eligible.get("HK"):
++        return pull(eligible, totals, day, cutoff, lower, clock=clock,
++                    open_quote=open_quote, ensure_budget=ensure_budget)
++    from v4_core.runner.native_capture import _futu_stage_row, _futu_time
++    from v4_core.runner.state import json_bytes
++    from hashlib import sha256
++    from datetime import datetime
++
++    frames = []
++    class ObservedQuote:
++        def __init__(self):
++            self.quote = open_quote()
++
++        def get_market_snapshot(self, symbols):
++            status, frame = self.quote.get_market_snapshot(symbols)
++            if symbols and symbols[0] in eligible["HK"]:
++                frames.append((tuple(symbols), status, frame))
++            return status, frame
++
++        def close(self):
++            self.quote.close()
++
++    result = pull(eligible, totals, day, cutoff, lower, clock=clock,
++                  open_quote=ObservedQuote, ensure_budget=ensure_budget)
++    markets, counts, batches = result
++    rows = markets.get("HK", {}).get("candidate_rows", [])
++    admitted = {item["symbol"]: item for item in rows}
++    endpoints = [b for b in batches if b["market"] == "HK"]
++    reasons, seen, duplicates, unknown = {}, set(), 0, 0
++    for (batch, status, frame), meta in zip(frames, endpoints, strict=True):
++        until = min(cutoff, datetime.fromisoformat(meta["recorded_at"]))
++        for record in (frame.to_dict(orient="records") if status == 0 else []):
++            code = record.get("code")
++            if code not in batch:
++                unknown += 1
++                continue
++            if code in seen:
++                duplicates += 1
++                continue
++            seen.add(code)
++            item = eligible["HK"][code]
++            if item["symbol"] in admitted:
++                continue
++            try:
++                _futu_stage_row(record, item, "HK", day, lower, until)
++            except (ValueError, TypeError, OverflowError) as exc:
++                reason = str(exc)
++                if reason == "FUTU_STAGE_QUOTE_OUTSIDE_WINDOW":
++                    stamp = _futu_time(record.get("update_time"), day)
++                    reason = "BEFORE_LOWER_BOUND" if stamp < lower else "AFTER_UPPER_BOUND"
++                    reasons[code] = {"reason": reason, "quote_at": stamp.isoformat()}
++                else:
++                    if reason not in {"FUTU_NO_UPDATE_TIME", "FUTU_WRONG_UPDATE_DATE",
++                                      "FUTU_STAGE_QUOTE_VALUES_INVALID", "FUTU_NONFINITE_QUOTE"}:
++                        reason = "INVALID_TIME_OR_NUMBER"
++                    reasons[code] = {"reason": reason}
++            else:
++                reasons[code] = {"reason": "REJECTION_UNCONFIRMED"}
++        for code in batch:
++            if code not in seen:
++                reasons[code] = {"reason": "NOT_RETURNED" if status == 0 else "PROVIDER_ERROR"}
++        batch_symbols = {eligible["HK"][k]["symbol"] for k in batch}
++        batch_rows = [r for r in rows if r["symbol"] in batch_symbols]
++        if (len(batch_rows) != meta["eligible"]
++                or sha256(json_bytes(batch_rows)).hexdigest() != meta["eligible_rows_sha256"]):
++            raise ValueError("HK_CAPTURE_BATCH_UNBOUND")
++        for item in batch_rows:
++            item["turnover_hkd_yi"] = item["turnover_hkd"] / 100_000_000
++        meta["original_eligible_rows_sha256"] = meta["eligible_rows_sha256"]
++        meta["eligible_rows_sha256"] = sha256(json_bytes(batch_rows)).hexdigest()
++    if (len(reasons) + len(admitted) != len(eligible["HK"])
++            or any(eligible["HK"][k]["symbol"] in admitted for k in reasons)):
++        raise ValueError("HK_CAPTURE_COUNTS_UNBOUND")
++    counts["HK"]["snapshot_evidence"] = {
++        "lower_bound": lower.isoformat(), "cutoff": cutoff.isoformat(),
++        "duplicate_rows": duplicates, "unrequested_rows": unknown,
++        "excluded": reasons, "turnover_unit": "HKD", "window_verified": False,
++    }
++    return result
++'''
++
++
+ def _build_stage_worker_entry(work: Path, worker: Path, day: str) -> Path:
+     """Apply the same >= 2026-12-08 role union fallback inside the sealed child worker without altering runtime_source."""
+     if day < "2026-12-08":
+@@ -814,7 +900,12 @@
+         "if source.count(old_expr) != 1:\n"
+         "    raise ValueError('FUTU_STAGE_WORKER_PATCH_PREIMAGE_UNBOUND')\n"
+         "patched = source.replace(old_expr, new_expr, 1)\n"
+-        "ns = {'__name__': '__main__', '__file__': str(worker)}\n"
++        "call = 'result = _pull_futu_stage_rows(eligible, totals, day, cutoff, lower,'\n"
++        "if patched.count(call) != 1:\n"
++        "    raise ValueError('FUTU_STAGE_COLLECTOR_PREIMAGE_UNBOUND')\n"
++        "patched = patched.replace(call, 'result = _hk_pull(_pull_futu_stage_rows, eligible, totals, day, cutoff, lower,', 1)\n"
++        + _HK_RECEIPT_HELPER +
++        "ns = {'__name__': '__main__', '__file__': str(worker), '_hk_pull': _hk_pull}\n"
+         "exec(compile(patched, str(worker), 'exec'), ns)\n"
+     )
+     entry.write_text(wrapper, encoding="utf-8")

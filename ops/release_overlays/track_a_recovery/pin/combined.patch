@@ -1,0 +1,294 @@
+diff --git a/apps/web/src/App.vue b/apps/web/src/App.vue
+index d4fdea7..8b3810a 100644
+--- a/apps/web/src/App.vue
++++ b/apps/web/src/App.vue
+@@ -311,6 +311,11 @@ const aEmptyResultVerified = computed(() => {
+ });
+ const aEmptyStateDetails = computed(() => {
+   const lane = aSummary.value;
++  if (isPreopenStage.value && sameDayStage.value && !aRows.value.length
++      && lane.cannot_confirm?.includes("AUCTION_BLIND_FAIL_CLOSED")
++      && lane.cannot_confirm?.includes("AUCTION_FINAL_PROVIDER_EXHAUSTED")) {
++    return "09:25 竞价数据源均未交付合格终档快照，A 股选股已停止。没有正式结果，不能判定为 0 只入选。";
++  }
+   return [
+     aEmptyResultVerified.value ? "READY · 已确认入选 0 条" : "CANNOT_CONFIRM · 缺少有效输入或产物",
+     `A股状态 ${lane.status || "CANNOT_CONFIRM"} / 来源 ${lane.source_status || "CANNOT_CONFIRM"} / 选股 ${lane.selection_status || "CANNOT_CONFIRM"}`,
+@@ -355,6 +360,29 @@ const dualBinding=computed(()=>{
+   return pairs.length===2 && pairs.every(b=>b && b.natural_slot===pairs[0]?.natural_slot && b.pit_certified===pairs[0]?.pit_certified)?pairs[0]:null;
+ });
+ const stockGroups=computed(()=>preselectionGroups.value.filter(g=>poolTab.value!=="双核预选" || ["B1-60","OLD28_R1"].includes(g.pool_id)));
++const hkSnapshotScope = computed(() => {
++  const source = sameDayStage.value?.markets?.HK;
++  const gap = source?.cannot_confirm?.find(item => item.startsWith("FUTU_STAGE_WINDOW_COVERAGE:"));
++  const match = gap?.match(/^FUTU_STAGE_WINDOW_COVERAGE:(\d+)\/(\d+)$/);
++  if (match && Number(match[1]) === source?.source_rows && Number(match[2]) >= Number(match[1])) {
++    return `合格 ${match[1]}/${match[2]} 只，未通过 ${Number(match[2]) - Number(match[1])} 只`;
++  }
++  return `合格 ${source?.source_rows ?? "待核"} 只`;
++});
++
++function aCardName(row: StageRow) {
++  const alias = row.display_alias;
++  if (!row.name && !row.stock_name && alias?.display_only && alias.target_date === sameDayStage.value?.trade_date) {
++    return alias.name + "（" + alias.source + "名称）";
++  }
++  return rowName(row) === rowCode(row) ? "名称待核" : rowName(row);
++}
++
++function hkReturn(value?: number) {
++  if (typeof value !== "number" || !Number.isFinite(value)) return "待核";
++  const rounded = value.toFixed(2);
++  return (Number(rounded) > 0 ? "+" : "") + rounded + "%";
++}
+ </script>
+ 
+ <template>
+@@ -638,7 +666,7 @@ const stockGroups=computed(()=>preselectionGroups.value.filter(g=>poolTab.value!
+           </template>
+           <article v-for="row in aRows" :key="rowCode(row)" class="candidate-card">
+             <a v-if="sameDayStage && strategyLink(rowCode(row))" :href="strategyLink(rowCode(row))">另看当日策略记录 · 不参与阶段排序</a>
+-            <div class="candidate-head"><div><button class="q-stock" @click="showQuick(row,rowCode(row),rowName(row),'阶段选股')">{{ rowName(row) }}</button><span>{{ rowCode(row) }} · 排名 {{ rowRank(row) }}</span></div><b>{{ row.stage_display_decision || "观察" }}</b></div>
++            <div class="candidate-head"><div><button class="q-stock" @click="showQuick(row,rowCode(row),rowName(row),'阶段选股')">{{ aCardName(row) }}</button><span>{{ rowCode(row) }} · 排名 {{ rowRank(row) }}</span></div><b>{{ row.stage_display_decision || "观察" }}</b></div>
+             <dl>
+               <div><dt>涨幅</dt><dd>{{ formatPercent(aShareChangePct(row)) }}</dd></div>
+               <div><dt>阶段分</dt><dd>{{ rowScore(row) }}</dd></div>
+@@ -663,6 +691,9 @@ const stockGroups=computed(()=>preselectionGroups.value.filter(g=>poolTab.value!
+         </section>
+         <section class="market-column" :aria-label="stageWorkbench?.markets?.HK?.display_mode === 'OBSERVATION_UNVERIFIED' ? '港股通观察行' : '港股通候选'">
+           <div class="market-title"><h3>{{ stageWorkbench?.markets?.HK?.display_mode === "OBSERVATION_UNVERIFIED" ? "港股通观察行" : `港股通${isPreopenStage ? "09:20二筛" : "二筛"}` }}</h3><span>{{ hkMarketStateText }}</span></div>
++          <p v-if="!isPreopenStage && hkRows.some(row => row.quote_source === 'FUTU_OPENAPI_GET_MARKET_SNAPSHOT')" class="evidence-gap">
++            富途快照 · 仅供观察 · {{ hkSnapshotScope }}。缺少完整分钟线，窗口涨跌和区间位置未参与评分。
++          </p>
+           <p v-if="hkPartialStageSourceGaps" class="evidence-gap">来源缺口：{{ hkPartialStageSourceGaps }}</p>
+           <p v-if="stageWorkbench?.markets?.HK?.display_mode === 'OBSERVATION_UNVERIFIED'" class="evidence-note">未验证原因：{{ stageWorkbench.markets.HK.display_reasons?.join("、") || "SelectionStore 或执行绑定不足" }}</p>
+           <p v-if="stageWorkbench?.markets?.HK?.selection_mode === 'BACKFILL'" class="evidence-note">
+@@ -676,15 +707,21 @@ const stockGroups=computed(()=>preselectionGroups.value.filter(g=>poolTab.value!
+           <article v-for="row in hkRows" :key="rowCode(row)" class="candidate-card">
+             <div class="candidate-head"><div><button class="q-stock" @click="showQuick(row,rowCode(row),rowName(row),'阶段选股')">{{ rowName(row) }}</button><span>{{ rowCode(row) }} · 排名 {{ rowRank(row) }}</span></div><b>{{ ['CANNOT_CONFIRM', 'OBSERVATION_UNVERIFIED'].includes(stageWorkbench?.markets?.HK?.display_mode || '') ? "观察 · 未验证" : row.stage_display_decision || "观察" }}</b></div>
+             <dl>
+-              <div><dt>{{ hkChangeLabel(row) }}</dt><dd>{{ hkChangeValue(row) }}</dd></div>
+-              <div><dt>{{ hkScoreLabel(row) }}</dt><dd>{{ rowScore(row) }}</dd></div>
++              <div v-if="isPreopenStage"><dt>{{ hkChangeLabel(row) }}</dt><dd>{{ hkChangeValue(row) }}</dd></div>
++              <template v-else>
++                <div><dt>较昨收</dt><dd>{{ hkReturn(row.quote_source === 'FUTU_OPENAPI_GET_MARKET_SNAPSHOT' ? row.pct_chg : row.hk_day_change_pct) }}</dd></div>
++                <div><dt>窗口涨跌</dt><dd>{{ row.quote_source === 'FUTU_OPENAPI_GET_MARKET_SNAPSHOT' ? "快照无窗口" : hkReturn(row.hk_window_change_pct) }}</dd></div>
++              </template>
++              <div><dt>{{ !isPreopenStage && row.quote_source === 'FUTU_OPENAPI_GET_MARKET_SNAPSHOT' ? "快照观察分" : hkScoreLabel(row) }}</dt><dd>{{ rowScore(row) }}</dd></div>
++              <div v-if="!isPreopenStage && row.quote_source === 'FUTU_OPENAPI_GET_MARKET_SNAPSHOT'"><dt>成交额评分</dt><dd>{{ typeof row.turnover_hkd_yi === "number" ? "已提供" : "原批未提供" }}</dd></div>
+               <div v-if="!isPreopenStage"><dt>选股状态</dt><dd>{{ row.trade_status || row.status || "CANNOT_CONFIRM" }}</dd></div>
+               <div v-if="!isPreopenStage"><dt>强势标签</dt><dd>{{ row.candidate_lanes?.includes("LIVE_HKCONNECT_GAINER") ? "实时强势" : "未命中强势条件" }}</dd></div>
+               <div v-if="isPreopenStage && typeof row.current_change_pct === 'number'"><dt>快照涨幅</dt><dd>{{ formatPercent(row.current_change_pct) }}</dd></div>
+               <div v-if="!isPreopenStage"><dt>支撑位</dt><dd>{{ evidenceValue(row.support_primary_price) }}</dd></div>
+               <div v-if="!isPreopenStage"><dt>压力位</dt><dd>{{ evidenceValue(row.pressure_price) }}</dd></div>
+               <div v-if="!isPreopenStage"><dt>失效位</dt><dd>{{ evidenceValue(row.invalidation_price) }}</dd></div>
+-              <div><dt>下次</dt><dd>{{ row.next_validation_time || "当前阶段未提供验证时间" }}</dd></div>
++              <div v-if="!isPreopenStage && (row.available_at || row.source_last_bar_time)"><dt>行情时间</dt><dd>{{ (row.available_at || row.source_last_bar_time)?.slice(11, 19) }}</dd></div>
++              <div v-else><dt>下次</dt><dd>{{ row.next_validation_time || "当前阶段未提供验证时间" }}</dd></div>
+             </dl>
+             <p v-if="!isPreopenStage && rowMissingFields(row).length" class="evidence-gap">待补字段：{{ rowMissingFields(row).join("、") }}</p>
+           </article>
+diff --git a/apps/web/src/app_shell/types.ts b/apps/web/src/app_shell/types.ts
+index b6fa87b..5e6aba5 100644
+--- a/apps/web/src/app_shell/types.ts
++++ b/apps/web/src/app_shell/types.ts
+@@ -53,6 +53,7 @@ export type PoolResponse = {
+   hk_pool_version?: string; hk_pool_role?: string; blocking_reasons: string[];
+ };
+ export type StageRow = {
++  display_alias?: { name: string; source: string; target_date: string; display_only: boolean };
+   historical_alias?: {name: string; observed_on: string; sha256: string};
+   market?: string; code?: string; symbol?: string; stock_code?: string; name?: string; stock_name?: string;
+   rank?: number | string; stage_rank?: number | string; pool_rank?: number | string;
+@@ -72,6 +73,9 @@ export type StageRow = {
+   support_primary_price?: number | string; pressure_price?: number | string;
+   invalidation_price?: number | string;
+   current_change_pct?: number;
++  hk_day_change_pct?: number; hk_window_change_pct?: number;
++  pct_chg?: number; quote_source?: string; available_at?: string;
++  turnover_hkd_yi?: number;
+   open_price?: number; last_price?: number; high_price?: number; low_price?: number;
+   source_last_bar_time?: string;
+ };
+diff --git a/r16_v4_core/v4_core/api/routes_stage.py b/r16_v4_core/v4_core/api/routes_stage.py
+index 6ab00ed..90e3ed7 100644
+--- a/r16_v4_core/v4_core/api/routes_stage.py
++++ b/r16_v4_core/v4_core/api/routes_stage.py
+@@ -267,6 +267,72 @@ def _build_stage_payload(
+ _STAGE_READ_KINDS = frozenset({"stage", "observation", "pool", "stocks", "research", "preopen"})
+ _STAGE_BINDINGS_ONLY = frozenset({("research", "day")})
+ 
++def _a_card_names(reads, payload, live_view=None):
++    """Add display evidence only after the selected rows and ranks are fixed."""
++    from . import five_observation as five
++    import re
++    from v4_core.composite_manifest import PublicationUnavailable
++
++    if (payload.get("natural_selection_scope") != "A" or not reads.snapshot
++            or payload.get("trade_date") != reads.compact):
++        return
++    # LiveOwnerView.open verifies today's date, explicit opt-in and the active
++    # composite head. Historical or unbound requests never receive live aliases.
++    if reads.requested_pin is not None and (
++            live_view is None or live_view.day != reads.day
++            or reads.requested_pin != reads.snapshot.publication_id
++            or reads.requested_pin != payload.get("publication_id")):
++        return
++    group = payload.get("markets", {}).get("A", {})
++    selected = {r["symbol"] for r in group.get("rows", [])
++                if r.get("market") == "A" and r.get("trade_date") == reads.compact
++                and not (r.get("name") or r.get("stock_name"))}
++    if not selected:
++        return
++    candidates = {}
++
++    def offer(code, name, label, source, signal):
++        if (code in selected and isinstance(name, str) and isinstance(source, str)
++                and re.fullmatch("[a-f0-9]{64}", source) and re.search("[一-龥]", name)
++                and re.fullmatch(r"[一-龥A-Za-z0-9*· -]{2,20}", name.strip())
++                and not any(word in name for word in ("待核", "核验", "缺失", "未知", "待确认"))):
++            candidates.setdefault(code, {}).setdefault(name.strip(), {
++                "name": name.strip(), "source": label, "sha256": source,
++                "signal_date": signal, "target_date": reads.compact, "display_only": True,
++            })
++
++    try:
++        # Reuse the pinned D-1 reader including ancestry, calendar and receipt checks.
++        pools = reads.pools(limit=sys.maxsize, offset=0, page=1)
++        if pools and pools["trade_date"] == reads.compact:
++            for lane in pools["pools"]:
++                if lane["pool_id"] != "a_share_research_recommendation_pool":
++                    continue
++                for row in lane["rows"]:
++                    if (row["market"] == "A" and row["target_date"] == reads.day
++                            and row["trade_date"] == reads.day
++                            and row.get("canonical_symbol") == row["symbol"]
++                            and row["name_evidence"]["signal_date"] == row["signal_date"]):
++                        offer(row["symbol"], row.get("source_name_evidence"), "研究池",
++                              row["source_launch"]["publication_id"], row["signal_date"])
++    except (EvidenceError, PublicationUnavailable, ValueError, KeyError, OSError, TypeError, AttributeError):
++        pass
++    try:
++        preview = five.project(reads.compact)
++        for lane in preview["groups"].values():
++            for row in lane["rows"]:
++                offer(row["ts_code"], row["name"], "五池观察", five.REVIEWED_PREVIEW_SHA,
++                      preview["signal_date"])
++    except five.ERRORS:
++        pass
++    for rows in (group.get("rows", []), payload.get("unified_rows", []), payload.get("rows", [])):
++        for row in rows:
++            aliases = candidates.get(row.get("symbol"), {})
++            if (len(aliases) == 1 and row.get("market") == "A" and row.get("trade_date") == reads.compact
++                    and not (row.get("name") or row.get("stock_name"))):
++                row["display_alias"] = next(iter(aliases.values()))
++
++
+ def build_stage_router(store: V4Store, publication_index=None, *, native=False, default_ui_compat=False,
+                        owner_access=None, same_source_replay=None, pool_pages_cache: ReadCache | None = None) -> APIRouter:
+     owner_access = owner_access or same_source_replay
+@@ -567,6 +633,8 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False,
+             elif owner_view := LiveOwnerView.open(publication_index, owner_access, reads.snapshot,
+                                                   reads.day, publication_id, owner_live):
+                 result = owner_view.stage(reads, result, market, limit)
++            if backfill_run_id is None:
++                _a_card_names(reads, result, owner_view)
+             return result
+         if stage == SLICE_STAGE and not backfill_run_id and (
+             source_date is None or request_day(source_date) == request_day(target_date)
+@@ -641,6 +709,7 @@ def build_stage_router(store: V4Store, publication_index=None, *, native=False,
+                     payload = workflow.stage(stage_id, same_source_replay=same_source_replay)
+                     if owner_view is not None:
+                         payload = owner_view.stage(workflow, payload, None, 50)
++                    _a_card_names(workflow, payload, owner_view)
+                 elif reads and stage_id == SLICE_STAGE:
+                     payload = reads.stage(None, 50)
+                 else:
+diff --git a/r16_v4_core/v4_core/read_models/live_owner_view.py b/r16_v4_core/v4_core/read_models/live_owner_view.py
+index 6c19985..2657f4b 100644
+--- a/r16_v4_core/v4_core/read_models/live_owner_view.py
++++ b/r16_v4_core/v4_core/read_models/live_owner_view.py
+@@ -171,7 +171,19 @@ class LiveOwnerView:
+                     "source_binding": bindings["A"],
+                 }
+                 gaps.pop("A", None)
++        auction_reasons = []
++        if (stage == "STAGE_0925" and not recovery_fallback and receipt is not None
++                and gaps.get("A") == "STAGE_OWNER_MARKET_SELECTION_UNBOUND"
++                and isinstance(owner.get("markets"), dict)):
++            a = owner["markets"].get("A_SHARE")
++            if (isinstance(a, dict) and a.get("market") == "A_SHARE" and a.get("status") == "CANNOT_CONFIRM"
++                    and isinstance(a.get("cannot_confirm"), list) and not a.get("write_performed")):
++                auction_reasons = [code for code in ("AUCTION_BLIND_FAIL_CLOSED", "AUCTION_FINAL_PROVIDER_EXHAUSTED")
++                                   if code in a["cannot_confirm"]]
+         if not groups:
++            if auction_reasons and (a_lane := payload.get("markets", {}).get("A")) and not a_lane.get("rows"):
++                a_lane["cannot_confirm"] = list(dict.fromkeys([*(a_lane.get("cannot_confirm") or []), *auction_reasons]))
++                a_lane["auction_diagnostic_sha256"] = receipt.sha256
+             return payload
+         view = replace(
+             publication,
+@@ -201,6 +213,9 @@ class LiveOwnerView:
+                     bindings["A"]["security_name"] = {**name_binding, "display_names_added": named}
+         for key, reason in gaps.items():
+             result["markets"][key]["cannot_confirm"] = [reason]
++            if key == "A" and auction_reasons and not result["markets"][key].get("rows"):
++                result["markets"][key]["cannot_confirm"].extend(auction_reasons)
++                result["markets"][key]["auction_diagnostic_sha256"] = receipt.sha256
+         sources = {
+             "stage": stage,
+             "runner_receipt": receipt.identity() if receipt is not None else {
+diff --git a/r16_v4_core/v4_core/runner/main_windows.py b/r16_v4_core/v4_core/runner/main_windows.py
+index c920c3d..9fa372c 100644
+--- a/r16_v4_core/v4_core/runner/main_windows.py
++++ b/r16_v4_core/v4_core/runner/main_windows.py
+@@ -336,6 +336,38 @@ def verify_native_stage7_minutes(root: Path, day: str, member: dict) -> dict:
+     return {"raw_receipt_sha256": raw["receipt"]["sha256"], "raw_run_id": raw["run_id"]}
+ 
+ 
++def _hk_changes(raw: dict, selected: dict, day: str, stage: str) -> dict:
++    """Use only the selected symbol's pinned minute row. A snapshot has no window return."""
++    start, end = _expected_window(stage, "HK")
++    lower = datetime.combine(datetime.fromisoformat(day), start)
++    upper = datetime.combine(datetime.fromisoformat(day), end)
++    last, previous, opening = (_price(raw.get(k)) for k in ("last_price", "prev_close_price", "open_price"))
++    if (last is None or selected.get("source_last_bar_time") != raw.get("update_time")
++            or (selected.get("last_price") is not None and _price(selected["last_price"]) != last)):
++        return {}
++    try:
++        stamp = datetime.fromisoformat(raw["update_time"])
++        first = datetime.fromisoformat(raw["window_start"])
++        final = datetime.fromisoformat(raw["window_end"])
++        count = int(raw["bar_count"])
++    except (KeyError, ValueError, TypeError, OverflowError):
++        return {}
++    if any(t.tzinfo is not None for t in (stamp, first, final)) or not lower < stamp <= upper:
++        return {}
++    facts = {}
++    if previous:
++        daily = (last / previous - 1) * 100
++        if math.isfinite(daily):
++            facts["hk_day_change_pct"] = daily
++    if (opening and stamp == final == upper and first == lower + timedelta(minutes=1)
++            and raw.get("bar_time") == stamp.strftime("%H:%M:%S")
++            and count * 60 == (upper - lower).total_seconds()):
++        change = (last / opening - 1) * 100
++        if math.isfinite(change):
++            facts["hk_window_change_pct"] = change
++    return facts
++
++
+ def _materialize_market(
+     root: Path, day: str, stage: str, market: str, owner: dict, *, isolated: set[str] | None = None,
+ ) -> dict:
+@@ -351,6 +383,10 @@ def _materialize_market(
+     selected = [row for row in selected if row["symbol"] not in exclude]
+     ranked, admitted = _strategy_projection(eligible_raw, market, stage)
+     timed = _raw_cutoff_verified(raw, source, day, stage, market)
++    if market == "HK" and stage != "STAGE_0925" and timed:
++        by_symbol = {_stage_symbol(row["code"], market): row for row in eligible_raw}
++        for item in selected:
++            item.update(_hk_changes(by_symbol[item["symbol"]], item, day, stage))
+     covered = (type(source.get("requested_rows")) is int and source["requested_rows"] == len(raw)
+                and selection["source_rows"] == len(raw))
+     ready = (timed and covered and source["source_status"] == "READY" and source["status"] == "READY"
