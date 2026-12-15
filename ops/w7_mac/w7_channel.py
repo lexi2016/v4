@@ -32,7 +32,15 @@ def validate(root):
         require(value==expected,'WRONG_DRIVEFS_FOLDER')
 
 
-def desktop(pin):
+def drive_running():
+    p=subprocess.run(['/usr/bin/pgrep','-x','-u',str(os.getuid()),'Google Drive'],
+                     capture_output=True,timeout=2)
+    if p.returncode not in (0,1):
+        raise OSError('DriveFS process check failed')
+    return p.returncode==0
+
+
+def desktop(pin,require_running=True):
     homes=[p for p in (Path.home()/'Library/CloudStorage').glob('GoogleDrive-*')
            if digest(p.name.split('-',1)[1].strip().lower().encode())==pin]
     require(len(homes)<=1,'AMBIGUOUS_PROFILE')
@@ -42,6 +50,8 @@ def desktop(pin):
     if not dest.is_dir() or not os.access(dest,os.R_OK|os.W_OK):
         return None
     validate(dest)
+    if require_running and not drive_running():
+        raise OSError('DriveFS not running')
     return dest
 
 
@@ -114,11 +124,12 @@ class Channel:
             obj,ref=self.input(name,day)
         return drive.targets(obj,str(day)),ref
 
-    def send(self,path,wait=5,name=None):
+    def send(self,path,wait=45,name=None):
         name=name or path.name
         if not self.root:
             return drive.upload(path,name)
         validate(self.root)
+        require(drive_running(),'DRIVEFS_STOPPED_BEFORE_WRITE')
         raw=path.read_bytes()
         require(0<len(raw)<=9_000_000,'SIZE')
         dest=self.root/name
@@ -141,34 +152,97 @@ class Channel:
 
 
 def publish(channel,folder,stem,obj,extra=(),wait=5):
-    payload=save(folder/(stem+'.json'),{**obj,**POLICY,'transport':channel.via})
-    refs=[channel.send(p,wait) for p in (payload,*extra)]
+    # Input transport can have fallen back to GWS. Always select output independently.
+    payload=save(folder/(stem+'.json'),{**obj,**POLICY})
+    output=output_channel()
+    require_new_names(output,[stem+'.json',stem+'.receipt.json'],None)
+    refs=[output.send(p,wait) for p in (payload,*extra)]
     receipt=dict(**POLICY,schema='mac.top200.morning.atomic_receipt.v2',files=refs,
-                 generated_at=now().isoformat(),transport=channel.via,
+                 generated_at=now().isoformat(),transport=output.via,
                  **{k:obj[k] for k in ['trade_date','producer','slot','status','count','target_sha256','mode']})
-    return channel.send(save(folder/(stem+'.receipt.json'),receipt),wait)
+    return output.send(save(folder/(stem+'.receipt.json'),receipt),wait)
 
+
+def safe_text(value,limit=160):
+    text=str(value or '')[:2000]
+    text=re.sub(r'(?i)\b(?:bearer\s+\S+|ya29\.[\w.-]+|sk-[\w-]+)', '[redacted]', text)
+    text=re.sub(r'(?i)(?:access_token|refresh_token|client_secret|password|cookie)\s*[:=]\s*\S+',
+                '[redacted]',text)
+    text=re.sub(r'/(?:Users|home|private|var)/[^\s,;，。]+','[path]',text)
+    return ' '.join(text.split())[:limit]
+
+
+def public_url(value):
+    from urllib.parse import urlsplit, urlunsplit
+    try:
+        u=urlsplit(str(value or ''))
+        if u.scheme not in ('https','http') or not u.hostname or u.username or u.password:
+            return ''
+        return urlunsplit((u.scheme,u.netloc,u.path,'',''))
+    except ValueError:
+        return ''
+
+
+def research_summary(kind,obj):
+    if kind=='MORNING':
+        news=obj.get('news') or {}
+        rows=[dict(code=safe_text(r.get('stock_code'),12),name=safe_text(r.get('stock_name'),32),
+                   title=safe_text(r.get('source_title'),100),url=public_url(r.get('source_url')),
+                   observed_at=obj.get('observed_at'),trigger=safe_text(r.get('trigger_basis'),48),
+                   theme=safe_text(r.get('theme'),48)) for r in news.get('stock_mentions',[])]
+        articles=[dict(title=safe_text(a.get('title'),100),url=public_url(a.get('url')),
+                       fetched_at=a.get('fetched_at'),published_at=safe_text(a.get('published_at'),40),
+                       timezone_status=safe_text(a.get('source_published_at_timezone_status'),48))
+                  for a in news.get('articles',[])]
+        return dict(observed_at=obj['observed_at'],mentions=rows,articles=articles,
+                    master_run_id=(obj.get('master') or {}).get('master_run_id'))
+    require(kind=='ANN','BAD_RESEARCH_KIND')
+    rows=[]
+    for r in obj['rows']:
+        matches=[dict(code=safe_text(x.get('code'),12),title=safe_text(x.get('title'),120),
+                      url=public_url(x.get('source_url'))) for x in r.get('cninfo_matches',[])]
+        rows.append(dict(article_id=safe_text(r.get('article_id'),32),title=safe_text(r.get('title'),120),
+            codes=[safe_text(c,12) for c in r.get('codes',[])],url=public_url(r.get('source_url')),
+            display_at=r.get('display_at'),observed_at=r.get('observed_at'),
+            notice_date=r.get('notice_date'),cninfo_state=r.get('cninfo_state'),cninfo_matches=matches,
+            available_0800=r.get('available_0800'),available_0830=r.get('available_0830')))
+    cn_only=[dict(code=safe_text(r.get('code'),12),title=safe_text(r.get('title'),120),
+                   notice_date=r.get('notice_date'),url=public_url(r.get('source_url')))
+             for r in obj.get('cninfo_only',[])]
+    return dict(observed_at=obj['observed_at'],completed_at=obj['completed_at'],
+                cninfo_mode=obj['cninfo_mode'],night_cache_refs=obj.get('night_cache_refs',[]),
+                rows=rows,cninfo_date_only=cn_only)
+
+
+def publish_research(folder,day,slot,kind,obj,original):
+    """Keep the original local. Publish a bounded summary and its separate receipt."""
+    raw=original.read_bytes()
+    stem=f'MAC_RESEARCH_{kind}_{day:%Y%m%d}_{slot}'
+    summary=dict(**POLICY,schema='w7.research.summary.v1',trade_date=str(day),slot=slot,
+                 kind=kind,status=obj['status'],original_sha256=digest(raw),original_bytes=len(raw),
+                 evidence=research_summary(kind,obj))
+    path=save(folder/(stem+'.json'),summary)
+    output=output_channel()
+    require_new_names(output,[stem+'.json',stem+'.receipt.json'],day)
+    ref=output.send(path)
+    receipt=dict(**POLICY,schema='w7.research.atomic_receipt.v1',trade_date=str(day),slot=slot,
+                 kind=kind,status=obj['status'],files=[ref],generated_at=now().isoformat(),
+                 transport=output.via,original_sha256=digest(raw),original_bytes=len(raw))
+    return output.send(save(folder/(stem+'.receipt.json'),receipt))
+
+
+def output_channel():
+    """Choose once before writing. An uncertain write never changes transport."""
+    channel=Channel()
+    if not channel.root:
+        meta=drive.call('get',dict(fileId=W7,fields='id,capabilities(canAddChildren)'))
+        require(meta.get('id')==W7 and meta.get('capabilities',{}).get('canAddChildren') is True,
+                'W7_NOT_WRITABLE')
+    return channel
 
 
 def post_channel():
-    """Check the protected account and destination before any external write."""
-    try:
-        pin = json.loads(VISUAL.read_text())['account_sha256']
-        require(re.fullmatch('[a-f0-9]{64}', pin), 'PROFILE_PIN')
-        require(digest(Channel.account().strip().lower().encode()) == pin, 'WRONG_GWS_PROFILE')
-        meta = drive.call('get', dict(fileId=W7, fields='id,capabilities(canAddChildren)'))
-        require(meta.get('id') == W7 and meta.get('capabilities', {}).get('canAddChildren') is True,
-                'W7_NOT_WRITABLE')
-    except Fault as e:
-        if str(e) == 'GWS_get_401':
-            return Channel(fs_required=True)
-        raise
-    channel=object.__new__(Channel)
-    channel.pin=pin
-    channel.fs_required=False
-    channel.items=None
-    channel.root=None
-    return channel
+    return output_channel()
 
 
 def require_new_names(channel, names, day):
@@ -178,6 +252,10 @@ def require_new_names(channel, names, day):
         require(all(not (channel.root / n).exists() and not (channel.root / n).is_symlink()
                     for n in names), 'DEST_EXISTS')
     else:
+        # The client can be stopped while its pending files remain visible locally.
+        local=desktop(channel.pin,require_running=False)
+        if local:
+            require(all(not (local/n).exists() and not (local/n).is_symlink() for n in names), 'DEST_EXISTS')
         require(all(re.fullmatch(r'[A-Za-z0-9_.-]+', n) for n in names), 'BAD_NAME')
         query = f"'{W7}' in parents and trashed=false and (" + ' or '.join(
             f"name = '{n}'" for n in names) + ')'

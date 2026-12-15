@@ -104,12 +104,12 @@ def title_key(title, name=''):
     return re.sub(r'[\s:：()（）]', '', title)
 
 
-def collect(day, prior, observed, clock=now, night_cache=None):
+def collect(day, prior, observed, clock=now, night_cache=None, em_budget=18, cn_budget=35):
     require(prior < day and prior <= observed.date() <= day and observed.tzinfo is not None,
             'OBSERVATION_DATE')
     em_error = cn_error = None
     try:
-        rows, stats = eastmoney(day, prior, clock=clock, deadline=monotime.monotonic()+18)
+        rows, stats = eastmoney(day, prior, clock=clock, deadline=monotime.monotonic()+em_budget)
     except Exception as e:
         rows, stats, em_error = [], {}, reason(e)
     cached = {}
@@ -122,7 +122,7 @@ def collect(day, prior, observed, clock=now, night_cache=None):
         cn, cn_error = {}, None
     else:
         try:
-            cn = cninfo(day, prior, deadline=monotime.monotonic()+35)
+            cn = cninfo(day, prior, deadline=monotime.monotonic()+cn_budget)
         except Exception as e:
             cn, cn_error = {}, reason(e)
     matched = set()

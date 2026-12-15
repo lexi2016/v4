@@ -102,18 +102,20 @@ def test_0800_previous_natural_night_and_fallback(monkeypatch,tmp_path):
         calls.append(kw['local_date'])
         return [sample()],[dict(calendar_date='2026-12-20')]
     monkeypatch.setattr(night,'verified',verified)
-    def collect(target,prior,observed,night_cache=None):
+    def collect(target,prior,observed,night_cache=None,**kw):
         calls.append(night_cache)
         return dict(status='CACHED' if night_cache else 'PARTIAL',rows=[],
                     cninfo_mode='NIGHT_CACHE' if night_cache else 'FRESH')
     monkeypatch.setattr(ann,'collect',collect)
     monkeypatch.setattr(morning,'outcome',lambda folder,status,**kw:(status,kw))
+    from ops.w7_mac import w7_channel
+    monkeypatch.setattr(w7_channel,'publish_research',lambda *a:dict(file_id='fixture'))
     status,meta=morning.announcement_slot(tmp_path/'cached',MON,'0800')
     assert status=='CACHED' and calls[0]==MON-timedelta(days=1) and calls[1]
     assert meta['coverage']=='CNINFO_NIGHT_ONLY'
     monkeypatch.setattr(night,'verified',lambda *a,**kw:([],[]))
     status,meta=morning.announcement_slot(tmp_path/'fallback',MON,'0800')
-    assert status=='PARTIAL' and calls[-1] is None and meta['coverage']=='PARTIAL'
+    assert status=='FAIL_CLOSED' and calls[-1] is None and meta['reason']=='INCOMPLETE_ANN_RESEARCH'
 
 
 def test_review_night_without_morning_or_prior_post(monkeypatch,tmp_path):

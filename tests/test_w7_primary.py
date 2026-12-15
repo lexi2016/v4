@@ -32,7 +32,10 @@ def test_calendar():
     daily=[x for x in job['StartCalendarInterval'] if 'Weekday' not in x]
     assert daily==[dict(Hour=21,Minute=30),dict(Hour=23,Minute=30)]
     assert sorted((x['Weekday'],x['Hour'],x['Minute']) for x in job['StartCalendarInterval'] if 'Weekday' in x)==[
-        (w,8,k) for w in range(1,6) for k in [0,15,20,24,25,27,28,29]]
+        (w,8,k) for w in range(1,6) for k in [25,29]]
+    pm=agents.config('pm','b'*12,sys.executable)['StartCalendarInterval']
+    assert sorted((x['Weekday'],x['Hour'],x['Minute']) for x in pm)==[
+        (w,h,k) for w in range(1,6) for h,k in [(8,0),(8,15),(8,20),(8,24),(8,27),(8,28),(16,30),(17,30)]]
     assert job['ProgramArguments'][-1].endswith('ops.w7_mac.morning')
     assert agents.config('pm','b'*12,sys.executable)['ProgramArguments'][-1].endswith('ops.w7_mac.run pm')
 
@@ -42,10 +45,12 @@ def storage(tmp_path,monkeypatch):
     root=tmp_path/'mock'
     root.mkdir()
     monkeypatch.setattr(c,'validate',lambda p:None)
+    monkeypatch.setattr(c,'drive_running',lambda:True)
     monkeypatch.setattr(c,'item_id',lambda p:'1'+digest(p.name.encode())[:32])
     channel=c.Channel.__new__(c.Channel)
     channel.root=root
     channel.fs_required=True
+    monkeypatch.setattr(c,'output_channel',lambda:channel)
     monkeypatch.setattr(c,'now',lambda:at(8,25,5))
     monkeypatch.setattr(m,'now',lambda:at(8,29,3))
     return channel,tmp_path/'out'

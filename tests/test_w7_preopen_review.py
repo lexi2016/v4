@@ -143,13 +143,11 @@ def test_lock_time_hash_union_and_earliest(tmp_path):
     assert review.lock_for(DAY,at(15,0),base)[1]['status']=='UNKNOWN'
 
 
-def test_post_401_only_fallback_and_local_preservation(tmp_path):
-    # Avoid touching a real profile or service.
-    with patch.object(channel.Path,'read_text',return_value='{"account_sha256":"'+'a'*64+'"}'), \
-         patch.object(channel.Channel,'account',side_effect=drive.Fault('GWS_get_401')), \
-         patch.object(channel.Channel,'__init__',return_value=None) as init:
-        assert isinstance(channel.post_channel(),channel.Channel)
-        init.assert_called_once_with(fs_required=True)
+def test_post_fs_priority_and_local_preservation(tmp_path):
+    fake=SimpleNamespace(root=tmp_path,via='DriveFS')
+    with patch.object(channel,'Channel',return_value=fake),patch.object(channel.drive,'call') as gws:
+        assert channel.post_channel() is fake
+        gws.assert_not_called()
     obj=dict(trade_date=str(DAY),slot='1730',producer='MAC_POSTMARKET',status='PARTIAL',count=1)
     with patch.object(channel,'post_channel',side_effect=drive.Fault('GWS_get_403')):
         with pytest.raises(drive.Fault):

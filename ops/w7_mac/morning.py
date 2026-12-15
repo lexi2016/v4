@@ -30,6 +30,25 @@ def slot_at(n):
     return 'OFF'
 
 
+EARLY=('0800','0815','0820','0824','0827','0828')
+
+
+def owned_slot(n,owner):
+    from . import night
+    if owner=='am':
+        ns=night.slot_at(n)
+        if ns:
+            return ns
+    if n.date()<START_DATE or n.weekday()>=5 or n.hour!=8:
+        return None
+    slot=f'{n.hour:02d}{n.minute:02d}'
+    if owner=='pm' and slot in EARLY:
+        return slot
+    if owner=='am' and slot in ('0825','0829'):
+        return slot
+    return None
+
+
 def stem(day,slot):
     return f'MAC_PRIMARY_TOP200_{day:%Y%m%d}_{slot}'
 
@@ -105,13 +124,17 @@ def announcement_slot(folder,day,slot):
         snapshots,refs=night.verified(day,prior,observed,local_date=day-timedelta(days=1))
         if snapshots:
             cache=snapshots
-    result=collect(day,prior,observed,night_cache=cache)
+    result=collect(day,prior,observed,night_cache=cache,em_budget=8,cn_budget=13)
     result['night_cache_refs']=refs
     require(now().date()==day and slot_at(now())==slot,'MISSED_CUTOFF')
-    save(folder/'ann_research.json',{**POLICY,**result,'slot':slot})
-    status={'OBSERVED':'PASS','CACHED':'CACHED'}.get(result['status'],'PARTIAL')
+    original=save(folder/'ann_research.json',{**POLICY,**result,'slot':slot})
+    status={'OBSERVED':'PASS','CACHED':'CACHED'}.get(result['status'])
+    if not status:
+        return outcome(folder,'FAIL_CLOSED',slot=slot,reason='INCOMPLETE_ANN_RESEARCH')
+    from .w7_channel import publish_research
+    ack=publish_research(folder,day,slot,'ANN',{**result,'status':status},original)
     return outcome(folder,status,slot=slot,trade_date=str(day),count=len(result['rows']),
-                   cninfo_mode=result['cninfo_mode'],night_cache_refs=refs,
+                   cninfo_mode=result['cninfo_mode'],night_cache_refs=refs,ack=ack,
                    coverage=('CNINFO_NIGHT_ONLY' if cache else
                              'FRESH_AS_OBSERVED' if result['status']=='OBSERVED' else 'PARTIAL'))
 
@@ -134,37 +157,42 @@ def prepare_slot(folder,day,slot):
         errors.append('NEWS:' + reason(e))
     require(now().date()==day and slot_at(now())==slot,'MISSED_CUTOFF')
     payload=packet['payload'] if packet else None
-    save(folder/'morning_research.json',dict(**POLICY,trade_date=str(day),slot=slot,
-         observed_at=now().isoformat(),master=master,news=payload,errors=errors))
-    return outcome(folder,'PARTIAL' if errors else 'PASS',slot=slot,trade_date=str(day),
+    obj=dict(**POLICY,trade_date=str(day),slot=slot,observed_at=now().isoformat(),
+             master=master,news=payload,errors=errors)
+    original=save(folder/'morning_research.json',obj)
+    if errors:
+        return outcome(folder,'FAIL_CLOSED',slot=slot,reason='INCOMPLETE_MORNING_RESEARCH',errors=errors)
+    from .w7_channel import publish_research
+    ack=publish_research(folder,day,slot,'MORNING',{**obj,'status':'PASS'},original)
+    return outcome(folder,'PASS',slot=slot,trade_date=str(day),ack=ack,
                    article_count=payload['article_count'] if payload else 0,
                    mention_count=payload['mention_count'] if payload else 0,errors=errors)
 
 
-def supervise(folder,n,slot):
+def supervise(folder,n,slot,owner,started=None):
     if slot in ('0815','0824','0828'):
         from .preopen import managed_projection
         with managed_projection() as (path,fd):
-            return supervise_child(folder,n,slot,projection=(path,fd))
-    return supervise_child(folder,n,slot)
+            return supervise_child(folder,n,slot,owner,projection=(path,fd),started=started)
+    return supervise_child(folder,n,slot,owner,started=started)
 
 
-def supervise_child(folder,n,slot,projection=None):
-    start=time.monotonic()
+def supervise_child(folder,n,slot,owner,projection=None,started=None):
+    start=time.monotonic() if started is None else started
     from . import night
     is_night=slot in night.SLOTS
     early=slot in ('0800','0815','0820','0824','0827','0828')
     stop=(n.replace(second=0,microsecond=0)+timedelta(minutes=1) if is_night else
           n.replace(hour=8,minute=int(slot[-2:])+1,second=0,microsecond=0) if early else
           n.replace(hour=8,minute=29 if slot=='0825' else 33,second=0,microsecond=0))
-    budget=60 if early or is_night else 14.8
+    budget=44.5 if early else 60 if is_night else 14.8
     if (stop-now()).total_seconds()<.5:
         return outcome(folder,'FAIL_CLOSED',reason='NO_BUDGET',slot=slot)
     env=os.environ.copy()
     if projection:
         from .preopen import PROJECTION_ENV
         env[PROJECTION_ENV]=str(projection[0])
-    child=subprocess.Popen([sys.executable,'-B','-m','ops.w7_mac.morning','child',str(n.date()),slot],
+    child=subprocess.Popen([sys.executable,'-B','-m','ops.w7_mac.morning','child',str(n.date()),slot,owner],
                            start_new_session=True,env=env,pass_fds=(projection[1],) if projection else ())
     try:
         while child.poll() is None:
@@ -178,6 +206,8 @@ def supervise_child(folder,n,slot,projection=None):
                 return outcome(folder,'FAIL_CLOSED',slot=slot,reason='DEADLINE_CHECK_LOCAL_ACKS')
             time.sleep(min(.04,left))
         if child.returncode not in (0,2):
+            if any(folder.glob('FAIL_CLOSED_*.receipt.json')):
+                return child.returncode
             return outcome(folder,'FAIL_CLOSED',reason='CHILD_EXIT_'+str(child.returncode),slot=slot)
         return child.returncode
     finally:
@@ -190,18 +220,23 @@ def supervise_child(folder,n,slot,projection=None):
             child.wait()
 
 
-def main(args):
+def main(args,owner='am'):
+    started=time.monotonic()
     os.umask(0o077)
     n=now()
+    slot=owned_slot(n,owner)
+    if not slot:
+        if not args and n.date()>=START_DATE and n.weekday()<5 and n.hour==8 and 24<=n.minute<=43:
+            return outcome(BASE/'primary'/n.strftime('%Y%m%d'),'FAIL_CLOSED',
+                           owner=owner,reason='WRONG_OR_LATE_LABEL',observed_at=n.isoformat())
+        return 1 if args else 0
     from . import night
-    slot=night.slot_at(n) or slot_at(n)
     is_night=slot in night.SLOTS
     base=BASE/('night' if is_night else 'primary')/n.strftime('%Y%m%d')
     folder=base/slot
     try:
         if args:
-            require(slot in (*night.SLOTS,'0800','0815','0820','0824','0827','0828','0825','0829') and args==['child',str(n.date()),slot]
-                    and folder.is_dir(),'CHILD_OUTSIDE_SLOT')
+            require(args==['child',str(n.date()),slot,owner] and folder.is_dir(),'CHILD_OUTSIDE_SLOT')
             if is_night:
                 status=night.capture(folder,n.date(),slot)
                 return 0 if status=='PASS' else 2 if status=='PARTIAL' else 1
@@ -209,18 +244,15 @@ def main(args):
                 return announcement_slot(folder,n.date(),slot)
             return (prepare_slot(folder,n.date(),slot) if slot in ('0815','0824','0828')
                     else execute(folder,n.date(),slot))
-        if slot=='OFF':
-            return outcome(base,'NOOP_OFF_WINDOW')
-        if slot=='FAIL_CLOSED':
-            return outcome(base,'FAIL_CLOSED',reason='OUTSIDE_COLLECTION_LIMIT')
         try:
             folder.mkdir(parents=True,exist_ok=False)
         except FileExistsError:
-            return outcome(folder,'FAIL_CLOSED',slot=slot,reason='SLOT_ALREADY_CLAIMED')
-        return supervise(folder,n,slot)
+            return outcome(folder,'SKIP_ALREADY_CLAIMED',slot=slot,owner=owner)
+        return supervise(folder,n,slot,owner,started=started)
     except Exception as e:
         return outcome(folder,'FAIL_CLOSED',slot=slot,reason=str(e) if isinstance(e,Fault) else type(e).__name__)
 
 
 if __name__=='__main__':
-    sys.exit(main(sys.argv[1:]))
+    args=sys.argv[1:]
+    sys.exit(main(args,owner=args[-1] if len(args)==4 and args[0]=='child' else 'am'))

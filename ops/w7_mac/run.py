@@ -130,6 +130,11 @@ def main(args):
     os.umask(0o077)
     lane=args[0]
     n=now()
+    from . import morning
+    if lane=='pm' and (morning.owned_slot(n,'pm') or
+            n.weekday()<5 and n.hour==8 and 24<=n.minute<=43):
+        return 1 if len(args)>1 else morning.main([],owner='pm')
+    require(lane=='pm','WRONG_LABEL')
     slot_info=window(lane,n)
     if not slot_info:
         if len(args)>1:
