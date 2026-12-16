@@ -1,0 +1,208 @@
+--- a/v5_hk_catalyst_sources.py
++++ b/v5_hk_catalyst_sources.py
+@@ -10,7 +10,7 @@
+ import re
+ from zoneinfo import ZoneInfo
+
+-import requests
++import hkc_resilience as continuity
+
+ from v5_freeze_pack_uploader import FreezePackError as Fail, sha256_bytes
+
+@@ -73,29 +73,7 @@
+
+
+ def get_bytes(url, *, params=None, referer=None, limit=INDEX_LIMIT, deadline=None):
+-    headers = {"User-Agent": "Mozilla/5.0", "Accept": "*/*"}
+-    if referer:
+-        headers["Referer"] = referer
+-    seconds = (deadline - datetime.now(HKT)).total_seconds() if deadline else 15
+-    if seconds <= 0:
+-        raise Fail("HK_SOURCE_DEADLINE", url)
+-    try:
+-        with requests.get(url, params=params, headers=headers, timeout=(min(4, seconds), min(12, seconds)),
+-                          allow_redirects=False, stream=True) as response:
+-            if response.status_code != 200:
+-                raise Fail("HK_OFFICIAL_SOURCE_HTTP_STATUS", f"{url} {response.status_code}")
+-            raw = bytearray()
+-            for chunk in response.iter_content(chunk_size=64 * 1024):
+-                if deadline and datetime.now(HKT) >= deadline:
+-                    raise Fail("HK_SOURCE_DEADLINE", url)
+-                raw.extend(chunk)
+-                if len(raw) > limit:
+-                    raise Fail("HK_OFFICIAL_SOURCE_TOO_LARGE", url)
+-            if not raw:
+-                raise Fail("HK_OFFICIAL_SOURCE_EMPTY", url)
+-            return bytes(raw)
+-    except requests.RequestException as exc:
+-        raise Fail("HK_OFFICIAL_SOURCE_REQUEST", f"{url}: {type(exc).__name__}") from exc
++    return continuity.fetch(url, params, referer, limit, deadline, paged=url == SZSE)
+
+
+ def _count(value):
+@@ -162,6 +140,17 @@
+
+
+ def roster(sse_raw, szse_pages, day):
++    if isinstance(sse_raw, continuity.Gap) or isinstance(szse_pages, continuity.Gap):
++        if not open_day(day, connect=True):
++            raise Fail("HK_CLOSED_DAY", day.isoformat())
++        prior = day - timedelta(days=1)
++        while not open_day(prior, connect=True):
++            prior -= timedelta(days=1)
++        if isinstance(sse_raw, continuity.Gap):
++            return continuity.fallback(prior, day, sse_raw)
++        parsed = parse_sse(sse_raw, day)
++        classes = continuity.save_classes(day, sse_raw, parsed)
++        return continuity.fallback(prior, day, szse_pages, classes)
+     sse, szse = parse_sse(sse_raw, day), parse_szse(szse_pages, day)
+     unresolved = sorted(szse.keys() - sse.keys())
+     if unresolved:
+@@ -176,13 +165,22 @@
+         stocks[code] = {"name": name, "name_source": source, "lanes": sorted(["沪"] * se + ["深"] * (code in szse))}
+     if not stocks:
+         raise Fail("HK_STOCK_ROSTER_EMPTY", day.isoformat())
+-    return stocks, {"asof_date": day.isoformat(), "SSE": len(sse), "SZSE": len(szse), "eligible_stocks": len(stocks),
++    return stocks, {"roster_mode": "T_VERIFIED", "asof_date": day.isoformat(), "SSE": len(sse), "SZSE": len(szse), "eligible_stocks": len(stocks),
+                     "ETF_excluded": sum(r[2] == "ETF" for r in sse.values()), "both_lanes": sum(len(r["lanes"]) == 2 for r in stocks.values()),
+                     "blank_CN_name_stocks": sorted(code for code in stocks if not sse[code][0] and not szse.get(code, ("", ""))[0]),
+                     "SSE_endpoint": SSE, "SZSE_endpoint": SZSE, "SSE_payload": measured(sse_raw)}
+
+
+ def _sse(deadline):
++    try:
++        return _fetch_sse(deadline)
++    except Fail as exc:
++        if exc.code != "HK_SOURCE_TRANSIENT":
++            raise
++        return continuity.Gap(exc.code, exc.detail)
++
++
++def _fetch_sse(deadline):
+     params = {"sqlId": "COMMON_SSE_JYFW_HGT_XXPL_BDZQQD_L", "isPagination": "true", "keyword": "",
+               "pageHelp.pageNo": 1, "pageHelp.pageSize": 1000, "pageHelp.beginPage": 1,
+               "pageHelp.cacheSize": 1, "pageHelp.endPage": 1, "jsonCallBack": "v5"}
+@@ -194,6 +192,9 @@
+     import hashlib
+     import sys
+     import time
++
++    stop = datetime.now(HKT) + timedelta(seconds=100)
++    deadline = min(stop, deadline) if deadline else stop
+
+     def attempt():
+         token = str(time.time_ns())
+@@ -202,7 +203,13 @@
+                     "random":token + str(i) + str(time.time_ns())}
+             raw = get_bytes(SZSE, params=args,
+                             referer="https://www.szse.cn/szhk/hkbussiness/underlylist/", deadline=deadline)
+-            doc = json.loads(raw)
++            try:
++                doc = json.loads(raw)
++            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
++                # Truncated JSON transport is retryable. Never treat an HTML denial as a page.
++                if raw.strip() and not raw.lstrip().startswith(b"["):
++                    raise Fail("HK_SZSE_RESPONSE_INVALID", f"page={i}") from exc
++                raise Fail("HK_SZSE_TRUNCATED", f"page={i}") from exc
+             if not isinstance(doc, list) or len(doc) != 1 or not isinstance(doc[0], dict):
+                 raise Fail("HK_SZSE_RESPONSE_INVALID", f"page={i}")
+             value = doc[0]
+@@ -215,13 +222,20 @@
+                 diagnostic = dict(page=i, expected_date=day.isoformat(), observed=summary,
+                                   rows=len(value["data"]) if isinstance(value.get("data"),list) else None,
+                                   sha256=hashlib.sha256(raw).hexdigest())
++                # A stale but otherwise valid page can trigger a whole-roster fallback.
++                observed = summary.get("subname", "")
++                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", observed) and observed < day.isoformat():
++                    _szse_page(value, date.fromisoformat(observed), i)
++                    raise Fail("HK_SZSE_STALE", json.dumps(diagnostic)) from exc
+                 raise Fail("HK_SZSE_PAGE_UNVERIFIED", json.dumps(diagnostic)) from exc
+             return value, {"page":i, **measured(raw)}, spec
+
+         first = page(1)
+         number = first[2][0]
+-        with ThreadPoolExecutor(max_workers=4) as pool:
+-            batch = [first, *pool.map(page, range(2, number+1))]
++        with ThreadPoolExecutor(max_workers=2) as pool:
++            batch = [first]
++            for start in range(2, number+1, 2):
++                batch.extend(pool.map(page, range(start, min(start+2, number+1))))
+         values = [x[0] for x in batch]
+         parse_szse(values, day)
+         # Independent re-fetch binds the two edge pages through collection.
+@@ -233,21 +247,19 @@
+             raise Fail("HK_SOURCE_DEADLINE", SZSE)
+         return values, [x[1] for x in batch]
+
+-    for n in range(3):
++    for n in range(4):
+         try:
+             return attempt()
+-        except (Fail, KeyError, TypeError, ValueError, AttributeError) as exc:
+-            code = getattr(exc, "code", "HK_SZSE_MALFORMED")
+-            print(json.dumps(dict(market="HK", stage="szse_roster", attempt=n+1, code=code,
+-                                  detail=str(exc)[:560])), file=sys.stderr, flush=True)
+-            if code == "HK_SOURCE_DEADLINE" or n == 2:
+-                if isinstance(exc, Fail):
+-                    raise
+-                raise Fail("HK_SZSE_MALFORMED", type(exc).__name__) from exc
+-            delay = 0.6 * (n+1)
+-            if deadline and (deadline-datetime.now(HKT)).total_seconds() <= delay:
+-                raise Fail("HK_SOURCE_DEADLINE", SZSE) from exc
+-            time.sleep(delay)
++        except Fail as exc:
++            if exc.code not in {"HK_SOURCE_TRANSIENT", "HK_SZSE_STALE", "HK_SOURCE_DEADLINE",
++                                "HK_OFFICIAL_SOURCE_EMPTY", "HK_SZSE_TRUNCATED"}:
++                raise
++            gap = continuity.Gap(exc.code, exc.detail)
++            print(json.dumps(dict(market="HK", stage="szse_roster", attempt=n+1,
++                                  code=gap.code, detail=gap.reason)), file=sys.stderr, flush=True)
++            if n == 3 or (deadline - datetime.now(HKT)).total_seconds() <= 2**n + 1:
++                return gap, {"status": "NO_COMPLETE_SZSE", "reason": gap.code}
++            continuity.pause(n, deadline)
+
+
+ def _returned(raw, language):
+@@ -327,14 +339,27 @@
+     return sorted(output, key=lambda rows: (rows[0]["published_at"], int(rows[0]["news_id"])))
+
+
++def _bulletins(window, language, deadline):
++    raw = _hkex(window, language, deadline)
++    rows, more = _returned(raw, language)
++    if more:
++        raise Fail("HKEXNEWS_INVENTORY_INCOMPLETE", language)
++    digest = continuity.checkpoint(window, language, raw, rows)
++    return raw, digest
++
++
+ def sources(window, *, deadline, capture=None):
+     if capture is None:
+-        with ThreadPoolExecutor(max_workers=4) as pool:
++        # Both languages checkpoint independently, before any roster request.
++        with ThreadPoolExecutor(max_workers=2) as pool:
++            en_job = pool.submit(_bulletins, window, "EN", deadline)
++            zh_job = pool.submit(_bulletins, window, "ZH", deadline)
++            en_raw, en_sha = en_job.result()
++            zh_raw, zh_sha = zh_job.result()
+             sse_job = pool.submit(_sse, deadline)
+             szse_job = pool.submit(_szse, window.target, deadline)
+-            en_job = pool.submit(_hkex, window, "EN", deadline)
+-            zh_job = pool.submit(_hkex, window, "ZH", deadline)
+-            sse_raw, (szse_pages, sz_digest), en_raw, zh_raw = (job.result() for job in (sse_job, szse_job, en_job, zh_job))
++            sse_raw = sse_job.result()
++            szse_pages, sz_digest = szse_job.result()
+     else:
+         # Fixture entry is replay-only. Do not use a current roster for a historical target.
+         sse_raw = capture("SSE_" + window.stamp + ".jsonp")
+@@ -344,6 +369,10 @@
+         en_raw = capture("HKEXNEWS_EN_" + window.stamp + ".raw.json")
+         zh_raw = capture("HKEXNEWS_ZH_" + window.stamp + ".raw.json")
+     stocks, roster_proof = roster(sse_raw, szse_pages, window.target)
++    if capture is None:
++        roster_proof["announcement_index_sha256"] = {"EN": en_sha, "ZH": zh_sha}
++        if roster_proof["roster_mode"] == "T_VERIFIED":
++            continuity.save_classes(window.target, sse_raw, parse_sse(sse_raw, window.target))
+     roster_proof["SZSE_payloads"] = sz_digest
+     en, en_proof = inventory(en_raw, "EN", window, stocks)
+     zh, zh_proof = inventory(zh_raw, "ZH", window, stocks)
