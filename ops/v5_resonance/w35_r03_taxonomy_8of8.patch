@@ -1,0 +1,89 @@
+--- a/v5_resonance_watchlist_pipeline.py
++++ b/v5_resonance_watchlist_pipeline.py
+@@ -114,4 +114,10 @@
+
+ ANN_RULE_ACTIONS = {"EXEMPT_NON_MINE", "SECONDARY_WATCH", "ACTIVE_MINE_VETO"}
++ANN_EXPECTED_ACTIONS = ["EXEMPT_NON_MINE"] * 4 + ["SECONDARY_WATCH"] + ["ACTIVE_MINE_VETO"] * 3
++ANN_EXPECTED_TAIL_CATEGORIES = [
++    "REDUCTION_NEW_PLAN",
++    "REGULATORY_INQUIRY_ISSUED",
++    "OTHER_EXPLICIT_HARD_MINES",
++]
+
+
+@@ -202,4 +208,12 @@
+         require_priority_order=True,
+     )
++    if len(semantic_compiled) != 8:
++        raise AnnouncementRulesError(f"ANN_RULES_INVALID: taxonomy must contain exactly 8 rules, got {len(semantic_compiled)}")
++    if [rule[0] for rule in semantic_compiled] != list(range(1, 9)):
++        raise AnnouncementRulesError("ANN_RULES_INVALID: taxonomy priorities must be exactly 1..8 in order")
++    if [rule[3] for rule in semantic_compiled] != ANN_EXPECTED_ACTIONS:
++        raise AnnouncementRulesError("ANN_RULES_INVALID: taxonomy action sequence does not match the frozen contract")
++    if [rule[1] for rule in semantic_compiled[-3:]] != ANN_EXPECTED_TAIL_CATEGORIES:
++        raise AnnouncementRulesError("ANN_RULES_INVALID: final three taxonomy categories do not match the frozen contract")
+
+     extra_yellow_rules = getattr(r08, "EXTRA_YELLOW_RULES", None)
+@@ -210,5 +224,6 @@
+         raise AnnouncementRulesError("ANN_RULES_INVALID: R08 display-layer rules must remain yellow")
+
+-    combined = sorted(semantic_compiled + extra_yellow_compiled, key=lambda rule: rule[0])
++    extra_yellow_compiled = sorted(extra_yellow_compiled, key=lambda rule: rule[0])
++    combined = semantic_compiled + extra_yellow_compiled
+     if len({rule[0] for rule in combined}) != len(combined):
+         raise AnnouncementRulesError("ANN_RULES_INVALID: semantic and R08 priorities overlap")
+@@ -259,4 +274,11 @@
+             return str(announcement.get("title") or "").strip()
+     return ""
++
++
++def cninfo_red_tier_reason(announcements: List[Dict[str, Any]], ts_code: str) -> str:
++    red_title = first_announcement_title_for_action(announcements, "ACTIVE_MINE_VETO")
++    if not red_title:
++        raise RuntimeError(f"CNINFO RED without a PIT-matched title for {ts_code}")
++    return f"官方公告红灯:{red_title}"
+
+
+@@ -871,4 +893,5 @@
+     cut_hhmm = cutoff_str.replace(":", "")[:4]
+     ann_rules_ok, ann_rules_error = announcement_rule_readiness_status()
++    ann_rules_self_check = "8/8" if ann_rules_ok else "FAIL"
+     assets_ok = {
+         "n19_lora": sha256_file(N19_ADAPTER_PATH) == EXPECTED_N19_SHA,
+@@ -899,4 +922,5 @@
+         "READY_FOR_TARGET_DATE": ready,
+         "assets_ok": assets_ok,
++        "ann_rules_self_check": ann_rules_self_check,
+         "ann_prereg_error": ann_rules_error,
+         "pool_discovery_paths": pool_status,
+@@ -941,5 +965,5 @@
+     ]
+     md_p.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+-    print("[ResonanceReadiness]", json.dumps({"target_date": trade_d.isoformat(), "ready": ready, "assets_ok": assets_ok}, ensure_ascii=False))
++    print("[ResonanceReadiness]", json.dumps({"target_date": trade_d.isoformat(), "ready": ready, "ann_rules_self_check": ann_rules_self_check, "assets_ok": assets_ok}, ensure_ascii=False))
+     return 0 if ready else 2
+
+@@ -958,4 +982,6 @@
+         print(f"[ResonanceWatchlist] {exc}", file=sys.stderr, flush=True)
+         return 2
++    ann_rules_self_check = f"{len(prereg_rules)}/8"
++    print(f"[ANN_RULES_SELF_CHECK] {ann_rules_self_check}", flush=True)
+
+     out_dir.mkdir(parents=True, exist_ok=True)
+@@ -1192,8 +1218,5 @@
+             reasons = []
+             if is_cninfo_red:
+-                red_title = first_announcement_title_for_action(anns_eff, "ACTIVE_MINE_VETO")
+-                if not red_title:
+-                    raise RuntimeError(f"CNINFO RED without a PIT-matched title for {tc}")
+-                reasons.append(f"官方公告红灯:{red_title}")
++                reasons.append(cninfo_red_tier_reason(anns_eff, tc))
+             if is_crowd_warn:
+                 reasons.append(f"高位首热·拥挤警告({zm['zge_pos_bucket']},7日{hm['c7']}篇,J={zm['J']})")
+@@ -1344,4 +1367,6 @@
+         "cutoff_bjt": cutoff_iso,
+         "executed_at": datetime.now(BJT).isoformat(),
++        "ann_rules_self_check": ann_rules_self_check,
++        "ann_prereg_sha256": EXPECTED_ANN_SHA,
+         "dry_run": bool(args.dry_run),
+         "total_watchlist_stocks": len(rows_out),
