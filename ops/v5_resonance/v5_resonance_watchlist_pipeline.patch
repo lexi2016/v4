@@ -1,0 +1,219 @@
+--- a/v5_resonance_watchlist_pipeline.py
++++ b/v5_resonance_watchlist_pipeline.py
+@@ -24,4 +24,5 @@
+ import hashlib
+ import json
++import math
+ import os
+ import re
+@@ -112,4 +113,10 @@
+ }
+
++ANN_RULE_ACTIONS = {"EXEMPT_NON_MINE", "SECONDARY_WATCH", "ACTIVE_MINE_VETO"}
++
++
++class AnnouncementRulesError(ValueError):
++    """Raised when the frozen announcement rules cannot be trusted."""
++
+
+ def sha256_file(path: Path) -> str:
+@@ -119,4 +126,137 @@
+             h.update(ch)
+     return h.hexdigest()
++
++
++def _compile_announcement_rule_list(
++    rules: Any,
++    source: str,
++    require_priority_order: bool = False,
++) -> List[Tuple[float, str, str, str, re.Pattern[str]]]:
++    if not isinstance(rules, list) or not rules:
++        raise AnnouncementRulesError(f"ANN_RULES_INVALID: {source} must be a non-empty list")
++
++    compiled: List[Tuple[float, str, str, str, re.Pattern[str]]] = []
++    previous_priority: Optional[float] = None
++    seen_priorities: Set[float] = set()
++    for index, rule in enumerate(rules):
++        rule_source = f"{source}[{index}]"
++        if not isinstance(rule, dict):
++            raise AnnouncementRulesError(f"ANN_RULES_INVALID: {rule_source} must be an object")
++        missing = {"priority", "category", "cn_label", "action", "pattern"} - set(rule)
++        if missing:
++            raise AnnouncementRulesError(f"ANN_RULES_INVALID: {rule_source} missing {sorted(missing)}")
++
++        priority_raw = rule["priority"]
++        if isinstance(priority_raw, bool) or not isinstance(priority_raw, (int, float)):
++            raise AnnouncementRulesError(f"ANN_RULES_INVALID: {rule_source}.priority must be numeric")
++        priority = float(priority_raw)
++        if not math.isfinite(priority) or priority in seen_priorities:
++            raise AnnouncementRulesError(f"ANN_RULES_INVALID: {rule_source}.priority must be finite and unique")
++        if require_priority_order and previous_priority is not None and priority <= previous_priority:
++            raise AnnouncementRulesError(f"ANN_RULES_INVALID: {source} priorities must be strictly increasing")
++
++        category = rule["category"]
++        cn_label = rule["cn_label"]
++        action = rule["action"]
++        pattern = rule["pattern"]
++        if not all(isinstance(value, str) and value.strip() for value in (category, cn_label, action, pattern)):
++            raise AnnouncementRulesError(f"ANN_RULES_INVALID: {rule_source} text fields must be non-empty strings")
++        if action not in ANN_RULE_ACTIONS:
++            raise AnnouncementRulesError(f"ANN_RULES_INVALID: {rule_source}.action is unsupported")
++        try:
++            regex = re.compile(pattern)
++        except re.error as exc:
++            raise AnnouncementRulesError(f"ANN_RULES_INVALID: {rule_source}.pattern: {exc}") from exc
++
++        compiled.append((priority, category, cn_label, action, regex))
++        previous_priority = priority
++        seen_priorities.add(priority)
++    return compiled
++
++
++def load_announcement_rules(
++    prereg_path: Optional[Path] = None,
++    expected_sha: Optional[str] = None,
++) -> Tuple[List[Dict[str, Any]], List[Tuple[float, str, str, str, re.Pattern[str]]]]:
++    path = Path(prereg_path) if prereg_path is not None else ANN_PREREG_PATH
++    expected = expected_sha if expected_sha is not None else EXPECTED_ANN_SHA
++    if not path.is_file():
++        raise AnnouncementRulesError(f"ANN_PREREG_MISSING: {path}")
++    try:
++        prereg_bytes = path.read_bytes()
++    except OSError as exc:
++        raise AnnouncementRulesError(f"ANN_PREREG_UNREADABLE: {path}: {exc}") from exc
++    actual_sha = hashlib.sha256(prereg_bytes).hexdigest()
++    if actual_sha != expected:
++        raise AnnouncementRulesError(f"ANN_PREREG_SHA_MISMATCH: expected={expected} actual={actual_sha}")
++    try:
++        prereg = json.loads(prereg_bytes)
++    except (UnicodeError, json.JSONDecodeError) as exc:
++        raise AnnouncementRulesError(f"ANN_PREREG_INVALID_JSON: {exc}") from exc
++    if not isinstance(prereg, dict):
++        raise AnnouncementRulesError("ANN_PREREG_INVALID: root must be an object")
++    semantic_rules = prereg.get("priority_ordered_semantic_taxonomy")
++    semantic_compiled = _compile_announcement_rule_list(
++        semantic_rules,
++        "priority_ordered_semantic_taxonomy",
++        require_priority_order=True,
++    )
++
++    extra_yellow_rules = getattr(r08, "EXTRA_YELLOW_RULES", None)
++    if not isinstance(extra_yellow_rules, list) or len(extra_yellow_rules) != 2:
++        raise AnnouncementRulesError("ANN_RULES_INVALID: R08 must provide exactly two display-layer yellow rules")
++    extra_yellow_compiled = _compile_announcement_rule_list(extra_yellow_rules, "R08.EXTRA_YELLOW_RULES")
++    if any(rule[3] != "SECONDARY_WATCH" for rule in extra_yellow_compiled):
++        raise AnnouncementRulesError("ANN_RULES_INVALID: R08 display-layer rules must remain yellow")
++
++    combined = sorted(semantic_compiled + extra_yellow_compiled, key=lambda rule: rule[0])
++    if len({rule[0] for rule in combined}) != len(combined):
++        raise AnnouncementRulesError("ANN_RULES_INVALID: semantic and R08 priorities overlap")
++    return semantic_rules, combined
++
++
++def announcement_rule_readiness_status(
++    prereg_path: Optional[Path] = None,
++    expected_sha: Optional[str] = None,
++) -> Tuple[bool, Optional[str]]:
++    try:
++        load_announcement_rules(prereg_path, expected_sha)
++    except AnnouncementRulesError as exc:
++        return False, str(exc)
++    return True, None
++
++
++def matched_announcement_rule(
++    title: str,
++    compiled_rules: List[Tuple[float, str, str, str, re.Pattern[str]]],
++) -> Optional[Dict[str, Any]]:
++    for priority, category, cn_label, action, pattern in compiled_rules:
++        if pattern.search(title):
++            return {"priority": priority, "category": category, "cn_label": cn_label, "action": action}
++    return None
++
++
++def reclassify_pit_announcements(
++    announcements: List[Dict[str, Any]],
++    cutoff_iso: str,
++    compiled_rules: List[Tuple[float, str, str, str, re.Pattern[str]]],
++) -> List[Dict[str, Any]]:
++    classified: List[Dict[str, Any]] = []
++    for announcement in announcements:
++        ann_iso = str(announcement["ann_iso_cst"])
++        if ann_iso > cutoff_iso:
++            continue
++        updated = dict(announcement)
++        updated["matched_rule"] = matched_announcement_rule(str(updated.get("title") or ""), compiled_rules)
++        classified.append(updated)
++    return sorted(classified, key=lambda item: item["ann_iso_cst"], reverse=True)
++
++
++def first_announcement_title_for_action(announcements: List[Dict[str, Any]], action: str) -> str:
++    for announcement in announcements:
++        matched_rule = announcement.get("matched_rule")
++        if isinstance(matched_rule, dict) and matched_rule.get("action") == action:
++            return str(announcement.get("title") or "").strip()
++    return ""
+
+
+@@ -730,7 +870,8 @@
+     ymd = trade_d.strftime("%Y%m%d")
+     cut_hhmm = cutoff_str.replace(":", "")[:4]
++    ann_rules_ok, ann_rules_error = announcement_rule_readiness_status()
+     assets_ok = {
+         "n19_lora": sha256_file(N19_ADAPTER_PATH) == EXPECTED_N19_SHA,
+-        "ann_prereg": sha256_file(ANN_PREREG_PATH) == EXPECTED_ANN_SHA,
++        "ann_prereg": ann_rules_ok,
+         "flywheel_base_db": sha256_file(FROZEN_FW_DB) == EXPECTED_FW_SHA,
+         "qwen4_dir": QWEN4_DIR.is_dir(),
+@@ -758,4 +899,5 @@
+         "READY_FOR_TARGET_DATE": ready,
+         "assets_ok": assets_ok,
++        "ann_prereg_error": ann_rules_error,
+         "pool_discovery_paths": pool_status,
+         "expected_outputs": [
+@@ -786,4 +928,5 @@
+         "",
+         *[f"- `{k}`: `{v}`" for k, v in assets_ok.items()],
++        *( [f"- `ann_prereg_error`: `{ann_rules_error}`"] if ann_rules_error else [] ),
+         "",
+         "## 二、盘前候选池自动发现路径（盘前定时生成后自动合流）",
+@@ -810,8 +953,13 @@
+         return check_readiness(trade_d, args.cutoff, out_dir, cache_dir)
+
++    try:
++        prereg_rules, compiled_ann_rules = load_announcement_rules()
++    except AnnouncementRulesError as exc:
++        print(f"[ResonanceWatchlist] {exc}", file=sys.stderr, flush=True)
++        return 2
++
+     out_dir.mkdir(parents=True, exist_ok=True)
+     cache_dir.mkdir(parents=True, exist_ok=True)
+
+-    assert sha256_file(ANN_PREREG_PATH) == EXPECTED_ANN_SHA, "ANN prereg SHA mismatch!"
+     assert sha256_file(N19_ADAPTER_PATH) == EXPECTED_N19_SHA, "Frozen N19 SHA mismatch!"
+     assert sha256_file(FROZEN_FW_DB) == EXPECTED_FW_SHA, "Frozen flywheel DB SHA mismatch!"
+@@ -823,7 +971,4 @@
+     cut_tag = args.cutoff.replace(":", "")
+     cut_hhmm = cut_tag[:4]
+-
+-    prereg = json.loads(ANN_PREREG_PATH.read_text(encoding="utf-8"))
+-    prereg_rules = prereg.get("rules") or []
+
+     watchlist, pool_sources = load_active_watchlist(trade_d)
+@@ -979,5 +1124,5 @@
+     for it in watchlist:
+         tc = it["ts_code"]
+-        anns_eff = [a for a in sorted_anns.get(tc, []) if a["ann_iso_cst"] <= cutoff_iso]
++        anns_eff = reclassify_pit_announcements(sorted_anns.get(tc, []), cutoff_iso, compiled_ann_rules)
+         tl_eff = r08.decide_traffic_light(anns_eff)
+         latest_ann_ts = anns_eff[0]["ann_iso_cst"] if anns_eff else "无(近18日无公告)"
+@@ -1047,5 +1192,8 @@
+             reasons = []
+             if is_cninfo_red:
+-                reasons.append(f"官方公告红灯:{latest_ann_title}")
++                red_title = first_announcement_title_for_action(anns_eff, "ACTIVE_MINE_VETO")
++                if not red_title:
++                    raise RuntimeError(f"CNINFO RED without a PIT-matched title for {tc}")
++                reasons.append(f"官方公告红灯:{red_title}")
+             if is_crowd_warn:
+                 reasons.append(f"高位首热·拥挤警告({zm['zge_pos_bucket']},7日{hm['c7']}篇,J={zm['J']})")
