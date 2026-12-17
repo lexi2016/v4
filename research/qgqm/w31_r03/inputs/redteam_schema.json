@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "lookahead_leak_detected",
+    "allmarket_prior_verified",
+    "truncation_rebuild_verified",
+    "exdiv_preopen_verified",
+    "volume_reconcile_verified",
+    "stats_reconciled",
+    "free_param_count",
+    "blocking_defects",
+    "residual_caveats",
+    "verdict_187",
+    "audit_markdown"
+  ],
+  "properties": {
+    "lookahead_leak_detected": {
+      "type": "boolean"
+    },
+    "allmarket_prior_verified": {
+      "type": "boolean"
+    },
+    "truncation_rebuild_verified": {
+      "type": "boolean"
+    },
+    "exdiv_preopen_verified": {
+      "type": "boolean"
+    },
+    "volume_reconcile_verified": {
+      "type": "boolean"
+    },
+    "stats_reconciled": {
+      "type": "boolean"
+    },
+    "free_param_count": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 10
+    },
+    "blocking_defects": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "residual_caveats": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "verdict_187": {
+      "type": "string",
+      "enum": [
+        "VALIDATED",
+        "MIXED_DIAGNOSTIC",
+        "FALSIFIED"
+      ]
+    },
+    "audit_markdown": {
+      "type": "string"
+    }
+  }
+}

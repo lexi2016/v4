@@ -1,0 +1,145 @@
+{
+  "project": "QGQM",
+  "sid": "QGQM-187",
+  "window": "W31",
+  "round": "R03/10",
+  "overall": "HOLD",
+  "source": "QGQM_186_CLEAN_TEMPERAMENT_AND_EXIT_20261217",
+  "source_sha": {
+    "q186_adj.py": "135ce9ec6f9e2854045b6749841d5dcc3658e5ba9fbb0690732d1e497269b6ed",
+    "q186_guard.py": "82707e9524348fa2f5762590ccb7ef11b66b5e2ae52d84621d5193000d517126",
+    "q186_engine.py": "9a7e47365e95dceecec2c375306c895fc27bafb2943d857d50349cbad2cec70f",
+    "q186_pool.py": "8daa268e3225252ed21beef66575803f07d20248522c2fe38c33f5dc90c8df8e",
+    "q186_distill.py": "fb8830f701a777c2c9bc56b49282a6586d453d66ed880bd3381d7cf4aec2dea3",
+    "q186_raw_panel.py": "bda6b62024396e4a67dbac12c87150fd7b8c7f19d5671b363ecba7fc24ac8abf",
+    "q186_temperament.py": "c236039f396fa8192cb67377b7c2a20d7e313c950fa85dbc5931ec1de2049440",
+    "q186_tests.py": "a0a37c7ace93775faaca1e2fa39dfadbe16a2e321faba47176108135738104f2"
+  },
+  "upstream_ref_available_at_end": false,
+  "baseline_zip_sha": "9892e80e13a89de92d057b4ab6db43e5c3acb45197df08b17fc429e2d65a5c2d",
+  "redteam_186_id": "101LVagLsAmKSYek-U_8zNr9dgDSWJCQ7",
+  "legacy_v4_base": "615d1ce5417ed65ca2c8b736435c5d4596b79b19",
+  "canonical_v4_head_at_start": "b4719b0f36fcaec237f34c88aaab56a6996a0296",
+  "standard": {
+    "cross_zone": "PASS offline only, no reverse dependency from V4",
+    "paths": "PASS no personal absolute paths in 187 modules, dependency paths inherited from frozen sources",
+    "registration": "NOT_APPLICABLE no service, pointer, linked worktree or scheduler changes",
+    "ttl": "PASS inputs/SCOPE.md owner review at 3 days, no deletion",
+    "exit": "PASS manual batch exits, failed suites raise nonzero, scheduler NOOP not applicable",
+    "authority": "PASS same selector and backup readers, see q187_pool.load_ref and REPRODUCE.md"
+  },
+  "review": {
+    "version": "codex-cli 0.178.0-alpha.5",
+    "model": "gpt-6.2-sol",
+    "reasoning": "high",
+    "sandbox": "read-only",
+    "rc": 0,
+    "elapsed_s": 200.69,
+    "unchanged": true,
+    "rework": 2
+  },
+  "review_checks": {
+    "lookahead_leak_detected": false,
+    "blocking_defects": false,
+    "exdiv_preopen_verified": true,
+    "allmarket_prior_verified": true,
+    "truncation_rebuild_verified": true,
+    "stats_reconciled": true
+  },
+  "review_verdict": "FALSIFIED",
+  "rework_used": 2,
+  "seven_cases": {
+    "1_overlap": "PASS",
+    "2_CFO": "PASS",
+    "3_market": "PASS",
+    "4_ledger": "PASS",
+    "7_direction": "PASS",
+    "5_stop": "PASS",
+    "6_eligibility": "PASS"
+  },
+  "units": "PASS",
+  "overall_fill_gate": "FAIL_FROZEN_B0",
+  "Q3_exact_date_value_verified": 5590,
+  "Q3_sha": "3908585b1389f69255504859ee3c0e7e56cb589895c6e0a8bd812252ee41aee4",
+  "frozen_anchors": {
+    "futu": "fb03472406509c8fd66d18572b9762749963751214f5126c4a9478a175ace69e",
+    "selector": "41b722c38195327ee872de313de2e25f74704f8579fbf782801d0f6572473cc8",
+    "selector_20261217": "6b715840094114ee5f6ac986decadeca2d7620b52a3e0ac15a991727350742dc"
+  },
+  "env": {
+    "python": "3.14.6",
+    "numpy": "2.5.2",
+    "pandas": "3.0.5",
+    "pyarrow": "25.0.1",
+    "PYTHONDONTWRITEBYTECODE": 1
+  },
+  "resources": {
+    "distill": {
+      "seconds": 114.0,
+      "peak_footprint_bytes": 17400427960
+    },
+    "engine": {
+      "seconds": 75.97,
+      "peak_footprint_bytes": 19487179072
+    },
+    "cut": {
+      "seconds": 371.58,
+      "peak_footprint_bytes": 36434130584
+    },
+    "parity": {
+      "seconds": 282.04,
+      "peak_footprint_bytes": 19694260816
+    },
+    "tests": {
+      "seconds": 34.07,
+      "peak_footprint_bytes": 18257328264
+    },
+    "cut1": {
+      "seconds": 391.67,
+      "peak_footprint_bytes": 44528782112
+    },
+    "parity1": {
+      "seconds": 321.47,
+      "peak_footprint_bytes": 19392760960
+    },
+    "tests1": {
+      "seconds": 41.25,
+      "peak_footprint_bytes": 14300376224
+    },
+    "cut2": {
+      "seconds": 229.41,
+      "peak_footprint_bytes": 44787748432
+    },
+    "parity2": {
+      "seconds": 169.57,
+      "peak_footprint_bytes": 19530551960
+    },
+    "tests2": {
+      "seconds": 31.89,
+      "peak_footprint_bytes": 14290726048
+    }
+  },
+  "cache_GiB": 0.070957,
+  "scope": {
+    "RESEARCH_ONLY": true,
+    "FIT_ON_RETURNS": 0,
+    "SEALED_POOLS": "0B",
+    "orders_sent": false,
+    "production_allowed": false,
+    "buy_gate_updated": false,
+    "ports_8873_18874": 0,
+    "usb_bytes_written": 0,
+    "source_bytes_written": 0
+  },
+  "upstream_sha_revalidated": true,
+  "deployment": "NOT_RUN",
+  "api": "NOT_RUN",
+  "natural": "NOT_RUN",
+  "trading": "NOT_RUN",
+  "limitations": [
+    "B0 immutable reference shows out-of-range prices",
+    "CLEAN/OOS strict arms have zero trades",
+    "historical_PIT=false for corporate actions",
+    "QGQM-specific ACTIVE_ROUTE not found"
+  ]
+}
