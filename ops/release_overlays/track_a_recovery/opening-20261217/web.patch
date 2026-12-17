@@ -1,0 +1,81 @@
+diff --git a/apps/web/src/App.vue b/apps/web/src/App.vue
+index 7230b01..598b5c2 100644
+--- a/apps/web/src/App.vue
++++ b/apps/web/src/App.vue
+@@ -200,6 +200,36 @@ const sameDayStage = computed(() => {
+   const row = stageWorkbench.value;
+   return row?.trade_date === selectedDate.value && row?.stage?.stage_id === selectedStage.value ? row : null;
+ });
++// An immutable late review can never feed stage rows, eligibility or orders.
++type OpeningReview = {
++  day:string; stage:string; calculated_at:string; owner_sha256:string; dispatch_sha256:string;
++  batch_sha256:string; roster_sha256:string; algorithm_sha256:string;
++  rows:{rank:number;symbol:string;name:string;price:number;gap:number;score:number;amount:number}[];
++};
++const reviewReceipt = ref<OpeningReview|null>(null);
++const reviewPins:Record<string,string> = { "20261217": "2821c160fe9c5a9bd3207c5f9b1bb3ecb81297ac132fa9e21679bec5a496cd84" };
++watch([selectedDate,selectedStage],async ([date,stage],_,onCleanup)=>{
++  reviewReceipt.value=null;
++  const digest=reviewPins[date];
++  if(stage!=="STAGE_0925" || !digest)return;
++  const controller=new AbortController();
++  onCleanup(()=>controller.abort());
++  try{
++    const res=await fetch("/assets/opening-review-"+digest+".json",{signal:controller.signal,cache:"no-store",redirect:"error"});
++    if(!res.ok)return;
++    const bytes=await res.arrayBuffer();
++    const actual=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),n=>n.toString(16).padStart(2,"0")).join("");
++    if(actual!==digest || controller.signal.aborted || date!==selectedDate.value || stage!==selectedStage.value)return;
++    const doc=JSON.parse(new TextDecoder().decode(bytes));
++    if(doc.schema!=="v4.a_opening_review.v1" || doc.kind!=="LATE_REVIEW_ONLY" || doc.day!==date ||
++       doc.market!=="A" || doc.stage!==stage || doc.provider!=="FUTU_WAITING_OPEN_TWO_PRINTS" ||
++       doc.orders_sent!==false || doc.stage_selection_eligible!==false || doc.production_allowed!==false ||
++       doc.buy_gate_updated!==false || doc.RESEARCH_ONLY!==true || doc.rows.length!==10)return;
++    reviewReceipt.value=doc;
++  }catch(err){
++    if(!controller.signal.aborted)console.warn("A 股竞价复核件读取失败",err instanceof Error?err.name:"unknown");
++  }
++},{immediate:true});
+ const sameDayTotals = computed(() => pool.value?.trade_date === selectedDate.value ? pool.value.market_totals : undefined);
+ 
+ const poolExports = computed(() => {
+@@ -647,7 +677,24 @@ function hkReturn(value?: number) {
+             </ul>
+             <p v-if="!stageWorkbench?.markets?.A?.source_evidence?.length" class="evidence-gap">CANNOT_CONFIRM：A股来源证据缺失或为空。</p>
+           </details>
+-          <div v-if="!aRows.length && !snapshotReselectionActive" class="empty-card">
++          <section v-if="!stageLoading && !stageError && sameDayStage?.markets?.A?.selection_status==='CANNOT_CONFIRM' && reviewReceipt && reviewReceipt.day===selectedDate && selectedStage==='STAGE_0925' && !aRows.length && !snapshotReselectionActive && !aEmptyResultVerified" class="auction-review" aria-label="A 股竞价迟到复核">
++            <h3>09:25 竞价 · 迟到复核 10 只</h3>
++            <p><b>正式选股未完成</b> · 原名单 281 条含 3 只 ETF，接收端按 278 只股票核验，范围不一致。</p>
++            <p>富途双快照可复核 212 只股票。另有 62 只未通过价量核验，4 只北交所股票缺竞价支持。快照缺原始最终撮合标识。</p>
++            <p>{{ reviewReceipt.day }} · {{ reviewReceipt.calculated_at.slice(11,19) }} 按原公式复算。仅供研究，不计入正式排名或买点。同分按原始顺序展示。</p>
++            <div class="auction-review-grid">
++              <article v-for="item in reviewReceipt.rows" :key="item.symbol" class="candidate-card">
++                <strong>{{item.rank}}　{{item.name}}</strong>　{{item.symbol}}
++                <div>观察价 {{item.price}} 元　较昨收 {{item.gap.toFixed(2)}}%</div>
++                <div>复核分 {{item.score.toFixed(2)}}　金额 {{(item.amount/10000).toFixed(2)}} 万元</div>
++              </article>
++            </div>
++            <details><summary>核对原始来源与 SHA-256</summary>
++              <div>名单 {{reviewReceipt.roster_sha256}}</div><div>采集 {{reviewReceipt.owner_sha256}}</div>
++              <div>原阶段回执 {{reviewReceipt.dispatch_sha256}}</div><div>算法 {{reviewReceipt.algorithm_sha256}}</div>
++            </details>
++          </section>
++          <div v-else-if="!aRows.length && !snapshotReselectionActive" class="empty-card">
+             <strong>{{ hasMissingStageReceipt ? "阶段执行回执缺失" : aEmptyResultVerified ? "A股本阶段无入选" : "A股选股结果待确认" }}</strong>
+             <span v-if="hasMissingStageReceipt">{{ currentStageDefinition.label }} 阶段 · 行数待确认</span>
+             <span v-else>{{ currentStageDefinition.label }} 阶段 · 来源 {{ stageCountText(aSummary.source_rows) }} / 请求 {{ stageCountText(aSummary.requested_rows) }}</span>
+@@ -1011,3 +1058,13 @@ function hkReturn(value?: number) {
+ .stage-lineage-card span, .stage-lineage-card code, .stage-lineage-grid .evidence-gap { overflow-wrap: anywhere; }
+ .stage-lineage-grid .evidence-gap { grid-column: 1 / -1; margin: 0; }
+ </style>
++
++<style scoped>
++.auction-review { margin:12px 0; padding:14px; background:#fff; border:1px solid #b6d0dc; border-radius:10px; color:#15374f; line-height:1.55; overflow-wrap:anywhere; }
++.auction-review h3 { margin:0; color:#075961; }
++.auction-review p { margin:7px 0; font-size:13px; }
++.auction-review p b { color:#9a460c; }
++.auction-review-grid { display:grid; gap:8px; margin:10px 0; grid-template-columns:repeat(auto-fit,minmax(min(100%,225px),1fr)); }
++.auction-review-grid .candidate-card { padding:10px; font-size:13px; }
++.auction-review details { font-size:12px; }
++</style>
