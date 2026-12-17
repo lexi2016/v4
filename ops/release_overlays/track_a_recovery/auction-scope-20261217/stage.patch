@@ -1,0 +1,103 @@
+--- a/stage_center/a_share_membership.py
++++ b/stage_center/a_share_membership.py
+@@ -438,3 +438,41 @@
+         report["reason"] = type(error).__name__ + ":" + str(error)
+         report["unknown_identity_count"] = len(effective)
+         return Membership(effective, report)
++
++
++def opening_stock_codes(candidate):
++    """The sole permitted difference from a signed opening scope is a known fund family."""
++    return tuple(c for c in candidate.codes if not a_share_instrument_rejection(c))
++
++
++def opening_owner_plan(plan):
++    """Read the full existing sealed batch, retaining the narrower selection binding."""
++    c = plan.candidate_input
++    b = plan.universe_bindings.get("A_SHARE")
++    if (plan.stage_id != "STAGE_0925" or plan.historical_backfill or c.trade_date != plan.trade_date
++            or not b or b.status != "READY" or b.market != "A_SHARE" or b.trade_date != c.trade_date
++            or b.sha256 != c.current_sha256 or b.source_run_id != c.run_id
++            or b.role != "A_SHARE_STAGE_ACQUISITION_UNIVERSE_V2" or not b.codes
++            or b.codes != opening_stock_codes(c)):
++        raise ValueError("AUCTION_STOCK_SCOPE_UNBOUND")
++    if b.codes == c.codes:
++        return plan
++    return replace(plan, universe_bindings={**plan.universe_bindings, "A_SHARE": replace(b, codes=c.codes)})
++
++
++def opening_raw_matches(root, candidate, evidence, raw_rows):
++    """Compare the complete ordered projection, including every original raw field."""
++    from infrastructure.a_auction_final import auction_clocks, evidence_matches_admission, stage_admission, _stage_rows
++    from stage_center.raw_store import RAW_FIELDS
++    if not evidence_matches_admission(root, candidate, evidence):
++        return False
++    try:
++        _, owner = stage_admission(root, candidate)
++        if not owner or "a_auction_batch_sha256=" + owner["batch_sha256"] not in evidence:
++            return False
++        allowed = set(opening_stock_codes(candidate))
++        rows = _stage_rows(owner, auction_clocks(candidate.trade_date)[0])
++        expected = tuple({key: row[key] for key in RAW_FIELDS} for row in rows if row["code"] in allowed)
++        return bool(expected) and expected == tuple(raw_rows)
++    except (OSError, KeyError, TypeError, ValueError):
++        return False
+--- a/stage_center/_runner_parts/slot_execution.py
++++ b/stage_center/_runner_parts/slot_execution.py
+@@ -196,6 +196,10 @@
+ 
+         def a_auction_source_admitted(source_evidence, *, raw_rows=None):
+             from infrastructure.a_auction_final import evidence_matches_admission
++            if raw_rows is not None and a_membership.codes != candidate.codes:
++                from stage_center.a_share_membership import opening_raw_matches, opening_stock_codes
++                return (a_membership.codes == opening_stock_codes(candidate)
++                        and opening_raw_matches(self.config.a_auction_root, candidate, source_evidence, raw_rows))
+             return evidence_matches_admission(self.config.a_auction_root, candidate, source_evidence, raw_rows=raw_rows)
+ 
+         if existing_state == "VERIFIED" and existing is not None:
+@@ -405,7 +409,11 @@
+             from stage_center.collector_capture import retained_collector_call
+ 
+             def _run_collector(target_market: str) -> SourceResult:
+-                return retained_collector_call(collectors[target_market], plan, target_market, self.config.raw_root)
++                request = plan
++                if strict_a_auction and target_market == "A_SHARE":
++                    from stage_center.a_share_membership import opening_owner_plan
++                    request = opening_owner_plan(plan)
++                return retained_collector_call(collectors[target_market], request, target_market, self.config.raw_root)
+ 
+             if len(collect_markets) == 1:
+                 m0 = collect_markets[0]
+--- a/ops/r21_stage_a_delivery.py
++++ b/ops/r21_stage_a_delivery.py
+@@ -217,13 +217,18 @@
+              and raw["owner"] == "stage_center" and raw["source_id"] == "a_share_final_auction"
+              and sha256(artifact).hexdigest() == raw["artifact_sha256"] == lane["raw_artifact_sha256"]
+              and _sha(lane["algorithm_sha256"]), "AUCTION_SOURCE")
+-    proof = {row["code"]:row for row in owner["batch"]["rows"]}
++    from stage_center.a_share_membership import opening_stock_codes
++    stocks = set(opening_stock_codes(candidate))
++    proof = {row["code"]:row for row in owner["batch"]["rows"] if row["code"] in stocks}
+     excluded = owner["exchange_partition"]["quarantined"] + owner["batch"].get("quarantined", [])
++    excluded = [row for row in excluded if row["code"] in stocks]
+     missing = {r["code"] for r in excluded}
++    _require(not (set(proof) & missing) and set(proof) | missing == stocks
++             and len(missing) == len(excluded), "AUCTION_STOCK_PARTITION")
+     raw_rows = list(csv.DictReader(io.StringIO(artifact.decode("utf-8-sig"))))
+     _require({r["code"] for r in raw_rows} == set(proof)
+              and len(proof) == len(raw_rows) == raw["row_count"] == lane["source_rows"]
+-             and len(candidate.codes) == raw["requested_rows"] == lane["requested_rows"]
++             and len(stocks) == raw["requested_rows"] == lane["requested_rows"]
+              and set(lane["missing_symbols"]) == set(raw["missing_symbols"]) == missing
+              and lane["selection_status"] in {"READY","PARTIAL_WITH_ROWS"}
+              and 0 < len(lane["rows"]) == lane["selected_rows"] <= 10, "AUCTION_COUNTS")
+@@ -254,7 +259,8 @@
+                       receipt_sha256=sha256(receipt).hexdigest(),artifact_sha256=raw["artifact_sha256"],
+                       candidate_sha256=candidate.current_sha256, owner_sha256=owner["receipt_sha256"],
+                       stage_seal_sha256=observation["stage_seal_sha256"], batch_sha256=owner["batch_sha256"],
+-                      source_rows=len(proof),requested_rows=len(candidate.codes),quarantined=excluded)
++                      source_rows=len(proof),requested_rows=len(stocks),quarantined=excluded,
++                      signed_rows=len(candidate.codes),non_stock_codes=[c for c in candidate.codes if c not in stocks])
+     scope = dict(trade_date=day,capture_mode="REAL_OBSERVATION",**FLAGS_A)
+     role = "stage/"+stage
+     group = dict(rows=rows,cutoff_at=edge.isoformat(),gaps=gaps,

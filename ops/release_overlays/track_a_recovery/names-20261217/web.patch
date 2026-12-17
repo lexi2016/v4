@@ -1,0 +1,101 @@
+diff --git a/r16_v4_core/v4_core/api/panel_coverage.py b/r16_v4_core/v4_core/api/panel_coverage.py
+index 8ec72d0..a06de58 100644
+--- a/r16_v4_core/v4_core/api/panel_coverage.py
++++ b/r16_v4_core/v4_core/api/panel_coverage.py
+@@ -85,6 +85,62 @@ _ROLE = "A_SHARE_STAGE_ACQUISITION_UNIVERSE_V3"
+ _READ_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError)
+ 
+ 
++_A_NAMES_SHA = "d8f3b35427b6413166ff87ac7523b958c34e10f5f02ee9b89dbf080ca72596b9"
++
++
++def _display_names(day):
++    try:
++        doc = decode(read(STATE / "data/security_master/a_share_panel_name_index.json", _A_NAMES_SHA))
++        require(doc["schema"] == "v4.a_share_panel_name_index.v1"
++                and doc["display_only"] is True and doc["RESEARCH_ONLY"] is True)
++        return {code: row["name"] for code, row in doc["names"].items()
++                if re.fullmatch(r"[0-9]{8}", row["name_observed_on"])
++                and row["name_observed_on"] <= day and isinstance(row["name"], str)
++                and 0 < len(row["name"]) <= 80}
++    except _READ_ERRORS:
++        return {}
++
++
++def _opening_names(day, run, pin, codes):
++    """Read names only. Never transfer quote prices, score, or eligibility."""
++    from hashlib import sha256
++    folder = STATE / "data/stage_inputs/final_opening" / day / "STAGE_0925"
++    seal_path = folder / "receipt.json.seal.json"
++    try:
++        wire = read(seal_path, limit=4096)
++        seal = decode(wire)
++        digest = seal["owner_receipt_sha256"]
++        require(SHA.fullmatch(digest))
++        doc = decode(read(folder / "receipt.json", digest, limit=4*1024*1024))
++        batch = doc["batch"]
++        require(doc["schema"] == "v4.a_auction_final.v1" and doc["status"] == "AUCTION_FINAL_COMMITTED"
++                and doc["stage_id"] == "STAGE_0925" and doc["trade_date"] == batch["trade_date"] == day
++                and doc["market"] == batch["market"] == "A_SHARE" and doc["RESEARCH_ONLY"] is True
++                and all(doc[k] is False for k in ("production_allowed", "buy_gate_updated", "orders_sent"))
++                and doc["candidate_current_sha256"] == pin and doc["candidate_run_id"] == run
++                and doc["requested_codes"] == list(codes) and batch["provider"] == "FUTU"
++                and batch["source_authority"] == "FUTU_WAITING_OPEN_TWO_PRINTS"
++                and sha256(json.dumps(batch, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
++                                      allow_nan=False).encode()).hexdigest() == seal["batch_sha256"] == doc["batch_sha256"])
++        found = {}
++        for symbol, pair in batch["print_proof"].items():
++            if not re.fullmatch(r"(?:SH|SZ)\.[0-9]{6}", symbol) or not isinstance(pair, list) or len(pair) != 2:
++                continue
++            try:
++                name = pair[0]["quote"]["name"]
++                if (isinstance(name, str) and name.strip() and len(name) <= 80 and name.isprintable()
++                        and all(x["quote"]["code"] == symbol and x["quote"]["name"] == name
++                                and x["phase"] == "WAITING_OPEN"
++                                and datetime.fromisoformat(x["end"]).strftime("%Y%m%d") == day for x in pair)):
++                    found[symbol[3:]+"."+symbol[:2]] = name
++            except _READ_ERRORS:
++                continue
++        require(wire == read(seal_path, limit=4096))
++        return found, digest
++    except _READ_ERRORS:
++        return {}, None
++
++
+ def display_roster(day):
+     """Resolve only the A acquisition owner. Never publish membership or ranks from display data."""
+     from hashlib import sha256
+@@ -138,21 +194,29 @@ def display_roster(day):
+         names = labels["names"]
+     except _READ_ERRORS:
+         pass
++    master = _display_names(day)
++    opening, opening_pin = _opening_names(day, run, pin, codes)
+     rows = []
+     for code in codes:
+         require(re.fullmatch(r"A\.[0-9]{6}",code))
+         symbol = code[2:]+("." + ("BJ" if code.startswith(("A.4","A.8","A.92")) else
+                                  "SH" if code.startswith("A.6") else "SZ"))
+         lanes = doc["code_sources"][code]
+-        require(CODE.fullmatch(symbol) and type(lanes) is list and lanes
++        # The roster authority, not the five-model display filter, owns membership.
++        known = CODE.fullmatch(symbol) or re.fullmatch(r"302[0-9]{3}\.SZ", symbol)
++        require(type(lanes) is list and lanes
+                 and all(isinstance(t,str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,96}",t) for t in lanes))
+-        label = names.get(symbol)
++        if not known:
++            symbol = code
++        label = (names.get(symbol) or opening.get(symbol) or master.get(symbol)) if known else None
+         rows.append(dict(symbol=symbol, name=label, sources=lanes,
+-                         name_source=("北交所公告" if symbol.endswith(".BJ") else "富途快照") if label else None))
++                         name_source=(("北交所公告" if symbol.endswith(".BJ") else "富途快照")
++                                      if symbol in names else "当日富途双快照" if symbol in opening else "面板名称索引" if label else None)))
+     require(read(path,limit=16384)==wire)
+     return dict(available=True, day=day, source_day=source, market="A", display_only=True, rows=rows,
+                 receipt_sha256=head["receipt_bytes_sha256"], roster_sha256=pin,
+-                name_sha256=_NAME_BINDING if names else None, **SAFE)
++                name_sha256=_NAME_BINDING if names else None,
++                name_index_sha256=_A_NAMES_SHA if master else None, opening_name_sha256=opening_pin, **SAFE)
+ 
+ 
+ async def roster_handle(scope, receive, send):
