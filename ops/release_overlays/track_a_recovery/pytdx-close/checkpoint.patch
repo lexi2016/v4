@@ -1,0 +1,16 @@
+--- a/ops/research_panel_history_checkpoint.py
++++ b/ops/research_panel_history_checkpoint.py
+@@ -265,7 +265,12 @@
+     oldest = min((_date(f.stem[5:]) for f in path.parent.glob('head-*.json')), default=day)
+     if oldest < day:
+         _, original, stamp, date = _head(path, oldest)
+-        if stamp != recorded or date != legacy_day or oldest <= legacy_day:
++        # Each verified head may have been committed on a different mount.
++        # Only st_dev can change. Preserve the inode, size, timestamp, and the
++        # oldest local seed/delta verification below on every remount.
++        if (type(stamp) is not list or len(stamp) != 4
++                or any(type(value) is not int for value in stamp)
++                or stamp[1:] != recorded[1:] or date != legacy_day or oldest <= legacy_day):
+             raise HistoryCheckpointError(reason)
+         ref, day = original, oldest
+     deps = {}
