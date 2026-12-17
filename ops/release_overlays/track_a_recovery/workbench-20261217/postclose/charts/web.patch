@@ -1,0 +1,273 @@
+diff --git a/apps/web/public/research-panel/display-terms.js b/apps/web/public/research-panel/display-terms.js
+index 367ab88..c5c3973 100644
+--- a/apps/web/public/research-panel/display-terms.js
++++ b/apps/web/public/research-panel/display-terms.js
+@@ -352,6 +352,13 @@
+     .groupPane .tile{padding:9px;background:#0d3147;border-radius:6px}
+     .groupPane .tile b{display:block;font-size:18px}.groupPane .badge{color:#72eee4}
+     .groupPane details{margin-top:14px;font-size:12px;color:#aac7da}
++    .priceBox{margin:10px 0;padding:10px;background:#031826;border:1px solid #1c4257;border-radius:7px}
++    .priceBox button{padding:3px 8px;margin:2px;font-size:12px}
++    .priceBox button[aria-pressed=true]{background:#0a464f;border-color:#48dcca;color:#b7fff9}
++    .priceBox canvas{width:100%;height:clamp(286px,38vh,420px);display:block;cursor:crosshair}
++    .quoteStrip{display:flex;gap:4px 12px;flex-wrap:wrap;font-size:12px;font-variant-numeric:tabular-nums;margin:6px 0}
++    .scoreLine{display:flex;align-items:center;gap:4px 12px;flex-wrap:wrap;border-top:1px solid #21536a;margin-top:8px;padding-top:7px;font-size:13px}
++    .scoreLine strong{font-size:17px;color:#fcd482}
+     .groupPane .reason{margin:12px 0;color:#ffdf98}
+     @media(max-width:720px){.layout.research-mode{display:flex!important;flex-direction:column}.groupPane{width:100%}}
+   `;
+@@ -411,7 +418,7 @@
+           &&r.recommendation_status==='WATCH_ONLY'&&code(r.symbol)&&r.canonical_symbol===r.symbol
+           &&r.v5_red_status===(red.has(r.symbol)?'RED':'CLEAR')&&Number.isInteger(r.pool_rank)
+           &&r.pool_rank>=1&&r.pool_rank<=p.total_rows);
+-        return {symbol:r.symbol,name:r.display_name||r.name,lane:'V192',rank:r.pool_rank,red:red.has(r.symbol)};
++        return {symbol:r.symbol,name:r.display_name||r.name,lane:'V192',rank:r.pool_rank,red:red.has(r.symbol),score:r.pool_score};
+       });
+       check(new Set(rows.map(r=>r.rank)).size===rows.length&&new Set(rows.map(r=>r.symbol)).size===rows.length);
+       return {rows:merge(rows),sha:ref.receipt_sha256,status:'Native 预选 · 含红色隔离 '+red.size+' 只'};
+@@ -423,7 +430,107 @@
+     check(rows.length===p.rows.length);
+     return {rows,sha:ref.receipt_sha256,status:data.natural_slot?'预选池签发':'研究预计算 · 未验自然运行'};
+   }
++  function priceView(chart,host,anchor){
++    const bars=chart.bars, box=add(host,'div',undefined,'priceBox');
++    const top=add(box,'div',undefined,'row'), interval=add(top,'div');
++    const sub=add(top,'div'), group=add(box,'div',undefined,'quoteStrip');
++    const canvas=add(box,'canvas');
++    canvas.setAttribute('role','img');canvas.tabIndex=0;
++    canvas.setAttribute('aria-label','复权日线、成交量与技术副图，左右方向键逐日读数');
++    const detailLine=add(box,'div',undefined,'quoteStrip');
++    const up='#ff766e',down='#32d8ac',gold='#ffcf60',white='#f5f9ff',blue='#6fc8ff',pink='#ef9eff';
++    let span=60, chosen=bars.length-1, kind='KDJ';
++    function switches(parent,options,get,set){
++      for(const [value,label] of options){
++        const b=add(parent,'button',label);
++        b.setAttribute('aria-pressed',String(value===get()));
++        b.onclick=()=>{
++          set(value);
++          for(const el of parent.children)el.setAttribute('aria-pressed',String(el===b));
++          chosen=bars.length-1;draw();
++        };
++      }
++    }
++    switches(interval,[[30,'30 日'],[60,'60 日'],[120,'120 日']],()=>span,v=>span=v);
++    switches(sub,[['KDJ','KDJ'],['MACD','DIF / DEA']],()=>kind,v=>kind=v);
++    function draw(){
++      const width=canvas.clientWidth;if(!width)return;
++      const height=canvas.clientHeight, ratio=Math.min(devicePixelRatio||1,2);
++      const ctx=canvas.getContext('2d');
++      canvas.width=Math.round(width*ratio);canvas.height=Math.round(height*ratio);
++      ctx.scale(ratio,ratio);ctx.font='11px system-ui';ctx.lineWidth=1;
++      const plot=width-50, data=bars.slice(-span), step=plot/data.length;
++      const x=i=>(i+.5)*step;
++      function line(x1,y1,x2,y2,color){
++        ctx.strokeStyle=color;ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke();
++      }
++      function text(s,x,y,c='#adc8d9'){ctx.fillStyle=c;ctx.fillText(s,x,y)}
++      function scale(values,a,b){
++        const ok=values.filter(Number.isFinite);
++        const lo=Math.min(...ok),hi=Math.max(...ok);
++        return v=>hi===lo?(a+b)/2:b-(v-lo)/(hi-lo)*(b-a);
++      }
++      const main=['白线','黄线','守线'], bottom=kind==='KDJ'?['K','D','J']:['DIF','DEA'];
++      const y=scale(data.flatMap(r=>[r.p[1],r.p[2],...main.map(k=>r.v[k])]),21,height*.53);
++      const vol=scale([0,...data.map(r=>r.p[4])],height*.60,height*.73);
++      const low=scale([0,...data.flatMap(r=>bottom.map(k=>r.v[k]))],height*.79,height-23);
++      for(const v of [0,.28,.565,.745])line(0,height*v,plot,height*v,'#214058');
++      const tick=data[chosen-bars.length+data.length],pos=chosen-bars.length+data.length;
++      const labels=Array.from(new Set([0,Math.floor(data.length/2),data.length-1]));
++      for(const i of labels)text(iso(String(data[i].t)).slice(5),Math.max(0,Math.min(plot-34,x(i)-16)),height-4);
++      for(const [i,r] of data.entries()){
++        const [o,h,l,c,v]=r.p, color=c>=o?up:down;
++        const w=Math.max(1,step*.68),left=x(i)-w/2;
++        line(x(i),y(h),x(i),y(l),color);
++        ctx.fillStyle=color;ctx.fillRect(left,Math.min(y(c),y(o)),w,Math.max(1,Math.abs(y(c)-y(o))));
++        ctx.fillRect(left,vol(v),w,height*.73-vol(v));
++        const marks=['B1','B2','B3'].filter(k=>r.v[k]===true);
++        if(String(r.t)===String(anchor))text('关键K',Math.min(plot-30,Math.max(0,x(i)-14)),y(h)-6,blue);
++        if(marks.length)text(marks.join('/'),Math.max(0,x(i)-7),y(l)+12,gold);
++      }
++      function overlay(keys,fn,colors){
++        keys.forEach((key,j)=>{
++          let last;
++          data.forEach((r,i)=>{
++            const v=r.v[key];
++            if(Number.isFinite(v)&&Number.isFinite(last))line(x(i-1),fn(last),x(i),fn(v),colors[j]);
++            last=v;
++          });
++        });
++      }
++      overlay(main,y,[white,gold,blue]);overlay(bottom,low,[white,gold,pink]);
++      for(const h of [Math.max(...data.map(r=>r.p[1])),Math.min(...data.map(r=>r.p[2]))])
++        text(number(h),plot+3,y(h)+3);
++      line(x(pos),0,x(pos),height-18,'#84a6b9');
++      const price=tick.p[3];
++      ctx.fillStyle='#16536a';ctx.fillRect(plot,y(price)-9,50,18);
++      text(number(price),plot+3,y(price)+4,white);
++      function legend(el,pairs){
++        el.replaceChildren();
++        for(const [value,color] of pairs)add(el,'span',value).style.color=color||'#d6e6ed';
++      }
++      legend(group,[[iso(String(tick.t)),blue],...['开','高','低','收'].map((k,i)=>[k+' '+number(tick.p[i])]),
++        ...main.map((k,i)=>[k+' '+number(tick.v[k]),[white,gold,blue][i]])]);
++      legend(detailLine,[['复权量 '+Number(tick.p[4]).toLocaleString('zh-CN')],
++        ...bottom.map((k,i)=>[k+' '+number(tick.v[k]),[white,gold,pink][i]]),
++        ...['B1','B2','B3'].map(k=>[k+(tick.v[k]===true?' 命中':tick.v[k]===false?' 未中':' 待核'),tick.v[k]?gold:null])]);
++    }
++    canvas.onpointermove=e=>{
++      const width=canvas.clientWidth-50,count=Math.min(span,bars.length);
++      chosen=bars.length-count+Math.min(count-1,Math.max(0,Math.floor(e.offsetX/width*count)));draw();
++    };
++    canvas.onpointerleave=()=>{chosen=bars.length-1;draw()};
++    canvas.onkeydown=e=>{
++      if(!['ArrowLeft','ArrowRight'].includes(e.key))return;
++      e.preventDefault();chosen=Math.max(0,bars.length-span,Math.min(bars.length-1,chosen+(e.key==='ArrowLeft'?-1:1)));draw();
++    };
++    const watch=new ResizeObserver(draw);watch.observe(canvas);draw();
++    return ()=>watch.disconnect();
++  }
++
++  let stopPlot;
+   async function openStock(row){
++    stopPlot?.();
+     const token=++pick;
+     request?.abort();request=new AbortController();
+     const key=select.value, group=groups[key], s=iso(source);
+@@ -437,6 +544,7 @@
+     add(detail,'div',s+' 收盘 → '+iso(target)+' 观察','note');
+     const tags=Object.entries(groups).filter(([k,g])=>k!==key&&g.rows.some(v=>v.symbol===active)).map(([k])=>names[k]);
+     add(detail,'div',row.labels.join(' / ')+(tags.length?'　同时入选 '+tags.join('、'):''));
++    const plot=add(detail,'div');
+     const tiles=add(detail,'div',undefined,'tiles');
+     function tile(k,v){const d=add(tiles,'div',undefined,'tile');add(d,'span',k,'note');add(d,'b',v);}
+     if(row.score!=null)tile('原池分',number(row.score));
+@@ -454,6 +562,25 @@
+       }
+       tile('复权收盘',number(data.close));tile('关键 K',data.anchor?iso(String(data.anchor)):'待核');
+       tile('数值风控',({TRUE:'通过',FALSE:'未通过'})[data.risk]||'待核');
++      const chart=data.chart;
++      if(chart){
++        const line=add(plot,'div',undefined,'scoreLine');
++        const range=chart.low===chart.high?chart.low:chart.low+'–'+chart.high;
++        add(line,'strong','持股评分 '+range+' / 5');
++        chart.flags.forEach((ok,i)=>{
++          const title=['站上 BBI','收涨','趋势向上','收阳','J 未低于双线'][i];
++          add(line,'span',title+(ok===null?' 待核':ok?' ✓':' ×')).style.color=ok===null?'#ffcf60':ok?'#73e6d3':'#ff9c92';
++        });
++        if(row.score!=null)add(line,'span','原池分 '+number(row.score));
++        stopPlot=priceView(chart,plot,data.anchor);
++        const guide=add(plot,'details');add(guide,'summary','公式读数与评分口径');
++        add(guide,'p','白线、黄线、守线和 B1 / B2 / B3 使用原式逐日值。移动光标看当日读数，键盘左右键可逐日查看。');
++        add(guide,'p','持股分五项各一分，分别核对收盘高于 BBI、较前收上涨、趋势向上、收盘高于开盘、J 未同时低于 K 与 D。待核项保留上下限。');
++        add(guide,'p','BBI 为 3、6、12、24 日收盘均线的平均值。J = 3K − 2D。持股分与原池分口径不同，图上光标不改变收盘评分。');
++        add(plot,'div','知行日线 · 前复权　图中 B1 / B2 / B3 为公式标记。持股分按收盘计算，S1 未确认。','note');
++        add(proof,'p','图表 '+chart.sha+'　原式 '+chart.formula);
++        add(proof,'p',(chart.origin==='registered'?'原评分记录 ':'原规则复算 ')+chart.score_sha+'　规则 '+chart.rules);
++      }else add(plot,'div','该股缺少同日完整图表或评分凭证，已保留可核实字段。','reason');
+       const v=data.fields;
+       if(v){
+         if(row.pct==null&&v['今日涨幅']!=null)tile('信号日涨幅',number(v['今日涨幅'])+'%');
+@@ -469,7 +596,7 @@
+     }
+   }
+   function render(keep=false){
+-    ++pick;request?.abort();list.replaceChildren();detail.replaceChildren();
++    ++pick;stopPlot?.();request?.abort();list.replaceChildren();detail.replaceChildren();
+     const g=groups[select.value];if(!g)return;
+     const q=search.value.trim().toUpperCase();
+     const rows=g.rows.filter(v=>(v.symbol+' '+(v.name||'')).toUpperCase().includes(q));
+@@ -492,7 +619,7 @@
+     if(day!==date){day=date;mode=$('content').hidden?'obs':'native'}
+     const mine=++serial;controller?.abort();controller=new AbortController();
+     if(changed){
+-      ++pick;request?.abort();page=0;groups={};active='';search.value='';select.replaceChildren();
++      ++pick;stopPlot?.();request?.abort();page=0;groups={};active='';search.value='';select.replaceChildren();
+       detail.replaceChildren();list.replaceChildren();info.textContent='正在核对名单…';stamp.textContent='';
+       prev.disabled=next.disabled=true;index.textContent='';
+     }
+diff --git a/r16_v4_core/v4_core/api/panel_coverage.py b/r16_v4_core/v4_core/api/panel_coverage.py
+index 6179124..5f6416d 100644
+--- a/r16_v4_core/v4_core/api/panel_coverage.py
++++ b/r16_v4_core/v4_core/api/panel_coverage.py
+@@ -382,7 +382,10 @@ def _research_group(folder, key, source, target, origin):
+     for row in rows:
+         require(_CODE.fullmatch(row["symbol"]) and type(row["rank"]) is int and 1 <= row["rank"] <= 80
+                 and all(isinstance(row[k],str) and 0 < len(row[k]) <= 64 for k in ("lane","name")))
+-        clean.append({k: row[k] for k in ("symbol","name","lane","rank")})
++        item = {k: row[k] for k in ("symbol","name","lane","rank")}
++        if key=="htfz" and type(row.get("score")) in (int,float) and abs(row["score"])<1e12:
++            item["score"] = row["score"]
++        clean.append(item)
+     require(len({(r["symbol"],r["lane"]) for r in clean}) == len(clean)
+             and read(marker,limit=64).decode("ascii") == pin)
+     status = "研究观察"
+@@ -494,6 +497,52 @@ def research_groups(date):
+     return dict(source=source,target=target,market="A",groups=result,**SAFE)
+ 
+ 
++def _chart_evidence(day, symbol, numeric, row, generation, close):
++    """Read one bounded display projection. No producer or ranking on GET."""
++    import math
++    folder = STATE/"research/a_model_observation"
++    require(SHA.fullmatch(numeric))
++    prefix = day+".chart."+numeric+"."
++    marker = folder/(prefix+"sha256")
++    pin = read(marker,limit=64).decode("ascii")
++    require(SHA.fullmatch(pin))
++    key = decode(read(folder/(prefix+pin+".json"),pin,limit=1<<20))[symbol]
++    require(SHA.fullmatch(key))
++    d = decode(read(folder/("chart."+key+".json"),key,limit=128<<10))
++    require(d["source"]==day and d["symbol"]==symbol and d["market"]=="A" and d["numeric"]==numeric
++            and d["row"]==row and d["generation"]==generation and d["status"]=="MATERIALIZED"
++            and d["origin"] in ("registered","derived") and d["RESEARCH_ONLY"] is True
++            and all(d[k] is False for k in ("production_allowed","buy_gate_updated","orders_sent","stage_selection_eligible"))
++            and all(SHA.fullmatch(d[k]) for k in ("formula","score_rules","score_sha")))
++    bars = d["bars"]
++    require(isinstance(bars,list) and 0<len(bars)<=120)
++    prior = 0
++    for r in bars:
++        t, p, v = r["t"], r["p"], r["v"]
++        require(type(t) is int and prior<t<=int(day) and len(str(t))==8)
++        datetime.strptime(str(t),"%Y%m%d")
++        require(isinstance(p,list) and len(p)==5 and all(type(x) in (float,int) and math.isfinite(x) for x in p)
++                and 0<p[2]<=min(p[0],p[3])<=max(p[0],p[3])<=p[1] and p[4]>=0)
++        require(set(v)==set("白线 黄线 守线 BBI MA60 K D J 今日涨幅 B1 B2 B3 DIF DEA 真突破".split()))
++        for name,value in v.items():
++            if value is not None:
++                require(type(value) is bool if name in ("B1","B2","B3","真突破")
++                        else type(value) in (int,float) and math.isfinite(value))
++        prior = t
++    require(prior==int(day) and bars[-1]["p"][3]==close)
++    h = d["hold"]
++    lo,hi = h["kb_hold_score_min"],h["kb_hold_score_max"]
++    require(type(lo) is type(hi) is int and 0<=lo<=hi<=5)
++    flags = [h["kb_hold_"+k] for k in ("above_bbi","close_up","trend_up","volume_ok","j_not_dead")]
++    require(all(x is None or type(x) is bool for x in flags))
++    require(lo==flags.count(True) and hi==5-flags.count(False))
++    require((lo==hi and h["kb_hold_score_status"]=="COMPLETE" and h["kb_hold_score"]==lo)
++            or (lo<hi and h["kb_hold_score_status"]=="PARTIAL_UNKNOWN" and h["kb_hold_score"] is None))
++    require(read(marker,limit=64).decode("ascii")==pin)
++    return dict(bars=bars,sha=key,formula=d["formula"],score_sha=d["score_sha"],rules=d["score_rules"],
++                origin=d["origin"],low=lo,high=hi,flags=flags)
++
++
+ def research_detail(date, symbol):
+     import gzip, io, math, zlib
+     require(_CODE.fullmatch(symbol))
+@@ -515,6 +564,16 @@ def research_detail(date, symbol):
+         result = dict(symbol=symbol,source=date,generation=a["source_generation"],close=close,
+                       name=row["display_name"],anchor=row["latest_new_anchor"],risk=row["risk_clear"],
+                       groups=row["groups"],pending=row["pending_groups"],sha=ref["sha256"],**SAFE)
++        try:
++            chart = _chart_evidence(day,symbol,idx["dates"][day]["sha256"],ref["sha256"],a["source_generation"],close)
++        except _READ_ERRORS:
++            chart = None
++        if chart is not None:
++            last = chart["bars"][-1]
++            result.update(chart=chart,fields=last["v"],
++                          ohlcv=dict(trade_date=last["t"],**dict(zip(("open","high","low","close","vol"),last["p"]))))
++            require(read(PRODUCT/"index.json",limit=8<<20) == raw)
++            return result
+         try:
+             c = idx["original_charts"][day]
+             require(c["numeric_manifest"] == idx["dates"][day])
