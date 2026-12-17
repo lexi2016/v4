@@ -1,0 +1,332 @@
+diff --git a/apps/web/public/research-panel/display-terms.js b/apps/web/public/research-panel/display-terms.js
+index dbf0c46..b2eaa1e 100644
+--- a/apps/web/public/research-panel/display-terms.js
++++ b/apps/web/public/research-panel/display-terms.js
+@@ -210,7 +210,7 @@
+       const verified=source?.source_date===report.source_day && source?.observation_date===input.value &&
+         source?.formula_groups?.status==="READY" && source?.numeric_manifest?.sha256;
+       desc.textContent=report.source_day+" 收盘 → "+input.value+" 观察　·　"+
+-        (verified?"原式候选请查下方冻结区":"正式公式交付待核，192 与回测候选未确认。阶段名单仅供复盘。");
++        (verified?"原式候选请查下方冻结区":"完整研究包未交付。独立 V192 名单见数值区，回测分组与图表待核。阶段名单仅供复盘。");
+     } catch {
+       if (exact()) {
+         valid = false;
+@@ -236,28 +236,32 @@
+   panel.style.cssText="padding:12px 16px;background:#082537;color:#eef7ff;line-height:1.65;overflow-wrap:anywhere";
+   header.after(panel);
+   const labels={original:"原式",nav_breakout:"突破",nav_pullback:"回调",nav_smallk:"小K"};
+-  let controller, stamp="",timer;
++  let controller,timer;
+   function add(parent,tag,text) {
+     const el=document.createElement(tag);
+     el.textContent=text;
+     parent.append(el);
+     return el;
+   }
+-  function draw(v) {
+-    const key=[v.source_date,v.manifest_sha256,v.v192?.sha256].join("/");
+-    if (key===stamp) return;
++  function draw(v, panel, observation=false) {
++    const key=[v.source_date,v.manifest_sha256,v.v192?.sha256,v.name_index_sha256].join("/");
++    if (key===panel.dataset.receipt) return;
+     panel.replaceChildren();
++    if(observation){
++      add(panel,"h3","观察日候选 · 按前一交易日收盘冻结");
++      add(panel,"div","完整研究包未生成，暂缺盘中快照、回测分组、个股图表和后续涨幅。下列名单可独立查询，不参与阶段排名。");
++    }
+     add(panel,"strong",v.source_date+" 收盘 → "+v.observation_date+" 观察 · A 股正式数值交付　"+v.count+" 只去重候选");
+     add(panel,"div","复权 "+v.symbols+" 只 · 全量计算中有 "+v.unknown+" 只含待核项 · 仅研究。原式与 V192 分列，完整图表和策略回执另验。");
+     const tools=add(panel,"div",""), filter=add(tools,"select","");
+-    filter.setAttribute("aria-label","收盘数值分组");
++    filter.setAttribute("aria-label",observation?"观察日分组":"收盘数值分组");
+     const option=(key,text)=>{add(filter,"option",text).value=key};
+     option("all","全部数值候选 "+v.count);
+     for(const [k,text] of Object.entries(labels))option(k,text+" "+v.groups[k]);
+     if (v.v192) option("v192","V192 独立名单 "+v.v192.symbols.length);
+     else add(panel,"small","同代 V192 回执未确认");
+     const search=add(tools,"input","");
+-    search.type="search";search.placeholder="按名称或代码查找";search.setAttribute("aria-label","查找收盘候选");
++    search.type="search";search.placeholder="按名称或代码查找";search.setAttribute("aria-label",observation?"查找观察日候选":"查找收盘候选");
+     const prev=add(tools,"button","上一页"),next=add(tools,"button","下一页"), info=add(tools,"span","");
+     for(const el of [filter,search,prev,next])el.style.cssText="font-size:14px;max-width:100%;border:1px solid #49808d;border-radius:5px;color:#e6f6ff;background:#0a3144;margin:5px 6px 5px 0;padding:6px";
+     const cards=add(panel,"div","");
+@@ -266,7 +270,7 @@
+     let page=0;
+     function render() {
+       const q=search.value.trim().toUpperCase(), group=filter.value;
+-      const data=group==="v192"?v.v192.symbols.map(symbol=>byCode.get(symbol)||{symbol}):v.rows;
++      const data=group==="v192"?v.v192.symbols.map(symbol=>byCode.get(symbol)||{symbol,name:v.v192.names?.[symbol]}):v.rows;
+       const shown=data.filter(r=>(group==="v192"||group==="all"||r.groups.includes(group))&&
+         (r.symbol+" "+(r.name||"")).toUpperCase().includes(q));
+       cards.replaceChildren();
+@@ -275,6 +279,7 @@
+         add(cell,"b",r.name||"名称待核");add(cell,"span","　"+r.symbol);
+         const title=group==="v192"?"V192":r.groups.map(k=>labels[k]).join(" · ");
+         add(cell,"div",title+(r.pending?.length?"　另有待核项":""));
++        if(observation) add(cell,"small","风险排查 · "+({TRUE:"已通过",FALSE:"未通过"}[r.risk_clear]||"待核"));
+       }
+       prev.disabled=!page;next.disabled=(page+1)*8>=shown.length;
+       info.textContent=shown.length+" 只"+(shown.length?"　"+(page+1)+" / "+Math.ceil(shown.length/8):"");
+@@ -284,36 +289,65 @@
+     const details=add(panel,"details","");add(details,"summary","核对来源与 SHA-256 · "+v.status);
+     add(details,"div","代次 "+v.generation+"　清单 "+v.manifest_sha256+"　原件 "+v.product_sha256+
+       (v.v192?"　V192 模块 "+v.v192.sha256+"　模型回执 "+v.v192.receipt_sha256:""));
+-    stamp=key;
++    panel.dataset.receipt=key;
++  }
++  function validated(v,day,observation) {
++    return (observation?v.observation_date:v.source_date)===day && v.market==="A" &&
++      v.schema==="v4.a_share.daily_product.v1" && v.stage_selection_eligible===false &&
++      v.RESEARCH_ONLY===true && v.orders_sent===false && v.production_allowed===false &&
++      v.buy_gate_updated===false && Array.isArray(v.rows) && v.count>0 && v.count===v.rows.length;
+   }
++  let pendingObservation;
++  async function loadObservation(){
++    pendingObservation?.abort();
++    const target=document.getElementById("observationCandidates");
++    const day=input.value;
++    if(!target || target.dataset.observation!==day || !/^\d{4}-\d\d-\d\d$/.test(day))return;
++    const req=pendingObservation=new AbortController();
++    const current=()=>target.isConnected && req===pendingObservation && target.dataset.observation===input.value;
++    try {
++      const r=await fetch("/api/v4/research/workbench/days/"+day+"/daily-numeric?basis=observation",
++        {cache:"no-store",redirect:"error",signal:req.signal});
++      if(!r.ok)throw Error();
++      const v=await r.json();
++      if(!current() || !validated(v,day,true))throw Error();
++      draw(v,target,true);
++      document.getElementById("stockList").closest(".layout").style.display="none";
++      document.getElementById("researchDateStatus").textContent=day+" 观察 · "+v.source_date+" 收盘候选已核 · 完整研究包待交付";
++    } catch {
++      if(!current())return;
++      document.getElementById("stockList").closest(".layout").style.removeProperty("display");
++      delete target.dataset.receipt;
++      document.getElementById("researchDateStatus").textContent=day+" 观察 · 数值回执及完整研究包待核";
++      target.textContent=day+" · 未取得前一交易日的配对数值回执。完整研究包、盘中快照及回测分组均待核。";
++    }
++  }
++  document.addEventListener("workbench-observation-needed",loadObservation);
+   async function load() {
++    void loadObservation();
+     controller?.abort();
+     const req=controller=new AbortController(), day=input.value;
+     const current=()=>req===controller && day===input.value;
+-    if(panel.dataset.day!==day){panel.dataset.day=day;stamp="";panel.textContent="正在核对收盘交付…"}
++    if(panel.dataset.day!==day){panel.dataset.day=day;delete panel.dataset.receipt;panel.textContent="正在核对收盘交付…"}
+     try {
+       if(!/^\d{4}-\d\d-\d\d$/.test(day))throw Error();
+-      for(const basis of ["","?basis=observation"]) {
+-        const r=await fetch("/api/v4/research/workbench/days/"+day+"/daily-numeric"+basis,
++        const r=await fetch("/api/v4/research/workbench/days/"+day+"/daily-numeric",
+           {cache:"no-store",redirect:"error",signal:req.signal});
+         if(!current())return;
+-        if(r.status===404)continue;
+         if(!r.ok)throw Error();
+         const v=await r.json();
+         if(!current())return;
+-        if((basis?v.observation_date:v.source_date)!==day || v.market!=="A" || v.stage_selection_eligible!==false ||
+-           v.RESEARCH_ONLY!==true || v.orders_sent!==false || !Array.isArray(v.rows) || !v.count || v.count!==v.rows.length)throw Error();
+-        draw(v);return;
+-      }
++        if(!validated(v,day,false))throw Error();
++        draw(v,panel);
+     } catch { /* Clear stale evidence on any failed read. */ }
+-    if(current()){stamp="";panel.textContent=day+" · 未取得与所选收盘日或观察日配对的数值回执。"}
++    if(current()){delete panel.dataset.receipt;panel.textContent=day+" · 当日收盘候选尚未核实。观察日资料请查看下方。"}
+   }
+   function start(){clearInterval(timer);load();timer=setInterval(()=>{if(!document.hidden)load()},60000)}
+   document.addEventListener("visibilitychange",()=>{if(!document.hidden)load()});
+   input.addEventListener("change",load);
+   const status=document.getElementById("researchDateStatus");
+   if(status)new MutationObserver(()=>{if(input.value!==panel.dataset.day)load()}).observe(status,{childList:true,subtree:true,characterData:true});
+-  window.addEventListener("pagehide",()=>{clearInterval(timer);controller?.abort();controller=null});
++  window.addEventListener("pagehide",()=>{clearInterval(timer);pendingObservation?.abort();controller?.abort();controller=null});
+   window.addEventListener("pageshow",e=>{if(e.persisted)start()});
+   start();
+ })();
+diff --git a/apps/web/public/research-panel/workbench-host/dot/shell/workbench.local.mjs b/apps/web/public/research-panel/workbench-host/dot/shell/workbench.local.mjs
+index c7703b0..557615e 100644
+--- a/apps/web/public/research-panel/workbench-host/dot/shell/workbench.local.mjs
++++ b/apps/web/public/research-panel/workbench-host/dot/shell/workbench.local.mjs
+@@ -713,6 +713,11 @@ async function renderDailyPlan(date,pin,token,observationDate){
+  }
+ }
+ async function loadDay(onListBound,retainedView,archiveDay){
++ const previous=$('observationCandidates');
++ if(previous){
++  previous.remove();
++  $('stockList').closest('.layout').style.removeProperty('display');
++ }
+  useTop200WhenReady=false;
+  const routeSelection=requestedSelectionFromSearch(location.search),bound=entryBinding?.entry;
+  window.StockPanelHost.unbindDay();
+@@ -731,6 +736,17 @@ async function loadDay(onListBound,retainedView,archiveDay){
+  $('macLegacyStockPage').href='legacy-daily.html?'+archiveQuery;
+  $('observationSummary').textContent='正在读取所选日期快照，不沿用旧日数据。';
+  $('content').hidden=true;$('stockList').replaceChildren();$('loadingState').textContent='正在读取该日资料…';
++ if(!bound && !preview && !entryIntent?.revision && !entryIntent?.source_date &&
++    entryIntent?.observation_date && entryIntent.observation_date===$('researchCalendar').value){
++  const layout=$('stockList').closest('.layout');
++  const target=node('section','正在核对观察日候选…');
++  target.id='observationCandidates';
++  target.dataset.observation=entryIntent.observation_date;
++  target.style.cssText='padding:16px;background:#061e30;color:#eef7ff;line-height:1.7;overflow-wrap:anywhere';
++  layout.before(target);
++  document.dispatchEvent(new Event('workbench-observation-needed'));
++  return;
++ }
+  if(!bound){$('loadingState').textContent=`${entryBinding?.status??'NOT_MATERIALIZED'} · CANNOT_CONFIRM；未采用其他日期。`;return;}
+  try{
+   const data=archiveDay??await loadJson(endpoint('day'));
+diff --git a/r16_v4_core/v4_core/api/panel_coverage.py b/r16_v4_core/v4_core/api/panel_coverage.py
+index 8ec72d0..fe97485 100644
+--- a/r16_v4_core/v4_core/api/panel_coverage.py
++++ b/r16_v4_core/v4_core/api/panel_coverage.py
+@@ -20,7 +20,18 @@ def decode(data):
+     return json.loads(data, object_pairs_hook=strict_object)
+ 
+ 
+-def _coverage(day):
++def _paired_generation(base, ref):
++    require(SHA.fullmatch(ref["id"]) and SHA.fullmatch(ref["sha256"]))
++    path = base / "generations" / (ref["id"] + ".json")
++    require(str(path) == ref["path"])
++    pair = decode(read(path, ref["sha256"], limit=65536))
++    require(pair["schema"] == "v4.immutable_pair.v1" and pair["id"] == ref["id"]
++            and pair["identity"]["schema"] == "a_share_qfq_panel_v1"
++            and type(pair["identity"]["asof_date"]) is int)
++    return pair
++
++
++def _coverage(day, *, observation_history=False):
+     datetime.strptime(day, "%Y%m%d")
+     base = STATE / "storage_governance_v2/paired"
+     pointer = read(base / "current.json", limit=8192)
+@@ -28,9 +39,12 @@ def _coverage(day):
+     ref = index["current"]
+     require(index["schema"] == "v4.immutable_pair.v1" and SHA.fullmatch(ref["id"])
+             and SHA.fullmatch(ref["sha256"]))
+-    path = base / "generations" / (ref["id"] + ".json")
+-    require(str(path) == ref["path"])
+-    pair = decode(read(path, ref["sha256"], limit=65536))
++    pair = _paired_generation(base, ref)
++    archived = observation_history and pair["identity"]["asof_date"] > int(day)
++    if archived:
++        # Only a separately pinned prior pair can serve an earlier observation.
++        ref = index["rollback"]
++        pair = _paired_generation(base, ref)
+     identity = pair["identity"]
+     require(pair["schema"] == index["schema"] and pair["id"] == ref["id"]
+             and identity["schema"] == "a_share_qfq_panel_v1"
+@@ -62,6 +76,7 @@ def _coverage(day):
+                 and q["counts"][role]["target_date_symbols"] == len(accepted))
+     require(read(base / "current.json", limit=8192) == pointer)
+     return dict(available=True, day=day, market="A", basis="QFQ_ASOF",
++                **({"historical_pair": archived} if observation_history else {}),
+                 symbols=len(accepted), quarantined=len(isolated), pair=ref["id"],
+                 generation=identity["generation_id"], receipt_sha256=digest, **SAFE), q
+ 
+@@ -85,6 +100,22 @@ _ROLE = "A_SHARE_STAGE_ACQUISITION_UNIVERSE_V3"
+ _READ_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError)
+ 
+ 
++_A_NAMES_SHA = "d8f3b35427b6413166ff87ac7523b958c34e10f5f02ee9b89dbf080ca72596b9"
++
++
++def _display_names(day):
++    try:
++        doc = decode(read(STATE / "data/security_master/a_share_panel_name_index.json", _A_NAMES_SHA))
++        require(doc["schema"] == "v4.a_share_panel_name_index.v1"
++                and doc["display_only"] is True and doc["RESEARCH_ONLY"] is True)
++        return {code: row["name"] for code, row in doc["names"].items()
++                if re.fullmatch(r"[0-9]{8}", row["name_observed_on"])
++                and row["name_observed_on"] <= day and isinstance(row["name"], str)
++                and 0 < len(row["name"]) <= 80}
++    except _READ_ERRORS:
++        return {}
++
++
+ def display_roster(day):
+     """Resolve only the A acquisition owner. Never publish membership or ranks from display data."""
+     from hashlib import sha256
+@@ -138,21 +169,28 @@ def display_roster(day):
+         names = labels["names"]
+     except _READ_ERRORS:
+         pass
++    master = _display_names(day)
+     rows = []
+     for code in codes:
+         require(re.fullmatch(r"A\.[0-9]{6}",code))
+         symbol = code[2:]+("." + ("BJ" if code.startswith(("A.4","A.8","A.92")) else
+                                  "SH" if code.startswith("A.6") else "SZ"))
+         lanes = doc["code_sources"][code]
+-        require(CODE.fullmatch(symbol) and type(lanes) is list and lanes
++        # The roster authority, not the five-model display filter, owns membership.
++        known = CODE.fullmatch(symbol) or re.fullmatch(r"302[0-9]{3}\.SZ", symbol)
++        require(type(lanes) is list and lanes
+                 and all(isinstance(t,str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,96}",t) for t in lanes))
+-        label = names.get(symbol)
++        if not known:
++            symbol = code
++        label = names.get(symbol) or master.get(symbol)
+         rows.append(dict(symbol=symbol, name=label, sources=lanes,
+-                         name_source=("北交所公告" if symbol.endswith(".BJ") else "富途快照") if label else None))
++                         name_source=(("北交所公告" if symbol.endswith(".BJ") else "富途快照")
++                                      if symbol in names else "面板名称索引" if label else None)))
+     require(read(path,limit=16384)==wire)
+     return dict(available=True, day=day, source_day=source, market="A", display_only=True, rows=rows,
+                 receipt_sha256=head["receipt_bytes_sha256"], roster_sha256=pin,
+-                name_sha256=_NAME_BINDING if names else None, **SAFE)
++                name_sha256=_NAME_BINDING if names else None,
++                name_index_sha256=_A_NAMES_SHA if master else None, **SAFE)
+ 
+ 
+ async def roster_handle(scope, receive, send):
+@@ -219,14 +257,15 @@ def _committed_close(source_date):
+     require(cal.session("A", source_date))
+     target = cal.next_session("A", source_date).date
+     day = source_date.replace("-", "")
+-    binding, q = _coverage(day)
++    binding, q = _coverage(day, observation_history=True)
+     allowed = set(q["daily_symbol_coverage"]["accepted_target_codes"])
+     path = PRODUCT / "index.json"
+     raw = read(path, limit=8 << 20)
+     idx = decode(raw)
+     ref = idx["dates"][day]
+     require(idx["schema_version"] == "v4.a_share.daily_product_index.v1"
+-            and idx["latest_date"] == day and idx["latest"] == ref)
++            and idx["latest"] == idx["dates"][idx["latest_date"]]
++            and (idx["latest_date"] > day if binding["historical_pair"] else idx["latest_date"] == day))
+     bundle = Path(ref["path"]).parent.name
+     require(SHA.fullmatch(bundle))
+     root = PRODUCT / "versions" / day / binding["generation"] / bundle
+@@ -247,6 +286,7 @@ def _committed_close(source_date):
+         require(doc["sample_only"] is False and doc["processed_count"] == doc["source_universe_count"]
+                 == len(a["row_refs"]) and allowed <= a["row_refs"].keys())
+     seen, rows = set(), []
++    master = _display_names(day)
+     totals = dict.fromkeys(CATEGORIES, 0)
+     for item in a["rows"]:
+         symbol = item["symbol"]
+@@ -259,7 +299,7 @@ def _committed_close(source_date):
+         seen.add(symbol)
+         for group in groups:
+             totals[group] += 1
+-        rows.append(dict(symbol=symbol, name=item["display_name"], groups=groups, pending=pending,
++        rows.append(dict(symbol=symbol, name=item["display_name"] or master.get(symbol), groups=groups, pending=pending,
+                          risk_clear=item["risk_clear"]))
+     require(0 < len(rows) == a["unique_count"] and totals == a["group_counts"]
+             and all(totals[k] == m["counts"][k]["TRUE"] for k in totals)
+@@ -268,8 +308,10 @@ def _committed_close(source_date):
+         v192 = _model(idx, ref, binding, q, allowed, source_date, target, seen)
+     except _READ_ERRORS:
+         v192 = None
+-    require(read(path, limit=8 << 20) == raw and project(day) == binding)
++    if v192:
++        v192["names"] = {s: master[s] for s in v192["symbols"] if s in master}
++    require(read(path, limit=8 << 20) == raw and _coverage(day, observation_history=True)[0] == binding)
+     return dict(schema="v4.a_share.daily_product.v1", source_date=source_date, observation_date=target,
+                 status=a["status"], count=len(rows), rows=rows, unknown=a["unknown_count"], v192=v192,
+-                groups=totals, manifest_sha256=ref["sha256"], product_sha256=m["artifact"]["sha256"],
++                groups=totals, name_index_sha256=_A_NAMES_SHA if master else None, manifest_sha256=ref["sha256"], product_sha256=m["artifact"]["sha256"],
+                 formal_workbench_available=False, **binding)
