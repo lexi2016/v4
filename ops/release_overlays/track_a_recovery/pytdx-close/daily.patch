@@ -1,0 +1,262 @@
+--- a/ops/research_panel_daily_source.py
++++ b/ops/research_panel_daily_source.py
+@@ -33,4 +33,107 @@
+         _json(path, value)
+     return dict(path=str(path.resolve()), sha256=sha(path))
++
++
++def _hq_close(target, symbols, hosts, *, factory=None, seconds=420, stop=lambda: False):
++    """One connection at a time, one dated A-share delta, bounded by the existing SDK guard."""
++    from ops.a_share_daily_sync import (_deadline_guard, _connect_session, _disconnect_session,
++                                        valid_hq_bar, day_int, SyncTimeoutError)
++    from pytdx.hq import TdxHq_API
++    from pytdx.errors import TdxConnectionError, TdxFunctionCallError
++    from collections import Counter
++    import math
++
++    pending = dict.fromkeys(symbols)
++    prices, errors, endpoints = {}, Counter(), []
++    end = time.monotonic() + seconds
++    failures = (TdxConnectionError, TdxFunctionCallError, SyncTimeoutError, OSError, RuntimeError, ValueError)
++    nodes = tuple(dict.fromkeys(hosts))
++    cursor, strikes, reconnects, attempts = 0, 0, 0, {}
++    todo = list(pending)
++    while cursor < len(todo) and nodes and time.monotonic() < end and not stop():
++        if strikes >= 2 * len(nodes) or reconnects >= 128:
++            break
++        host = nodes[strikes // 2]
++        api = factory() if factory else TdxHq_API(auto_retry=False, raise_exception=True)
++        start = cursor
++        try:
++            with _deadline_guard(2.0, scope="close_connect"):
++                _connect_session(api, host, 7709, 1.5)
++            while cursor < len(todo) and time.monotonic() < end and not stop():
++                market, code = todo[cursor]
++                key = f"{market}:{code}"
++                attempts[key] = attempts.get(key, 0) + 1
++                with _deadline_guard(2.0, scope="close_bar"):
++                    rows = api.get_security_bars(9, market, code, 0, 1)
++                cursor += 1
++                if not rows:
++                    errors["EMPTY"] += 1
++                    continue
++                try:
++                    row = rows[0]
++                    if (len(rows) != 1 or not isinstance(row, dict)
++                            or row.get("code", code) != code or row.get("market", market) != market
++                            or not valid_hq_bar(row)[0] or day_int(row) != target
++                            or row.get("hour") != 15 or row.get("minute") != 0
++                            or row["vol"] <= 0 or row["amount"] <= 0
++                            or not row["low"] <= row["open"] <= row["high"]):
++                        errors["INVALID_OR_STALE"] += 1
++                        continue
++                    values = [row[k] * 100 for k in ("open", "high", "low", "close")]
++                    if not all(math.isfinite(v) and abs(v - round(v)) < 1e-6 and 0 < v < 2**32 for v in values):
++                        errors["INVALID_PRICE"] += 1
++                        continue
++                    if host not in endpoints:
++                        endpoints.append(host)
++                    prices[f"{market}:{code}"] = [endpoints.index(host), *map(round, values)]
++                    del pending[market, code]
++                except (IndexError, KeyError, TypeError, ValueError, OverflowError):
++                    errors["MALFORMED_BAR"] += 1
++        except failures as exc:
++            errors[type(exc).__name__] += 1
++            reconnects += 1
++            strikes = 0 if cursor > start else strikes + 1
++            if cursor < len(todo):
++                market, code = todo[cursor]
++                if attempts.get(f"{market}:{code}", 0) >= 2:
++                    errors["SKIPPED_AFTER_RETRY"] += 1
++                    cursor += 1
++        finally:
++            _disconnect_session(api)
++    return dict(source_kind="PYTDX_HQ_DAILY", market="A", target_date=target, category=9,
++                unit="CNY_CENT", nodes=endpoints, prices=prices, errors=dict(errors),
++                reconnects=reconnects, requested=len(prices)+len(pending), unfilled=len(pending),
++                deadline_reached=bool(pending and time.monotonic() >= end),
++                RESEARCH_ONLY=True, orders_sent=False, buy_gate_updated=False, production_allowed=False)
++
++
++def _prefetch_close(root, target, local, *, stop):
++    """Reuse the original frozen .day discovery; never read historical rows here."""
++    import os
++    from ops.macos_research_panel_daily_common import _a_day_files
++    from ops._a_share_daily_sync_parts.official_daily_package import checked_close
++
++    path = root / "pytdx-close.json"
++    tdx = os.environ.get("V4_RESEARCH_PANEL_A_TDX_ROOT")
++    if not tdx:
++        return None
++    if (root.resolve() != root or path.is_symlink()
++            or (path.exists() and (not path.is_file() or path.stat().st_size > 1024 * 1024))):
++        raise ValueError("PYTDX_CLOSE_PATH_INVALID")
++    if not path.exists():
++        markets = {"sz": 0, "sh": 1, "bj": 2}
++        symbols = sorted({(markets[p.stem[:2]], p.stem[2:]) for p in _a_day_files(Path(tdx))
++                          if len(p.stem) == 8 and p.stem[2:].isascii()})
++        hosts = ["103.251.85.94", "117.34.114.17", "59.36.5.11"]
++        # Never hold up an already due official retry for a second full crawl.
++        quotes = _hq_close(target, symbols, hosts, seconds=420 if local.hour == 15 else 12, stop=stop)
++        quotes["observed_at"] = datetime.now(timezone.utc).isoformat()
++        payload = dict(body=quotes, sha256=canonical_sha(quotes))
++        if len(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False).encode()) >= 1024 * 1024:
++            raise ValueError("HQ_DELTA_SIZE")
++        _json(path, payload)
++    ref = dict(path=str(path), sha256=sha(path))
++    checked_close(root, ref, target)
++    return ref
+ 
+ 
+@@ -70,7 +173,4 @@
+     first_get = local.replace(hour=int(earliest_slot[:2]), minute=int(earliest_slot[2:]), second=15, microsecond=0)
+     current = local if now is not None else datetime.now(timezone.utc)
+-    remaining = (first_get - current).total_seconds()
+-    if remaining > 0:
+-        sleep(remaining)
+     url = SOURCE_URL.format(date=target)
+     def download():
+@@ -79,18 +179,41 @@
+                 raise QfqGateError("OFFICIAL_DAILY_URL_REDIRECT_UNBOUND")
+             return response.read(32 * 1024 * 1024 + 1)
+-    for attempt in range(2):
+-        try:
+-            payload = (fetch or download)()
+-            parse_package(payload, target)  # size/date/member/count/CRC/finite checks
+-            break
+-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+-            if isinstance(exc, urllib.error.HTTPError):
+-                exc.close()
+-            if attempt:
+-                _json(root / "WAIT.json", dict(status="SOURCE_NOT_READY", target_date=target,
+-                      source_url=url, error_type=type(exc).__name__, attempts=2,
+-                      RESEARCH_ONLY=True, production_allowed=False, buy_gate_updated=False, orders_sent=False))
+-                raise QfqGateError("OFFICIAL_DAILY_SOURCE_NOT_READY") from exc
+-            sleep(2)
++    def official():
++        remaining = (first_get - current).total_seconds()
++        if remaining > 0:
++            sleep(remaining)
++        for attempt in range(2):
++            try:
++                payload = (fetch or download)()
++                parse_package(payload, target)
++                return payload
++            except (urllib.error.URLError, TimeoutError, OSError) as exc:
++                if isinstance(exc, urllib.error.HTTPError):
++                    exc.close()
++                if attempt:
++                    raise
++                sleep(2)
++
++    # Start the original download clock independently of the HQ session. All
++    # durable writes stay in the owner thread under the existing storage guard.
++    close_ref, close_failure = None, None
++    try:
++        if fetch is None and now is None:
++            from concurrent.futures import ThreadPoolExecutor
++            with ThreadPoolExecutor(max_workers=1) as pool:
++                future = pool.submit(official)
++                try:
++                    close_ref = _prefetch_close(root, target, local, stop=lambda: (
++                        future.done() and future.exception() is None))
++                except (ImportError, OSError, TypeError, ValueError, KeyError, OverflowError, QfqGateError) as exc:
++                    close_failure = type(exc).__name__
++                payload = future.result()
++        else:
++            payload = official()
++    except (urllib.error.URLError, TimeoutError, OSError) as exc:
++        _json(root / "WAIT.json", dict(status="SOURCE_NOT_READY", target_date=target,
++              source_url=url, error_type=type(exc).__name__, attempts=2,
++              RESEARCH_ONLY=True, production_allowed=False, buy_gate_updated=False, orders_sent=False))
++        raise QfqGateError("OFFICIAL_DAILY_SOURCE_NOT_READY") from exc
+     package = root / "packages" / (canonical_sha(dict(url=url, target=target)) + ".zip")
+     package.parent.mkdir(exist_ok=True)
+@@ -102,4 +225,8 @@
+         package=dict(path=str(package.resolve()), sha256=sha(package)), calendar=calendar_ref,
+         calendar_adapter=adapter_ref)
++    if close_ref is not None:
++        descriptor["pytdx_close"] = close_ref
++    elif close_failure:
++        descriptor["pytdx_fallback"] = close_failure
+     ref = _immutable(cached, descriptor)
+     OfficialDailyPackage(ref, target)
+--- a/ops/_a_share_daily_sync_parts/official_daily_package.py
++++ b/ops/_a_share_daily_sync_parts/official_daily_package.py
+@@ -96,4 +96,65 @@
+ 
+ 
++def checked_close(root, ref, target):
++    from zoneinfo import ZoneInfo
++    path = root / 'pytdx-close.json'
++    if (not isinstance(ref, dict) or ref.get('path') != str(path)
++            or not path.is_file() or path.is_symlink() or path.resolve(strict=True) != path
++            or path.stat().st_size > 1024 * 1024):
++        raise ValueError('PYTDX_CLOSE_PATH_INVALID')
++    _, data = _bound(ref)
++    envelope = json.loads(data)
++    quotes = envelope['body']
++    payload = json.dumps(quotes, ensure_ascii=False, sort_keys=True,
++                         separators=(',', ':'), allow_nan=False).encode()
++    observed = datetime.fromisoformat(quotes['observed_at'])
++    local = observed.astimezone(ZoneInfo('Asia/Shanghai'))
++    if (envelope.get('sha256') != _sha(payload) or observed.tzinfo is None
++            or int(local.strftime('%Y%m%d')) != target or local.hour < 15
++            or quotes['target_date'] != target or quotes['market'] != 'A'
++            or quotes['category'] != 9 or quotes['unit'] != 'CNY_CENT'
++            or quotes['source_kind'] != 'PYTDX_HQ_DAILY' or quotes['RESEARCH_ONLY'] is not True
++            or any(quotes[k] is not False for k in ('orders_sent', 'buy_gate_updated', 'production_allowed'))
++            or not isinstance(quotes['nodes'], list) or not isinstance(quotes['prices'], dict)
++            or not all(isinstance(n, str) and re.fullmatch(r'[0-9.]{7,15}', n) for n in quotes['nodes'])
++            or type(quotes['requested']) is not int or type(quotes['unfilled']) is not int
++            or quotes['unfilled'] < 0 or not isinstance(quotes['errors'], dict)
++            or len(quotes['prices']) + quotes['unfilled'] != quotes['requested']):
++        raise ValueError('PYTDX_CLOSE_IDENTITY_INVALID')
++    for key, values in quotes['prices'].items():
++        if (not re.fullmatch('[012]:[0-9]{6}', key) or not isinstance(values, list)
++                or len(values) != 5 or not all(type(n) is int for n in values)
++                or not 0 <= values[0] < len(quotes['nodes'])
++                or not 0 < values[3] <= min(values[1], values[4]) <= max(values[1], values[4]) <= values[2] < 2**32):
++            raise ValueError('PYTDX_CLOSE_ROW_INVALID')
++    return quotes
++
++
++def _use_confirmed_prices(rows, quotes, ref):
++    """Only consume exact native-cent matches. Volume and turnover stay G4DAY."""
++    fields = ('open', 'high', 'low', 'close')
++    accepted, conflicts, unavailable = 0, [], []
++    for key, values in quotes['prices'].items():
++        pair = (int(key[0]), key[2:])
++        current = rows.get(pair)
++        if current is None or current[2] <= 0 or current[0]['amount'] <= 0:
++            unavailable.append(key)
++            continue
++        bar, record, shares = current
++        if any(abs(bar[k] * 100 - n) > 1e-6 for k, n in zip(fields, values[1:])):
++            conflicts.append(key)
++            continue
++        prices = {k: n / 100 for k, n in zip(fields, values[1:])}
++        binding = dict(price_source='PYTDX_HQ_DAILY', price_confirmation=SOURCE_KIND,
++                       close_sha256=ref['sha256'], node=quotes['nodes'][values[0]])
++        rows[pair] = (dict(bar, **prices), dict(record, **binding), shares)
++        accepted += 1
++    return dict(input=ref, requested=quotes['requested'], matched=accepted,
++                unfilled=quotes['unfilled'], price_conflicts=sorted(conflicts),
++                missing_confirmation=sorted(unavailable), errors=quotes['errors'],
++                status='CONFIRMED' if accepted == quotes['requested'] and accepted else
++                       ('PARTIAL' if accepted else 'G4DAY_ONLY'))
++
++
+ class OfficialDailyPackage:
+     def __init__(self, ref: dict, target: int):
+@@ -116,4 +177,10 @@
+         self.previous=int(previous);self.calendar_ref=dict(value['calendar']);self.calendar_adapter_ref=dict(value['calendar_adapter'])
+         self.rows,self.summary=parse_package(payload,target)
++        if 'pytdx_close' in value:
++            ref_close = value['pytdx_close']
++            quotes = checked_close(self.input_path.parent, ref_close, target)
++            self.summary['pytdx_close'] = _use_confirmed_prices(self.rows, quotes, ref_close)
++        elif 'pytdx_fallback' in value:
++            self.summary['pytdx_close'] = dict(status='G4DAY_ONLY', error=value['pytdx_fallback'])
+         self._history_refs = {}
+         self._history_packages = {}
