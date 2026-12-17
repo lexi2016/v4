@@ -1,0 +1,51 @@
+diff --git a/apps/web/public/research-panel/display-terms.js b/apps/web/public/research-panel/display-terms.js
+index 27fd2c7..367ab88 100644
+--- a/apps/web/public/research-panel/display-terms.js
++++ b/apps/web/public/research-panel/display-terms.js
+@@ -396,6 +396,26 @@
+   }
+   function model(data,t,s){
+     const p=data.pools.find(p=>p.pool_id==='a_d1_premarket_pool'&&p.market==='A'), ref=p.source_binding;
++    if(ref.role==='A_SHARE_V192_PREMARKET_POOL_V3'){
++      check(safe(data)&&data.ok===true&&data.source_mode==='NATIVE_D1_PRESELECTION'
++        &&data.requested_date===t&&data.selected_date===t&&data.trade_date===t&&p.status==='READY'
++        &&p.data_origin==='NATIVE_FROM_VERIFIED_UPSTREAM_SIGNALS'&&ref.signal_date===iso(s)
++        &&[ref.receipt_sha256,ref.source_sha256,ref.manifest_sha256,ref.calendar_sha256].every(hash)
++        &&p.complete===true&&p.has_more===false&&p.offset===0&&p.total_rows===p.rows.length
++        &&p.returned_rows===p.rows.length&&p.pool_size===p.rows.length&&p.rows.length>0);
++      const red=new Set(p.red_quarantine_symbols);
++      check(red.size===p.red_quarantine_count&&red.size===p.rows.filter(r=>r.v5_red_status==='RED').length);
++      const rows=p.rows.map(r=>{
++        check(r.orders_sent===false&&r.buy_gate_updated===false&&r.production_allowed===false&&r.market==='A'&&r.trade_date===t
++          &&r.signal_date===s&&r.target_date===t&&r.source_tag==='V192_SELECTOR'&&r.status==='READY'
++          &&r.recommendation_status==='WATCH_ONLY'&&code(r.symbol)&&r.canonical_symbol===r.symbol
++          &&r.v5_red_status===(red.has(r.symbol)?'RED':'CLEAR')&&Number.isInteger(r.pool_rank)
++          &&r.pool_rank>=1&&r.pool_rank<=p.total_rows);
++        return {symbol:r.symbol,name:r.display_name||r.name,lane:'V192',rank:r.pool_rank,red:red.has(r.symbol)};
++      });
++      check(new Set(rows.map(r=>r.rank)).size===rows.length&&new Set(rows.map(r=>r.symbol)).size===rows.length);
++      return {rows:merge(rows),sha:ref.receipt_sha256,status:'Native 预选 · 含红色隔离 '+red.size+' 只'};
++    }
+     check(safe(data)&&data.trade_date===t&&p.status==='V192_CANDIDATE_READY'&&ref.role==='SHARED_VERIFIED_V192'
+       &&hash(ref.receipt_sha256)&&hash(ref.artifact_sha256)&&ref.target_date===t&&ref.signal_date===s
+       &&p.total_rows===p.rows.length&&p.rows.every(r=>r.signal_date===s&&r.target_date===t&&code(r.ts_code)));
+@@ -411,6 +431,8 @@
+     for(const button of list.children)button.setAttribute('aria-current',String(button.dataset.code===active));
+     detail.replaceChildren();
+     add(detail,'div',names[key]+'　·　'+group.status,'badge');
++    if(groups.v192?.rows.some(v=>v.red&&v.symbol===active))
++      add(detail,'strong','192 红色隔离 · 仅供复盘').style.color='#ff9999';
+     const title=add(detail,'h2',labelFor(row.name,row.symbol)+'　'+active);
+     add(detail,'div',s+' 收盘 → '+iso(target)+' 观察','note');
+     const tags=Object.entries(groups).filter(([k,g])=>k!==key&&g.rows.some(v=>v.symbol===active)).map(([k])=>names[k]);
+@@ -457,7 +479,9 @@
+     const slice=rows.slice(page*10,page*10+10);
+     for(const row of slice){
+       const b=add(list,'button',undefined,'row stock');b.dataset.code=row.symbol;
+-      add(b,'b',labelFor(row.name,row.symbol));add(b,'small',row.symbol);b.onclick=()=>openStock(row);
++      add(b,'b',labelFor(row.name,row.symbol));add(b,'small',row.symbol);
++      if(row.red)add(b,'strong','红色隔离').style.color='#ff9999';
++      b.onclick=()=>openStock(row);
+     }
+     if(slice.length)openStock((keep&&slice.find(v=>v.symbol===active))||slice[0]);
+     else{add(detail,'h3',names[select.value]);add(detail,'p',q&&g.rows.length?'没有匹配的股票。':g.status,'reason')}

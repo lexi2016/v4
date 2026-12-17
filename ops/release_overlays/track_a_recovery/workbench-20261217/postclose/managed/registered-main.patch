@@ -1,0 +1,1473 @@
+--- a/ops/dualcore_freeze.py
++++ b/ops/dualcore_freeze.py
+@@ -59,7 +59,9 @@
+         if session(step):
+             dates.append(step.isoformat())
+         step += timedelta(days=1)
+-    root = SOURCE / config["signed_inputs"]
++    root = Path.home() / "Library/Application Support/com.top200.hub.research/dualcore/signed_inputs"
++    if root.resolve(strict=True) != root:
++        raise ValueError("SIGNED_ROOT_DRIFT")
+     paths = {d:root / (d+".json") for d in dates}
+     missing = [d for d,p in paths.items() if not p.is_file()]
+     if not dates or missing:
+@@ -227,3 +229,19 @@
+         raise ValueError("DISPLAY_WRITE_FAILED")
+     root.write_bytes(marker, wire(dict(day=day, sha256=digest)), require_absent=True)
+     return dict(status="PUBLISHED", sha256=digest)
++
++
++def issue_postclose(data_root, signal_date_iso, target_date_iso, *, limit=None):
++    """Compatibility with the signer. Only Main's idle cycle can write the study.
++    Never acquire an 08:00 claim, or report a research output as an owner pool.
++    """
++    from ops.research_close_groups import sessions
++    stamp = now()
++    axis = sessions()
++    signal = stamp.strftime("%Y%m%d")
++    if (stamp.date().isoformat()!=signal_date_iso or signal not in axis[:-1]
++            or axis[axis.index(signal)+1]!=datetime.strptime(target_date_iso,"%Y-%m-%d").strftime("%Y%m%d")
++            or not 1530 <= stamp.hour*100+stamp.minute < 2200 or (limit and stamp >= limit)):
++        return dict(status="NOT_DUE")
++    return dict(status="SIGNED_INPUT_ONLY",signal_date=signal_date_iso,
++                target_date=target_date_iso,stage_selection_eligible=False,**FLAGS)
+--- a/ops/run_v4_macos_scheduler_daemon.py
++++ b/ops/run_v4_macos_scheduler_daemon.py
+@@ -1470,6 +1470,7 @@
+         pdf_queue_drain_state = {"status": "DISABLED", "reason": reason}
+         _emit_pdf_queue({"schema_version": DAEMON_SCHEMA, "status": "PDF_QUEUE_HOOK_DISABLED", "release_id": release_id, "error": reason})
+     process_lanes = None
++    close_check = None
+     if scheduler_main is scheduler.main:
+         try:
+             process_lanes = SlotProcessLanes(scheduler_argv, release_id=release_id,
+@@ -1514,6 +1515,14 @@
+                     if process_lanes is not None:
+                         due = process_lanes.enqueue_due(moment)
+                         process_lanes.pulse(moment)
++                        if not due and not process_lanes.active and not process_lanes.queued:
++                            try:
++                                if close_check is None:
++                                    from ops.research_close_groups import CloseCheck
++                                    close_check = CloseCheck()
++                                close_check.tick(moment)
++                            except Exception as exc:
++                                _emit(dict(status="CLOSE_RESEARCH_DEFERRED",error=_bounded_error(exc)))
+                         SlotProcessLanes._log(_dispatch_cycle_message(
+                             minute, due, len(process_lanes.active), len(process_lanes.queued),
+                         ))
+--- /dev/null
++++ b/ops/research_close_groups.py
+@@ -0,0 +1,234 @@
++"""A-share research only. No premarket claim, no mutation of the model inputs."""
++import base64, csv, datetime as dt, hashlib, json, os, re, subprocess, sys, tempfile, uuid
++from pathlib import Path
++from zoneinfo import ZoneInfo
++
++STATE = Path.home() / "Library/Application Support/com.lexi.v4.local/state"
++PAIR = STATE / "storage_governance_v2/paired"
++OUT = STATE / "research/a_model_observation"
++CAL = Path(__file__).resolve().parents[1] / "contracts/trading_calendar_2026.json"
++CLOCK = ZoneInfo("Asia/Shanghai")
++
++
++def require(ok, reason):
++    if not ok:
++        raise ValueError(reason)
++
++
++def digest(data):
++    return hashlib.sha256(data).hexdigest()
++
++
++def checked(p, pin, limit=2<<20):
++    require(p.resolve(strict=True) == p and p.is_file() and p.stat().st_size <= limit, "source path")
++    raw = p.read_bytes()
++    require(digest(raw) == pin, "source digest")
++    return raw
++
++
++def sessions():
++    cal = json.loads(checked(CAL, "703bafff4c81f23e0b4a52418a34f78a8f79fad76064040c18e02031a36e6eb2"))
++    start = dt.date(cal["year"],1,1)
++    return [day.strftime("%Y%m%d") for n in range(366) if (day:=start+dt.timedelta(days=n)).year == start.year
++            and day.weekday()<5 and day.strftime("%Y%m%d") not in cal["known_non_trading_dates"]]
++
++
++def panel(signal):
++    pointer = PAIR / "current.json"
++    require(pointer.resolve(strict=True)==pointer, "pointer")
++    ref = json.loads(pointer.read_bytes())["current"]
++    require(re.fullmatch("[0-9a-f]{64}", ref["id"]), "pair")
++    path = PAIR / "generations" / (ref["id"]+".json")
++    require(str(path)==ref["path"], "pair location")
++    pair = json.loads(checked(path,ref["sha256"]))
++    roles, ident = pair["roles"], pair["identity"]
++    rc = roles["selector"]["producer_receipt"]
++    require(pair["id"]==ref["id"] and rc==roles["backtest"]["producer_receipt"]
++            and int(ident["asof_date"])==int(signal) and ident["market_basis"]["A"]["price_basis"]=="QFQ_ASOF", "pair identity")
++    q = json.loads(checked(STATE/"research_panel_daily/receipts"/(rc["sha256"]+".json"),rc["sha256"]))
++    cov = q["daily_symbol_coverage"]
++    n = cov["raw_accepted_count"]
++    codes = set(cov["accepted_target_codes"])
++    require(q["status"]=="CANDIDATE_READY" and q["generation_id"]==ident["generation_id"]
++            and q["asof_date"]==q["target_date"]==int(signal) and q["input_sha256"]==ident["input_sha256"]
++            and q["RESEARCH_ONLY"] is True and all(q[k] is False for k in ("orders_sent","production_allowed","buy_gate_updated"))
++            and not cov["factor_excluded_target_codes"] and not codes.intersection(cov["raw_quarantined_target_codes"])
++            and len(codes)==len(cov["accepted_target_codes"])==n>0
++            and all(q["counts"][k]["target_date_symbols"]==n and q["candidate_sha256"][k]==roles[k]["sha256"]
++                    for k in ("selector","backtest")), "panel coverage")
++    return ref,rc["sha256"],q
++
++
++def dual(day, signal, pair, receipt, q, engine):
++    info = engine.inputs(day)
++    require(info["status"]=="BOUND" and info["signal_date"].replace("-","")==signal, "increment missing")
++    inc = json.loads(info["increment"])
++    regime = info["regime"]
++    require(inc["paired"]==pair and inc["source"]["sha256"]==receipt and inc["source_generation"]==q["generation_id"]
++            and inc["market_info"]["market_regime"]==regime and inc["market"]=="A"
++            and inc["source_verified"] is True and inc["factor_exclusions"]==inc["raw_key_failures_in_signed_set"]==0
++            and inc["mode"]=="DAILY_SIGNED" and all(inc[k]==v for k,v in engine.FLAGS.items()), "increment binding")
++    with Path(info["names"]).open(encoding="utf-8-sig") as f:
++        names = {r["ts_code"]:r["name"].strip() for r in csv.DictReader(f)}
++    rows = []
++    hashes = {"increment":digest(info["increment"]),"config":engine.CONFIG,"inputs":digest(engine.wire(info["bound"]))}
++    with tempfile.TemporaryDirectory(dir=OUT) as tmp:
++        root = Path(tmp)
++        p = root/"inputs.json"
++        p.write_bytes(engine.wire(info["bound"]))
++        for leg in engine.LEGS:
++            role, action, filename = leg[:3]
++            if role=="OLD28_R1" and regime!="R1":
++                continue
++            subprocess.run([sys.executable,"-B",info["engine"],action,str(p),str(root)],check=True,
++                           timeout=180,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
++            raw = (root/filename).read_bytes()
++            hashes[role] = digest(raw)
++            codes = engine.validated(raw,leg,info["signal_date"],names).decode().splitlines()[1:]
++            rows.extend(dict(symbol=c,name=names[c],rank=i,lane=role) for i,c in enumerate(codes,1))
++        require(info==engine.inputs(day),"increment changed")
++    return rows, hashes, regime
++
++
++def htfz(signal,target,q,axis):
++    # Daily source references only. The pinned warm-up ends at the owner anchor.
++    packages, hashes = {}, {}
++    for key in axis[axis.index("20261217"):axis.index(signal)+1]:
++        if key==signal:
++            hist=q
++        else:
++            prev=axis[axis.index(key)+1]
++            marker=OUT/(prev+".htfz.sha256")
++            pin=marker.read_text("ascii")
++            require(re.fullmatch("[0-9a-f]{64}",pin),"history digest")
++            prev_doc=json.loads(checked(OUT/(prev+".htfz."+pin+".json"),pin))
++            require(prev_doc["source"]==key and prev_doc["target"]==prev and prev_doc["kind"]=="htfz","history date")
++            sha=prev_doc["hashes"]["receipt"]
++            require(re.fullmatch("[a-f0-9]{64}",sha),"receipt pin")
++            hist=json.loads(checked(STATE/"research_panel_daily/receipts"/(sha+".json"),sha))
++            require(hist["generation_id"]==prev_doc["generation"] and hist["target_date"]==int(key),"history receipt")
++        ref=hist["daily_symbol_coverage"]["official_daily_package"]
++        p=Path(ref["path"])
++        require(p.name.endswith(".zip") and p.parent.name=="packages" and p.parent.parent.name==key, "package date")
++        raw=checked(p,ref["sha256"],16<<20)
++        hashes[key]=ref["sha256"]
++        packages[key]=dict(g4day=base64.b64encode(raw).decode(),sha256=hashes[key],accepted=hist["daily_symbol_coverage"]["accepted_target_codes"])
++    script=Path(__file__).with_name("research_htfz_reader.py")
++    data=json.dumps(dict(target=target,more=packages)).encode()
++    out=subprocess.run([sys.executable,"-IB",str(script)],input=data,timeout=240,check=True,capture_output=True)
++    result=json.loads(out.stdout)
++    hashes.update(adapter=result["adapter"],reader=digest(script.read_bytes()))
++    return result["rows"], hashes, None
++
++
++def place(path, raw):
++    require(path.parent.resolve(strict=True)==path.parent,"output parent")
++    if not os.path.lexists(path):
++        tmp=path.with_name("."+uuid.uuid4().hex)
++        with tmp.open("xb") as f:
++            f.write(raw)
++            f.flush()
++            os.fsync(f.fileno())
++            os.fchmod(f.fileno(),0o400)
++        try:
++            os.link(tmp,path)
++        finally:
++            tmp.unlink()
++        fd=os.open(path.parent,os.O_DIRECTORY|os.O_RDONLY)
++        try:
++            os.fsync(fd)
++        finally:
++            os.close(fd)
++    require(checked(path,digest(raw))==raw,"immutable conflict")
++
++
++def calculate(key,signal,mode,engine):
++    require(__debug__ and key in ("dual","htfz") and mode in ("MANUAL_RECOVERY","PANEL_EVENT"),"mode")
++    axis=sessions()
++    target=axis[axis.index(signal)+1]
++    pair,receipt,q=panel(signal)
++    marker=OUT/(target+"."+key+".sha256")
++    if os.path.lexists(marker):
++        pin=marker.read_text("ascii")
++        require(re.fullmatch("[a-f0-9]{64}",pin) and marker.resolve(strict=True)==marker,"marker")
++        old=json.loads(checked(OUT/(target+"."+key+"."+pin+".json"),pin))
++        require(old["generation"]==q["generation_id"] and old["source"]==signal and old["target"]==target
++                and old["hashes"]["receipt"]==receipt and old["kind"]==key,"sealed generation conflict")
++        return "ALREADY_PRESENT"
++    if key=="dual":
++        day=dt.datetime.strptime(target,"%Y%m%d").date()
++        rows,hashes,regime=dual(day,signal,pair,receipt,q,engine)
++    else:
++        rows,hashes,regime=htfz(signal,target,q,axis)
++    accepted=set(q["daily_symbol_coverage"]["accepted_target_codes"])
++    require(rows and all(v["symbol"] in accepted and v["name"] for v in rows),"ineligible member")
++    require(len({(v["symbol"],v["lane"]) for v in rows})==len(rows),"duplicate row")
++    require(panel(signal)==(pair,receipt,q),"panel changed")
++    doc=dict(schema="research.group.v1",kind=key,source=signal,target=target,rows=rows,
++             hashes=dict(hashes,receipt=receipt,pair=pair["sha256"]),generation=q["generation_id"],
++             selector_sha256=q["candidate_sha256"]["selector"],regime=regime,run_mode=mode,
++             recorded_at=dt.datetime.now(CLOCK).isoformat(),stage_selection_eligible=False,**engine.FLAGS)
++    raw=engine.wire(doc)
++    require(len(raw)<65536,"display limit")
++    pin=digest(raw)
++    place(OUT/(target+"."+key+"."+pin+".json"),raw)
++    place(marker,pin.encode("ascii"))
++    return dict(key=key,count=len(rows),regime=regime,sha256=pin,mode=mode)
++
++
++class CloseCheck:
++    """Observe paired handoff and signed increment on Main's existing idle tick."""
++    def __init__(self):
++        self.child = None
++        self.tries = {}
++
++    def tick(self, now):
++        if self.child is not None:
++            if self.child.poll() is None:
++                return
++            self.child = None
++        if not (1530 <= now.hour*100+now.minute < 2250):
++            return
++        signal = now.strftime("%Y%m%d")
++        axis = sessions()
++        if signal not in axis[:-1]:
++            return
++        target = axis[axis.index(signal)+1]
++        ref = json.loads((PAIR/"current.json").read_bytes())["current"]
++        require(re.fullmatch("[a-f0-9]{64}",ref["id"]), "pair id")
++        pair = json.loads(checked(PAIR/"generations"/(ref["id"]+".json"),ref["sha256"]))
++        if str(pair["identity"]["asof_date"])!=signal:
++            return
++        rc=pair["roles"]["selector"]["producer_receipt"]["sha256"]
++        require(re.fullmatch("[a-f0-9]{64}",rc),"receipt")
++        if not (STATE/"research_panel_daily/receipts"/(rc+".json")).is_file():
++            return
++        signed=Path.home()/"Library/Application Support/com.top200.hub.research/dualcore/signed_inputs"/(now.date().isoformat()+".json")
++        for key in ("dual","htfz"):
++            if key=="dual" and not signed.is_file():
++                continue
++            marker=OUT/(target+"."+key+".sha256")
++            if os.path.lexists(marker):
++                continue
++            token=(signal,ref["id"],key)
++            if self.tries.get(token,0)>=2:
++                continue
++            self.tries[token]=self.tries.get(token,0)+1
++            env=dict(os.environ,OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1",VECLIB_MAXIMUM_THREADS="1")
++            self.child=subprocess.Popen([sys.executable,"-IB",str(Path(__file__).resolve()),signal,key],
++                                        stdin=subprocess.DEVNULL,env=env)
++            return
++
++
++if __name__=="__main__":
++    sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
++    from ops import dualcore_freeze
++    signal,key=sys.argv[1:]
++    require(signal==dt.datetime.now(CLOCK).strftime("%Y%m%d"),"date rollover")
++    try:
++        outcome=calculate(key,signal,"PANEL_EVENT",dualcore_freeze)
++        print(json.dumps(dict(status="CLOSE_RESEARCH",result=outcome,signal=signal,**dualcore_freeze.FLAGS)),flush=True)
++    except Exception as error:
++        print(json.dumps(dict(status="CLOSE_RESEARCH_FAILED",signal=signal,group=key,
++                              reason=type(error).__name__,**dualcore_freeze.FLAGS)),flush=True)
++        raise
+--- /dev/null
++++ b/ops/research_htfz_reader.py
+@@ -0,0 +1,841 @@
++"""Frozen HTFZ LIVE and Prop2 research scanner. No execution or stage eligibility."""
++from __future__ import annotations
++
++
++import hashlib
++import io
++import json
++import math
++import re
++import shutil
++import struct
++import sys
++import zipfile
++from datetime import datetime, timedelta, timezone
++from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
++from pathlib import Path
++
++def digest(data):
++    return hashlib.sha256(data).hexdigest()
++
++
++def iso(day):
++    return datetime.strptime(day,"%Y%m%d").date().isoformat()
++
++
++def inputs():
++    cfg = Path(__file__).with_name("htfz_observation_inputs.json")
++    assert cfg.resolve(strict=True)==cfg and digest(cfg.read_bytes())=="8fd53b3d1e4b9e1b7c46e5360d0454fb033b4076abcdadda50bcb3caf1cb3a03"
++    bound={}
++    for name,ref in json.loads(cfg.read_bytes())["inputs"].items():
++        path=Path.home()/ref["key"]
++        assert path.is_relative_to(Path.home()) and path.resolve(strict=True)==path
++        assert path.stat().st_size==ref["size"] and digest(path.read_bytes())==ref["sha256"]
++        bound[name]=path
++    return bound
++
++
++files=inputs()
++PURE_DIR=files["quotes_2026.parquet"].parent
++TDX_1216_ZIP=files["tdx_g4day_20261216.zip"]
++FREEZE_058_JSON=files["HTFZ_058_AGY_REBUILD_PLAN_FREEZE.json"]
++SCREEN_038_TXT=files["screen_method.txt"]
++WL_LIVE_1216_CSV=files["parity"]
++EXPECTED_TDX_1216_SHA = "ddcd90578f4b03a32ae0d07a5ab13ca9d3ef1dffc24f07e3adc138de9d0b0feb"
++EXPECTED_TDX_1216_BYTES = 2774379
++EXPECTED_FREEZE_058_SHA = "678bd3ae0d60739dffe214ab6c02931043f8b8823808cc717dca024f647ea585"
++EXPECTED_SCREEN_038_SHA = "26dc04b66908afbc4e3e4b9f0304cebca48fd32ebcb8560eff6031ee2fcf3eee"
++
++ALLOWED_PARQUETS = [
++    PURE_DIR / "quotes_2025.parquet",
++    PURE_DIR / "quotes_2026.parquet",
++    PURE_DIR / "market_value_2025.parquet",
++    PURE_DIR / "market_value_2026.parquet",
++    PURE_DIR / "status_2025.parquet",
++    PURE_DIR / "status_2026.parquet",
++    PURE_DIR / "names_2026.parquet",
++]
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++from research_htfz_guard import AUDIT_STATE, install_audit_hook, install_read_wrappers, read_parquet_checked, run_inprocess_audit_selftest
++
++install_audit_hook(
++    allowed_data_roots=ALLOWED_PARQUETS + [
++        TDX_1216_ZIP,
++        FREEZE_058_JSON,
++        SCREEN_038_TXT,
++        WL_LIVE_1216_CSV,
++        Path(__file__).with_name("research_htfz_guard.py"),
++        Path(__file__),
++    ],
++    allowed_write_roots=[],
++    stage_name="htfz_v4_readonly",
++)
++
++import numpy as np
++import pandas as pd
++
++install_read_wrappers()
++
++TZ = timezone(timedelta(hours=8))
++WARMUP_FILTER = [("trade_date", ">=", "20250701")]
++A_CODE_PAT = re.compile(
++    r"(?:(?:600|601|603|605|688|689)\d{3}\.SH|(?:000|001|002|003|300|301|302)\d{3}\.SZ|(?:920\d{3}|43\d{4}|8[378]\d{4})\.BJ)"
++)
++ST_NAME_PAT = re.compile(r"ST|退", re.I)
++
++def sha256_bytes(data: bytes) -> str:
++    return hashlib.sha256(data).hexdigest()
++
++
++def file_meta(path: Path) -> dict:
++    b = path.read_bytes()
++    return {"path": str(path), "bytes": len(b), "sha256": sha256_bytes(b)}
++
++
++def price_dec(c: float, mult: str, rounding) -> str:
++    return format((Decimal(str(c)) * Decimal(mult)).quantize(Decimal("0.01"), rounding=rounding), ".2f")
++
++
++def limit_prices_arr(pre_close: np.ndarray, board_id: np.ndarray, st_flag: np.ndarray, trade_date: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
++    pct = np.full(len(pre_close), 10, dtype=np.int32)
++    is_main = (board_id == 0) | (board_id == 1)
++    is_20 = (board_id == 2) | (board_id == 3)
++    is_30 = board_id == 4
++    pct[is_main & (st_flag == 1) & (trade_date < "20260706")] = 5
++    pct[is_20] = 20
++    pct[is_30] = 30
++    lim_up = np.floor(pre_close * (100 + pct) + 0.50000001) / 100.0
++    lim_dn = np.floor(pre_close * (100 - pct) + 0.50000001) / 100.0
++    return lim_up, lim_dn
++
++
++def tdx_kdj(hh: np.ndarray, lh: np.ndarray, ch: np.ndarray) -> np.ndarray:
++    n = len(ch)
++    llv9 = pd.Series(lh).rolling(9).min().to_numpy()
++    hhv9 = pd.Series(hh).rolling(9).max().to_numpy()
++    span = hhv9 - llv9
++    rsv = np.where(
++        np.isfinite(span) & (span > 1e-12),
++        100.0 * (ch - llv9) / np.where(span > 1e-12, span, 1.0),
++        np.where(np.isfinite(span), 50.0, np.nan),
++    )
++    k_val, d_val = 50.0, 50.0
++    j_arr = np.full(n, np.nan)
++    for i in range(n):
++        if np.isfinite(rsv[i]):
++            k_val = (rsv[i] + 2.0 * k_val) / 3.0
++            d_val = (k_val + 2.0 * d_val) / 3.0
++            j_arr[i] = 3.0 * k_val - 2.0 * d_val
++    return j_arr
++
++
++def apply_5day_lock_top_k(cand_df: pd.DataFrame, score_col: str, days_list: list[str], day_to_idx: dict[str, int], top_k: int) -> pd.DataFrame:
++    if cand_df.empty:
++        return cand_df.copy()
++    last_trigger: dict[str, int] = {}
++    selected = []
++    for d in days_list:
++        t = day_to_idx[d]
++        sub = cand_df[cand_df["trade_date"] == d]
++        if len(sub) == 0:
++            continue
++        unlocked = [c not in last_trigger or (t - last_trigger[c] >= 5) for c in sub["ts_code"]]
++        sub_u = sub.loc[unlocked].sort_values([score_col, "ts_code"], ascending=[False, True]).reset_index(drop=True)
++        pick = sub_u.head(top_k).copy()
++        pick["pick_rank"] = np.arange(1, len(pick) + 1, dtype=int)
++        for c in pick["ts_code"]:
++            last_trigger[c] = t
++        selected.append(pick)
++    return pd.concat(selected, ignore_index=True) if selected else pd.DataFrame()
++
++
++def parse_day(day, raw_bytes, expected):
++    rows = []
++    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as z:
++        for ex, suf in [("sh", "SH"), ("sz", "SZ"), ("bj", "BJ")]:
++            u = z.read(f"{ex}{day[2:]}.cod")
++            h = z.read(f"{ex}{day[2:]}.md1")
++            assert len(u) % 150 == 0 and len(h) % 512 == 0 and len(u) // 150 == len(h) // 512
++            for j in range(0, len(u), 150):
++                code = u[j : j + 6].decode("ascii", "ignore") + "." + suf
++                if not A_CODE_PAT.fullmatch(code):
++                    continue
++                name = u[j + 40 : j + 80].split(b"\x00")[0].decode("gbk", "replace").strip()
++                off = 512 * struct.unpack_from("<H", u, j + 32)[0]
++                p, o, hi, lo, cl = struct.unpack_from("<5d", h, off + 4)
++                vol = struct.unpack_from("<Q", h, off + 56)[0]
++                amt = struct.unpack_from("<d", h, off + 72)[0]
++                if not all(math.isfinite(x) for x in (p, o, hi, lo, cl, amt)):
++                    continue
++                if min(p, o, lo, cl, vol, amt) <= 0:
++                    continue
++                if lo > min(o, cl) or hi < max(o, cl):
++                    continue
++                rows.append((day, code, name, float(p), float(o), float(hi), float(lo), float(cl), float(vol), float(amt)))
++    df = pd.DataFrame(rows, columns=["trade_date", "ts_code", "name_1216", "pre_close", "open", "high", "low", "close", "vol", "amount"])
++    assert (len(df) == 5576 if day == "20261216" else expected <= set(df.ts_code)) and df["ts_code"].is_unique, f"Unexpected 1216 valid count: {len(df)}"
++    return df
++
++
++def main():
++
++    selftest_res = run_inprocess_audit_selftest()
++    assert selftest_res["status"] == "PASS" and selftest_res["self_test_blocked_count"] == 6
++
++    assert sha256_bytes(FREEZE_058_JSON.read_bytes()) == EXPECTED_FREEZE_058_SHA
++    assert sha256_bytes(SCREEN_038_TXT.read_bytes()) == EXPECTED_SCREEN_038_SHA
++    assert set(ALLOWED_PARQUETS) == {p for p in files.values() if p.suffix==".parquet"}
++
++
++
++    # 1. Load 2025H2 warmup + 2026(0105..1215)
++    q25 = read_parquet_checked(PURE_DIR / "quotes_2025.parquet", filters=WARMUP_FILTER)
++    mv25 = read_parquet_checked(PURE_DIR / "market_value_2025.parquet", filters=WARMUP_FILTER)
++    st25 = read_parquet_checked(PURE_DIR / "status_2025.parquet", filters=WARMUP_FILTER)
++    assert q25["trade_date"].min() == "20250701" and q25["trade_date"].max() == "20251231"
++
++    q26 = read_parquet_checked(PURE_DIR / "quotes_2026.parquet")
++    mv26 = read_parquet_checked(PURE_DIR / "market_value_2026.parquet")
++    st26 = read_parquet_checked(PURE_DIR / "status_2026.parquet")
++    names_df = read_parquet_checked(PURE_DIR / "names_2026.parquet")
++    assert q26["trade_date"].max() == "20261215"
++    names_map = names_df.set_index("ts_code")["name"].to_dict()
++
++    # 2. Parse 20261216 tdx zip & stitch onto quotes_2026 in memory
++    for day, (blob, expected) in packages.items():
++        df16_raw = parse_day(day, blob, expected)
++
++        for r in df16_raw.itertuples():
++            names_map[r.ts_code] = r.name_1216
++
++        last_q = q26.sort_values(["ts_code", "trade_date"]).groupby("ts_code", as_index=False).last()[
++            ["ts_code", "close", "hfq_factor"]
++        ].rename(columns={"close": "last_close", "hfq_factor": "last_hfq"})
++        last_mv = mv26.sort_values(["ts_code", "trade_date"]).groupby("ts_code", as_index=False).last()[
++            ["ts_code", "circ_mv", "float_share", "board_id"]
++        ]
++
++        df16 = df16_raw.merge(last_q, on="ts_code", how="left").merge(last_mv, on="ts_code", how="left")
++        ex_div_1216 = df16["last_close"].notna() & (np.abs(df16["pre_close"] / df16["last_close"] - 1.0) > 1e-5)
++        df16["hfq_factor"] = np.where(
++            df16["last_hfq"].isna(),
++            1.0,
++            np.where(ex_div_1216, df16["last_hfq"] * (df16["last_close"] / df16["pre_close"]), df16["last_hfq"]),
++        )
++        df16["circ_mv"] = np.where(
++            df16["circ_mv"].notna(),
++            df16["circ_mv"] * (df16["close"] / df16["pre_close"]),
++            np.nan,
++        )
++        df16["board_id"] = df16["board_id"].fillna(-1).astype("int32")
++        df16["st_flag"] = df16["name_1216"].str.contains(ST_NAME_PAT, na=True).astype("int8")
++        df16["trade_status"] = np.int8(1)
++
++        # Carry forward suspended 12/15 symbols into 12/16 circ_mv ranking denominator (with trade_status=0)
++        missing_16 = last_mv[~last_mv["ts_code"].isin(set(df16["ts_code"]))].copy()
++        rank_pool_16 = pd.concat([
++            df16[["ts_code", "circ_mv"]],
++            missing_16[["ts_code", "circ_mv"]],
++        ], ignore_index=True)
++        rank_pool_16["circ_mv_rank_all"] = rank_pool_16["circ_mv"].rank(method="average", pct=True)
++        df16 = df16.merge(rank_pool_16[["ts_code", "circ_mv_rank_all"]], on="ts_code", how="left")
++
++        q16_std = df16[["trade_date", "ts_code", "open", "high", "low", "close", "pre_close", "vol", "amount", "hfq_factor"]]
++        mv16_std = df16[["trade_date", "ts_code", "circ_mv", "float_share", "board_id", "circ_mv_rank_all"]]
++        st16_std = df16[["trade_date", "ts_code", "st_flag", "trade_status"]]
++
++
++        if day != signal:
++            q26=pd.concat([q26,q16_std],ignore_index=True)
++            mv26=pd.concat([mv26,mv16_std],ignore_index=True)
++            st26=pd.concat([st26,st16_std],ignore_index=True)
++    mv25_r = mv25.copy()
++    mv25_r["circ_mv_rank_all"] = mv25_r.groupby("trade_date")["circ_mv"].rank(method="average", pct=True)
++    mv_all = pd.concat([
++        mv25_r[["trade_date", "ts_code", "circ_mv", "board_id", "circ_mv_rank_all"]],
++        mv26[["trade_date", "ts_code", "circ_mv", "board_id", "circ_mv_rank_all"]],
++        mv16_std[["trade_date", "ts_code", "circ_mv", "board_id", "circ_mv_rank_all"]],
++    ], ignore_index=True)
++    st_all = pd.concat([
++        st25[["trade_date", "ts_code", "st_flag", "trade_status"]],
++        st26[["trade_date", "ts_code", "st_flag", "trade_status"]],
++        st16_std[["trade_date", "ts_code", "st_flag", "trade_status"]],
++    ], ignore_index=True)
++
++    df_all = pd.concat([q25, q26, q16_std], ignore_index=True)
++    df_all = df_all.merge(mv_all, on=["trade_date", "ts_code"], how="left")
++    df_all = df_all.merge(st_all, on=["trade_date", "ts_code"], how="left")
++    df_all["st_flag"] = df_all["st_flag"].fillna(0).astype("int8")
++    df_all["trade_status"] = df_all["trade_status"].fillna(1).astype("int8")
++    df_all["board_id"] = df_all["board_id"].fillna(-1).astype("int32")
++    df_all = df_all.sort_values(["ts_code", "trade_date"]).reset_index(drop=True)
++
++    df_all["ret1"] = df_all["close"] / df_all["pre_close"] - 1.0
++    sc_mask = (
++        df_all["board_id"].isin([0, 1, 2, 3])
++        & (df_all["st_flag"] == 0)
++        & (df_all["trade_status"] == 1)
++        & (df_all["circ_mv_rank_all"] <= 0.80)
++    )
++    sc_daily = df_all.loc[sc_mask].groupby("trade_date", as_index=True)["ret1"].mean().sort_index()
++    b_idx_map = (1.0 + sc_daily).cumprod().to_dict()
++
++    days26 = sorted(df_all.loc[df_all["trade_date"] >= "20260101", "trade_date"].unique().tolist())
++    assert days26[0] == "20260105" and days26[-1] == signal and len(days26) == 230 + len(packages) and days26[230:] == list(packages)
++    day_to_idx26 = {d: i for i, d in enumerate(days26)}
++
++    codes_arr = df_all["ts_code"].to_numpy()
++    split_pts = np.flatnonzero(codes_arr[1:] != codes_arr[:-1]) + 1
++    starts = np.concatenate([[0], split_pts])
++    ends = np.concatenate([split_pts, [len(df_all)]])
++
++    td_col = df_all["trade_date"].to_numpy(dtype=str)
++    o_col = df_all["open"].to_numpy(dtype=np.float64)
++    h_col = df_all["high"].to_numpy(dtype=np.float64)
++    l_col = df_all["low"].to_numpy(dtype=np.float64)
++    c_col = df_all["close"].to_numpy(dtype=np.float64)
++    p_col = df_all["pre_close"].to_numpy(dtype=np.float64)
++    vol_col = df_all["vol"].to_numpy(dtype=np.float64)
++    amt_col = df_all["amount"].to_numpy(dtype=np.float64)
++    hfq_col = df_all["hfq_factor"].to_numpy(dtype=np.float64)
++    mv_col = df_all["circ_mv"].to_numpy(dtype=np.float64)
++    rank_col = df_all["circ_mv_rank_all"].to_numpy(dtype=np.float64)
++    st_col = df_all["st_flag"].to_numpy(dtype=np.int8)
++    ts_col = df_all["trade_status"].to_numpy(dtype=np.int8)
++    bid_col = df_all["board_id"].to_numpy(dtype=np.int32)
++
++    prop2_cands = []
++    live_rows_15 = []
++    live_rows_16 = []
++    prop2_16_risk_map = {}
++
++    regime_16 = {"live_shsz": 0, "above_Y": 0, "below_Y": 0, "med_r20": [], "med_r60": []}
++    eval_rows_in_2025 = 0
++
++    for s_idx, e_idx in zip(starts, ends):
++        code = str(codes_arr[s_idx])
++        n = e_idx - s_idx
++        td = td_col[s_idx:e_idx]
++        if td[-1] < "20260101":
++            continue
++        board_id = bid_col[s_idx:e_idx]
++        if not np.isin(board_id, (0, 1, 2, 3)).any():
++            continue
++
++        o = o_col[s_idx:e_idx]
++        h = h_col[s_idx:e_idx]
++        l = l_col[s_idx:e_idx]
++        c = c_col[s_idx:e_idx]
++        p = p_col[s_idx:e_idx]
++        vol = vol_col[s_idx:e_idx]
++        amt = amt_col[s_idx:e_idx]
++        hfq = hfq_col[s_idx:e_idx]
++        circ_mv = mv_col[s_idx:e_idx]
++        circ_rank = rank_col[s_idx:e_idx]
++        st_flag = st_col[s_idx:e_idx]
++        trade_status = ts_col[s_idx:e_idx]
++
++        oh = o * hfq
++        hh = h * hfq
++        lh = l * hfq
++        ch = c * hfq
++
++        lim_up, lim_dn = limit_prices_arr(p, board_id, st_flag, td)
++        is_limit_up = c >= lim_up - 1e-6
++        open_locked_up = (o >= lim_up - 1e-6) & (h == l)
++
++        ret = c / p - 1.0
++        amp = (h - l) / p
++        amp_pct = 100.0 * amp
++        body_pct = 100.0 * (c - o) / p
++        hl_span = h - l
++        clv = np.where(hl_span > 1e-12, (c - l) / np.where(hl_span > 1e-12, hl_span, 1.0), 0.5)
++        up_candle = c > o
++        upper_wick = h - np.maximum(o, c)
++        upper_wick_pct = np.where(hl_span > 1e-12, upper_wick / np.where(hl_span > 1e-12, hl_span, 1.0), 0.0)
++
++        ch_s = pd.Series(ch)
++        w_hfq = ch_s.ewm(span=10, adjust=False).mean().ewm(span=10, adjust=False).mean().to_numpy()
++        y_hfq = (
++            ch_s.rolling(14).mean().to_numpy()
++            + ch_s.rolling(28).mean().to_numpy()
++            + ch_s.rolling(57).mean().to_numpy()
++            + ch_s.rolling(114).mean().to_numpy()
++        ) / 4.0
++        ma5_hfq = ch_s.rolling(5).mean().to_numpy()
++        hhv_20 = pd.Series(hh).rolling(20).max().to_numpy()
++        hhv_60 = pd.Series(hh).rolling(60).max().to_numpy()
++        kdj_j = tdx_kdj(hh, lh, ch)
++
++        amt_s = pd.Series(amt)
++        vol_s = pd.Series(vol)
++        amp_s = pd.Series(amp)
++        avg_amt_20 = amt_s.rolling(20).mean().to_numpy()
++        vol_ma5 = vol_s.rolling(5).mean().to_numpy()
++        vol_ma20 = vol_s.rolling(20).mean().to_numpy()
++        vr5 = np.where(vol_ma5 > 0, vol / np.where(vol_ma5 > 0, vol_ma5, 1.0), np.nan)
++        vr20 = np.where(vol_ma20 > 0, vol / np.where(vol_ma20 > 0, vol_ma20, 1.0), np.nan)
++        amp_ma20 = amp_s.rolling(20).mean().to_numpy()
++
++        prev_ch = np.concatenate([[np.nan], ch[:-1]])
++        tr = np.maximum(hh - lh, np.maximum(np.abs(hh - prev_ch), np.abs(lh - prev_ch)))
++        atr14 = pd.Series(tr).rolling(14).mean().to_numpy()
++
++        s1_arr = (
++            (hh >= 0.95 * hhv_20)
++            & (vr20 >= 2.0)
++            & ((ret <= -0.04) | ((hl_span > 1e-12) & (upper_wick >= 0.35 * hl_span) & (clv <= 0.50)))
++        )
++
++        # HTFZ-058 mild_5d
++        pos_day_s = pd.Series((up_candle | (ret > 0.0)).astype(np.int32))
++        lim_up_s = pd.Series(is_limit_up.astype(np.int32))
++        mild_5d = (
++            (pos_day_s.rolling(5).sum().to_numpy() >= 4)
++            & (vol_ma5 > vol_ma20)
++            & (lim_up_s.rolling(5).sum().to_numpy() == 0)
++        )
++
++        b_m = np.array([b_idx_map.get(d, np.nan) for d in td], dtype=np.float64)
++        rs_line = np.where(np.isfinite(b_m) & (b_m > 0), ch / b_m, np.nan)
++
++        # HTFZ_LIVE exact arrays (screen_method.txt)
++        is_wide = code.startswith(("30", "68"))
++        prev_c = np.concatenate([[np.nan], c[:-1]])
++        ex_break = np.abs(p / prev_c - 1.0) > 1e-5
++        ex_break[0] = False
++        prev_l = np.concatenate([[np.nan], l[:-1]])
++        prev_o = np.concatenate([[np.nan], o[:-1]])
++        prev_v = np.concatenate([[np.nan], vol[:-1]])
++        neg_c_3 = pd.Series((np.diff(ch, prepend=np.nan) < 0).astype(int)).rolling(3).sum().to_numpy() == 3
++        pos_v_2 = pd.Series((np.diff(vol, prepend=np.nan) > 0).astype(int)).rolling(2).sum().to_numpy() == 2
++        ladder_arr = ((c < o) & (prev_c < prev_o) & (c < prev_l) & (vol > prev_v)) | (neg_c_3 & pos_v_2)
++        key_live_arr = (c > o) & (ret >= 0.04 - 1e-8) & (vr20 >= 1.5) & (2.0 * c >= h + l - 1e-8) & (h > l)
++        s1_live_arr = (
++            (h >= 0.95 * pd.Series(h).rolling(20).max().to_numpy())
++            & (vr20 >= 2.0)
++            & ((ret <= -0.04 + 1e-8) | ((hl_span > 1e-12) & (upper_wick >= 0.35 * hl_span - 1e-10) & (clv <= 0.50)))
++        )
++        pct_lim = 120 if is_wide else 110
++        lim_live_arr = np.rint(c * 100.0) >= np.floor(p * pct_lim + 0.50000001)
++
++        first_2026 = int(np.searchsorted(td, "20260101"))
++
++        def build_risk_card(idx_i: int, arch_tag: str, mech_basis: str, mech_stop_hfq: float) -> dict:
++            s120 = max(0, idx_i - 119)
++            v120 = vol[s120 : idx_i + 1]
++            ov120_above = float(v120[ch[s120 : idx_i + 1] > ch[idx_i]].sum() / v120.sum()) if len(v120) and v120.sum() > 0 else np.nan
++            dist_hhv60 = float((ch[idx_i] / hhv_60[idx_i] - 1.0) * 100.0) if idx_i >= 59 and np.isfinite(hhv_60[idx_i]) and hhv_60[idx_i] > 0 else np.nan
++            w_raw = float(w_hfq[idx_i] / hfq[idx_i])
++            y_raw = float(y_hfq[idx_i] / hfq[idx_i])
++            by_pct = float((ch[idx_i] / y_hfq[idx_i] - 1.0) * 100.0)
++            bw_pct = float((ch[idx_i] / w_hfq[idx_i] - 1.0) * 100.0)
++            base_k_low = float(l[idx_i])
++            base_k_low_dist = float((l[idx_i] / c[idx_i] - 1.0) * 100.0)
++            mech_stop_raw = float(mech_stop_hfq / hfq[idx_i]) if np.isfinite(mech_stop_hfq) else np.nan
++            mech_stop_dist = float((mech_stop_hfq / ch[idx_i] - 1.0) * 100.0) if np.isfinite(mech_stop_hfq) else np.nan
++            s1_12d = int(s1_arr[max(0, idx_i - 11) : idx_i + 1].sum())
++            s1_10d = int(s1_arr[max(0, idx_i - 9) : idx_i + 1].sum())
++            return {
++                "archetype_tag": arch_tag,
++                "close": float(c[idx_i]),
++                "pct_chg": float(ret[idx_i] * 100.0),
++                "J": float(kdj_j[idx_i]) if np.isfinite(kdj_j[idx_i]) else np.nan,
++                "W": w_raw,
++                "Y": y_raw,
++                "bW_pct": bw_pct,
++                "bY_pct": by_pct,
++                "bY_gt_15_warn": bool(by_pct > 15.0),
++                "w_y_spread_pct": float((w_hfq[idx_i] / y_hfq[idx_i] - 1.0) * 100.0),
++                "s1_12d": s1_12d,
++                "s1_10d": s1_10d,
++                "vr5": float(vr5[idx_i]) if np.isfinite(vr5[idx_i]) else np.nan,
++                "vr20": float(vr20[idx_i]) if np.isfinite(vr20[idx_i]) else np.nan,
++                "dist_hhv60_pct": dist_hhv60,
++                "ov120": ov120_above,
++                "base_k_low": base_k_low,
++                "base_k_low_dist_pct": base_k_low_dist,
++                "mech_stop": mech_stop_raw,
++                "mech_stop_basis": mech_basis,
++                "mech_stop_dist_pct": mech_stop_dist,
++                "wide_stop_warn": bool(np.isfinite(mech_stop_dist) and mech_stop_dist <= -12.0),
++                "amount_yi": float(amt[idx_i] / 1e8),
++                "avg_amt20_yi": float(avg_amt_20[idx_i] / 1e8) if np.isfinite(avg_amt_20[idx_i]) else np.nan,
++                "amp_pct": float(amp_pct[idx_i]),
++                "body_pct": float(body_pct[idx_i]),
++                "circ_mv_yi": float(circ_mv[idx_i] / 1e4) if np.isfinite(circ_mv[idx_i]) else np.nan,
++            }
++
++        def compute_mech_stop(idx_i: int, wave_j, key_k_idx, wave_start_low: float):
++            cand_supports = []
++            if wave_j is not None:
++                cand_supports.append(("建仓波启动低点", wave_start_low))
++            if key_k_idx is not None and key_k_idx < idx_i:
++                cand_supports.append(("起爆前波段低点", float(lh[max(0, key_k_idx - 4) : key_k_idx + 1].min())))
++            elif key_k_idx is None:
++                cand_supports.append(("5日回溯波段低点", float(lh[max(0, idx_i - 5) : idx_i].min())))
++            cand_supports.append(("10日结构低点", float(lh[max(0, idx_i - 10) : idx_i].min())))
++            cand_supports.append(("知行黄线", float(y_hfq[idx_i])))
++            valid_pref = [(nm, sv) for nm, sv in cand_supports if np.isfinite(sv) and 0 < sv <= ch[idx_i] - 0.25 * atr14[idx_i]]
++            if valid_pref:
++                return max(valid_pref, key=lambda x: x[1])
++            valid_lt = [(nm, sv) for nm, sv in cand_supports if np.isfinite(sv) and 0 < sv < ch[idx_i]]
++            if valid_lt:
++                return min(valid_lt, key=lambda x: x[1])
++            fb = min(float(lh[max(0, idx_i - 20) : idx_i].min()), float(y_hfq[idx_i]))
++            if np.isfinite(fb) and 0 < fb < ch[idx_i]:
++                return "20日/黄线兜底", fb
++            fb2 = min(float(lh[max(0, idx_i - 60) : idx_i].min()), float(y_hfq[idx_i]))
++            if np.isfinite(fb2) and 0 < fb2 < ch[idx_i]:
++                return "60日/黄线兜底", fb2
++            return "无有效支撑", np.nan
++
++        for i in range(first_2026, n):
++            if td[i] < "20260101":
++                eval_rows_in_2025 += 1
++                continue
++
++            # Track 2026-12-16 market breadth (SH+SZ non-ST live)
++            if td[i] == signal and board_id[i] in (0, 1, 2, 3) and st_flag[i] == 0 and trade_status[i] == 1 and vol[i] > 0 and amt[i] > 0 and np.isfinite(y_hfq[i]) and y_hfq[i] > 0 and c[i] > 0:
++                regime_16["live_shsz"] += 1
++                if ch[i] > y_hfq[i]:
++                    regime_16["above_Y"] += 1
++                elif ch[i] < y_hfq[i]:
++                    regime_16["below_Y"] += 1
++                if i >= 20 and not ex_break[i - 19 : i + 1].any():
++                    regime_16["med_r20"].append((ch[i] / ch[i - 20] - 1.0) * 100.0)
++                if i >= 60 and not ex_break[i - 59 : i + 1].any():
++                    regime_16["med_r60"].append((ch[i] / ch[i - 60] - 1.0) * 100.0)
++
++            # ---- Track A: HTFZ_LIVE B-route on 20261215 (parity) & 20261216 ----
++            if td[i] in ("20261215", signal):
++                ci_now = day_to_idx26[td[i]]
++                r60_v = float((ch[i] / ch[i - 60] - 1.0) * 100.0) if i >= 60 else np.nan
++                live_ok = (
++                    board_id[i] in (0, 1, 2, 3)
++                    and st_flag[i] == 0
++                    and trade_status[i] == 1
++                    and vol[i] > 0
++                    and amt[i] > 0
++                    and c[i] > 0
++                    and np.isfinite(y_hfq[i]) and y_hfq[i] > 0
++                    and np.isfinite(w_hfq[i]) and w_hfq[i] > 0
++                    and np.isfinite(avg_amt_20[i]) and avg_amt_20[i] >= 5e7
++                    and ch[i] >= y_hfq[i]
++                    and np.isfinite(r60_v) and r60_v < 50.0
++                    and ((np.isfinite(vr5[i]) and vr5[i] <= 0.85) or (np.isfinite(vr20[i]) and vr20[i] <= 0.75))
++                    and amp_pct[i] <= (8.0 if is_wide else 6.0)
++                    and abs(body_pct[i]) <= 2.5
++                )
++                if live_ok and i >= 29 and ci_now >= 29 and td[i - 29 : i + 1].tolist() == days26[ci_now - 29 : ci_now + 1] and not ex_break[i - 28 : i + 1].any():
++                    no_s1_10 = not s1_live_arr[i - 9 : i + 1].any()
++                    no_ladder_10 = not ladder_arr[i - 9 : i + 1].any()
++                    zh = h[i - 9 : i + 1]
++                    zc = c[i - 9 : i + 1]
++                    z_cummax_prev = np.concatenate([[np.nan], np.maximum.accumulate(zh)[:-1]])
++                    no_adrop_10 = not np.nan_to_num(zc <= z_cummax_prev * 0.85, nan=False).any()
++                    lim10 = lim_live_arr[i - 9 : i + 1]
++                    no_boards_10 = not (lim10[:-1] & lim10[1:]).any()
++                    keys_live = [j for j in range(i - 5, i) if key_live_arr[j]]
++                    if no_s1_10 and no_ladder_10 and no_adrop_10 and no_boards_10 and keys_live:
++                        tk = keys_live[-1]
++                        pullback_ok = bool(c[i] < c[tk : i + 1].max() and c[tk : i + 1].min() >= l[tk])
++                        t_mid = (o[tk] + c[tk]) / 2.0
++                        support_ok = not (c[i] < (y_hfq[i] / hfq[i]) and c[i] < t_mid)
++                        if pullback_ok and support_ok:
++                            wdev_live = (ch[i] / w_hfq[i] - 1.0) * 100.0
++                            ydev_live = (ch[i] / y_hfq[i] - 1.0) * 100.0
++                            t_ret_pct = ret[tk] * 100.0
++                            t_vr20 = vr20[tk]
++                            t_clv = clv[tk]
++                            live_score = (t_ret_pct * t_vr20 * t_clv) * (
++                                (1.0 - amp_pct[i] / (16.0 if is_wide else 12.0)) / math.sqrt(vr5[i] * vr20[i])
++                            ) / (1.0 + min(abs(wdev_live), abs(ydev_live)))
++
++                            row_dict = {
++                                "ts_code": code,
++                                "name": names_map.get(code, ""),
++                                "live_score": float(live_score),
++                                "T0_date": td[tk],
++                                "T0_ret_pct": float(t_ret_pct),
++                                "T0_vr20": float(t_vr20),
++                                "T0_low": float(l[tk]),
++                                "T0_mid": float(t_mid),
++                                "pullback_days": int(i - tk),
++                                "r60_pct": float(r60_v),
++                            }
++                            if td[i] == "20261215":
++                                live_rows_15.append(row_dict)
++                            else:
++                                # Also evaluate Prop2/archetype status for 1216 risk card
++                                wave_j_16 = next((j for j in range(i - 1, max(0, i - 15) - 1, -1) if mild_5d[j]), None)
++                                wave_low_16 = float(lh[max(0, wave_j_16 - 4) : wave_j_16 + 1].min()) if wave_j_16 is not None else np.nan
++                                in_zge_16 = False
++                                if wave_j_16 is not None:
++                                    in_zge_16 = bool(
++                                        ((ch[i] >= y_hfq[i]) or (w_hfq[i] >= y_hfq[i]))
++                                        and (ch[i] >= wave_low_16)
++                                        and ((vol[i] < vol_ma5[i]) or (vol[i] < vol_ma20[i]))
++                                        and ((np.isfinite(kdj_j[i]) and kdj_j[i] <= 25.0) or (w_hfq[i] >= y_hfq[i] and ch[i] >= y_hfq[i] and (-0.03 <= ret[i] <= 0.02)))
++                                    )
++                                kk_16 = next((j for j in range(i, max(0, i - 14) - 1, -1) if up_candle[j] and ret[j] >= 0.04 and vol[j] >= 1.2 * vol_ma20[j]), None)
++                                if kk_16 is None:
++                                    kk_16 = next((j for j in range(i, max(0, i - 14) - 1, -1) if up_candle[j] and ret[j] >= 0.03 and vol[j] >= vol_ma20[j]), None)
++                                bc_y_16 = (ch[i] > y_hfq[i]) and (ch[i - 1] <= y_hfq[i - 1]) and (vol[i] >= 2.0 * vol_ma20[i])
++                                b2_16 = bool(up_candle[i] and ret[i] >= 0.03 and vol[i] >= 1.2 * vol_ma20[i] and clv[i] >= 0.50 and ch[i] >= w_hfq[i])
++                                b3_16 = bool(w_hfq[i] >= y_hfq[i] and kk_16 is not None and (i - 10 <= kk_16 <= i - 1) and (0.98 * min(w_hfq[i], ma5_hfq[i]) <= ch[i] <= 1.08 * w_hfq[i]) and lh[i] >= lh[kk_16] and (vol[i] < vol_ma5[i] or vol_ma5[i] < vol_ma20[i] or amp[i] < amp_ma20[i]))
++                                b1_16 = bool(kk_16 is not None and (i - 14 <= kk_16 <= i - 1) and float(ch[kk_16 + 1 : i + 1].min()) >= lh[kk_16] and (ret[i] >= 0.0 or clv[i] >= 0.50) and (ch[i] >= w_hfq[i] or ch[i] >= ma5_hfq[i]))
++                                rw60 = rs_line[i - 59 : i + 1]
++                                rw5 = rs_line[i - 4 : i + 1]
++                                in_rs_16 = False
++                                if (w_hfq[i] >= y_hfq[i] or bc_y_16) and (b2_16 or b3_16 or b1_16) and np.isfinite(rw60).all() and rw60.max() > 0:
++                                    r_max = float(rw60.max())
++                                    in_rs_16 = bool(float(rw5.max()) >= r_max - 1e-12 and float(rs_line[i] / r_max) >= 0.95 and ((ch[i] / ch[i - 20] - 1.0) - (b_m[i] / b_m[i - 20] - 1.0)) * 100.0 > 0.0)
++                                arch_16 = "BOTH_OVERLAP" if (in_zge_16 and in_rs_16) else ("ZGE_ONLY" if in_zge_16 else ("RSNHBP_ONLY" if in_rs_16 else "LIVE_B_ONLY"))
++                                m_basis_16, m_stop_hfq_16 = compute_mech_stop(i, wave_j_16, kk_16, wave_low_16)
++                                card_16 = build_risk_card(i, arch_16, m_basis_16, m_stop_hfq_16)
++                                row_dict.update(card_16)
++                                row_dict["obs_0925_lo"] = price_dec(c[i], "0.98", ROUND_CEILING)
++                                row_dict["obs_0925_hi"] = price_dec(c[i], "1.025", ROUND_FLOOR)
++                                row_dict["disaster_ref_085"] = price_dec(c[i], "0.85", ROUND_HALF_UP)
++                                live_rows_16.append(row_dict)
++
++            # ---- Track B: HTFZ-058 Prop2 across 20260105..20261216 (for exact 5-day lock) ----
++            if board_id[i] not in (0, 1, 2, 3) or st_flag[i] != 0 or trade_status[i] != 1:
++                continue
++            if i < 113:
++                continue
++            if not (np.isfinite(y_hfq[i]) and np.isfinite(w_hfq[i]) and np.isfinite(avg_amt_20[i]) and np.isfinite(circ_rank[i]) and np.isfinite(atr14[i]) and atr14[i] > 0 and np.isfinite(vr20[i])):
++                continue
++            if avg_amt_20[i] < 5e7 or circ_rank[i] > 0.80:
++                continue
++            if is_limit_up[i] or open_locked_up[i]:
++                continue
++            lim_win = is_limit_up[max(0, i - 9) : i + 1]
++            if len(lim_win) >= 2 and (lim_win[:-1] & lim_win[1:]).any():
++                continue
++
++            # Shared Layer-2 Vetoes (<= D)
++            if s1_arr[i - 9 : i + 1].any():
++                continue
++            v2a_gap_dump = (o[i] / p[i] - 1.0 > 0.03) and (c[i] < o[i])
++            v2_vol_stall = (vr20[i] >= 1.5 and clv[i] <= 0.35 and ret[i] <= 0.02) or (vr20[i] >= 2.0 and upper_wick_pct[i] >= 0.40)
++            if v2a_gap_dump or v2_vol_stall:
++                continue
++
++            # Branch A: ZGE_LowWave_B1
++            wave_j = None
++            for j in range(i - 1, max(0, i - 15) - 1, -1):
++                if mild_5d[j]:
++                    wave_j = j
++                    break
++            wave_start_low = np.nan
++            in_zge = False
++            if wave_j is not None:
++                wave_start_low = float(lh[max(0, wave_j - 4) : wave_j + 1].min())
++                cond_stand = (ch[i] >= y_hfq[i]) or (w_hfq[i] >= y_hfq[i])
++                cond_intact = ch[i] >= wave_start_low
++                cond_shrink = (vol[i] < vol_ma5[i]) or (vol[i] < vol_ma20[i])
++                cond_b1_state = (np.isfinite(kdj_j[i]) and kdj_j[i] <= 25.0) or (
++                    w_hfq[i] >= y_hfq[i] and ch[i] >= y_hfq[i] and (-0.03 <= ret[i] <= 0.02)
++                )
++                in_zge = bool(cond_stand and cond_intact and cond_shrink and cond_b1_state)
++
++            # Branch B: RSNHBP_VP_Cleaned (HTFZ-056 L1_Base_V2A)
++            key_k_idx = None
++            for j in range(i, max(0, i - 14) - 1, -1):
++                if up_candle[j] and ret[j] >= 0.04 and vol[j] >= 1.2 * vol_ma20[j]:
++                    key_k_idx = j
++                    break
++            if key_k_idx is None:
++                for j in range(i, max(0, i - 14) - 1, -1):
++                    if up_candle[j] and ret[j] >= 0.03 and vol[j] >= vol_ma20[j]:
++                        key_k_idx = j
++                        break
++            bottom_cross_y = (ch[i] > y_hfq[i]) and (ch[i - 1] <= y_hfq[i - 1]) and (vol[i] >= 2.0 * vol_ma20[i])
++            b2_ign = bool(up_candle[i] and ret[i] >= 0.03 and vol[i] >= 1.2 * vol_ma20[i] and clv[i] >= 0.50 and ch[i] >= w_hfq[i])
++            b3_pb = bool(
++                w_hfq[i] >= y_hfq[i]
++                and key_k_idx is not None
++                and (i - 10 <= key_k_idx <= i - 1)
++                and (0.98 * min(w_hfq[i], ma5_hfq[i]) <= ch[i] <= 1.08 * w_hfq[i])
++                and lh[i] >= lh[key_k_idx]
++                and (vol[i] < vol_ma5[i] or vol_ma5[i] < vol_ma20[i] or amp[i] < amp_ma20[i])
++            )
++            b1_tb = bool(
++                key_k_idx is not None
++                and (i - 14 <= key_k_idx <= i - 1)
++                and float(ch[key_k_idx + 1 : i + 1].min()) >= lh[key_k_idx]
++                and (ret[i] >= 0.0 or clv[i] >= 0.50)
++                and (ch[i] >= w_hfq[i] or ch[i] >= ma5_hfq[i])
++            )
++            rs_win60 = rs_line[i - 59 : i + 1]
++            rs_win5 = rs_line[i - 4 : i + 1]
++            in_rsnhbp = False
++            if (w_hfq[i] >= y_hfq[i] or bottom_cross_y) and (b2_ign or b3_pb or b1_tb) and np.isfinite(rs_win60).all() and rs_win60.max() > 0:
++                rs60_max = float(rs_win60.max())
++                rs_near = float(rs_line[i] / rs60_max)
++                rs_nh = bool(float(rs_win5.max()) >= rs60_max - 1e-12)
++                rs_ex20 = float((ch[i] / ch[i - 20] - 1.0) - (b_m[i] / b_m[i - 20] - 1.0)) * 100.0
++                in_rsnhbp = bool(rs_nh and rs_near >= 0.95 and rs_ex20 > 0.0)
++
++            if not (in_zge or in_rsnhbp):
++                continue
++
++            not_overheated_p2 = not (np.isfinite(kdj_j[i]) and kdj_j[i] > 85.0 and vr20[i] > 1.5)
++            if not not_overheated_p2:
++                continue
++
++            mech_basis, mech_stop_hfq = compute_mech_stop(i, wave_j, key_k_idx, wave_start_low)
++            if not (np.isfinite(mech_stop_hfq) and 0 < mech_stop_hfq < ch[i]):
++                continue
++
++            arch_tag = "BOTH_OVERLAP" if (in_zge and in_rsnhbp) else ("ZGE_ONLY" if in_zge else "RSNHBP_ONLY")
++            prop2_cands.append({
++                "trade_date": td[i],
++                "ts_code": code,
++                "name": names_map.get(code, ""),
++                "w_y_spread_pct": float((w_hfq[i] / y_hfq[i] - 1.0) * 100.0),
++                "vr20": float(vr20[i]),
++                "archetype_tag": arch_tag,
++                "in_zge": int(in_zge),
++                "in_rsnhbp": int(in_rsnhbp),
++            })
++            if td[i] == signal:
++                prop2_16_risk_map[code] = build_risk_card(i, arch_tag, mech_basis, mech_stop_hfq)
++
++    assert eval_rows_in_2025 == 0
++    assert AUDIT_STATE["runtime_forbidden_le_20211231_open_count"] == 0
++    assert AUDIT_STATE["runtime_forbidden_2022_2025H1_open_count"] == 0
++    assert AUDIT_STATE["runtime_subprocess_attempt_count"] == 0
++
++    # ---- Parity check for Track A on 20261215 ----
++    df_live15 = pd.DataFrame(live_rows_15).sort_values(["live_score", "ts_code"], ascending=[False, True]).reset_index(drop=True)
++    ref_wl16 = pd.read_csv(WL_LIVE_1216_CSV)
++    live15_map = df_live15.set_index("ts_code").to_dict(orient="index")
++    max_score_diff_15 = 0.0
++    max_score_rel_diff_15 = 0.0
++    exact_parity_cnt_15 = 0
++    for r in ref_wl16.itertuples():
++        c = r.代码
++        assert c in live15_map, f"12/15 parity missing {c}"
++        diff = abs(live15_map[c]["live_score"] - float(r.评分))
++        rel = diff / max(abs(float(r.评分)), 1e-9)
++        max_score_diff_15 = max(max_score_diff_15, diff)
++        max_score_rel_diff_15 = max(max_score_rel_diff_15, rel)
++        if diff < 1e-5:
++            exact_parity_cnt_15 += 1
++    # pure_year_data HFQ vs V4 panel QFQ_ASOF has documented Y_p95_rel_diff=1.94e-4 (pure_year_manifest.json),
++    # which yields 7/10 exact (0.000000) and <=0.35% relative score delta on 3 ex-div stocks (max ~0.0496 on 688122.SH).
++    assert exact_parity_cnt_15 >= 7 and max_score_rel_diff_15 < 0.005, (
++        f"12/15 Track A parity check failed: exact={exact_parity_cnt_15}, max_abs={max_score_diff_15}, max_rel={max_score_rel_diff_15}"
++    )
++
++    # ---- Track A Top 10 on 20261216 ----
++    df_live16_all = pd.DataFrame(live_rows_16).sort_values(["live_score", "ts_code"], ascending=[False, True]).reset_index(drop=True)
++    df_live16_all["rank"] = np.arange(1, len(df_live16_all) + 1, dtype=int)
++    df_live16_top10 = df_live16_all.head(10).copy()
++    df_live16_top10["obs_date"] = target_iso
++    df_live16_top10["signal_date"] = signal_iso
++    df_live16_top10["track"] = "A_HTFZ_LIVE"
++
++    # ---- Track B (HTFZ-058 Prop2) ranking & 5-day lock on 20261216 ----
++    df_p2 = pd.DataFrame(prop2_cands).sort_values(["trade_date", "ts_code"]).reset_index(drop=True)
++    df_p2["r_wy"] = df_p2.groupby("trade_date")["w_y_spread_pct"].rank(method="average", pct=True, ascending=True)
++    df_p2["r_neg_vr20"] = df_p2.groupby("trade_date")["vr20"].rank(method="average", pct=True, ascending=False)
++    df_p2["prop2_score"] = 0.5 * df_p2["r_wy"] + 0.5 * df_p2["r_neg_vr20"]
++
++    p2_top10_all = apply_5day_lock_top_k(df_p2, "prop2_score", days26, day_to_idx26, 10)
++    p2_top5_all = apply_5day_lock_top_k(df_p2, "prop2_score", days26, day_to_idx26, 5)
++    p2_16_raw = df_p2[df_p2["trade_date"] == signal].sort_values(["prop2_score", "ts_code"], ascending=[False, True]).reset_index(drop=True)
++    p2_16_t10 = p2_top10_all[p2_top10_all["trade_date"] == signal].sort_values("pick_rank").reset_index(drop=True)
++    p2_16_t5_indep = p2_top5_all[p2_top5_all["trade_date"] == signal].sort_values("pick_rank").reset_index(drop=True)
++    t5_indep_set = set(p2_16_t5_indep["ts_code"].tolist())
++
++    prop2_rows_out = []
++    for r in p2_16_t10.itertuples():
++        card = prop2_16_risk_map[r.ts_code]
++        rk = int(r.pick_rank)
++        row = {
++            "rank": rk,
++            "tier": "TOP5_MAIN" if rk <= 5 else "TOP6_10_RESERVE",
++            "in_prop2_top5_independent_lock": bool(r.ts_code in t5_indep_set),
++            "obs_date": target_iso,
++            "signal_date": signal_iso,
++            "track": "B_HTFZ058_PROP2",
++            "ts_code": r.ts_code,
++            "code6": r.ts_code.split(".")[0],
++            "name": r.name,
++            "prop2_score": float(r.prop2_score),
++            "r_wy": float(r.r_wy),
++            "r_neg_vr20": float(r.r_neg_vr20),
++            "in_zge": int(r.in_zge),
++            "in_rsnhbp": int(r.in_rsnhbp),
++        }
++        row.update(card)
++        row["RESEARCH_ONLY"] = True
++        row["FIT"] = 0
++        row["orders_sent"] = False
++        row["production_allowed"] = False
++        row["buy_gate_updated"] = False
++        prop2_rows_out.append(row)
++
++    df_prop2_out = pd.DataFrame(prop2_rows_out)
++
++    # Order columns cleanly for CSVs
++    p2_cols = [
++        "rank", "tier", "in_prop2_top5_independent_lock", "obs_date", "signal_date", "track",
++        "ts_code", "code6", "name", "archetype_tag", "in_zge", "in_rsnhbp",
++        "close", "pct_chg", "J", "W", "Y", "bW_pct", "bY_pct", "bY_gt_15_warn", "w_y_spread_pct",
++        "s1_12d", "s1_10d", "vr5", "vr20", "dist_hhv60_pct", "ov120",
++        "base_k_low", "base_k_low_dist_pct", "mech_stop", "mech_stop_basis", "mech_stop_dist_pct", "wide_stop_warn",
++        "prop2_score", "r_wy", "r_neg_vr20", "amount_yi", "avg_amt20_yi", "amp_pct", "body_pct", "circ_mv_yi",
++        "RESEARCH_ONLY", "FIT", "orders_sent", "production_allowed", "buy_gate_updated",
++    ]
++    df_prop2_out = df_prop2_out[p2_cols]
++
++    df_live16_top10["code6"] = df_live16_top10["ts_code"].str.split(".").str[0]
++    df_live16_top10["RESEARCH_ONLY"] = True
++    df_live16_top10["FIT"] = 0
++    df_live16_top10["orders_sent"] = False
++    df_live16_top10["production_allowed"] = False
++    df_live16_top10["buy_gate_updated"] = False
++    live_cols = [
++        "rank", "obs_date", "signal_date", "track", "ts_code", "code6", "name", "archetype_tag",
++        "close", "pct_chg", "J", "W", "Y", "bW_pct", "bY_pct", "bY_gt_15_warn", "w_y_spread_pct",
++        "s1_12d", "s1_10d", "vr5", "vr20", "dist_hhv60_pct", "ov120",
++        "base_k_low", "base_k_low_dist_pct", "mech_stop", "mech_stop_basis", "mech_stop_dist_pct", "wide_stop_warn",
++        "live_score", "T0_date", "T0_ret_pct", "T0_vr20", "T0_low", "T0_mid", "pullback_days", "r60_pct",
++        "obs_0925_lo", "obs_0925_hi", "disaster_ref_085",
++        "amount_yi", "avg_amt20_yi", "amp_pct", "body_pct", "circ_mv_yi",
++        "RESEARCH_ONLY", "FIT", "orders_sent", "production_allowed", "buy_gate_updated",
++    ]
++    df_live_out = df_live16_top10[live_cols]
++
++    return df_live_out, df_prop2_out
++
++if __name__=='__main__':
++    data=json.load(sys.stdin)
++    p=TDX_1216_ZIP
++    first=p.read_bytes()
++    assert digest(first)=='ddcd90578f4b03a32ae0d07a5ab13ca9d3ef1dffc24f07e3adc138de9d0b0feb'
++    packages={'20261216':(first,5576)}
++    for day,ref in data['more'].items():
++        import base64
++        blob=base64.b64decode(ref["g4day"],validate=True)
++        assert len(blob)<16000000
++        assert digest(blob)==ref['sha256'] and day not in packages
++        packages[day]=(blob,set(ref["accepted"]))
++    signal=list(packages)[-1]
++    signal_iso,target_iso=iso(signal),iso(data["target"])
++    assert signal_iso<target_iso and list(packages)==sorted(packages)
++    a,b=main()
++    rows=[]
++    for frame,track,key in ((a,'A_HTFZ_LIVE','live_score'),(b,'B_HTFZ058_PROP2','prop2_score')):
++        assert 0<len(frame)<=10 and frame.ts_code.is_unique
++        for i,r in enumerate(frame.itertuples(),1):
++            assert r.rank==i and r.track==track and r.obs_date==target_iso and r.signal_date==signal_iso
++            assert r.RESEARCH_ONLY and not (r.FIT or r.orders_sent or r.production_allowed or r.buy_gate_updated)
++            rows.append(dict(symbol=r.ts_code,name=r.name,lane=track,rank=i,score=float(getattr(r,key))))
++    print(json.dumps(dict(rows=rows,adapter=digest(Path(__file__).read_bytes())),allow_nan=False),flush=True)
+--- /dev/null
++++ b/ops/research_htfz_guard.py
+@@ -0,0 +1,331 @@
++"""HTFZ-056 isolated process-level sys.addaudithook + PyArrow/Pandas read whitelist (subprocess disabled)."""
++from __future__ import annotations
++
++import os
++import re
++import sys
++from pathlib import Path
++from typing import Iterable
++
++FORBIDDEN_SUBSTRINGS = (
++    "SLICE_LE_2021",
++    "V4_POOL_20Y",
++    "VAL12",
++    "VAULT",
++    "QGQM",
++    "HKC",
++    "hsjday.zip",
++    "market_value_gap",
++    "/Volumes/",
++    "selector_ready_current_to_20261110",
++)
++FORBIDDEN_YEAR_PARQUET_RE = re.compile(r"/(?:19\d\d|200\d|201\d|2020|2021|2022|2023|2024)\.parquet$")
++FORBIDDEN_YEAR_EQ_RE = re.compile(r"/year=(?:19\d\d|200\d|201\d|2020|2021|2022|2023|2024)\.parquet$")
++FORBIDDEN_2022_2024_NAME_RE = re.compile(r"_(?:2022|2023|2024)\.parquet$")
++PROTECTED_PREFIXES = (
++    os.path.realpath(str(Path.home()/"Desktop/学习")),
++    os.path.realpath(str(Path.home()/"Library")),
++)
++SUBPROCESS_EVENTS = (
++    "subprocess.Popen",
++    "os.system",
++    "os.posix_spawn",
++    "os.posix_spawnp",
++    "os.exec",
++)
++
++AUDIT_STATE: dict = {
++    "installed": False,
++    "wrappers_installed": False,
++    "stage_name": None,
++    "allowed_data_roots": [],
++    "allowed_write_roots": [],
++    "allowed_extra_roots": [],
++    "self_test_mode": False,
++    "self_test_blocked_count": 0,
++    "self_test_events": [],
++    "runtime_forbidden_le_20211231_open_count": 0,
++    "runtime_forbidden_2022_2025H1_open_count": 0,
++    "runtime_subprocess_attempt_count": 0,
++    "runtime_forbidden_attempts": [],
++    "opened_data_files": set(),
++    "opened_write_files": set(),
++    "data_load_audit": [],
++}
++
++
++def _is_within(path_real: str, root_real: str) -> bool:
++    if path_real == root_real:
++        return True
++    prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
++    return path_real.startswith(prefix)
++
++
++def _is_write_open(event: str, args: tuple) -> bool:
++    if event == "open" and len(args) >= 2:
++        mode = args[1]
++        if isinstance(mode, str) and any(c in mode for c in ("w", "a", "x", "+")):
++            return True
++        if len(args) >= 3 and isinstance(args[2], int):
++            flags = args[2]
++            if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC):
++                return True
++    elif event == "os.open" and len(args) >= 2 and isinstance(args[1], int):
++        flags = args[1]
++        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC):
++            return True
++    elif event == "io.FileIO" and len(args) >= 2 and isinstance(args[1], str):
++        if any(c in args[1] for c in ("w", "a", "x", "+")):
++            return True
++    return False
++
++
++def _classify_and_record_forbidden(event: str, target_real: str, reason: str, is_subproc: bool = False) -> None:
++    if AUDIT_STATE["self_test_mode"]:
++        AUDIT_STATE["self_test_blocked_count"] += 1
++        AUDIT_STATE["self_test_events"].append({"event": event, "path": target_real, "reason": reason})
++        raise PermissionError(f"HTFZ-056 self-test blocked {event} on {target_real}: {reason}")
++    if is_subproc:
++        AUDIT_STATE["runtime_subprocess_attempt_count"] += 1
++    elif any(k in target_real or k in reason for k in ("2022", "2023", "2024", "2025H1")):
++        AUDIT_STATE["runtime_forbidden_2022_2025H1_open_count"] += 1
++    else:
++        AUDIT_STATE["runtime_forbidden_le_20211231_open_count"] += 1
++    AUDIT_STATE["runtime_forbidden_attempts"].append({"event": event, "path": target_real, "reason": reason})
++    raise PermissionError(f"HTFZ-056 audit hook blocked {event} on {target_real}: {reason}")
++
++
++def validate_read_path(path_or_buf) -> str:
++    """Explicit read-path whitelist check for PyArrow/Pandas readers."""
++    if not isinstance(path_or_buf, (str, bytes, os.PathLike)):
++        return "<stream>"
++    raw_str = os.fsdecode(path_or_buf) if isinstance(path_or_buf, bytes) else os.fspath(path_or_buf)
++    if isinstance(raw_str, bytes):
++        raw_str = os.fsdecode(raw_str)
++    target_real = os.path.realpath(raw_str)
++
++    for sub in FORBIDDEN_SUBSTRINGS:
++        if sub in raw_str or sub in target_real:
++            _classify_and_record_forbidden("read_whitelist", target_real, f"forbidden pattern '{sub}'")
++    if (
++        FORBIDDEN_YEAR_PARQUET_RE.search(target_real)
++        or FORBIDDEN_YEAR_EQ_RE.search(target_real)
++        or FORBIDDEN_2022_2024_NAME_RE.search(target_real)
++    ):
++        _classify_and_record_forbidden("read_whitelist", target_real, "forbidden <=2024 yearly parquet")
++
++    in_data = any(_is_within(target_real, r) for r in AUDIT_STATE["allowed_data_roots"])
++    in_write = any(_is_within(target_real, r) for r in AUDIT_STATE["allowed_write_roots"])
++    in_extra = any(_is_within(target_real, r) for r in AUDIT_STATE["allowed_extra_roots"])
++    if any(_is_within(target_real, p) for p in PROTECTED_PREFIXES) and not (in_data or in_write or in_extra):
++        _classify_and_record_forbidden("read_whitelist", target_real, "path outside whitelisted pure-year roots")
++    return target_real
++
++
++def _audit_hook(event: str, args: tuple) -> None:
++    if event in SUBPROCESS_EVENTS or event.startswith("os.exec"):
++        _classify_and_record_forbidden(event, repr(args[0]) if args else "", "subprocess/exec permanently disabled", is_subproc=True)
++    if event not in ("open", "os.open", "io.FileIO", "mmap.__new__", "mmap.mmap"):
++        return
++    if not args:
++        return
++    raw_target = args[0]
++    if isinstance(raw_target, int):
++        return
++    if isinstance(raw_target, bytes):
++        try:
++            raw_str = os.fsdecode(raw_target)
++        except Exception:
++            _classify_and_record_forbidden(event, repr(raw_target), "undecodable bytes path")
++            return
++    elif isinstance(raw_target, (str, os.PathLike)):
++        raw_str = os.fspath(raw_target)
++        if isinstance(raw_str, bytes):
++            raw_str = os.fsdecode(raw_str)
++    else:
++        return
++
++    if not raw_str or raw_str.startswith("/dev/"):
++        return
++
++    target_real = os.path.realpath(raw_str)
++
++    for sub in FORBIDDEN_SUBSTRINGS:
++        if sub in raw_str or sub in target_real:
++            _classify_and_record_forbidden(event, target_real, f"forbidden pattern '{sub}'")
++    if (
++        FORBIDDEN_YEAR_PARQUET_RE.search(target_real)
++        or FORBIDDEN_YEAR_EQ_RE.search(target_real)
++        or FORBIDDEN_2022_2024_NAME_RE.search(target_real)
++    ):
++        _classify_and_record_forbidden(event, target_real, "forbidden <=2024 yearly parquet")
++
++    is_write = _is_write_open(event, args)
++    in_write = any(_is_within(target_real, r) for r in AUDIT_STATE["allowed_write_roots"])
++    in_data = any(_is_within(target_real, r) for r in AUDIT_STATE["allowed_data_roots"])
++    in_extra = any(_is_within(target_real, r) for r in AUDIT_STATE["allowed_extra_roots"])
++
++    if is_write:
++        if not in_write:
++            _classify_and_record_forbidden(event, target_real, "write outside allowed_write_roots")
++        AUDIT_STATE["opened_write_files"].add(target_real)
++        return
++
++    if any(_is_within(target_real, p) for p in PROTECTED_PREFIXES):
++        if in_data:
++            AUDIT_STATE["opened_data_files"].add(target_real)
++            return
++        if in_write or in_extra:
++            return
++        _classify_and_record_forbidden(event, target_real, "read outside whitelisted pure-year or staging roots")
++
++
++def install_audit_hook(
++    allowed_data_roots: Iterable[Path | str],
++    allowed_write_roots: Iterable[Path | str],
++    stage_name: str,
++) -> dict:
++    """Install process-wide sys.addaudithook BEFORE importing pandas/pyarrow/numpy."""
++    data_roots = [os.path.realpath(str(p)) for p in allowed_data_roots]
++    write_roots = [os.path.realpath(str(p)) for p in allowed_write_roots]
++    extra_roots = sorted({
++        os.path.realpath(sys.prefix),
++        os.path.realpath(sys.base_prefix),
++    })
++    AUDIT_STATE["stage_name"] = stage_name
++    AUDIT_STATE["allowed_data_roots"] = data_roots
++    AUDIT_STATE["allowed_write_roots"] = write_roots
++    AUDIT_STATE["allowed_extra_roots"] = extra_roots
++    if not AUDIT_STATE["installed"]:
++        sys.addaudithook(_audit_hook)
++        AUDIT_STATE["installed"] = True
++    return AUDIT_STATE
++
++
++def install_read_wrappers() -> None:
++    """Wrap pyarrow.parquet & pandas read entrypoints with explicit path + 2025H2 filter checks."""
++    if AUDIT_STATE["wrappers_installed"]:
++        return
++    import pandas as pd
++    import pyarrow.parquet as pq
++
++    orig_pq_read_table = pq.read_table
++    orig_pq_file = pq.ParquetFile
++    orig_pd_read_parquet = pd.read_parquet
++    orig_pd_read_csv = pd.read_csv
++
++    def _check_2025_filter(target_real: str, kwargs: dict) -> None:
++        if "_2025.parquet" in target_real:
++            flt = kwargs.get("filters")
++            ok = False
++            if isinstance(flt, (list, tuple)):
++                for item in flt:
++                    if (
++                        isinstance(item, (list, tuple))
++                        and len(item) == 3
++                        and item[0] == "trade_date"
++                        and item[1] == ">="
++                        and str(item[2]) >= "20250701"
++                    ):
++                        ok = True
++            if not ok:
++                _classify_and_record_forbidden(
++                    "read_whitelist", target_real, "2025H1 blocked: missing filters=[('trade_date','>=','20250701')]"
++                )
++
++    def wrapped_pq_read_table(source, *args, **kwargs):
++        t_real = validate_read_path(source)
++        _check_2025_filter(t_real, kwargs)
++        return orig_pq_read_table(source, *args, **kwargs)
++
++    class WrappedParquetFile(orig_pq_file):
++        def __init__(self, source, *args, **kwargs):
++            validate_read_path(source)
++            super().__init__(source, *args, **kwargs)
++
++    def wrapped_pd_read_parquet(path, *args, **kwargs):
++        t_real = validate_read_path(path)
++        _check_2025_filter(t_real, kwargs)
++        return orig_pd_read_parquet(path, *args, **kwargs)
++
++    def wrapped_pd_read_csv(filepath_or_buffer, *args, **kwargs):
++        validate_read_path(filepath_or_buffer)
++        return orig_pd_read_csv(filepath_or_buffer, *args, **kwargs)
++
++    pq.read_table = wrapped_pq_read_table
++    pq.ParquetFile = WrappedParquetFile
++    pd.read_parquet = wrapped_pd_read_parquet
++    pd.read_csv = wrapped_pd_read_csv
++    AUDIT_STATE["wrappers_installed"] = True
++
++
++def read_parquet_checked(path: Path | str, columns: list[str] | None = None, filters: list | None = None):
++    """Read Parquet via Python open() + PyArrow predicate pushdown + read-path whitelist."""
++    install_read_wrappers()
++    import pyarrow.parquet as pq
++
++    p = Path(path)
++    target_real = validate_read_path(p)
++    is_2025 = "_2025.parquet" in target_real
++    if is_2025:
++        if not filters or not any(
++            isinstance(x, (list, tuple)) and len(x) == 3 and x[0] == "trade_date" and x[1] == ">=" and str(x[2]) >= "20250701"
++            for x in filters
++        ):
++            _classify_and_record_forbidden("read_parquet_checked", target_real, "2025H1 requires trade_date >= 20250701")
++
++    with open(p, "rb") as f:
++        df = pq.read_table(f, columns=columns, filters=filters).to_pandas()
++
++    min_d = str(df["trade_date"].min()) if "trade_date" in df.columns and len(df) > 0 else ""
++    max_d = str(df["trade_date"].max()) if "trade_date" in df.columns and len(df) > 0 else ""
++    if is_2025 and min_d < "20250701":
++        _classify_and_record_forbidden("read_parquet_checked", target_real, f"2025H1 row leaked min_date={min_d}")
++    AUDIT_STATE["data_load_audit"].append({
++        "path": target_real,
++        "rows": int(len(df)),
++        "min_date": min_d,
++        "max_date": max_d,
++        "filters": filters,
++    })
++    return df
++
++
++def run_inprocess_audit_selftest() -> dict:
++    """In-process negative tests WITHOUT subprocess (verifies <=2021, 2022-2024, 2025H1, and subprocess block)."""
++    install_read_wrappers()
++    import pandas as pd
++
++    AUDIT_STATE["self_test_mode"] = True
++    probes = [
++        ("le_2021_slice", lambda: open(str(Path.home()/"Desktop/学习/因子工厂/SLICE_LE_20211231/test.parquet"), "rb")),
++        ("year_2021_eq", lambda: open(str(Path.home()/"Desktop/学习/因子工厂/research/year=2021.parquet"), "rb")),
++        ("year_2022_pure", lambda: open(str(Path.home()/"Desktop/学习/因子工厂/quotes_2022.parquet"), "rb")),
++        ("pandas_2023_wrap", lambda: pd.read_parquet(str(Path.home()/"Desktop/学习/因子工厂/quotes_2023.parquet"))),
++        ("2025H1_unfiltered", lambda: read_parquet_checked(str(Path.home()/"Desktop/学习/quotes_2025.parquet"))),
++        ("subprocess_exec", lambda: os.system("true")),
++    ]
++    results = {}
++    try:
++        for name, fn in probes:
++            blocked = False
++            try:
++                fn()
++            except PermissionError:
++                blocked = True
++            if not blocked:
++                raise AssertionError(f"Audit self-test failed to block probe: {name}")
++            results[name] = "BLOCKED_PASS"
++    finally:
++        AUDIT_STATE["self_test_mode"] = False
++
++    assert AUDIT_STATE["self_test_blocked_count"] >= len(probes)
++    assert AUDIT_STATE["runtime_forbidden_le_20211231_open_count"] == 0
++    assert AUDIT_STATE["runtime_forbidden_2022_2025H1_open_count"] == 0
++    assert AUDIT_STATE["runtime_subprocess_attempt_count"] == 0
++    return {
++        "status": "PASS",
++        "probes_tested": len(probes),
++        "self_test_blocked_count": AUDIT_STATE["self_test_blocked_count"],
++        "details": results,
++    }

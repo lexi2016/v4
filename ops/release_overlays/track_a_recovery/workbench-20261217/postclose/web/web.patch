@@ -1,0 +1,85 @@
+diff --git a/r16_v4_core/v4_core/api/panel_coverage.py b/r16_v4_core/v4_core/api/panel_coverage.py
+index 21a2152..6179124 100644
+--- a/r16_v4_core/v4_core/api/panel_coverage.py
++++ b/r16_v4_core/v4_core/api/panel_coverage.py
+@@ -363,7 +363,7 @@ def _publication(day, idx):
+     return a, root
+ 
+ 
+-def _research_group(folder, key, source, target, selector):
++def _research_group(folder, key, source, target, origin):
+     marker = folder / (target+"."+key+".sha256")
+     pin = read(marker, limit=64).decode("ascii")
+     require(SHA.fullmatch(pin))
+@@ -373,8 +373,9 @@ def _research_group(folder, key, source, target, selector):
+             and doc["RESEARCH_ONLY"] is True and all(doc[k] is False for k in
+                 ("production_allowed","orders_sent","buy_gate_updated","stage_selection_eligible"))
+             and doc["hashes"] and all(SHA.fullmatch(s) for s in doc["hashes"].values()))
+-    if key == "qgqm":
+-        require(doc["selector_sha256"] == selector)
++    legacy = key == "htfz" and pin == "367997686fce7c886c93ede8eb107190eaa752f1442a1b17037c03f83bbac82b"
++    if not legacy:
++        require(doc["selector_sha256"] == origin["selector_artifact_sha256"])
+     rows = doc["rows"]
+     require(isinstance(rows,list) and 0 < len(rows) <= 80)
+     clean = []
+@@ -384,7 +385,31 @@ def _research_group(folder, key, source, target, selector):
+         clean.append({k: row[k] for k in ("symbol","name","lane","rank")})
+     require(len({(r["symbol"],r["lane"]) for r in clean}) == len(clean)
+             and read(marker,limit=64).decode("ascii") == pin)
+-    return dict(rows=clean, sha=pin, status="研究观察")
++    status = "研究观察"
++    if key in ("dual","htfz") and not legacy:
++        require(doc["generation"]==origin["generation"] and doc["FIT"]==0
++                and doc["run_mode"] in ("MANUAL_RECOVERY","PANEL_EVENT"))
++        hashes = doc["hashes"]
++        rc = decode(read(STATE/"research_panel_daily/receipts"/(hashes["receipt"]+".json"),hashes["receipt"]))
++        require(rc["generation_id"]==origin["generation"] and rc["asof_date"]==rc["target_date"]==int(source)
++                and rc["status"]=="CANDIDATE_READY" and rc["input_sha256"]==origin["input_sha256"]
++                and rc["candidate_sha256"]["selector"]==origin["selector_artifact_sha256"])
++        codes = set(rc["daily_symbol_coverage"]["accepted_target_codes"])
++        status = "盘后研究 · " + ("人工恢复" if doc["run_mode"]=="MANUAL_RECOVERY" else "面板更新触发")
++        if key=="dual":
++            regime = doc["regime"]
++            require(regime in ("R1","R2","R3","R4","R5") and "increment" in hashes)
++            lanes = ["B1-60"] + (["OLD28_R1"] if regime=="R1" else [])
++            status += " · "+regime+(" · OLD28 未激活" if regime!="R1" else "")+" · 独立于盘前签发"
++        else:
++            require(hashes[source]==rc["daily_symbol_coverage"]["official_daily_package"]["sha256"])
++            lanes = ["A_HTFZ_LIVE","B_HTFZ058_PROP2"]
++            status += " · LIVE 与 Prop2 观察"
++        require({v["lane"] for v in clean}==set(lanes) and all(v["symbol"] in codes for v in clean))
++        for lane in lanes:
++            ranks = [v["rank"] for v in clean if v["lane"]==lane]
++            require(ranks==list(range(1,len(ranks)+1)) and (len(ranks)==5 if key=="dual" else len(ranks)<=10))
++    return dict(rows=clean, sha=pin, status=status)
+ 
+ 
+ _CODE = re.compile(r"(?:[03648][0-9]{5}|92[0-9]{4})\.(?:SH|SZ|BJ)")
+@@ -439,6 +464,14 @@ def _dual_snapshot(folder, source, target, origin):
+     return dict(rows=rows,sha=pin["sha256"],status="双核签发 · "+regime+(" · OLD28 未激活" if regime!="R1" else ""))
+ 
+ 
++def _has_natural(folder, target):
++    try:
++        (folder/(target+".natural.json")).lstat()
++        return True
++    except FileNotFoundError:
++        return False
++
++
+ def research_groups(date):
+     from .wechat_observation import CAL,PIN,SessionCalendar
+     cal = SessionCalendar.from_bytes(read(CAL,PIN),PIN,require_v2=True)
+@@ -452,8 +485,9 @@ def research_groups(date):
+         origin = product["source_identity"]
+         for key in ("dual","htfz","qgqm"):
+             try:
+-                result[key] = (_dual_snapshot(folder,source,target,origin) if key == "dual" else
+-                               _research_group(folder,key,source,target,origin["selector_artifact_sha256"]))
++                result[key] = (_dual_snapshot(folder,source,target,origin) if key == "dual"
++                               and _has_natural(folder,target) else
++                               _research_group(folder,key,source,target,origin))
+             except _READ_ERRORS:
+                 result[key] = dict(rows=[],status="当日回执缺失或未通过校验")
+         require(read(PRODUCT/"index.json",limit=8<<20) == raw)
