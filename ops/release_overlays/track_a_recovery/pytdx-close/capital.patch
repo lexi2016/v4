@@ -1,0 +1,79 @@
+--- a/ops/research_panel_local_events.py
++++ b/ops/research_panel_local_events.py
+@@ -153,7 +153,7 @@
+     require(baseline == [r for r in current if r[1] <= anchor], 'HISTORICAL_EVENT_CHANGED')
+     recent = [r for r in current if anchor < r[1] <= date]
+     require(len({r[1] for r in recent}) == len(recent), 'DUPLICATE_EVENT')
+-    events, evidence = [], []
++    events, evidence, releases = [], [], []
+     for row in recent:
+         ex = row[1]
+         fact = terms.get(f'{code}@{ex}', {})
+@@ -165,11 +165,27 @@
+         require(prev in by_day and anchor <= prev < ex and code in prices, 'EX_SESSION_UNBOUND')
+         _, last, old_sha = quotes(prev)
+         require(code in last, 'CLOSE_UNBOUND')
++        if row[2] == 3:
++            # Category 3 stores circulating/total capital before and after release.
++            # Its reused fields do not describe a rights issue or a dividend.
++            ref = by_day[ex]['current_detector']['category_policy']
++            require(ref['sha256'] == '538ea8b7c73136882aa4981826e1349acc1350b4b5e06bb624129f801cc82121'
++                    and load(ref)['category_policy']['3'] ==
++                    'CAPITAL_SNAPSHOT_RETAINED_NOT_PRICE_ACTION_IN_THIS_CONVENTION', 'CAPITAL_POLICY')
++            before, total, after, final = row[3:]
++            require(not fact and all(x.is_finite() for x in row[3:])
++                    and 0 < before < after <= total == final, 'CAPITAL_CONFLICT')
++            require(last[code][1] == prices[code][0] > 0, 'REFERENCE_PRICE_CONFLICT')
++            releases.append(dict(date=ex, category=3, policy_sha256=ref['sha256'],
++                                 capital=[str(x) for x in row[3:]], prior_session=prev,
++                                 prior_package=old_sha, ex_package=now_sha,
++                                 unchanged_reference=str(prices[code][0])))
++            continue
+         event = adjustment(row, last[code][1], prices[code][0], terms)
+         events.append(event)
+         evidence.append(dict(event=event, terms=fact, prior_session=prev, prior_package=old_sha,
+                              ex_package=now_sha, reference=str(prices[code][0]), close=str(last[code][1])))
+-    return events, evidence
++    return events, evidence, releases
+ 
+ 
+ def recover(plans, config, config_ref, sync, identities, exceptional):
+@@ -229,7 +245,7 @@
+                 require(max(original['asof_date'], original['capture_date']) <= anchor, 'ORIGINAL_DATE')
+                 raw = load(original['response'])
+                 require(not fc._event_rows(raw['rows'], target, anchor), 'PROVIDER_EVENT_CONFLICT')
+-                extra, proof = _replay(code, anchor, target, before[code], current[code], by_day, quotes,
++                extra, proof, releases = _replay(code, anchor, target, before[code], current[code], by_day, quotes,
+                                        policy['issuer_terms'])
+                 combined = fc._event_rows(raw['rows'], target, 19000101) + prior_events + extra
+                 require([i['ex_date'] for i in combined] == sorted({i['ex_date'] for i in combined}), 'EVENT_COLLISION')
+@@ -250,6 +266,8 @@
+                     provider_revision_scope_limit=config['provider_only_exception_scope'],
+                     historical_PIT=False,RESEARCH_ONLY=True,production_allowed=False,
+                     buy_gate_updated=False,orders_sent=False)
++                if releases:
++                    decision['verification']['capital_releases'] = releases
+                 plans[code] = dict(route=fc.RESEARCH_CARRY_LABEL, receipt=decision)
+             except (Gap,fc.QfqGateError,KeyError,ValueError,ArithmeticError,TypeError,OSError) as err:
+                 plans[code]['reasons'].append('LOCAL_EVENT_UNRESOLVED:' + (str(err) if isinstance(err, Gap) else type(err).__name__))
+--- a/contracts/a_share_event_recovery.json
++++ b/contracts/a_share_event_recovery.json
+@@ -64,6 +64,6 @@
+       }
+     }
+   },
+-  "module_sha256": "3e08768965a92522bc40be34a13ee27216414bcacdc48d5668f5561d9c1a011d",
++  "module_sha256": "0c425f50ebb4def333755595cbc195e3e96c2008449d8bd31aa7bed5392cbb97",
+   "schema": "a_daily_verified_event_recovery.v1"
+ }
+--- a/ops/research_panel_factor_cache.py
++++ b/ops/research_panel_factor_cache.py
+@@ -596,7 +596,7 @@
+ def local_event_policy(target: int) -> dict | None:
+     path = Path(__file__).resolve().parents[1] / "contracts/a_share_event_recovery.json"
+     raw = path.read_bytes()
+-    if hashlib.sha256(raw).hexdigest() != "6d450f22156e301bdae41a86b30ccf2ea3f78c97c71f3c3682044b1a1d53215a":
++    if hashlib.sha256(raw).hexdigest() != "c9d45307f530cbba8575f2bf4edc986be342d5a4261d68c2a93e7170a8f6ebf3":
+         raise QfqGateError("LOCAL_EVENT_POLICY_DRIFT")
+     policy = json.loads(raw)
+     if type(target) is not int or type(policy.get("effective_from")) is not int:
