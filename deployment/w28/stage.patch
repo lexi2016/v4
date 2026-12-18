@@ -1,0 +1,108 @@
+--- a/infrastructure/stage_acquisition_universe_contracts.py
++++ b/infrastructure/stage_acquisition_universe_contracts.py
+@@ -250,6 +250,7 @@
+     # source rows cannot masquerade as stage-authoritative rows at publish.
+     pool_contribution_counts: Mapping[str, int] = field(default_factory=dict)
+     diagnostic_reasons: tuple[str, ...] = ()
++    dualcore_json: str = ""
+
+     def __post_init__(self) -> None:
+         object.__setattr__(self, "pools", tuple(self.pools))
+@@ -402,6 +403,8 @@
+
+ def _snapshot_projection_sha256(snapshot: StrictAPreselectionSnapshot) -> str:
+     projection = snapshot.as_projection()
++    if snapshot.dualcore_json:
++        projection["dualcore_json"] = snapshot.dualcore_json
+     return _semantic_sha(
+         {key: value for key, value in projection.items() if key != "strict_snapshot"}
+     )
+@@ -412,6 +415,10 @@
+ ) -> None:
+     """Require every strict artifact binding to match a fresh physical read."""
+     from infrastructure._stage_acquisition_universe_contracts_parts.snapshot_provenance import _validate_artifact_against_snapshot_body as _v4_impl
++    if snapshot.dualcore_json or "dualcore" in artifact:
++        import json
++        if not snapshot.dualcore_json or artifact.get("dualcore") != json.loads(snapshot.dualcore_json):
++            raise StageAcquisitionContractError("dualcore proof mismatch")
+     return _v4_impl(globals(), artifact, snapshot)
+
+
+--- a/infrastructure/_stage_acquisition_universe_contracts_parts/snapshot_publication.py
++++ b/infrastructure/_stage_acquisition_universe_contracts_parts/snapshot_publication.py
+@@ -111,11 +111,13 @@
+             error.pool_id,
+             f"POOL_SOURCE_INTEGRITY_UNCONFIRMED:{error.reason}",
+         )
+-    return _v4_global(_v4_scope, 'aggregate_verified_pool_snapshots')(
++    from infrastructure.dualcore_intake import merge, exclude_history_gaps
++    snapshot = _v4_global(_v4_scope, 'aggregate_verified_pool_snapshots')(
+         snapshots,
+         date,
+         pool_diagnostics=diagnostics,
+     )
++    return exclude_history_gaps(merge(snapshot, root))
+
+
+ def _build_strict_stage_acquisition_universe_body(_v4_scope, /, snapshot):
+@@ -167,4 +169,7 @@
+             item["pool_id"] for item in provenance if item.get("available", True) is True
+         ],
+     }
++    if snapshot.dualcore_json:
++        import json
++        artifact["dualcore"] = json.loads(snapshot.dualcore_json)
+     return artifact
+--- a/infrastructure/_stage_acquisition_universe_contracts_parts/strict_artifact.py
++++ b/infrastructure/_stage_acquisition_universe_contracts_parts/strict_artifact.py
+@@ -269,6 +269,10 @@
+         pool_id: index for index, pool_id in _v4_global(_v4_scope, 'enumerate')(_v4_global(_v4_scope, 'REQUIRED_A_STAGE_POOL_IDS'))
+     }
+
++    from infrastructure.dualcore_intake import bound_legs
++    extra = bound_legs(payload, _v4_global(_v4_scope, 'StageAcquisitionContractError'))
++    for role in sorted(extra):
++        pool_positions[role] = len(pool_positions)
+     for code in codes:
+         if not _v4_global(_v4_scope, 'isinstance')(code, _v4_global(_v4_scope, 'str')) or _v4_global(_v4_scope, '_A_CODE').fullmatch(code) is None:
+             raise _v4_global(_v4_scope, 'StageAcquisitionContractError')(
+@@ -286,6 +290,7 @@
+         provenance_by_pool = {
+             item["pool_id"]: item for item in provenance if _v4_global(_v4_scope, 'isinstance')(item, _v4_global(_v4_scope, 'Mapping'))
+         }
++        provenance_by_pool.update(extra)
+         if _v4_global(_v4_scope, 'any')(
+             provenance_by_pool[source].get("available", True) is not True
+             or provenance_by_pool[source].get("row_count", 0) <= 0
+--- a/infrastructure/_stage_acquisition_universe_commit_parts/artifact_validation.py
++++ b/infrastructure/_stage_acquisition_universe_commit_parts/artifact_validation.py
+@@ -306,13 +306,16 @@
+     sources = payload.get("code_sources")
+     if not _v4_global(_v4_scope, 'isinstance')(sources, _v4_global(_v4_scope, 'Mapping')) or _v4_global(_v4_scope, 'set')(sources) != _v4_global(_v4_scope, 'set')(codes):
+         raise _v4_global(_v4_scope, 'StrictCommitError')("strict artifact code source membership mismatch")
++    from infrastructure.dualcore_intake import bound_legs
++    extra = bound_legs(payload, _v4_global(_v4_scope, 'StrictCommitError'))
+     for code in codes:
+         values = sources.get(code)
+-        if not _v4_global(_v4_scope, 'isinstance')(values, _v4_global(_v4_scope, 'list')) or not values or _v4_global(_v4_scope, 'any')(pool_id not in _v4_global(_v4_scope, 'REQUIRED_A_STAGE_POOL_IDS') for pool_id in values) or _v4_global(_v4_scope, 'len')(values) != _v4_global(_v4_scope, 'len')(_v4_global(_v4_scope, 'set')(values)):
++        if not _v4_global(_v4_scope, 'isinstance')(values, _v4_global(_v4_scope, 'list')) or not values or _v4_global(_v4_scope, 'any')(pool_id not in extra and pool_id not in _v4_global(_v4_scope, 'REQUIRED_A_STAGE_POOL_IDS') for pool_id in values) or _v4_global(_v4_scope, 'len')(values) != _v4_global(_v4_scope, 'len')(_v4_global(_v4_scope, 'set')(values)):
+             raise _v4_global(_v4_scope, 'StrictCommitError')("strict artifact code source membership mismatch")
+         provenance_by_pool = {
+             item["pool_id"]: item for item in provenance if _v4_global(_v4_scope, 'isinstance')(item, _v4_global(_v4_scope, 'Mapping'))
+         }
++        provenance_by_pool.update(extra)
+         if _v4_global(_v4_scope, 'any')(
+             provenance_by_pool[pool_id].get("available", True) is not True
+             or provenance_by_pool[pool_id].get("row_count", 0) <= 0
+--- a/ops/_run_stage_center_nodes_parts/node_entry.py
++++ b/ops/_run_stage_center_nodes_parts/node_entry.py
+@@ -226,6 +226,9 @@
+             )
+         result = {"node_id": _v4_global(_v4_scope, 'PREP_NODE_ID'), **_v4_global(_v4_scope, 'dict')(output), **_v4_global(_v4_scope, '_safe_flags')()}
+         result.setdefault("status", "PREP_READY")
++        if "preselection_source_root" in config:
++            from ops.workbench_funnel import reconcile
++            result["workbench_funnel"] = reconcile(root, source, trade_date)
+         return result
+     except (_v4_global(_v4_scope, 'ImportError'), _v4_global(_v4_scope, 'OSError'), _v4_global(_v4_scope, 'RuntimeError'), _v4_global(_v4_scope, 'TypeError'), _v4_global(_v4_scope, 'ValueError')) as error:
+         return {

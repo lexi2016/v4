@@ -1,0 +1,219 @@
+--- a/ops/launch_v4_macos_scheduler.sh
++++ b/ops/launch_v4_macos_scheduler.sh
+@@ -93,6 +93,6 @@
+   # Keep the historical one-shot invocation available to older sealed
+   # releases and explicit compatibility canaries.  The T060 LaunchAgent
+   # sets the persistent mode explicitly below.
+-  exec "$python_bin" -X "pycache_prefix=$source_only_pycache_prefix" -B -S -m ops.run_v4_macos_scheduler "${args[@]}"
++  exec "$python_bin" -IBS "$ops_dir/repo_freeze_guard.py" scheduler -X "pycache_prefix=$source_only_pycache_prefix" -B -S -m ops.run_v4_macos_scheduler "${args[@]}"
+ fi
+-exec "$python_bin" -X "pycache_prefix=$source_only_pycache_prefix" -B -S -m ops.run_v4_macos_scheduler_daemon "${args[@]}"
++exec "$python_bin" -IBS "$ops_dir/repo_freeze_guard.py" scheduler -X "pycache_prefix=$source_only_pycache_prefix" -B -S -m ops.run_v4_macos_scheduler_daemon "${args[@]}"
+--- a/ops/dualcore_freeze.py
++++ b/ops/dualcore_freeze.py
+@@ -13,6 +13,7 @@
+ from zoneinfo import ZoneInfo
+
+ from infrastructure.owned_io import SafeRoot
++from infrastructure.dualcore_intake import CODE, authority
+
+ ZONE = ZoneInfo("Asia/Shanghai")
+ SOURCE = Path.home() / "Desktop/学习/agents调试/_active_runs/W9_R12_V193_PROBE_AND_PREMARKET_20261210"
+@@ -101,7 +102,7 @@
+         raise ValueError("INCOMPLETE_OR_DUPLICATE")
+     for row in rows:
+         code = row["ts_code"]
+-        if (not re.fullmatch(r"[0-9]{6}[.](SH|SZ)", code) or not names.get(code)
++        if (not CODE.fullmatch(code) or not names.get(code)
+                 or row[date_col] != signal or row[gate] != "True" or not math.isfinite(float(row[score]))
+                 or (role == "OLD28_R1" and row["market_regime"] != "R1")):
+             raise ValueError("LEG_VALIDATION_FAILED")
+@@ -131,10 +132,13 @@
+             root.read_bytes(run+"claim.json", max_bytes=4096)
+             return dict(status="ALREADY_CLAIMED")
+         except FileNotFoundError:
++            if info["status"] != "BOUND":
++                missing = {**meta, **info, "upstream_status": info["status"], "status": "MISSING"}
++                root.write_bytes(run+"missing.json", wire(missing))
++                return missing
++            if now() > limit - timedelta(seconds=10):
++                return dict(status="NOT_DUE")
+             root.write_bytes(run+"claim.json",wire(dict(meta,claimed_at=now().isoformat())), require_absent=True)
+-        if info["status"] != "BOUND":
+-            root.write_bytes(run+"missing.json",wire({**meta,**info}), require_absent=True)
+-            return info
+         manifest = wire(info["bound"])
+         root.write_bytes(run+"inputs.json",manifest, require_absent=True)
+         folder = Path(data_root)/run
+@@ -175,6 +179,12 @@
+                          observed_at=stamp.isoformat(), artifact_sha256=sha256(data).hexdigest(),
+                          artifact_bytes=len(data), inputs_sha256=sha256(manifest).hexdigest(),
+                          scores_sha256=sha256(raw).hexdigest(), run_mode="NATURAL")
++            try:
++                pin = authority(info["increment"], info["signal_date"], data.decode().splitlines()[1:])
++            except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
++                owner.update(stage_selection_eligible=False, stage_reason=str(error)[:96])
++            else:
++                owner.update(stage_selection_eligible=True, qfq_authority_sha256=pin)
+             root.write_bytes(receipt,wire(owner), require_absent=True)
+             pools[role] = dict(artifact=ref(artifact,data),receipt=ref(receipt,wire(owner)))
+             receipts[role] = wire(owner).decode()
+--- a/ops/run_v4_macos_scheduler_daemon.py
++++ b/ops/run_v4_macos_scheduler_daemon.py
+@@ -1481,6 +1481,15 @@
+             if previous_handlers: _restore_signal_handlers(previous_handlers)
+             _emit({"status": "DAEMON_FATAL", "error": _bounded_error(error)})
+             return 2
++    retry_thread = None
++    def retry_missing(day, root):
++        from ops.dualcore_freeze import issue
++        try:
++            outcome = issue(root, day)
++            _emit(dict(status="DUALCORE_RETRY", day=day, result=outcome["status"]))
++        except Exception as error:
++            _emit(dict(status="DUALCORE_RETRY_FAILED", day=day, error=_bounded_error(error)))
++
+     cycles = 0
+     last_minute: str | None = None
+     try:
+@@ -1513,6 +1522,15 @@
+                 scheduler_cycle_active.set()
+                 try:
+                     if process_lanes is not None:
++                        if (moment.hour == 8 and moment.minute < 30
++                                and (retry_thread is None or not retry_thread.is_alive())):
++                            day = moment.strftime("%Y%m%d")
++                            root = Path(_option_value(scheduler_argv, "--data-root"))
++                            run = root / "dualcore_freeze" / day
++                            if (run / "missing.json").is_file() and not (run / "claim.json").exists():
++                                retry_thread = threading.Thread(target=retry_missing, args=(day, root),
++                                                                name="dualcore-missing-retry")
++                                retry_thread.start()
+                         due = process_lanes.enqueue_due(moment)
+                         process_lanes.pulse(moment)
+                         if not due and not process_lanes.active and not process_lanes.queued:
+--- a/ops/research_a_daily_physical.py
++++ b/ops/research_a_daily_physical.py
+@@ -99,13 +99,15 @@
+             or progress.get("target_fingerprint") != fingerprint):
+         raise SnapshotGateError("A_DAILY_PARTIAL_PROVIDER_CLOSURE_CONFLICT")
+
++    from infrastructure.hist_gap import GAP, inputs
++    selected = inputs(sync)
+     failures = raw["failures"]
+     quarantined = {(row.get("symbol"), row.get("reason_code"), row.get("failure_type"))
+                    for row in raw["symbol_reconciliation"]
+                    if _row_classification(row) == "QUARANTINED"}
+     if (not isinstance(failures, list) or raw.get("technical_failure_count") != len(failures)
+             or len(failures) > quarantine
+-            or any(failure.get("reason_code") not in _TERMINAL_CONTENT_FAILURE_CODES
++            or any(failure.get("reason_code") not in (_TERMINAL_CONTENT_FAILURE_CODES | {GAP})
+                    or _reason_code(failure["failure_type"]) != failure["reason_code"]
+                    or (failure.get("symbol"), failure["reason_code"], failure["failure_type"]) not in quarantined
+                    for failure in failures)):
+@@ -132,7 +134,7 @@
+             or digest(package_path) != package_ref["sha256"]):
+         raise SnapshotGateError("A_DAILY_PARTIAL_PROVIDER_OFFICIAL_SOURCE_CONFLICT")
+     return {"input_ref": input_ref, "package": package_ref, "accepted_count": accepted,
+-            "target_fingerprint": fingerprint}
++            "target_fingerprint": fingerprint, "quarantine_events": selected}
+
+
+ def publish_current_pair(data_root, target, result):
+--- a/ops/macos_research_panel_daily_gate.py
++++ b/ops/macos_research_panel_daily_gate.py
+@@ -560,6 +560,10 @@
+             minimum_target_date_files=max(args.a_minimum_rows, 1),
+             authority_args=sync_authority_args,
+         )
++        from infrastructure.hist_gap import inputs, panel_gate, queue
++        from ops.research_a_daily_physical import physical_mode
++        if physical_mode():
++            inputs(sync)  # stop before formula execution on scope conflict or more than ten
+         formula = run_windows_a_formula_authority(
+             authority_paths["--a-formula-script"],
+             tdx_root=sync.get("formula_tdx_root") or args.a_tdx_root,
+@@ -581,6 +585,10 @@
+             ),
+             "build_a_lane_outcome",
+         )
++        isolation = None
++        if physical_mode():
++            isolation = panel_gate(sync, formula, target, Path(authority_paths["--a-data-root"]))
++            queue(isolation)
+         from ops.research_panel_daily_product import materialize_daily_product
+         from ops.research_storage_governance import governed_product
+         try:
+@@ -589,6 +597,8 @@
+             daily_product = {"status":"CANNOT_CONFIRM", "data_date":target, "reason":str(error)}
+         outcome = builder(sync, formula, target, bootstrap)
+         outcome["daily_product"] = daily_product
++        if isolation is not None:
++            outcome["history_gap_gate"] = isolation
+         return outcome
+
+     def run_hk(target: str) -> dict[str, Any]:
+--- a/ops/research_panel_daily_product.py
++++ b/ops/research_panel_daily_product.py
+@@ -1078,6 +1078,10 @@
+
+
+ def compute_stock(context,symbol,*,evaluate=None,history_dates=(),chart_capture=None,reuse_history_prefix=False,checkpoint_input=None):
++ from infrastructure.hist_gap import GAP, REASON
++ detail=getattr(context,'quarantine',{}).get('reasons',{}).get(symbol,{})
++ if isinstance(detail,dict) and detail.get('original_status',{}).get('reason_code')==GAP:
++  raise ValueError(REASON)
+  from domains.research_daily_product import evaluate_daily_product
+  from domains.research_daily_statistics import build_daily_event_statistics
+  history_dates=tuple(history_dates)
+--- a/infrastructure/scheduling/executor_registry_review.py
++++ b/infrastructure/scheduling/executor_registry_review.py
+@@ -199,6 +199,14 @@
+                        != partial_provider.get("accepted_partial")):
+                 return False
+         data = Path(os.environ["V4_RESEARCH_PANEL_A_DATA_ROOT"]).resolve()
++        from infrastructure.hist_gap import panel_gate, queue
++        checked = panel_gate(receipt["sync"], receipt["formula"], date, data)
++        if receipt.get("history_gap_gate") != checked:
++            return False
++        if checked["gap_count"]:
++            if partial_provider is None:
++                return False
++            queue(checked, verify=True)
+         paths = {role: receipt[role] for role in ("selector", "backtest")}
+         refs = ready_receipts(qfq["return_root"], qfq["run_dir"], authority["generation_id"],
+                               int(date), authority["source_sha256"], paths)
+@@ -213,7 +221,7 @@
+     try:
+         path = Path(root) / ("a-" + date + ".json")
+         before = path.lstat()
+-        if path.is_symlink() or not path.is_file() or before.st_size > 8 * 1024 * 1024:
++        if path.is_symlink() or not path.is_file() or before.st_size > 192 * 1024 * 1024:
+             return None
+         raw = path.read_bytes()
+         after = path.lstat()
+@@ -793,7 +801,13 @@
+         if request.mode.value == "LIVE" and request.slot in A_DAILY_PANEL_SLOTS:
+             binding = (_completion_binding(request, dispatch_context, receipt, dated_source_receipt,
+                                            payload, started_ns) if natural_proof_valid else None)
+-            if not binding or result.get("exit_code") != 0 or partial_a or result["status"] != "SUCCEEDED":
++            from infrastructure.hist_gap import allow_partial
++            gate = (receipt or {}).get("history_gap_gate") or {}
++            admitted = (physical_a and binding and partial_a and result.get("exit_code") == 0
++                        and allow_partial(gate, receipt["sync"]["provider_invocation"]))
++            if admitted:
++                result.update(status="SUCCEEDED", reason=gate["status"])
++            if not binding or result.get("exit_code") != 0 or (partial_a and not admitted) or result["status"] != "SUCCEEDED":
+                 partial = bool(binding and partial_a and result.get("exit_code") == 0)
+                 raise WorkloadExecutionError(dict(
+                     status="PARTIAL" if partial else "FAILED", workload_id="research_panel_daily_a",
+@@ -803,6 +817,9 @@
+                     source_recomputed=bool(binding), migration_reuse=False,
+                     diagnostic_sha256=(dated_source_receipt or {}).get("sha256"), **(binding or {})))
+             result.update(binding)
++            if physical_a:
++                result["history_gap_gate"] = gate
++                result["quarantine_events"] = gate["quarantine_events"]
+         if dated_source_receipt is not None:
+             result["dated_source_receipt"] = dated_source_receipt
+         if not natural_proof_valid:

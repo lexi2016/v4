@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+root=$(git rev-parse --show-toplevel)
+exec /usr/bin/python3 -IBS "$root/ops/repo_freeze_guard.py" hook
