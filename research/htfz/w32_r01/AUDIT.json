@@ -1,0 +1,19 @@
+{
+ "AUDIT_RECEIPT_ID":"53686002-8737-4a79-9ada-46adc9e64870",
+ "reviewer":"backtest-validation-auditor",
+ "role":"independent read-only, separate from writer",
+ "record":"Controller transcription of independent receipt",
+ "boundary_status":"PASS_WITH_LIMITATIONS",
+ "conclusion":"NO_PROMOTION",
+ "scope":"Frozen-artifact arithmetic and consistency. No PIT or live-performance certification.",
+ "freeze_sha256":"2a24a74ca55192572a071978482f5526bc1678d2e4306d777a638d57389f89a9",
+ "R01_metadata":{"receipt_market_daily_hashes_match":true,"days":359,"warm":126,"eval":233,"pre2026_signals":0,"pre2026_eval":0,"signals":48662},
+ "recomputed":{"raw":82701,"parts":2,"main":8791,"main_unique_stock_days":8653,"duplicate_main_keys":0,"bridge_arm_events":5169,"bridge_stock_days":4977,"own_75bp_negative":48,"own_75bp_total":48},
+ "A2_B1_H20":{"n":369,"net_mean_pct":-0.7299,"median_pct":-4.0082,"PF":0.9023,"rate20_pct":11.11,"all_A_pct":6.04,"lift":1.8405,"excess_pp":2.023,"weekly_95_pp":[-0.377,4.186],"monthly_95_pp":[-0.745,4.043]},
+ "A2_B1_joint":{"n":321,"H20_pct":0.753,"H60_pct":-6.221,"wave_pct":0.386,"H1_wave_pct":1.19,"H2_wave_pct":-1.98,"M2_review":"consistent with frozen rules"},
+ "cards":{"ordering":"MATCH","recorded_endpoint_pass":30,"missing_intermediate":5},
+ "window":{"eval_days":233,"benchmark_dates":232,"last_benchmark":"20261217","censored_20261218":22},
+ "limitations":["PARTIAL_PIT","Auditor did not independently reload R01 signal Parquet, source ZIPs or raw bars. Their source checks are by the writer.","Remote delivery, final SHA manifest and packaging receipt are subsequent controller checks."],
+ "evidence":["ACTIVE_ROUTE.json","FREEZE.md","plan.sha","private/ref.json","01_funnel_dedup.csv","01_triggers_1.parquet","01_triggers_2.parquet","06_events_MAIN.parquet","05_raw_checks.csv","05_cards.csv","05_daily_benchmark.csv","signals.py","outcomes.py","tables.py","HTFZ_TOP200_R02_MAIN_REPORT.md"],
+ "changes":0,"risk":"MED"
+}
