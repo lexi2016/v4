@@ -47,6 +47,37 @@ def decision(pointer, staged, day):
     return {"selector_sha256":digest, "status":"NOOP" if digest == previous(staged,day) else "ALIGN"}
 
 
+
+def owner_ready(root, now):
+    """Do not start a long-lived waiter if the original owner has no handoff."""
+    day = now.strftime("%Y%m%d")
+    for slot in ("1540","1610","1630","1640","1730","1800"):
+        folder = root / day / slot
+        if folder.resolve() != folder:
+            raise ValueError("WORKBENCH_LEDGER_LINK")
+        earliest = now.replace(hour=int(slot[:2]), minute=int(slot[2:]), second=0, microsecond=0)
+        for index, file in enumerate(sorted(folder.glob("*.dispatch-receipt.json")),1):
+            if index > 16 or file.resolve() != file or not file.is_file() or file.stat().st_size > 32 << 20:
+                raise ValueError("WORKBENCH_LEDGER_INVALID")
+            event = json.loads(file.read_bytes())
+            if (event.get("mode"),event.get("target_date"),event.get("slot")) != ("LIVE",day,slot):
+                continue
+            stamp = dt.datetime.fromisoformat(event["finished_at"].replace("Z","+00:00"))
+            if not earliest <= stamp <= now:
+                continue
+            for item in event.get("workload_results",[]):
+                if (item.get("workload_id") == "research_panel_daily_a" and item.get("status") == "SUCCEEDED"
+                        and item.get("daily_derivatives",{}).get("top200",{}).get("status") in {"PUBLISHED_TOP200","REUSED"}
+                        and item.get("formula_groups",{}).get("status") in {"COMMITTED","ALREADY_COMMITTED"}
+                        and item.get("perfect_pattern",{}).get("status") in {"PUBLISHED","ALREADY_PUBLISHED"}
+                        and all(x.get("recommendation_status") in {None,"WATCH_ONLY","CANNOT_CONFIRM","RESEARCH_ONLY"}
+                                and all(x.get(key,False) is False for key in
+                                        ("orders_sent","production_allowed","buy_gate_updated"))
+                                for x in (event,item))):
+                    return True
+    return False
+
+
 def main():
     entry = Path(sys.argv[1])
     if (entry.resolve() != entry or sha256(entry.read_bytes()).hexdigest() !=
@@ -72,6 +103,19 @@ def main():
             result = {"status":"DEFER_TO_OWNER","reason":str(error)[:96]}
         print(json.dumps(dict(result, day=day, task="WORKBENCH_ALIGN")),flush=True)
         if result["status"] == "NOOP":
+            return
+    if "1540" <= now.strftime("%H%M") < "2355":
+        ledger = Path(os.environ["V4_WORKBENCH_POOL_SOURCE"]).parent / "dispatcher/receipts/live"
+        try:
+            available = owner_ready(ledger, now)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as exc:
+            print(json.dumps(dict(status="NOT_READY",reason="A_WORKBENCH_OWNER_RECEIPT_INVALID",
+                                  error_type=type(exc).__name__,task="WORKBENCH_PREFLIGHT",
+                                  day=now.date().isoformat())),flush=True)
+            return
+        if not available:
+            print(json.dumps(dict(status="NOT_READY",reason="A_WORKBENCH_OWNER_COMPLETION_NOT_READY",
+                                  task="WORKBENCH_PREFLIGHT",day=now.date().isoformat())),flush=True)
             return
     os.execv(sys.executable,[sys.executable,"-IBS",str(entry)])
 
