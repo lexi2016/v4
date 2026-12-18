@@ -1,0 +1,327 @@
+--- a/infrastructure/dualcore_intake.py
++++ b/infrastructure/dualcore_intake.py
+@@ -78,4 +78,12 @@
+     require(panel["generation_id"] == inc["source_generation"] and str(panel["asof_date"]) == day
+             and str(basis["asof_date"]) == day and basis["price_basis"] == "QFQ_ASOF", "PANEL_MISMATCH")
++    if panel.get("pit_certified") is False:
++        from infrastructure.close_authority import register_close
++        key = "V4_STAGE_A_MEMBERSHIP_SELECTOR_POINTER" if "V4_STAGE_A_MEMBERSHIP_SELECTOR_POINTER" in os.environ else "V4_SELECTOR_POINTER"
++        try:
++            observed = register_close(panel, increment, Path(os.environ[key]).with_suffix(".json"), signal)
++        except (FileNotFoundError, KeyError) as error:
++            raise ValueError("PIT_QFQ_PREFIX_UNPROVEN") from error
++        return inc, observed
+     require(panel.get("pit_certified") is True
+             and isinstance(panel.get("qfq_prefixes"),dict) and len(panel["qfq_prefixes"])>=5,
+@@ -117,4 +125,8 @@
+     require(set(symbols) <= set(coverage["accepted_target_codes"]), "CANDIDATE_NOT_ACCEPTED")
+     for symbol in symbols:
++        if "observed_prefixes" in panel:
++            from infrastructure.close_authority import valid_prefix
++            require(valid_prefix(panel, symbol, signal), "OBSERVED_PREFIX_UNPROVEN")
++            continue
+         cert = panel.get("qfq_prefixes", {}).get(symbol, {})
+         require(cert.get("pit_certified") is True and cert.get("complete") is True
+@@ -187,4 +199,7 @@
+             and (role == LEGS[0] or r["market_regime"] == "R1") for r in top), "SCORES_UNBOUND")
+         pin,status,proof = authority(increment, signal, symbols,with_source=True)
++        if status == "ASOF_PREFIX_VERIFIED":
++            from infrastructure.close_authority import ENROLLED
++            require(date in ENROLLED and ENROLLED[date][0] == proof, "OBSERVED_TARGET_DRIFT")
+         require(receipt["source_status"]==status and receipt["source_history_sha256"]==proof
+                 and index["source_status"]==status, "SOURCE_STATUS_MOVED")
+@@ -222,7 +237,12 @@
+         raise error("Invalid dualcore legs")
+     for role, proof in legs.items():
++        if isinstance(proof, dict) and proof.get("source_status") == "ASOF_PREFIX_VERIFIED":
++            from infrastructure.close_authority import ENROLLED
++            target = str(payload.get("trade_date", "")).replace("-", "")
++            if target not in ENROLLED or ENROLLED[target][0] != proof.get("source_history_sha256"):
++                raise error("Unregistered observed close")
+         if (not isinstance(proof, dict) or not isinstance(proof.get("codes"), list)
+                 or not all(isinstance(c,str) for c in proof["codes"])
+-                or proof.get("source_status") not in {"PASS","PASS_WITH_QUARANTINE"}
++                or proof.get("source_status") not in {"PASS","PASS_WITH_QUARANTINE","ASOF_PREFIX_VERIFIED"}
+                 or not DIGEST.fullmatch(str(proof.get("source_history_sha256","")))
+                 or len(proof["codes"]) != 5 or len(set(proof["codes"])) != 5
+--- a/ops/dualcore_freeze.py
++++ b/ops/dualcore_freeze.py
+@@ -119,4 +119,6 @@
+     """Evaluate privately, validate the exact ranked legs, then allow one claim."""
+     _,panel=_certified_panel(info["increment"],info["signal_date"])
++    if panel.get("observed_target", day.strftime("%Y%m%d")) != day.strftime("%Y%m%d"):
++        raise ValueError("OBSERVED_TARGET_DRIFT")
+     with Path(info["names"]).open(encoding="utf-8-sig") as f:
+         names = {r["ts_code"]:r["name"].strip() for r in csv.DictReader(f)}
+--- a/ops/research_panel_daily_product.py
++++ b/ops/research_panel_daily_product.py
+@@ -85,9 +85,11 @@
+
+
+-def _publish_daily_pair(root, index, event, expected_index, *, statistics=None, statistics_pointer=None):
++def _publish_daily_pair(root, index, event, expected_index, *, statistics=None, statistics_pointer=None, expected_event=None):
+     """Keep the original index/event pair together across quota or I/O failure."""
+     from ops.research_daily_capacity import prepaid_writes
+     paths=(root/'index.json',root/'events/latest.json')
+     before={path:path.read_bytes() if path.exists() else None for path in paths}
++    if expected_event is not None and before[paths[1]] != expected_event:
++        raise ValueError("DAILY_PUBLICATION_EVENT_CAS_MOVED")
+     if before[paths[0]]!=expected_index:
+         raise ValueError('DAILY_PUBLICATION_INDEX_CAS_MOVED')
+@@ -1160,5 +1162,5 @@
+
+ @paired_request
+-def materialize_daily_product(*,data_root,target,formula_result=None,symbols=None,history_dates=(),evaluate=None,output_root=None,original_charts=True,chart_png_renderer=None):
++def materialize_daily_product(*,data_root,target,formula_result=None,symbols=None,history_dates=(),evaluate=None,output_root=None,original_charts=True,chart_png_renderer=None,defer_charts=False,chart_continuation=None):
+  """Called once from original run_a; no historical loop in normal daily mode."""
+  context=SourceContext(data_root,target)
+@@ -1167,4 +1169,7 @@
+  if output_root is not None:context.root=Path(output_root).resolve()
+  root=context.root;context.unchanged()
++ if chart_continuation is not None:
++  from ops.deferred_charts import attach
++  return attach(context,chart_continuation)
+  index_start=(root/'index.json').read_bytes() if (root/'index.json').is_file() else None
+  if formula_result and (str(context.panel)!=str(formula_result['selector']) or formula_result['selector_sha256']!=context.receipt['candidate_sha256']['selector']):raise ValueError('DAILY_FORMULA_COMPLETION_IDENTITY_CONFLICT')
+@@ -1242,5 +1247,7 @@
+  content_sha=digest(product);version=root/'versions'/str(target)/context.generation/content_sha;artifact=save(version/'product.json',product,immutable=True);manifest=dict(schema_version='v4.a_share.daily_product_manifest.v1',data_date=str(target),source_generation=context.generation,input_sha256=context.identity['input_sha256'],snapshot=context.snapshot_ref,artifact=artifact,processed_count=len(rows),source_universe_count=len(context.scope),original_target_universe_count=len(context.source_scope),current_universe_exclusions=exclusions,counts=counts,status=product['status'],sample_only=symbols is not None,history_status=product['history_status'],**FLAGS);manifest_ref=save(version/'manifest.json',manifest,immutable=True)
+  chart_descriptor=None
+- if original_charts:
++ if defer_charts and original_charts and symbols is None and chart_png_renderer is None:
++  chart_descriptor=dict(status="PENDING_AFTER_DISPATCH",numeric_manifest=manifest_ref,runkey=runkey,gaps=chart_gaps)
++ elif original_charts:
+   try:
+    from ops.render_original_formula_projection import finalize_owner_charts
+--- a/ops/macos_research_panel_daily_gate.py
++++ b/ops/macos_research_panel_daily_gate.py
+@@ -595,5 +595,7 @@
+         from ops.research_storage_governance import governed_product
+         try:
+-            daily_product = governed_product(materialize_daily_product, data_root=authority_paths["--a-data-root"], target=int(target), formula_result=formula, output_root=Path(os.environ['V4_A_SHARE_DAILY_PRODUCT_ROOT'])/'daily_products/a_share' if os.environ.get('V4_A_SHARE_DAILY_PRODUCT_ROOT') else None)
++            daily_product = governed_product(materialize_daily_product, data_root=authority_paths["--a-data-root"], target=int(target), formula_result=formula,
++                defer_charts=bool(physical_mode() and sync.get("natural_dispatch_context") and os.environ.get("V4_A_SHARE_DAILY_PRODUCT_ROOT")),
++                output_root=Path(os.environ['V4_A_SHARE_DAILY_PRODUCT_ROOT'])/'daily_products/a_share' if os.environ.get('V4_A_SHARE_DAILY_PRODUCT_ROOT') else None)
+         except Exception as error:
+             daily_product = {"status":"CANNOT_CONFIRM", "data_date":target, "reason":str(error)}
+--- a/infrastructure/scheduling/executor_registry.py
++++ b/infrastructure/scheduling/executor_registry.py
+@@ -795,4 +795,17 @@
+                 raise WorkloadExecutionError(missing)
+             return missing
++        if result.get("provider_invoked") is True and result.get("dated_source_receipt") and result.get("history_gap_gate"):
++            # Preserve the source deadline. Top200 consumes completed chart
++            # projections, so it must remain downstream of chart finalization.
++            from ops.deferred_charts import publish_core, render
++            try:
++                core, product, output_root = publish_core(result, request.business_date)
++                result["numeric_close_receipt"] = core
++                self._check_a_daily_physical_space()
++                result["chart_continuation"] = render(product, output_root)
++            except Exception as error:
++                raise WorkloadExecutionError({**result, "status": "FAILED",
++                    "reason": "DAILY_CONTINUATION_FAILED:" + str(error)[:200],
++                    "failure_class": "UPSTREAM_NOT_READY"}) from error
+         def complete_groups():
+             try:
+--- a/ops/run_v4_macos_scheduler.py
++++ b/ops/run_v4_macos_scheduler.py
+@@ -595,4 +595,12 @@
+             dry_run=args.dry_run,
+         )
++        if (not args.dry_run and not args.repair_expected_old_input_sha256
++                and os.environ.get("V4_SCHEDULER_LANE_FD") and result["status"] == "SUCCEEDED"
++                and "research_panel_daily_a" in result.get("started_workload_ids", ())):
++            try:
++                from ops.asof_prefix import after_success
++                result["next_session_prefix"] = after_success(result, args.ledger_root)
++            except Exception as exc:
++                result["next_session_prefix"] = {"status": "CANNOT_CONFIRM", "reason": str(exc)[:256]}
+         if (slot == "0800" and not args.dry_run and not args.repair_expected_old_input_sha256
+                 and os.environ.get("V4_SCHEDULER_LANE_FD") and lane_admission()):
+--- a/components/hk_rollup_shared/shared_data/public_fupan.py
++++ b/components/hk_rollup_shared/shared_data/public_fupan.py
+@@ -85,4 +85,6 @@
+         options["context"] = context()
+     with urllib.request.urlopen(req, timeout=40, **options) as response:
++        if response.status != 200 or urllib.parse.urlsplit(response.geturl()).scheme != "https":
++            raise ValueError("public fupan requires verified HTTPS 200: " + kind)
+         return response.read()
+
+@@ -138,29 +140,80 @@
+         path = resolve_under(root, str(meta.get("relative") or ""))
+         data = path.read_bytes()
+-        if _sha256_bytes(data) != meta.get("sha256"):
++        if (path != run_dir / name or not isinstance(name, str) or Path(name).name != name
++                or len(data) != meta.get("size") or _sha256_bytes(data) != meta.get("sha256")):
+             raise ValueError(f"public fupan file SHA mismatch: {name}")
+         files[str(name)] = data
++    health = _health(files, trade_date)
++    actual = sha256_json({"owner": OWNER, "trade_date": trade_date,
++                          "files": {k: _sha256_bytes(v) for k, v in sorted(files.items())}})
++    if (entry.get("status") != receipt.get("status")
++            or receipt.get("status") != ("OPTIONAL_DEGRADED" if health else "READY")
++            or receipt.get("owner") != OWNER or entry.get("idempotency_key") != actual or manifest.get("run_id") != receipt["run_id"]
++            or receipt["run_id"] != trade_date + "-public-fupan-" + actual[:12]
++            or any(doc.get("idempotency_key") != actual
++                   or any(doc.get(k) is not False for k in SAFETY)
++                   or any(doc.get(k) != health.get(k) for k in ("core_status", "core_http_status", "qingxu"))
++                   for doc in (manifest, receipt))):
++        raise ValueError("public fupan health or digest mismatch")
+     return {"entry": entry, "manifest": manifest, "receipt": receipt, "files": files}
+
+
+-def _collect(trade_date: str, fetcher: Callable[[str, dict[str, str]], bytes]) -> dict[str, bytes]:
++_CORE = frozenset({"plate.json", "lianban.json", "strong.json", "amount.json", "zhuli.json", "jiuyangongshe.html"})
++_DENIED = ("qingxu.1.http403", "qingxu.2.http403")
++_EMOTION_URL = "https://duanxianxia.com/api/getChartByQingxu"
++
++
++def _health(files, trade_date):
++    names = set(files)
++    degraded = names == _CORE.union(_DENIED)
++    if not degraded and names != _CORE.union({"qingxu.json"}):
++        raise ValueError("public fupan incomplete source set")
++    for name in sorted(names):
++        if not files[name]:
++            raise ValueError("public fupan empty response: " + name)
++        if name.endswith(".json"):
++            obj = json.loads(files[name].decode("utf-8-sig"))
++            if not isinstance(obj, dict) or obj.get("result") != "success" or not any(
++                    obj.get(k) for k in ("html", "series", "dates")):
++                raise ValueError("public fupan source not ready: " + name)
++    if not degraded:
++        return {}
++    day = datetime.strptime(trade_date, "%Y%m%d").strftime("%Y-%m-%d").encode()
++    page = files["jiuyangongshe.html"]
++    if day not in page or b"<html" not in page.lower() or b"<title>" not in page.lower():
++        raise ValueError("public fupan action date unverified")
++    return {"core_status": "READY", "core_http_status": {k: 200 for k in sorted(_CORE)},
++            "qingxu": {"status": "OPTIONAL_DEGRADED", "reason": "SOURCE_403",
++                       "data_status": "CANNOT_CONFIRM", "attempts": [
++                           {"http_status": 403, "sha256": _sha256_bytes(files[k])} for k in _DENIED]}}
++
++
++def _collect(trade_date, fetcher, *, sleeper=time.sleep):
+     display_date = datetime.strptime(trade_date, "%Y%m%d").strftime("%Y-%m-%d")
+-    files: dict[str, bytes] = {}
++    files = {}
+     for kind, path, base in _REQUESTS:
+         request = {**base, "path": path}
+         if kind != "qingxu":
+             request["date"] = display_date
+-        files[f"{kind}.json"] = bytes(fetcher(kind, request))
++        try:
++            files[kind + ".json"] = bytes(fetcher(kind, request))
++        except urllib.error.HTTPError as first:
++            if (kind != "qingxu" or fetcher is not _default_fetcher
++                    or first.code != 403 or first.geturl() != _EMOTION_URL):
++                raise
++            with first:
++                denied = first.read()
++            sleeper(1.0)
++            try:
++                files["qingxu.json"] = bytes(fetcher(kind, request))
++            except urllib.error.HTTPError as second:
++                if second.code != 403 or second.geturl() != _EMOTION_URL:
++                    raise
++                with second:
++                    files[_DENIED[0]], files[_DENIED[1]] = denied, second.read()
+     files["jiuyangongshe.html"] = bytes(fetcher(
+         "jiuyangongshe", {"url": f"https://www.jiuyangongshe.com/action/{display_date}"}
+     ))
+-    for name in ("plate.json", "lianban.json", "qingxu.json", "strong.json", "amount.json", "zhuli.json"):
+-        try:
+-            payload = json.loads(files[name].decode("utf-8", "replace"))
+-        except ValueError as error:
+-            raise ValueError(f"public fupan JSON invalid: {name}") from error
+-        has_payload = bool(payload.get("html")) or bool(payload.get("series")) or bool(payload.get("dates"))
+-        if payload.get("result") != "success" or not has_payload:
+-            raise ValueError(f"public fupan source not ready: {name}")
++    _health(files, trade_date)
+     return files
+
+@@ -179,5 +232,5 @@
+     for attempt in range(_TRANSIENT_RETRY_ATTEMPTS):
+         try:
+-            return _collect(trade_date, fetcher)
++            return _collect(trade_date, fetcher, sleeper=sleeper)
+         except urllib.error.URLError as error:
+             if not _is_transient_ssl_eof(error) or attempt + 1 >= _TRANSIENT_RETRY_ATTEMPTS:
+@@ -203,4 +256,5 @@
+
+     files = _collect_with_retry(trade_date, fetcher, sleeper=sleeper)
++    health = _health(files, trade_date)
+     file_shas = {name: _sha256_bytes(data) for name, data in sorted(files.items())}
+     idempotency_key = sha256_json({"owner": OWNER, "trade_date": trade_date, "files": file_shas})
+@@ -223,4 +277,6 @@
+             path = run_dir / name
+             store._atomic_write_bytes(path, data)
++            if path.read_bytes() != data:
++                raise ValueError("public source readback failed: " + name)
+             manifest_files[name] = {
+                 "relative": f"{run_relative}/{name}",
+@@ -236,4 +292,5 @@
+             "source_roles": ["DUANXIANXIA_PUBLIC_FUPAN", "JIUYANGONGSHE_PUBLIC_ACTION"],
+             "temporal_contract": "captured once for exact close-review date; later reruns cannot overwrite",
++            **health,
+             **SAFETY,
+         }
+@@ -241,5 +298,5 @@
+         receipt = {
+             "schema_version": SCHEMA_VERSION,
+-            "status": "READY",
++            "status": "OPTIONAL_DEGRADED" if health else "READY",
+             "owner": OWNER,
+             "trade_date": trade_date,
+@@ -248,4 +305,5 @@
+             "captured_at": _now(),
+             "manifest_sha256": sha256_json(manifest),
++            **health,
+             **SAFETY,
+         }
+@@ -255,5 +313,5 @@
+             "run_id": run_id,
+             "idempotency_key": idempotency_key,
+-            "status": "READY",
++            "status": receipt["status"],
+             "run_relative": run_relative,
+             "updated_at": _now(),
+--- a/infrastructure/scheduling/executor_registry_preselection.py
++++ b/infrastructure/scheduling/executor_registry_preselection.py
+@@ -410,4 +410,20 @@
+         env=trusted_env,
+     )
++    public_payload = public_result.get("_authoritative_payload") or {}
++    sentiment = public_payload.get("qingxu") if isinstance(public_payload, dict) else None
++    if public_result["status"] == "SUCCEEDED" and (sentiment or public_payload.get("status") == "OPTIONAL_DEGRADED"):
++        from ops.materialize_d1_review_lanes import _load_shared_reader
++        try:
++            bundle = _load_shared_reader(self.shared_package_root)(self.shared_data_root, request.business_date)
++            receipt = bundle["receipt"]
++            if (receipt["status"] != "OPTIONAL_DEGRADED" or receipt["qingxu"] != sentiment
++                    or not public_payload.get("ok") or public_payload["files"] != bundle["manifest"]["files"]
++                    or any(public_payload.get(k) != v for k, v in receipt.items())):
++                raise ValueError("public receipt drift")
++        except (OSError, ValueError, KeyError, TypeError, ImportError) as error:
++            public_result = dict(public_result, status="FAILED", reason="PUBLIC_RECEIPT_INVALID:" + str(error)[:96])
++    if public_result["status"] == "SUCCEEDED" and sentiment:
++        optional_lane_degradations.append(dict(sentiment, lane="A_SHARE_OPTIONAL",
++                                               module="scripts.capture_public_fupan"))
+     if public_result["status"] != "SUCCEEDED":
+         public_result = dict(public_result)
+@@ -651,8 +667,12 @@
+     if hk_reused is not None:
+         result["hk_lane_reuse"] = hk_reused
++    if public_result["status"] == "SUCCEEDED" and sentiment:
++        result["public_sentiment"] = sentiment
++        result["public_core_http_status"] = public_payload["core_http_status"]
++        result["public_manifest_sha256"] = public_payload["manifest_sha256"]
+     result["a_selector_status"] = (
+-        "READY"
+-        if reused is not None
+-        else ("READY" if selector is not None and not a_lane_degradations else "CANNOT_CONFIRM")
++        "CANNOT_CONFIRM" if public_result["status"] != "SUCCEEDED"
++        else "READY" if reused is not None or (selector is not None and not a_lane_degradations)
++        else "CANNOT_CONFIRM"
+     )
+     result["hk_lane_status"] = (
