@@ -3,7 +3,7 @@ from datetime import datetime
 import json
 import sys
 from ops.minute_store import ROOT, BJ, collect, locked, raw, check, stamp, wire, atomic, session
-from ops.minute_report import publish, STATIC
+from ops.minute_report import publish, projections_current, STATIC
 
 
 def refresh(day, now, root=ROOT, static=STATIC, acquire=collect):
@@ -16,7 +16,8 @@ def refresh(day, now, root=ROOT, static=STATIC, acquire=collect):
         return {"status":"NOT_DUE"}
     with locked(root):
         p=root/"manifest.json"
-        latest=json.loads(raw(p))["markets"] if p.exists() else {}
+        current=json.loads(raw(p)) if p.exists() else None
+        latest=current["markets"] if current else {}
         results, errors = [], {}
         for lane in open_lanes:
             if lane=="HK" and hm<1725:
@@ -29,10 +30,11 @@ def refresh(day, now, root=ROOT, static=STATIC, acquire=collect):
                 results.append(acquire(root,day,lane))
             except Exception as exc:
                 errors[lane]=type(exc).__name__+":"+str(exc)[:140]
-        if results or (latest and any(not f.is_file() for f in
-                                    (static/"dist/assets/market-minutes.json",static/"panel/market-minutes.svg"))):
+        repair = not results and current is not None and not projections_current(static,current)
+        if results or repair:
             publish(root,results,static)
-        outcome=dict(status="DEFERRED" if errors else "UPDATED" if results else "NO_CHANGE",
+        status = "UPDATED" if results else "REPAIRED" if repair else "NO_CHANGE"
+        outcome=dict(status="DEFERRED" if errors else status,
                      observed_at=stamp(),day=day,errors=errors,results=results)
         atomic(root/("attempt-"+day+".json"),wire(outcome))
         return outcome

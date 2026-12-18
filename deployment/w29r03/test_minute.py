@@ -36,6 +36,28 @@ with tempfile.TemporaryDirectory(dir="cases") as tmp,patch.object(store,'scope',
  assert (static/'dist/assets/market-minutes.json').read_bytes()==store.wire(doc)
  with patch.object(Fake,'get',side_effect=AssertionError()):
   assert store.collect(root,day,'A',Fake)['sha256']==good['sha256']
+ from ops import minute_report as report
+ # Both projection files already exist. Simulate failure after the owner commit.
+ def no_acquire(*args):
+  raise AssertionError("READY should not re-fetch")
+ now=datetime.strptime(day+"1635","%Y%m%d%H%M")
+ for rel in ("dist/assets/market-minutes.json","panel/market-minutes.svg"):
+  def interrupted(path,data):
+   if path==static/rel:raise OSError("simulated projection interruption")
+   store.atomic(path,data)
+  store.atomic(static/rel,b"stale")
+  with patch.object(report,'atomic',side_effect=interrupted):
+   try:publish(root,[good],static)
+   except OSError as exc:assert "simulated" in str(exc)
+   else:raise AssertionError("interruption not reached")
+  committed=(root/'manifest.json').read_bytes()
+  assert (static/rel).read_bytes()==b"stale"
+  outcome=runner.refresh(day,now,root,static,no_acquire)
+  assert (static/'dist/assets/market-minutes.json').read_bytes()==committed
+  assert (static/'panel/market-minutes.svg').read_bytes()==report.svg(json.loads(committed))
+  assert (root/'manifest.json').read_bytes()==committed and outcome["status"]=="REPAIRED"
+  assert runner.refresh(day,now,root,static,no_acquire)["status"]=="NO_CHANGE"
+ print("PASS 2/2 stale projections repaired without acquisition or manifest rewrite")
  prior=(root/'manifest.json').read_bytes()
  for t in [result,dict(good,day='20261217')]:
   try:publish(root,[t],static)

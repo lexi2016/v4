@@ -48,6 +48,16 @@ def validate(root, key, item):
         check(re.fullmatch("[a-f0-9]{64}",pin) and digest(folder/(pin+".parquet"))==pin, "BLOCK_SHA")
 
 
+def projections_current(static, doc):
+    check(doc["sha256"] == sha256(wire(doc["markets"])).hexdigest(), "INDEX_DRIFT")
+    for rel, body in (("dist/assets/market-minutes.json", wire(doc)),
+                      ("panel/market-minutes.svg", svg(doc))):
+        path = static / rel
+        if not path.is_file() or path.stat().st_size != len(body) or raw(path) != body:
+            return False
+    return True
+
+
 def publish(root, results, static=STATIC):
     p = root/"manifest.json"
     old = json.loads(raw(p)) if p.exists() else None
@@ -65,7 +75,7 @@ def publish(root, results, static=STATIC):
     check(bool(markets), "NO_VALID_RESULTS")
     for key,item in markets.items():
         validate(root,key,item)
-    doc = dict(schema="v4.market_minutes.v1",markets=markets,updated_at=stamp(),**SAFETY,
+    doc = old if not results else dict(schema="v4.market_minutes.v1",markets=markets,updated_at=stamp(),**SAFETY,
                sha256=sha256(wire(markets)).hexdigest())
     body = wire(doc)
     check(len(body)<8192,"OVERSIZED_SUMMARY")
@@ -74,7 +84,8 @@ def publish(root, results, static=STATIC):
         identity = json.loads(raw(static/"identity.json"))
         for rel in ("dist/assets/market-minutes.json","panel/market-minutes.svg"):
             check(rel not in identity["files"],"SIGNED_FRONTEND_FILE")
-    atomic(p,body)
+    if results:
+        atomic(p,body)
     atomic(static/"dist/assets/market-minutes.json",body)
     atomic(static/"panel/market-minutes.svg",svg(doc))
     return doc
