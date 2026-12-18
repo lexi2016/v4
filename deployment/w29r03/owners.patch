@@ -1,0 +1,129 @@
+--- a/candidates/v4-056-main-append-only-recovery-20261210-r3/app/ops/run_v4_macos_scheduler_daemon.py
++++ b/candidates/v4-056-main-append-only-recovery-20261210-r3/app/ops/run_v4_macos_scheduler_daemon.py
+@@ -1473,0 +1474 @@
++    minute_hook = None
+@@ -1524,0 +1526,7 @@
++                        try:
++                            if minute_hook is None:
++                                from ops.minute_hook import MinuteHook
++                                minute_hook = MinuteHook(_emit)
++                            minute_hook.tick(moment)
++                        except Exception as exc:
++                            _emit(dict(status="MARKET_CHILD_DEFERRED",error=_bounded_error(exc)))
+@@ -1597,0 +1606,2 @@
++        if minute_hook is not None:
++            minute_hook.finish()
+--- a/candidates/v4-056-main-append-only-recovery-20261210-r3/app/infrastructure/scheduling/executor_registry_research.py
++++ b/candidates/v4-056-main-append-only-recovery-20261210-r3/app/infrastructure/scheduling/executor_registry_research.py
+@@ -184,0 +185,6 @@
++    from contracts.trading_calendar import load_market_calendar, resolve_market_states, TradingDayState
++    market_state = resolve_market_states(load_market_calendar(),request.business_date)["a_share"]
++    if market_state is TradingDayState.NON_TRADING_DAY and request.slot == "1530":
++        return {"status":"SUCCEEDED", "slot":"1530", "no_op":True,
++                "skip_reason":"SKIP_NON_TRADING_DAY", "modules":[], "exit_code":0,
++                "production_allowed":False, "buy_gate_updated":False, "orders_sent":False}
+@@ -191 +197 @@
+-    if (request.slot == "1500" and not _repair_requested(self)
++    if (market_state is not TradingDayState.NON_TRADING_DAY and request.slot == "1500" and not _repair_requested(self)
+@@ -1579,0 +1586,6 @@
++    from contracts.trading_calendar import load_market_calendar, resolve_market_states, TradingDayState
++    state = resolve_market_states(load_market_calendar(), request.business_date)["a_share"]
++    if state is TradingDayState.NON_TRADING_DAY:
++        return dict(result, preselection_refresh={"status":"SKIP_NON_TRADING_DAY"})
++    if state is TradingDayState.UNKNOWN:
++        raise ValueError("UNKNOWN_CALENDAR")
+--- a/candidates/v4-056-main-append-only-recovery-20261210-r3/app/infrastructure/scheduling/dispatcher.py
++++ b/candidates/v4-056-main-append-only-recovery-20261210-r3/app/infrastructure/scheduling/dispatcher.py
+@@ -258,0 +259,7 @@
++    if workload.workload_id == "wechat_preselection_sync":
++        from contracts.trading_calendar import TradingDayState, load_market_calendar, resolve_market_states
++        state = resolve_market_states(load_market_calendar(),request.business_date)["a_share"]
++        if state is TradingDayState.UNKNOWN:
++            raise ValueError("UNKNOWN_CALENDAR")
++        if state is TradingDayState.NON_TRADING_DAY:
++            return False
+--- a/candidates/v4-056-stage8-verified-batch-quota-20261210-r3/app/infrastructure/ranking_gate.py
++++ b/candidates/v4-056-stage8-verified-batch-quota-20261210-r3/app/infrastructure/ranking_gate.py
+@@ -42,0 +43,4 @@
++    from infrastructure.weekend_risk import exclusions, BJT
++    from datetime import datetime
++    extra, delta_pins = exclusions(day,sweep["signal_date"].replace("-",""),datetime.now(BJT))
++    red.update(extra)
+@@ -44 +48 @@
+-    kept, notes = [], ["V5_RED_EXCLUDED_SHA256=" + digest]
++    kept, notes = [], ["V5_RED_EXCLUDED_SHA256=" + digest, *delta_pins]
+--- a/ops/export_align.py
++++ b/ops/export_align.py
+@@ -86,0 +87,3 @@
++    if now.weekday() >= 5:
++        print(json.dumps(dict(status="SKIP_NON_TRADING_DAY",day=now.date().isoformat(),task="WORKBENCH_PREFLIGHT")))
++        return
+--- a/candidates/v4-050-timed-context-20261210/v4_core/runner/native_market_context.py
++++ b/candidates/v4-050-timed-context-20261210/v4_core/runner/native_market_context.py
+@@ -75 +75 @@
+-        if (ref.get("source_url") != source_url or "已收盘" not in html or marker not in html
++        if (ref.get("source_url") != source_url or marker not in html
+@@ -79,0 +80,6 @@
++        if "已收盘" not in html:
++            close_ms = int(closed.timestamp()*1000)
++            if (stock.get("market_status_text") != "盘后时段" or str(stock.get("market_status")) != "10"
++                    or str(stock.get("exchangeDataTimeMs")) != str(close_ms) or stock.get("time") != close_ms
++                    or ("收盘价 " + closed.strftime("%m/%d %H:%M") + " (美东)") not in html):
++                raise ValueError("MARKET_CONTEXT_US_CLOSE_WITNESS_INVALID")
+--- a/candidates/v4-050-timed-context-20261210/v4_core/runner/native_source_capture.py
++++ b/candidates/v4-050-timed-context-20261210/v4_core/runner/native_source_capture.py
+@@ -602 +602,9 @@
+-            ref, raw = original(f"https://{host}/v8/finance/chart/{symbol}?range=1d&interval=1d", 80_000, host)
++            from time import sleep
++            for attempt in range(4):
++                if clock() >= scheduled + CLAIM_WINDOW - timedelta(seconds=14):
++                    raise ValueError("TIMED_CONTEXT_RETRY_EXHAUSTED")
++                ref, raw = original(f"https://{host}/v8/finance/chart/{symbol}?range=1d&interval=1d", 80_000, host)
++                stamp = datetime.fromtimestamp(json.loads(raw)["chart"]["result"][0]["meta"]["regularMarketTime"], ZONE)
++                if stamp.date() >= scheduled.date() or attempt == 3:
++                    break
++                sleep(12)
+@@ -604 +612 @@
+-            stamps.append(datetime.fromtimestamp(json.loads(raw)["chart"]["result"][0]["meta"]["regularMarketTime"], ZONE))
++            stamps.append(stamp)
+@@ -606,0 +615,2 @@
++    if aware_timestamp(observed) >= scheduled + CLAIM_WINDOW:
++        raise ValueError("TIMED_CONTEXT_CAPTURE_WINDOW_EXPIRED")
+--- a/candidates/v4-050-morning-source-admission-20261210-r2/addon/plan_public_morning_sources_addon.py
++++ b/candidates/v4-050-morning-source-admission-20261210-r2/addon/plan_public_morning_sources_addon.py
+@@ -155,0 +156,29 @@
++def morning_pin(cfg, start, roles, allowed):
++    """Use only the sealed public source role set. Avoid importing strategy code."""
++    from v4_core.runner.native_capture import STAGING_SCHEMA, SHA256, _object, _read_local
++    from v4_core.runner.native_capture_scope import require_capture_config
++    if not roles or not roles <= allowed:
++        raise ValueError("CAPTURE_WINDOW_ROLES_OUTSIDE_SCOPE")
++    day = start.date().isoformat()
++    require_capture_config(cfg, day, roles=roles)
++    folder = cfg.data_dir / "native_inputs" / day / "staged"
++    pins = []
++    if folder.is_dir():
++        for checked, path in enumerate(folder.iterdir(), start=1):
++            if checked > 512:
++                raise ValueError("CAPTURE_WINDOW_INDEX_SEARCH_LIMIT")
++            if (path.suffix != ".json" or not SHA256.fullmatch(path.stem) or path.is_symlink()
++                    or not path.is_file() or path.stat().st_size > 64 * 1024):
++                continue
++            try:
++                index = _object(_read_local(folder, path.name, path.stem))
++            except (OSError, ValueError):
++                continue
++            if (index.get("schema") == STAGING_SCHEMA and isinstance(index.get("sources"), dict)
++                    and roles.intersection(index["sources"])):
++                pins.append(path.stem)
++    if len(pins) > 1:
++        raise ValueError("CAPTURE_WINDOW_STAGED_SOURCE_AMBIGUOUS")
++    return next(iter(pins), None)
++
++
+@@ -183 +212 @@
+-    from v4_core.runner.native_capture import _staged, window_staged_pin
++    from v4_core.runner.native_capture import _staged
+@@ -232 +261 @@
+-        existing = window_staged_pin(cfg, scheduled, roles=roles)
++        existing = morning_pin(cfg, scheduled, roles, allowed_roles)
