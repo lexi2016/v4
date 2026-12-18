@@ -17,7 +17,7 @@ if not os.environ.get("POST_INSTALL"):
     if not Path(pf.__file__).is_relative_to(w/"main"):importlib.reload(pf)
     assert all(Path(m.__file__).is_relative_to(w/"main") for m in (ex,pf))
 from ops import materialize_d1_review_lanes as lanes
-folder=w/'evidence/public-final-202135'
+folder=w/'evidence/public-final-202715'
 result=json.loads((folder/'capture.json').read_bytes())
 r=result['receipt']
 target=SimpleNamespace(business_date="20261218",target_date="20261221")
