@@ -77,6 +77,10 @@ def sample(reader, market, ticker, cut):
     except (KeyError,IndexError,ValueError,TypeError) as exc:
         return dict(entry,gap="MISSING_REQUIRED_BAR:"+str(exc)[:60])
 
+def media_keywords(rules):
+    """W8 uses media sentiment as its fallback class, with no keyword rule."""
+    return rules.get("MEDIA_SENTIMENT_SPILLOVER", ())
+
 def capture(src,cut,folder,midday):
     baskets=frozen(src)
     import fetch_market_data as fm
@@ -128,7 +132,7 @@ def capture(src,cut,folder,midday):
             items=stories.get(k,[])
             cat=cc.classify_event_catalyst(k,cut.date().isoformat(),
                    {"items":items,"kept_pit_count":len(items),"status":"OK" if items else GAP},{},strong)
-            e.update(catalyst=label_catalyst(cat,items,cc.CATALYST_RULES["MEDIA_SENTIMENT_SPILLOVER"]),
+            e.update(catalyst=label_catalyst(cat,items,media_keywords(cc.CATALYST_RULES)),
                      news=cat,observed=now().isoformat())
     payload=dict(captured=now().isoformat(),cutoff=cut.isoformat(),source_pins=PINS,quotes=quotes,sectors=result,stories=stories)
     with (folder/"snapshot.json").open("x") as f:
@@ -193,7 +197,7 @@ def check_snapshot(path, cut, baskets, midday=False):
                 require(cut.replace(hour=14,minute=0)-timedelta(days=1)<=pub<=captured,"news outside window")
             cat=cc.classify_event_catalyst(key,cut.date().isoformat(),
                 {"items":items,"kept_pit_count":len(items),"status":"OK" if items else GAP},{},strong)
-            require(e["news"]==cat and e["catalyst"]==label_catalyst(cat,items,cc.CATALYST_RULES["MEDIA_SENTIMENT_SPILLOVER"]),
+            require(e["news"]==cat and e["catalyst"]==label_catalyst(cat,items,media_keywords(cc.CATALYST_RULES)),
                     "wrong catalyst")
     return data
 

@@ -6,6 +6,17 @@ from w35_capture import read_pair
 from w35_increment import collect
 CUT=stamp("2026-12-18T08:25:00+08:00")
 class TestW35(unittest.TestCase):
+    def test_optional_media_rule(self):
+        from w35_capture import media_keywords
+        key="MEDIA_SENTIMENT_SPILLOVER"
+        cat={"catalyst_class":key}
+        stories=[{"title":"Market headlines"}]
+        rules={"EARNINGS_BEAT":["earnings"]}
+        self.assertEqual(label_catalyst(cat,stories,media_keywords(rules)),"无硬催化")
+        self.assertEqual(label_catalyst(cat,[],media_keywords(rules)),GAP)
+        self.assertEqual(label_catalyst(cat,stories,media_keywords({key:["market"]})),"陷阱预警-媒体情绪")
+        self.assertNotIn(key,rules)
+
     def test_snapshot_tamper(self):
         import hashlib,json
         from pathlib import Path
