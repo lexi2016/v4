@@ -1,0 +1,437 @@
+--- a/infrastructure/hist_gap.py
++++ b/infrastructure/hist_gap.py
+@@ -70,7 +70,10 @@
+
+ def inputs(sync):
+-    selected = events(sync["authority"])
+-    if not selected:
++    from infrastructure.quarantine_policy import scope_events
++    if sync["quarantine_count"] == 0:
++        require(sync["authority_status"]=="PASS" and sync["formula_input_mode"]=="FULL_SYNC"
++                and not partition(sync)[1] and not sync["authority"]["failures"], "FULL_SYNC")
+         return []
++    selected = scope_events(sync)
+     source = Path(sync["formula_input_manifest"])
+     require(source.resolve() == source and source.is_file() and source.stat().st_size <= 64 << 20
+@@ -79,4 +82,10 @@
+     good, bad = partition(sync)
+     stems = [Path(row["relative_path"]).stem for row in doc["files"]]
++    expected={row["path"]:row["source_sha256_after"] for row in sync["authority"]["symbol_reconciliation"]
++              if row["quarantine"] is False}
++    require(len(expected)==len(good) and all(
++        row["sha256"]==expected.get(row["path"]) and re.fullmatch("[0-9a-f]{64}",row["sha256"])
++        and row["relative_path"]=="vipdoc/"+stem[:2]+"/lday/"+stem+".day"
++        and Path(row["path"]).name==stem+".day" for row,stem in zip(doc["files"],stems)), "FORMULA_SHA")
+     allowed = {s[2:]+"."+s[:2].upper() for s in stems}
+     require(str(doc["target_date"]) == str(sync["target_date"])
+@@ -94,11 +103,9 @@
+
+
+-def panel_gate(sync, formula, target, data_root):
++def panel_gate(sync, formula, target, data_root, *, verify=False):
+     from ops.research_a_daily_physical import pair_reference, ready_receipts
+     target = int(target)
+     selected = inputs(sync)
+     decision = dict(status=classify(len(selected)), gap_count=len(selected), quarantine_events=selected)
+-    if not selected:
+-        return decision
+     good, bad = partition(sync)
+     auth = formula["authority"]
+@@ -125,9 +132,18 @@
+     quarantine = json.loads(bound(owner["quarantine_manifest"]))
+     require(quarantine["generation_id"] == generation, "QUARANTINE_GENERATION")
++    if selected:
++        from infrastructure.quarantine_policy import validate_pit, factor_table
++        validate_pit(formula,owner,good)
++        ref=owner["adjustment_snapshot"]
++        snapshot=Path(ref["path"])
++        require(snapshot.resolve()==snapshot and snapshot.is_file() and snapshot.stat().st_size<=256<<20,"FACTOR_PATH")
++        raw=snapshot.read_bytes()
++        require(sha256(raw).hexdigest()==ref["sha256"],"FACTOR_SHA")
++        factor_table(json.loads(raw),good,target)
+     for event in selected:
+         record = quarantine["reasons"][event["symbol"]]["original_status"]
+-        require(record["classification"] == "QUARANTINED" and record["reason_code"] == GAP
++        require(record["classification"] == "QUARANTINED" and record["reason_code"] == event["reason"].split(":")[0]
+                 and record["quarantine"] is True and record["target_date_ready"] is False
+-                and record["source_sha256_after"] == event["source_sha256"], "QUARANTINE_RECORD")
++                and Path(record["path"]).stem == event["symbol"][-2:].lower()+event["symbol"][:6], "QUARANTINE_RECORD")
+     for role,path in paths.items():
+         pin = owner["candidate_sha256"][role]
+@@ -137,7 +153,13 @@
+     pair = pair_reference(data_root,target,auth,paths)
+     require(pair == formula["paired_publication"], "PAIR_CHANGED")
+-    return dict(decision, generation=generation, target_date=str(target), pair_sha256=pair["sha256"],
++    proof = dict(decision, generation=generation, target_date=str(target), pair_sha256=pair["sha256"],
+                 owner_sha256=refs["candidate_receipt"]["sha256"], market="A", RESEARCH_ONLY=True,
+                 production_allowed=False, orders_sent=False, buy_gate_updated=False)
++
++
++    from infrastructure.source_history import history, sessions
++    descriptor=json.loads(bound(official["input_ref"]))
++    dates=sessions(descriptor,json.loads(bound(descriptor["calendar"])))
++    return history(OUT/"source_history",dates,proof,verify)
+
+
+@@ -150,5 +172,5 @@
+     require(folder.resolve() == folder, "QUEUE_LINK")
+     data = (json.dumps(decision,sort_keys=True,separators=(",",":"))+"\n").encode()
+-    for name in ("quarantine_events.json","hist_gap_dlq.json"):
++    for name in ("quarantine_events.json",):
+         path = folder/name
+         if not verify and not os.path.lexists(path):
+@@ -172,8 +194,39 @@
+ def allow_partial(gate, provider):
+     """This exception cannot promote a pre-existing unrelated partial outcome."""
++    from infrastructure.quarantine_policy import ALLOWED
+     count = gate.get("gap_count")
+     events = gate.get("quarantine_events")
+     return (gate.get("status") == "PASS_WITH_QUARANTINE" and type(count) is int
+             and 1 <= count <= 10 and isinstance(events, list) and len(events) == count
++            and all(e.get("reason") in ALLOWED.values() and re.fullmatch(r"[0-9]{6}[.](SH|SZ|BJ)",e["symbol"]) for e in events)
++            and len({e["symbol"] for e in events})==count and gate.get("source_history")
+             and provider.get("schema") == "v4.natural_source_provider_partial_invocation.v1"
+             and provider.get("accepted_partial", {}).get("quarantine_events") == events)
++
++
++def preflight(sync):
++    from infrastructure.source_history import immutable, observe, sessions
++    from infrastructure.quarantine_policy import partition_candidates
++    raw=sync["authority"]
++    good,bad=partition(sync)
++    descriptor=json.loads(bound(raw["official_daily_source"]["input_ref"]))
++    days=sessions(descriptor,json.loads(bound(descriptor["calendar"])))
++    require(days[0]==str(sync["target_date"])==str(raw["target_date"]), "DATE_DRIFT")
++    eligible=sync["scope_eligibility"]["unresolved_eligible"] if bad else []
++    symbols=[dict(symbol=row["symbol"]+"."+MARKETS[row["market"]]) for row in eligible]
++    gaps=events(raw)
++    folder=OUT/days[0]/"input"
++    if gaps:
++        immutable(folder/"hist_gap_dlq.json",dict(target_date=days[0],quarantine_events=gaps,status="FAIL_CLOSED"))
++    observe(OUT/"observations",days,symbols)
++    if sync["formula_input_mode"]=="ACCEPTED_ONLY":
++        manifest_path=Path(sync["formula_input_manifest"])
++        require(manifest_path.resolve()==manifest_path and manifest_path.is_file()
++                and manifest_path.stat().st_size<=64<<20,"FORMULA_SCOPE")
++        manifest=json.loads(manifest_path.read_bytes())
++        codes=[Path(r["relative_path"]).stem for r in manifest["files"]]
++        kept,diff=partition_candidates([c[2:]+"."+c[:2].upper() for c in codes],bad)
++        if diff["symbols"]:
++            immutable(folder/"formula_difference.json",dict(diff,target_date=days[0]))
++        require(set(kept)==good and not diff["symbols"],"FORMULA_LEAK")
++    return inputs(sync)
+--- a/ops/research_a_daily_physical.py
++++ b/ops/research_a_daily_physical.py
+@@ -67,5 +67,5 @@
+ def accepted_partial_provider(sync, target, receipt_root, source_ref=None):
+     """Read back the official source of a closed, accepted-only raw run."""
+-    from ops.a_share_daily_sync import _TERMINAL_CONTENT_FAILURE_CODES, _reason_code
++    from ops.a_share_daily_sync import _reason_code
+     from ops._a_share_daily_sync_parts.official_daily_package import SOURCE_KIND, SOURCE_URL
+     from ops.macos_research_panel_daily_authority import _GLOBAL_FAILURE_FIELDS, _row_classification
+@@ -100,5 +100,5 @@
+         raise SnapshotGateError("A_DAILY_PARTIAL_PROVIDER_CLOSURE_CONFLICT")
+
+-    from infrastructure.hist_gap import GAP, inputs
++    from infrastructure.hist_gap import inputs
+     selected = inputs(sync)
+     failures = raw["failures"]
+@@ -108,5 +108,5 @@
+     if (not isinstance(failures, list) or raw.get("technical_failure_count") != len(failures)
+             or len(failures) > quarantine
+-            or any(failure.get("reason_code") not in (_TERMINAL_CONTENT_FAILURE_CODES | {GAP})
++            or any(failure.get("reason_code") not in ({"TARGET_DATE_MISSING","INVALID_BAR","SUSPENSION_SOURCE_STALE_REVERIFY_REQUIRED"})
+                    or _reason_code(failure["failure_type"]) != failure["reason_code"]
+                    or (failure.get("symbol"), failure["reason_code"], failure["failure_type"]) not in quarantined
+--- a/infrastructure/scheduling/executor_registry_review.py
++++ b/infrastructure/scheduling/executor_registry_review.py
+@@ -201,5 +201,5 @@
+         data = Path(os.environ["V4_RESEARCH_PANEL_A_DATA_ROOT"]).resolve()
+         from infrastructure.hist_gap import panel_gate, queue
+-        checked = panel_gate(receipt["sync"], receipt["formula"], date, data)
++        checked = panel_gate(receipt["sync"], receipt["formula"], date, data, verify=True)
+         if receipt.get("history_gap_gate") != checked:
+             return False
+@@ -819,4 +819,5 @@
+             result.update(binding)
+             if physical_a:
++                result["source_status"] = gate["status"]
+                 result["history_gap_gate"] = gate
+                 result["quarantine_events"] = gate["quarantine_events"]
+--- a/components/hk_rollup_shared/shared_data/public_fupan.py
++++ b/components/hk_rollup_shared/shared_data/public_fupan.py
+@@ -80,5 +80,9 @@
+             method="POST",
+         )
+-    with urllib.request.urlopen(req, timeout=40) as response:
++    options = {}
++    if urllib.parse.urlsplit(req.full_url).hostname == "duanxianxia.com":
++        from .fupan_tls import context
++        options["context"] = context()
++    with urllib.request.urlopen(req, timeout=40, **options) as response:
+         return response.read()
+
+--- a/ops/macos_research_panel_daily_gate.py
++++ b/ops/macos_research_panel_daily_gate.py
+@@ -561,8 +561,9 @@
+             authority_args=sync_authority_args,
+         )
+-        from infrastructure.hist_gap import inputs, panel_gate, queue
++        from infrastructure.hist_gap import panel_gate, queue
+         from ops.research_a_daily_physical import physical_mode
+         if physical_mode():
+-            inputs(sync)  # stop before formula execution on scope conflict or more than ten
++            from infrastructure.hist_gap import preflight
++            preflight(sync)
+         formula = run_windows_a_formula_authority(
+             authority_paths["--a-formula-script"],
+@@ -590,4 +591,5 @@
+             isolation = panel_gate(sync, formula, target, Path(authority_paths["--a-data-root"]))
+             queue(isolation)
++            formula = dict(formula, source_status=isolation["status"])
+         from ops.research_panel_daily_product import materialize_daily_product
+         from ops.research_storage_governance import governed_product
+@@ -599,4 +601,5 @@
+         outcome["daily_product"] = daily_product
+         if isolation is not None:
++            outcome["source_status"] = isolation["status"]
+             outcome["history_gap_gate"] = isolation
+         return outcome
+@@ -804,5 +807,5 @@
+     overall_status = result.get("overall_status", result.get("status", "CANNOT_CONFIRM"))
+     status = result.get("status", overall_status)
+-    summary_keys = ("status", "target_date", "row_count", "coverage_rate", "sha256", "authority_status", "reason", "error", "persistent_stale_files", "persistent_orphan_files", "persistent_out_of_scope_count", *SAFETY_FLAGS)
++    summary_keys = ("status", "source_status", "target_date", "row_count", "coverage_rate", "sha256", "authority_status", "reason", "error", "persistent_stale_files", "persistent_orphan_files", "persistent_out_of_scope_count", *SAFETY_FLAGS)
+     lanes = result.get("lanes") if isinstance(result.get("lanes"), Mapping) else {}
+     envelope = {"schema_version": "v3.macos.research_panel_authority_envelope.v1", "status": status, "overall_status": overall_status, "target_date": result.get("target_date"), "lane": result.get("requested_lane"), "lanes": {name: {key: item[key] for key in summary_keys if key in item} for name, item in lanes.items() if isinstance(item, Mapping)}, **SAFETY_FLAGS}
+--- a/ops/research_panel_daily_product.py
++++ b/ops/research_panel_daily_product.py
+@@ -5,5 +5,5 @@
+ """
+ from __future__ import annotations
+-import ast,hashlib,importlib.util,json,math,os,stat,struct,sys,time,zipfile
++import re,ast,hashlib,importlib.util,json,math,os,stat,struct,sys,time,zipfile
+ from collections import Counter
+ from datetime import datetime,timedelta,timezone
+@@ -1079,8 +1079,6 @@
+
+ def compute_stock(context,symbol,*,evaluate=None,history_dates=(),chart_capture=None,reuse_history_prefix=False,checkpoint_input=None):
+- from infrastructure.hist_gap import GAP, REASON
+- detail=getattr(context,'quarantine',{}).get('reasons',{}).get(symbol,{})
+- if isinstance(detail,dict) and detail.get('original_status',{}).get('reason_code')==GAP:
+-  raise ValueError(REASON)
++ if symbol in getattr(context,"quarantine",{}).get("reasons",{}):
++  raise ValueError("QUARANTINED_AUTHORITY")
+  from domains.research_daily_product import evaluate_daily_product
+  from domains.research_daily_statistics import build_daily_event_statistics
+@@ -1173,4 +1171,17 @@
+  selected=sorted(symbols if symbols is not None else context.scope)
+  if not set(selected)<=set(context.scope):raise ValueError('DAILY_PROJECTION_OUTSIDE_PROCESSED_UNIVERSE')
++ from infrastructure.quarantine_policy import partition_candidates
++ from infrastructure.source_history import immutable
++ blocked=set(context.quarantine["reasons"]) | set(context.snapshot.get("quarantine_symbols",()))
++ coverage=context.receipt.get("daily_symbol_coverage",{})
++ blocked.update(coverage.get("raw_quarantined_target_codes",()))
++ blocked.update(coverage.get("factor_excluded_target_codes",()))
++ selected,difference=partition_candidates(selected,blocked)
++ if difference["symbols"]:
++  if not re.fullmatch("[0-9a-f]{64}",context.generation):raise ValueError("INVALID_GENERATION")
++  from infrastructure.hist_gap import OUT
++  immutable(OUT/str(int(target))/context.generation/("candidate_difference_"+digest(difference)+".json"),
++            dict(difference,target_date=str(target),generation=context.generation))
++ if not selected:raise ValueError("EMPTY_AFTER_AUTHORITY")
+  rows=[];row_refs={};runkey=digest(dict(identity=context.identity,config=context.config_ref,symbols=selected,history_dates=list(history_dates)));parts=root/'checkpoints'/str(target)/runkey
+  chart_gaps={}
+@@ -1226,4 +1237,7 @@
+  exclusions=current_universe_exclusion_summary(context.current_universe_exclusions)
+  product=dict(schema_version=SCHEMA,status='PARTIAL_WITH_ROWS' if unknown else 'READY',data_date=str(target),observation_date=None,source_generation=context.generation,source_identity=context.identity,source_config=context.config_ref,processed_universe=selected,processed_count=len(rows),source_universe_count=len(context.scope),original_target_universe_count=len(context.source_scope),current_universe_exclusions=exclusions,sample_only=symbols is not None,unique_count=len(candidates),group_counts={g:counts[g].get('TRUE',0) for g in GROUPS},three_value_counts=counts,unknown_count=unknown,rows=[{k:v for k,v in row.items() if k in ('symbol','display_name','data_date','groups','pending_groups','latest_new_anchor','reasons','risk_clear')} for row in candidates],row_refs=row_refs,history_status='PARTIAL_NEEDS_BOOTSTRAP',history_bootstrap_in_daily_path=False,**FLAGS)
++ if {r["symbol"] for r in rows}!=set(selected) or len(rows)!=len(selected) or {r["symbol"] for r in candidates}&blocked:
++  raise ValueError("QUARANTINE_LEAK")
++ if formula_result and "source_status" in formula_result:product["source_status"]=formula_result["source_status"]
+  content_sha=digest(product);version=root/'versions'/str(target)/context.generation/content_sha;artifact=save(version/'product.json',product,immutable=True);manifest=dict(schema_version='v4.a_share.daily_product_manifest.v1',data_date=str(target),source_generation=context.generation,input_sha256=context.identity['input_sha256'],snapshot=context.snapshot_ref,artifact=artifact,processed_count=len(rows),source_universe_count=len(context.scope),original_target_universe_count=len(context.source_scope),current_universe_exclusions=exclusions,counts=counts,status=product['status'],sample_only=symbols is not None,history_status=product['history_status'],**FLAGS);manifest_ref=save(version/'manifest.json',manifest,immutable=True)
+  chart_descriptor=None
+@@ -1326,3 +1340,3 @@
+    _publish_daily_pair(root,index,event,index_start,statistics=publish_statistics,statistics_pointer=stats_pointer)
+   else:save(root/'events/latest.json',event)
+- return dict(manifest=manifest_ref,artifact=artifact,status=product['status'],data_date=str(target),source_generation=context.generation,processed_count=len(rows),source_universe_count=len(context.scope),original_target_universe_count=len(context.source_scope),current_universe_exclusions=exclusions,unique_count=len(candidates),unknown_count=unknown,history_status=product['history_status'],**FLAGS)
++ return dict(manifest=manifest_ref,artifact=artifact,status=product['status'],**({"source_status":product["source_status"]} if "source_status" in product else {}),data_date=str(target),source_generation=context.generation,processed_count=len(rows),source_universe_count=len(context.scope),original_target_universe_count=len(context.source_scope),current_universe_exclusions=exclusions,unique_count=len(candidates),unknown_count=unknown,history_status=product['history_status'],**FLAGS)
+--- a/infrastructure/dualcore_intake.py
++++ b/infrastructure/dualcore_intake.py
+@@ -67,5 +67,5 @@
+
+
+-def authority(increment, signal, symbols):
++def _certified_panel(increment, signal):
+     """Only explicit, complete, symbol-scoped as-of certificates grant stage eligibility."""
+     inc = json.loads(increment)
+@@ -78,4 +78,31 @@
+     require(panel["generation_id"] == inc["source_generation"] and str(panel["asof_date"]) == day
+             and str(basis["asof_date"]) == day and basis["price_basis"] == "QFQ_ASOF", "PANEL_MISMATCH")
++    require(panel.get("pit_certified") is True
++            and isinstance(panel.get("qfq_prefixes"),dict) and len(panel["qfq_prefixes"])>=5,
++            "PIT_QFQ_PREFIX_UNPROVEN")
++    # The immutable candidate predates the daily decision. Bind its digest
++    # to the independently stored decision, never infer PASS from sync_status.
++    path=REGISTRY.parent/"quarantine_events"/"source_history"/(day+".json")
++    raw=read(path)
++    source=json.loads(raw)
++    status=source.get("source_status")
++    require(not path.stat().st_mode & 0o222 and path.stat().st_nlink==1
++            and source["target_date"]==day and source["generation"]==panel["generation_id"]
++            and source["owner_sha256"]==ref["sha256"] and DIGEST.fullmatch(source["pair_sha256"])
++            and status in {"PASS","PASS_WITH_QUARANTINE"}
++            and source["alarm"]["status"]==status and panel.get("source_status",status)==status
++            and isinstance(source["unexplained_symbols"],list)
++            and len(source["unexplained_symbols"])<=10
++            and bool(source["unexplained_symbols"])==(status=="PASS_WITH_QUARANTINE")
++            and set(source["unexplained_symbols"])<=set(panel["daily_symbol_coverage"]["raw_quarantined_target_codes"]),
++            "SOURCE_STATUS_UNBOUND")
++    return inc, dict(panel,source_status=status,source_history_sha256=sha256(raw).hexdigest())
++
++
++def authority(increment, signal, symbols, *, with_source=False):
++    require(len(symbols)==5 and len(set(symbols))==5 and all(CODE.fullmatch(s) for s in symbols),
++            "INVALID_AUTHORITY_SYMBOLS")
++    inc,panel=_certified_panel(increment,signal)
++    ref=inc["source"]
+     coverage = panel["daily_symbol_coverage"]
+     excluded = set(coverage["raw_quarantined_target_codes"]) | set(coverage["factor_excluded_target_codes"])
+@@ -94,4 +121,6 @@
+                 and cert.get("asof") == signal and cert.get("generation_id") == panel["generation_id"]
+                 and DIGEST.fullmatch(cert.get("prefix_sha256", "")), "PIT_QFQ_PREFIX_UNPROVEN")
++    if with_source:
++        return ref["sha256"],panel["source_status"],panel["source_history_sha256"]
+     return ref["sha256"]
+
+@@ -157,7 +186,9 @@
+             r[date_col] == signal and r[gate] == "True" and math.isfinite(float(r[score]))
+             and (role == LEGS[0] or r["market_regime"] == "R1") for r in top), "SCORES_UNBOUND")
+-        pin = authority(increment, signal, symbols)
++        pin,status,proof = authority(increment, signal, symbols,with_source=True)
++        require(receipt["source_status"]==status and receipt["source_history_sha256"]==proof
++                and index["source_status"]==status, "SOURCE_STATUS_MOVED")
+         require(receipt["qfq_authority_sha256"] == pin, "AUTHORITY_MOVED")
+-        result[role] = {"codes":["A."+s[:6] for s in symbols], "index_sha256":sha256(raw).hexdigest(),
++        result[role] = {"source_status":status,"source_history_sha256":proof,"codes":["A."+s[:6] for s in symbols], "index_sha256":sha256(raw).hexdigest(),
+                         "receipt_sha256":pair["receipt"]["sha256"], "panel_sha256":pin}
+     return result
+@@ -193,4 +224,6 @@
+         if (not isinstance(proof, dict) or not isinstance(proof.get("codes"), list)
+                 or not all(isinstance(c,str) for c in proof["codes"])
++                or proof.get("source_status") not in {"PASS","PASS_WITH_QUARANTINE"}
++                or not DIGEST.fullmatch(str(proof.get("source_history_sha256","")))
+                 or len(proof["codes"]) != 5 or len(set(proof["codes"])) != 5
+                 or any(not DIGEST.fullmatch(str(proof.get(k,""))) for k in
+@@ -223,4 +256,5 @@
+         return snapshot
+     codes = tuple(c for c in snapshot.codes if c not in denied)
++    require(not blocked.intersection(codes), "QUARANTINED_AUTHORITY")
+     notes = (*snapshot.policy_notes, *("QUARANTINED_AUTHORITY:"+c for c in sorted(denied)))
+     return replace(snapshot, codes=codes, code_sources={c:snapshot.code_sources[c] for c in codes},
+--- a/ops/dualcore_freeze.py
++++ b/ops/dualcore_freeze.py
+@@ -10,9 +10,10 @@
+ import re
+ import subprocess
++import tempfile
+ import sys
+ from zoneinfo import ZoneInfo
+
+ from infrastructure.owned_io import SafeRoot
+-from infrastructure.dualcore_intake import CODE, authority
++from infrastructure.dualcore_intake import CODE, authority, _certified_panel
+
+ ZONE = ZoneInfo("Asia/Shanghai")
+@@ -114,4 +115,36 @@
+
+
++
++def _certified_legs(info, manifest, day, limit, run_root):
++    """Evaluate privately, validate the exact ranked legs, then allow one claim."""
++    _,panel=_certified_panel(info["increment"],info["signal_date"])
++    with Path(info["names"]).open(encoding="utf-8-sig") as f:
++        names = {r["ts_code"]:r["name"].strip() for r in csv.DictReader(f)}
++    prepared={}
++    with tempfile.TemporaryDirectory(prefix=".verify-",dir=run_root) as temporary:
++        folder=Path(temporary)
++        scratch=SafeRoot(folder)
++        scratch.write_bytes("inputs.json",manifest,require_absent=True)
++        for leg in LEGS:
++            role,action,filename=leg[:3]
++            if role=="OLD28_R1" and info["regime"]!="R1":
++                continue
++            remaining=(limit-now()).total_seconds()-3
++            if remaining<=0:
++                raise ValueError("LATE")
++            subprocess.run([sys.executable,"-B",info["engine"],action,str(folder/"inputs.json"),str(folder)],
++                           timeout=min(remaining,180),check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
++            raw=scratch.read_bytes(filename,max_bytes=16*1024*1024)
++            data=validated(raw,leg,info["signal_date"],names)
++            pin,status,proof=authority(info["increment"],info["signal_date"],data.decode().splitlines()[1:],with_source=True)
++            if status!=panel["source_status"] or proof!=panel["source_history_sha256"]:
++                raise ValueError("SOURCE_STATUS_MOVED")
++            prepared[role]=(raw,data,pin)
++        if inputs(day)!=info or scratch.read_bytes("inputs.json",max_bytes=16<<20)!=manifest:
++            raise ValueError("SOURCE_CHANGED")
++        identities=scratch.read_bytes("runtime_inputs.json",max_bytes=16<<20)
++    return prepared,names,panel["source_status"],panel["source_history_sha256"],identities
++
++
+ def issue(data_root, business_date):
+     current = now()
+@@ -139,10 +172,18 @@
+             if now() > limit - timedelta(seconds=10):
+                 return dict(status="NOT_DUE")
++            try:
++                manifest=wire(info["bound"])
++                prepared,names,status,proof,identities=_certified_legs(info,manifest,day,limit,Path(data_root)/run)
++            except (ValueError,KeyError,TypeError,AttributeError,OSError,subprocess.SubprocessError) as error:
++                missing=dict(meta,status="MISSING",upstream_status="PIT_AUTHORITY_NOT_READY",
++                             reason=str(error)[:96])
++                root.write_bytes(run+"missing.json",wire(missing))
++                return missing
++            if now() > limit - timedelta(seconds=10):
++                return dict(status="NOT_DUE")
++            meta.update(source_status=status,source_history_sha256=proof)
+             root.write_bytes(run+"claim.json",wire(dict(meta,claimed_at=now().isoformat())), require_absent=True)
+-        manifest = wire(info["bound"])
++        root.write_bytes(run+"runtime_inputs.json",identities,require_absent=True)
+         root.write_bytes(run+"inputs.json",manifest, require_absent=True)
+-        folder = Path(data_root)/run
+-        with Path(info["names"]).open(encoding="utf-8-sig") as f:
+-            names = {r["ts_code"]:r["name"].strip() for r in csv.DictReader(f)}
+         result, pools, receipts, stocks = {}, {}, {}, {}
+         index = prefix+day.isoformat()+".v2_sources.json"
+@@ -159,11 +200,6 @@
+                 result[role] = "BLOCKED_NON_R1"
+                 continue
+-            remaining = (limit-now()).total_seconds()-3
+-            if remaining <= 0:
+-                raise ValueError("LATE")
+-            subprocess.run([sys.executable,"-B",info["engine"],action,str(folder/"inputs.json"),str(folder)],
+-                           timeout=min(remaining,180),check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+-            raw = root.read_bytes(run+filename,max_bytes=16*1024*1024)
+-            data = validated(raw,leg,info["signal_date"],names)
++            raw,data,pin=prepared[role]
++            root.write_bytes(run+filename,raw,require_absent=True)
+             if inputs(day) != info or now() >= limit:
+                 raise ValueError("SOURCE_CHANGED_OR_LATE")
+@@ -180,10 +216,5 @@
+                          artifact_bytes=len(data), inputs_sha256=sha256(manifest).hexdigest(),
+                          scores_sha256=sha256(raw).hexdigest(), run_mode="NATURAL")
+-            try:
+-                pin = authority(info["increment"], info["signal_date"], data.decode().splitlines()[1:])
+-            except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
+-                owner.update(stage_selection_eligible=False, stage_reason=str(error)[:96])
+-            else:
+-                owner.update(stage_selection_eligible=True, qfq_authority_sha256=pin)
++            owner.update(stage_selection_eligible=True, qfq_authority_sha256=pin)
+             root.write_bytes(receipt,wire(owner), require_absent=True)
+             pools[role] = dict(artifact=ref(artifact,data),receipt=ref(receipt,wire(owner)))
+@@ -215,5 +246,5 @@
+         except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+             display = dict(status="DISPLAY_NOT_PUBLISHED", error=type(exc).__name__)
+-        return dict(display=display, status="FROZEN" if info["regime"]=="R1" else "PARTIAL",legs=result,owner_sources=index_ref)
++        return dict(display=display, source_status=status, status="FROZEN" if info["regime"]=="R1" else "PARTIAL",legs=result,owner_sources=index_ref)
+
+ def _display(day, manifest, index, index_ref, increment, receipts, stocks):

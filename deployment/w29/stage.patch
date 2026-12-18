@@ -1,0 +1,87 @@
+--- a/tests/test_strict_stage_acquisition_v4.py
++++ b/tests/test_strict_stage_acquisition_v4.py
+@@ -297,5 +297,10 @@
+             self.assertEqual(candidate.strict_schema, "v3")
+             self.assertEqual(candidate.digest_mode, "RAW_BYTES_V1")
+-            self.assertEqual(len(candidate.source_evidence), 5)
++            from contracts.a_share_entity_filter import FILTER_RULE_VERSION
++            paths = tuple(str(chain[k].relative_to(root)) for k in (
++                "current_path", "artifact_path", "manifest_path", "receipt_path", "commit_marker_path"))
++            self.assertEqual(candidate.source_evidence, (*paths,
++                "candidate_original_row_count=6", "candidate_effective_row_count=6",
++                f"candidate_filter_rule_version={FILTER_RULE_VERSION}"))
+
+     def test_pool_snapshot_rejects_replaced_physical_root(self) -> None:
+--- a/infrastructure/dualcore_intake.py
++++ b/infrastructure/dualcore_intake.py
+@@ -67,5 +67,5 @@
+
+
+-def authority(increment, signal, symbols):
++def _certified_panel(increment, signal):
+     """Only explicit, complete, symbol-scoped as-of certificates grant stage eligibility."""
+     inc = json.loads(increment)
+@@ -78,4 +78,31 @@
+     require(panel["generation_id"] == inc["source_generation"] and str(panel["asof_date"]) == day
+             and str(basis["asof_date"]) == day and basis["price_basis"] == "QFQ_ASOF", "PANEL_MISMATCH")
++    require(panel.get("pit_certified") is True
++            and isinstance(panel.get("qfq_prefixes"),dict) and len(panel["qfq_prefixes"])>=5,
++            "PIT_QFQ_PREFIX_UNPROVEN")
++    # The immutable candidate predates the daily decision. Bind its digest
++    # to the independently stored decision, never infer PASS from sync_status.
++    path=REGISTRY.parent/"quarantine_events"/"source_history"/(day+".json")
++    raw=read(path)
++    source=json.loads(raw)
++    status=source.get("source_status")
++    require(not path.stat().st_mode & 0o222 and path.stat().st_nlink==1
++            and source["target_date"]==day and source["generation"]==panel["generation_id"]
++            and source["owner_sha256"]==ref["sha256"] and DIGEST.fullmatch(source["pair_sha256"])
++            and status in {"PASS","PASS_WITH_QUARANTINE"}
++            and source["alarm"]["status"]==status and panel.get("source_status",status)==status
++            and isinstance(source["unexplained_symbols"],list)
++            and len(source["unexplained_symbols"])<=10
++            and bool(source["unexplained_symbols"])==(status=="PASS_WITH_QUARANTINE")
++            and set(source["unexplained_symbols"])<=set(panel["daily_symbol_coverage"]["raw_quarantined_target_codes"]),
++            "SOURCE_STATUS_UNBOUND")
++    return inc, dict(panel,source_status=status,source_history_sha256=sha256(raw).hexdigest())
++
++
++def authority(increment, signal, symbols, *, with_source=False):
++    require(len(symbols)==5 and len(set(symbols))==5 and all(CODE.fullmatch(s) for s in symbols),
++            "INVALID_AUTHORITY_SYMBOLS")
++    inc,panel=_certified_panel(increment,signal)
++    ref=inc["source"]
+     coverage = panel["daily_symbol_coverage"]
+     excluded = set(coverage["raw_quarantined_target_codes"]) | set(coverage["factor_excluded_target_codes"])
+@@ -94,4 +121,6 @@
+                 and cert.get("asof") == signal and cert.get("generation_id") == panel["generation_id"]
+                 and DIGEST.fullmatch(cert.get("prefix_sha256", "")), "PIT_QFQ_PREFIX_UNPROVEN")
++    if with_source:
++        return ref["sha256"],panel["source_status"],panel["source_history_sha256"]
+     return ref["sha256"]
+
+@@ -157,7 +186,9 @@
+             r[date_col] == signal and r[gate] == "True" and math.isfinite(float(r[score]))
+             and (role == LEGS[0] or r["market_regime"] == "R1") for r in top), "SCORES_UNBOUND")
+-        pin = authority(increment, signal, symbols)
++        pin,status,proof = authority(increment, signal, symbols,with_source=True)
++        require(receipt["source_status"]==status and receipt["source_history_sha256"]==proof
++                and index["source_status"]==status, "SOURCE_STATUS_MOVED")
+         require(receipt["qfq_authority_sha256"] == pin, "AUTHORITY_MOVED")
+-        result[role] = {"codes":["A."+s[:6] for s in symbols], "index_sha256":sha256(raw).hexdigest(),
++        result[role] = {"source_status":status,"source_history_sha256":proof,"codes":["A."+s[:6] for s in symbols], "index_sha256":sha256(raw).hexdigest(),
+                         "receipt_sha256":pair["receipt"]["sha256"], "panel_sha256":pin}
+     return result
+@@ -193,4 +224,6 @@
+         if (not isinstance(proof, dict) or not isinstance(proof.get("codes"), list)
+                 or not all(isinstance(c,str) for c in proof["codes"])
++                or proof.get("source_status") not in {"PASS","PASS_WITH_QUARANTINE"}
++                or not DIGEST.fullmatch(str(proof.get("source_history_sha256","")))
+                 or len(proof["codes"]) != 5 or len(set(proof["codes"])) != 5
+                 or any(not DIGEST.fullmatch(str(proof.get(k,""))) for k in
+@@ -223,4 +256,5 @@
+         return snapshot
+     codes = tuple(c for c in snapshot.codes if c not in denied)
++    require(not blocked.intersection(codes), "QUARANTINED_AUTHORITY")
+     notes = (*snapshot.policy_notes, *("QUARANTINED_AUTHORITY:"+c for c in sorted(denied)))
+     return replace(snapshot, codes=codes, code_sources={c:snapshot.code_sources[c] for c in codes},
